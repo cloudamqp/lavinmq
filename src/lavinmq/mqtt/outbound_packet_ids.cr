@@ -85,12 +85,12 @@ module LavinMQ
       # Return the message to delete. Ignore a late PUBACK if we already
       # requeued the message. An unknown id or wrong packet type is an error.
       def puback(id : UInt16) : SegmentPosition?
-        entry = @entries[id]? || raise Session::ProtocolViolation.new("PUBACK for unknown packet id '#{id}'")
+        entry = @entries[id]? || raise ProtocolViolation.new(Protocol::Disconnect::ReasonCode::ProtocolError, "PUBACK for unknown packet id '#{id}'")
         return if entry.state.resend?
         sp = entry.sp
         # A QoS 2 delivery is settled by PUBREC [MQTT-4.3.3-1]
         unless entry.state.awaiting_pub_ack? && sp
-          raise Session::ProtocolViolation.new("PUBACK for packet id '#{id}', which is awaiting a QoS 2 acknowledgement")
+          raise ProtocolViolation.new(Protocol::Disconnect::ReasonCode::ProtocolError, "PUBACK for packet id '#{id}', which is awaiting a QoS 2 acknowledgement")
         end
         delete(id)
         sp

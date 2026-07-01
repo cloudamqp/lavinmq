@@ -21,10 +21,6 @@ module LavinMQ
     class Session
       class ClosedError < MQTT::Error; end
 
-      # Disconnect the client if it acknowledges a known id with the wrong
-      # packet type. Some ids can be unknown after a restart. [MQTT-4.8.0-1]
-      class ProtocolViolation < MQTT::Error; end
-
       # 3.1.1 has no way to refuse one publish, so going over the cap closes
       # the connection; the client re-sends its PUBRELs on reconnect.
       class AwaitingPubrelLimitReached < MQTT::Error; end
@@ -931,7 +927,7 @@ module LavinMQ
             @log.debug { "PUBREC for packet id '#{id}', which is not in flight" }
             return false
           when .awaiting_pub_ack?
-            raise ProtocolViolation.new("PUBREC for QoS 1 packet id '#{id}'")
+            raise ProtocolViolation.new(Protocol::Disconnect::ReasonCode::ProtocolError, "PUBREC for QoS 1 packet id '#{id}'")
           end
           return false unless sp = entry.sp
           finish_pubrec(id, sp)
@@ -975,7 +971,7 @@ module LavinMQ
             return false
           end
           unless entry.state.awaiting_pub_comp?
-            raise ProtocolViolation.new("PUBCOMP for packet id '#{id}' that has not been PUBRECed")
+            raise ProtocolViolation.new(Protocol::Disconnect::ReasonCode::ProtocolError, "PUBCOMP for packet id '#{id}' that has not been PUBRECed")
           end
           # Log PUBCOMP before freeing the id so a reuse follows it in the
           # log. A lost record only causes an extra PUBREL after restart.
