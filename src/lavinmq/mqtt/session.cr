@@ -92,6 +92,10 @@ module LavinMQ
       # as it binds and unbinds them, so finding a session's subscriptions
       # doesn't walk every subscription in the vhost
       @subscriptions = Hash(String, UInt8).new
+      # Packet ids of QoS 2 PUBLISHes answered with PUBREC and not yet released.
+      # Holding the id is the whole of the guarantee: a re-sent PUBLISH carrying
+      # one is answered again and not routed twice [MQTT-4.3.3-1].
+      @qos2_received = Set(UInt16).new
 
       def to_s(io : IO) : Nil
         io << @name
@@ -142,8 +146,6 @@ module LavinMQ
         if File.exists?(@metadata_file)
           @replicator.try &.register_file(@metadata_file)
           username = read_metadata_file
-        else
-          write_metadata_file(nil)
         end
         @permission_context = PermissionService::Context.new(username, @client_id)
 
@@ -184,6 +186,14 @@ module LavinMQ
       def delete : Bool
         return false if @deleted.swap(true)
         begin
+          # Every connection has a session, so one left without it has nowhere to
+          # hold its state. Only the socket is closed: this can run under the
+          # definitions lock, which the read fiber may be waiting on, and leaving
+          # `@closed` unset keeps a takeover waiting for that fiber to exit.
+          if client = @client
+            @log.info { "Session deleted, disconnecting client '#{client.name}'" }
+            client.force_close
+          end
           close
           @msg_store_lock.synchronize do
             @msg_store.delete
@@ -195,11 +205,6 @@ module LavinMQ
             @state_lock.synchronize { r.delete_file(@paused_file) }
           end
           @vhost.delete_queue(@name)
-          # Not waited for: this can run under the definitions lock, which the
-          # client's read loop may be waiting for.
-          if client = @client
-            spawn client.close("Session deleted"), name: "MQTT session #{@name} close client"
-          end
         ensure
           @deletion_done.close
         end
@@ -324,8 +329,8 @@ module LavinMQ
         @client
       end
 
-      # `Client#close` usually joins the read fiber before `Broker#add_client`
-      # reaches this, so an `ack`/`pubrec` is rarely in flight while `@unacked`
+      # A takeover's `Client#close` usually joins the old read fiber before the
+      # new `Client#run` reaches this, so an `ack`/`pubrec` is rarely in flight while `@unacked`
       # is walked - but a second `close` returns without waiting, so it can be.
       def client=(client : MQTT::Client?)
         @client_lock.synchronize { attach(client) }
@@ -339,7 +344,9 @@ module LavinMQ
       end
 
       private def attach(client : MQTT::Client?)
-        return if closed?
+        # A closed store can't be touched, but `delete` still has to know which
+        # connection to close.
+        return @client = client if closed?
         @last_get_time = RoughTime.instant
 
         # Ids past PUBREC, which owe a PUBREL rather than a message.
@@ -382,7 +389,7 @@ module LavinMQ
         @has_client.set(!client.nil?)
         if client && (username = client.user.name) != @permission_context.username
           @permission_context = PermissionService::Context.new(username, @client_id)
-          write_metadata_file(username)
+          write_metadata_file(username) if durable?
         end
 
         @log.debug { "client set to '#{client.try &.name}'" }
@@ -392,9 +399,9 @@ module LavinMQ
         !clean_session?
       end
 
-      # The .metadata file is to a session what .queue is to a queue: it names
-      # the owner of a data directory. It also holds the last attached username.
-      # Anything that is not a JSON object with a string username is treated
+      # The .metadata file holds the last attached username, so a restored
+      # session keeps its member rules. It only exists for a durable session a
+      # client has attached to; nothing else has a username to restore. Anything that is not a JSON object with a string username is treated
       # as an unknown user; a bad file must never stop the session from loading.
       private def read_metadata_file : String?
         JSON.parse(File.read(@metadata_file)).as_h?.try(&.["username"]?).try(&.as_s?)
@@ -403,10 +410,11 @@ module LavinMQ
         nil
       end
 
-      # Written to a temporary file and renamed into place, so it's never read
-      # half written. A crash before the next confirm can lose it, which leaves
-      # the user unknown until a client connects, as with an unreadable file.
-      private def write_metadata_file(username : String?) : Nil
+      # Written to a temporary file and renamed into place, so a crash
+      # mid-write leaves the previous file rather than a truncated one. Only for
+      # a durable session: a lost username refuses the offline messages its
+      # member rules allow.
+      private def write_metadata_file(username : String) : Nil
         tmp = "#{@metadata_file}.tmp"
         begin
           File.write(tmp, {name: @name, client_id: @client_id, username: username}.to_json.to_slice)
@@ -415,7 +423,6 @@ module LavinMQ
           File.delete?(tmp)
           raise ex
         end
-        return unless durable?
         @replicator.try &.replace_file(@metadata_file)
         @vhost.persister.mark_dirty(@metadata_file)
         @vhost.persister.mark_dirty(File.dirname(@metadata_file))
@@ -704,6 +711,20 @@ module LavinMQ
         # only event that can reopen the capacity gate.
         refresh_capacity
         true
+      end
+
+      # Records `packet_id`, returning false if it was already held, i.e. this
+      # PUBLISH is a re-send of one already routed.
+      #
+      # Uncapped on purpose: ids are `UInt16` so a session holds at most 65535,
+      # and rejecting past a cap would have to raise, which publishes the will.
+      def qos2_publish_received?(packet_id : UInt16) : Bool
+        @qos2_received.add?(packet_id)
+      end
+
+      # Releases `packet_id` on PUBREL. False if we were not holding it.
+      def qos2_release(packet_id : UInt16) : Bool
+        @qos2_received.delete(packet_id)
       end
 
       # Errors are swallowed: the id stays booked either way, so the next
