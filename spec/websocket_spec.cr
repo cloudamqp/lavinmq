@@ -361,7 +361,7 @@ describe "Websocket support" do
 
           ch = Channel(Nil).new
           websocket.on_binary do |bytes|
-            pkt = MQTT::Protocol::Packet.from_io(IO::Memory.new(bytes))
+            pkt = MQTT::Protocol::Packet.from_io(MQTT::Protocol::IO::V3.new(IO::Memory.new(bytes)))
             fail("received unexpected #{pkt}")
           rescue
             ch.close # close to signal "failure"
@@ -375,7 +375,7 @@ describe "Websocket support" do
             # The server closes the connection right after its close frame
           end
 
-          websocket.stream { |io| connect.to_io(MQTT::Protocol::IO.new(io)) }
+          websocket.stream { |io| connect.to_io(MQTT::Protocol::IO::V3.new(io)) }
 
           expect_raises(Channel::ClosedError) do
             select
@@ -433,7 +433,7 @@ describe "Websocket support" do
 
             ch = Channel(Nil).new
             websocket.on_binary do |bytes|
-              pkt = MQTT::Protocol::Packet.from_io(IO::Memory.new(bytes))
+              pkt = MQTT::Protocol::Packet.from_io(MQTT::Protocol::IO::V3.new(IO::Memory.new(bytes)))
               fail("received unexpected #{pkt}")
             rescue
               ch.close # close to signal "failure"
@@ -447,7 +447,7 @@ describe "Websocket support" do
               # The server closes the connection right after its close frame
             end
 
-            websocket.stream { |io| connect.to_io(MQTT::Protocol::IO.new(io)) }
+            websocket.stream { |io| connect.to_io(MQTT::Protocol::IO::V3.new(io)) }
 
             expect_raises(Channel::ClosedError) do
               select
@@ -496,12 +496,12 @@ describe "Websocket support" do
 
             ch = Channel(MQTT::Protocol::Packet).new
             websocket.on_binary do |bytes|
-              ch.send MQTT::Protocol::Packet.from_io(IO::Memory.new(bytes))
+              ch.send MQTT::Protocol::Packet.from_io(MQTT::Protocol::IO::V3.new(IO::Memory.new(bytes)))
               websocket.close
             end
             spawn { websocket.run }
 
-            websocket.stream { |io| connect.to_io(MQTT::Protocol::IO.new(io)) }
+            websocket.stream { |io| connect.to_io(MQTT::Protocol::IO::V3.new(io)) }
 
             select
             when pkt = ch.receive

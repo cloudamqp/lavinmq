@@ -16,20 +16,6 @@ require "sync/exclusive"
 
 module LavinMQ
   module MQTT
-    # Protocol level from the CONNECT packet:
-    # level 3 is MQTT 3.1 (MQIsdp), level 4 is MQTT 3.1.1 (MQTT).
-    enum ProtocolVersion : UInt8
-      V3_1   = 3
-      V3_1_1 = 4
-
-      def name
-        case self
-        in .v3_1?   then "MQTT 3.1"
-        in .v3_1_1? then "MQTT 3.1.1"
-        end
-      end
-    end
-
     class Client < LavinMQ::Client
       include Stats
       include Persister::ConfirmTarget
@@ -52,7 +38,6 @@ module LavinMQ
       getter? closed = false
       @channels = Hash(UInt16, Client::Channel).new
       @publish_context = PublishContext.new
-      @protocol : String
       @ack_seq = 0u64
       @pending_acks = Sync::Exclusive(Deque(PendingAck)).new(Deque(PendingAck).new, :unchecked)
       # Created with the ack writer fiber on the first queued ack of any kind (PUBACK, PUBREC, PUBREL, PUBCOMP)
@@ -89,10 +74,8 @@ module LavinMQ
                      @broker : MQTT::Broker,
                      @session : MQTT::Session,
                      @client_id : String,
-                     protocol_version : ProtocolVersion,
                      @keepalive : UInt16 = 30,
                      @will : Protocol::Will? = nil)
-        @protocol = protocol_version.name
         @permission_context = PermissionService::Context.new(@user.name, @client_id)
         @lock = Mutex.new
         @waitgroup = WaitGroup.new(1)
@@ -129,6 +112,14 @@ module LavinMQ
         "mqtt-client-#{@client_id}"
       end
 
+      private def protocol_name : String
+        case @io.version
+        when .v5?   then "MQTT 5.0"
+        when .v3_1? then "MQTT 3.1"
+        else             "MQTT 3.1.1"
+        end
+      end
+
       private def read_loop
         # Inside the rescues below, so an attach that fails on a disk error
         # still logs and publishes the Will [MQTT-3.1.2-8]
@@ -142,8 +133,8 @@ module LavinMQ
         end
         loop do
           @log.trace { "waiting for packet" }
-          packet = read_and_handle_packet
-          if (received_bytes &+= packet.bytesize) > Config.instance.yield_each_received_bytes
+          packet, bytesize = read_and_handle_packet
+          if (received_bytes &+= bytesize) > Config.instance.yield_each_received_bytes
             received_bytes = 0_u32
             Fiber.yield
           end
@@ -191,8 +182,9 @@ module LavinMQ
       def read_and_handle_packet
         packet = @io.read_packet
         @log.trace { "Received packet:  #{packet.inspect}" }
-        @recv_oct_count.add(packet.bytesize, :relaxed)
-        vhost.add_recv_bytes(packet.bytesize.to_u64)
+        bytesize = @io.bytesize(packet)
+        @recv_oct_count.add(bytesize, :relaxed)
+        vhost.add_recv_bytes(bytesize.to_u64)
 
         # Packet id 0 is illegal [MQTT-2.3.1-1]. Handled like a packet that
         # can't be decoded, as there is nothing valid to acknowledge.
@@ -213,10 +205,10 @@ module LavinMQ
         when Protocol::Subscribe   then receive_subscribe(packet)
         when Protocol::Unsubscribe then receive_unsubscribe(packet)
         when Protocol::PingReq     then receive_pingreq(packet)
-        when Protocol::Disconnect  then return packet
+        when Protocol::Disconnect  then return {packet, bytesize}
         else                            raise "received unexpected packet: #{packet}"
         end
-        packet
+        {packet, bytesize}
       end
 
       # Over WebSocket every packet is flushed, one WebSocket frame per packet like the AMQP path
@@ -224,8 +216,9 @@ module LavinMQ
         @lock.synchronize do
           @io.write_packet(packet)
           @io.flush if flush || websocket?
-          @send_oct_count.add(packet.bytesize, :relaxed)
-          vhost.add_send_bytes(packet.bytesize.to_u64)
+          bytesize = @io.bytesize(packet)
+          @send_oct_count.add(bytesize, :relaxed)
+          vhost.add_send_bytes(bytesize.to_u64)
         end
         case packet
         when Protocol::Publish
@@ -454,7 +447,7 @@ module LavinMQ
         {
           vhost:             @broker.vhost.name,
           user:              @user.name,
-          protocol:          @protocol,
+          protocol:          protocol_name,
           client_id:         @client_id,
           name:              @name,
           timeout:           @keepalive,
