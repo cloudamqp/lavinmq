@@ -339,8 +339,8 @@ module LavinMQ
         bindings = [default_binding] of AMQP::BindingDetails | MQTT::SubscriptionDetails
         # The MQTT exchange changes the session's filters under this lock
         @definitions_lock.synchronize do
-          queue.each_subscription do |filter, qos|
-            bindings << MQTT::SubscriptionDetails.new(@mqtt_exchange.name, @vhost.name, MQTT::SubscriptionKey.new(filter, qos), queue)
+          queue.each_subscription do |filter, options|
+            bindings << MQTT::SubscriptionDetails.new(@mqtt_exchange.name, @vhost.name, MQTT::SubscriptionKey.new(filter, options), queue)
           end
         end
         return bindings

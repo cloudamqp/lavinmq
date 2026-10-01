@@ -187,7 +187,7 @@ module MqttSpecs
           connect(io, client_id: "sub")
           session = client_session(server, "sub")
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 1}, {"c/#", 1}))
-          session.@subscriptions.should eq({"a/b" => 1u8, "c/#" => 1u8})
+          session.@subscriptions.transform_values(&.qos).should eq({"a/b" => 1u8, "c/#" => 1u8})
           exchange.bindings_details.find!(&.binding_key.routing_key.==("a/b")).binding_key.qos.should eq 1u8
 
           # The unbind-and-rebind path. Unreachable for 1 -> 2 until QoS 2
@@ -196,8 +196,8 @@ module MqttSpecs
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 2}))
           exchange.bindings_details.size.should eq 2
           exchange.bindings_details.find!(&.binding_key.routing_key.==("a/b")).binding_key.qos.should eq 2u8
-          session.@subscriptions.should eq({"a/b" => 2u8, "c/#" => 1u8})
-          session.bindings.compact_map(&.as?(LavinMQ::MQTT::SubscriptionDetails)).map { |b| {b.routing_key, LavinMQ::MQTT.qos(b.arguments)} }
+          session.@subscriptions.transform_values(&.qos).should eq({"a/b" => 2u8, "c/#" => 1u8})
+          session.bindings.compact_map(&.as?(LavinMQ::MQTT::SubscriptionDetails)).map { |b| {b.routing_key, LavinMQ::MQTT.subscription_options(b.arguments).qos} }
             .sort!.should eq [{"a/b", 2u8}, {"c/#", 1u8}]
           exchange.binding_count.should eq 2
 
@@ -207,7 +207,7 @@ module MqttSpecs
           exchange.bindings_details.find!(&.binding_key.routing_key.==("a/b")).binding_key.qos.should eq 1u8
 
           unsubscribe(io, topics: ["c/#"])
-          session.@subscriptions.should eq({"a/b" => 1u8})
+          session.@subscriptions.transform_values(&.qos).should eq({"a/b" => 1u8})
           disconnect(io)
         end
       end
@@ -348,7 +348,7 @@ module MqttSpecs
           session = server.vhosts["/"].session("mqtt.lister")
           subscriptions = session.bindings.compact_map do |b|
             next if b.source.empty? # the default exchange binding
-            {b.binding_key.routing_key, LavinMQ::MQTT.qos(b.binding_key.arguments)}
+            {b.binding_key.routing_key, LavinMQ::MQTT.subscription_options(b.binding_key.arguments).qos}
           end
           subscriptions.should eq [{"a/b", 1u8}]
           disconnect(io)

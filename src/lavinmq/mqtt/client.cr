@@ -373,7 +373,7 @@ module LavinMQ
           receive_qos2_publish(packet, packet_id)
           return
         end
-        unless matched = @broker.publish(packet, @publish_context)
+        unless matched = @broker.publish(packet, @session.name, @publish_context)
           refuse_publish_low_disk
           return
         end
@@ -488,7 +488,7 @@ module LavinMQ
         @broker.register_session(@session) if @session.durable? && !@session.registered?
         if @session.publish_received(packet_id)
           matched = begin
-            @broker.publish(packet, @publish_context)
+            @broker.publish(packet, @session.name, @publish_context)
           rescue ex
             # Keeping the id would make us discard the publisher's retry.
             @session.forget_publish_received(packet_id)
@@ -568,9 +568,25 @@ module LavinMQ
         vhost.event_tick(EventType::ClientAck)
       end
 
+      # Enforce the v5 SUBSCRIBE limits we advertised in CONNACK. Both are
+      # packet-level protocol errors -> server DISCONNECT (spec 3.2.2.3.12 /
+      # 3.2.2.3.13), raised via ProtocolViolation and handled in read_loop.
+      private def validate_v5_subscribe!(packet : Protocol::Subscribe)
+        return unless @io.version.v5?
+        # subscription_identifier_available=0
+        if packet.properties.subscription_identifier
+          raise ProtocolViolation.new(Protocol::Disconnect::ReasonCode::SubscriptionIdentifiersNotSupported)
+        end
+        # shared_subscription_available=0: any $share/ filter fails the whole packet.
+        if packet.topic_filters.any?(&.topic.starts_with?("$share/"))
+          raise ProtocolViolation.new(Protocol::Disconnect::ReasonCode::SharedSubscriptionsNotSupported)
+        end
+      end
+
       def receive_subscribe(packet : Protocol::Subscribe)
+        validate_v5_subscribe!(packet)
         if Config.instance.mqtt_permission_check_enabled?
-          unless user.can_read?(@broker.vhost.name, EXCHANGE) && user.can_write?(@broker.vhost.name, "mqtt.#{client_id}")
+          unless user.can_read?(@broker.vhost.name, EXCHANGE) && user.can_write?(@broker.vhost.name, @session.name)
             Log.debug { "Access refused: user '#{user.name}' does not have permissions" }
             # A v3 SUBACK can only say 0x00-0x02 or 0x80, so v3 keeps closing
             # without an explanation.
@@ -591,8 +607,10 @@ module LavinMQ
       end
 
       def receive_unsubscribe(packet : Protocol::Unsubscribe)
-        @broker.unsubscribe(self, packet.topics)
-        send(Protocol::UnsubAck.new(packet.packet_id))
+        reason_codes = @broker.unsubscribe(self, packet.topics)
+        # v5 UNSUBACK carries a reason code per topic filter; the shard drops
+        # the payload on v3, so no version branch is needed here.
+        send(Protocol::UnsubAck.new(packet.packet_id, reason_codes))
       end
 
       def details_tuple
@@ -640,6 +658,8 @@ module LavinMQ
             Log.debug { "Will publish refused: no topic permission rule allows user '#{@user.name}' (client '#{@client_id}') to write topic '#{will.topic}'" }
             return
           end
+          # The will's publisher is this client, so No Local applies to it by
+          # the same rule as any other publish [MQTT-3.8.3-3].
           published = @broker.publish(Protocol::Publish.new(
             topic: will.topic,
             payload: will.payload,
@@ -647,7 +667,7 @@ module LavinMQ
             qos: will.qos,
             retain: will.retain?,
             dup: false,
-          ), @publish_context)
+          ), @session.name, @publish_context)
           @log.warn { "Will publish refused, server low on disk space" } unless published
         end
       rescue ex

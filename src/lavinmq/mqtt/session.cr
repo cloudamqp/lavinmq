@@ -107,7 +107,7 @@ module LavinMQ
       # This session's topic filters and their QoS, kept by the MQTT exchange
       # as it binds and unbinds them, so finding a session's subscriptions
       # doesn't walk every subscription in the vhost
-      @subscriptions = Hash(String, UInt8).new
+      @subscriptions = Hash(String, SubscriptionOptions).new
       # Outbound ids belong to deliveries to the subscriber. [MQTT-4.3.2-1] [MQTT-4.3.3-1]
       @packet_ids = OutboundPacketIds.new
       # Reserve each inbound QoS 2 id before routing. Until PUBREL, a repeated
@@ -679,38 +679,54 @@ module LavinMQ
         @vhost.persister.mark_dirty(File.dirname(@metadata_file))
       end
 
-      # A concurrent API deletion can make the bind fail.
+      # What a SUBSCRIBE did to the subscription for one topic filter
+      enum SubscribeResult
+        New
+        # Existence is by topic filter alone: [MQTT-3.8.4-3] replaces a
+        # subscription whose filter is identical, so a re-subscribe that
+        # changes the QoS or the options is a replacement, not a new one.
+        Replaced
+        # A concurrent API deletion can make the bind fail
+        Failed
+      end
+
       # TODO: Check session identity under the definitions lock before binding.
       # @subscriptions is only written under the definitions lock, by the MQTT
       # exchange, so the lookup and the bind it decides on happen under it too
-      def subscribe(tf, qos) : Bool
+      def subscribe(tf, options : SubscriptionOptions) : SubscribeResult
         @vhost.synchronize_definitions do
           if current = @subscriptions[tf]?
-            next true if current == qos
-            unbind(tf, MQTT.qos_arguments(current))
+            next SubscribeResult::Replaced if current == options
+            unbind(tf, MQTT.subscription_arguments(current))
           end
-          @vhost.bind_queue(@name, EXCHANGE, tf, MQTT.qos_arguments(qos))
+          next SubscribeResult::Failed unless @vhost.bind_queue(@name, EXCHANGE, tf, MQTT.subscription_arguments(options))
+          current ? SubscribeResult::Replaced : SubscribeResult::New
         end
       end
 
-      def unsubscribe(tf)
+      # Returns whether a matching subscription existed, so the v5 UNSUBACK can
+      # report Success vs NoSubscriptionExisted per topic filter [MQTT-3.11.3].
+      def unsubscribe(tf) : Bool
         @vhost.synchronize_definitions do
-          if qos = @subscriptions[tf]?
-            unbind(tf, MQTT.qos_arguments(qos))
+          if options = @subscriptions[tf]?
+            unbind(tf, MQTT.subscription_arguments(options))
+            true
+          else
+            false
           end
         end
       end
 
       # Not for binding or unbinding from the block: the MQTT exchange changes
       # the hash as it does
-      def each_subscription(& : String, UInt8 ->) : Nil
-        @subscriptions.each { |filter, qos| yield filter, qos }
+      def each_subscription(& : String, SubscriptionOptions ->) : Nil
+        @subscriptions.each { |filter, options| yield filter, options }
       end
 
       # SUBSCRIBE, the HTTP API, imports and startup recovery all bind here.
       # If store creation fails, return false so SUBSCRIBE reports failure
       # and recovery skips the binding.
-      protected def subscription_bound(filter : String, qos : UInt8) : Bool
+      protected def subscription_bound(filter : String, options : SubscriptionOptions) : Bool
         unless closed?
           begin
             # Open the store before recording the subscription. Otherwise
@@ -722,7 +738,7 @@ module LavinMQ
             return false
           end
         end
-        @subscriptions[filter] = qos
+        @subscriptions[filter] = options
         true
       end
 
@@ -976,7 +992,7 @@ module LavinMQ
       # the original packet id even in that case. [MQTT-3.3.1-1]
       def build_packet(env, packet_id, dup = false) : Protocol::Publish
         msg = env.message
-        retained = msg.properties.try &.headers.try &.["mqtt.retain"]? == true
+        retained = msg.properties.try &.headers.try &.[RETAIN_HEADER]? == true
         qos = delivery_qos(env)
         dup = qos.zero? ? false : (dup || env.redelivered)
         # IO::V3#write_properties discards these, so a v3 subscriber should not
