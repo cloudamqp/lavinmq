@@ -27,10 +27,16 @@ module LavinMQ
         @vhost.session?(name).try { |s| s unless s.deleting? }
       end
 
-      # Create the session in memory. Register it as a queue on the first
-      # subscription or, for a durable session, the first QoS 2 publish.
-      def build(client_id : String, clean_session : Bool) : Session
-        Session.new(@vhost, "#{SESSION_PREFIX}#{client_id}", clean_session, registered: false)
+      # A connection's session. It becomes a queue only once it needs one,
+      # see `#register`, so a publish-only client costs no queue.
+      # The interval is the single input: it decides durability, auto-delete
+      # and, carried in the arguments, survives a restart.
+      def build(client_id : String, session_expiry_interval : UInt32) : Session
+        arguments = AMQP::Table.new({
+          "x-queue-type"     => "mqtt",
+          SESSION_EXPIRY_ARG => session_expiry_interval,
+        })
+        Session.new(@vhost, "#{SESSION_PREFIX}#{client_id}", session_expiry_interval.zero?, arguments, registered: false)
       end
 
       # A queue that is not a session has the session's name

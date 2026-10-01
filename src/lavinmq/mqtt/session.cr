@@ -33,13 +33,31 @@ module LavinMQ
       include Persister::ConfirmTarget
       Log = ::LavinMQ::Log.for "mqtt.session"
 
-      ARGUMENTS      = AMQP::Table.new({"x-queue-type" => "mqtt"})
-      EFFECTIVE_ARGS = {"x-queue-type"}
+      ARGUMENTS = AMQP::Table.new({"x-queue-type" => "mqtt"})
+      # The arguments a session actually acts on, reported as `effective_arguments`
+      # over the HTTP API. Both are honoured whether declared by a client or read
+      # back from the definitions file.
+      EFFECTIVE_ARGS = {"x-queue-type", SESSION_EXPIRY_ARG}
+
+      # Per-instance, not the ARGUMENTS constant: definitions_store persists a
+      # session as a Queue::Declare frame carrying this table, so it is the only
+      # place session state can survive a restart. Never mutated, so sharing the
+      # constant as the default is safe - but it MUST keep x-queue-type, or
+      # QueueFactory rebuilds the session as a plain AMQP queue on the next boot.
+      @arguments : AMQP::Table
 
       getter name : String
       getter vhost : VHost
       getter? internal = false
-      getter? auto_delete
+      # Seconds the session outlives its connection [MQTT-3.1.2.11.2]. 0 means it
+      # ends when the connection closes, UInt32::MAX means it never expires.
+      # Single source for auto_delete? and the expiry clock.
+      getter session_expiry_interval : UInt32
+
+      # Derived from the interval once, at construction: it selects the data dir,
+      # the replicator and the message store's durability, none of which can be
+      # re-derived once that store exists.
+      @durable : Bool
 
       @max_length : Int64? = nil
       @max_length_bytes : Int64? = nil
@@ -130,9 +148,12 @@ module LavinMQ
 
       protected def initialize(@vhost : VHost,
                                @name : String,
-                               @auto_delete = false,
-                               arguments : ::AMQ::Protocol::Table = AMQP::Table.new,
+                               auto_delete = false,
+                               arguments : ::AMQ::Protocol::Table = ARGUMENTS,
                                @registered = true)
+        @arguments = arguments
+        @session_expiry_interval = self.class.expiry_from(@name, arguments, auto_delete)
+        @durable = !@session_expiry_interval.zero?
         @client_id = @name.lchop(SESSION_PREFIX)
         @permission_service = @vhost.mqtt_permission_service
 
@@ -182,7 +203,7 @@ module LavinMQ
           @awaiting_pubrel.concat(log.awaiting_pubrel)
         end
         restore_outbound_deliveries
-        ensure_deliver_loop unless message_count.zero?
+        ensure_deliver_loop if message_count.positive? || expires?
       rescue ex
         @log.error(exception: ex) { "Failed to load session, closing it" }
         # If recovery failed after a reboot, the next startup must retry it
@@ -281,7 +302,28 @@ module LavinMQ
       end
 
       def arguments : AMQP::Table
-        ARGUMENTS
+        @arguments
+      end
+
+      # The argument wins when usable. Bounds-checked rather than cast, and warned
+      # about rather than swallowed, because an AMQP client can declare mqtt.<id>
+      # by hand with any int type in there - or something that is not an int.
+      #
+      # Without a usable one, fall back to what the declare flag meant before
+      # Session Expiry Interval existed - auto_delete was clean_session, so a
+      # durable session meant "keep forever". That covers both a definitions file
+      # written by an older LavinMQ and a caller declaring a session directly.
+      protected def self.expiry_from(name : String,
+                                     arguments : ::AMQ::Protocol::Table,
+                                     auto_delete : Bool) : UInt32
+        v = arguments[SESSION_EXPIRY_ARG]?
+        if v.is_a?(Int)
+          return v.to_u32 if v >= 0 && v <= UInt32::MAX
+          Log.warn { "#{name}: ignoring out-of-range #{SESSION_EXPIRY_ARG}=#{v}" }
+        elsif !v.nil?
+          Log.warn { "#{name}: ignoring non-integer #{SESSION_EXPIRY_ARG}=#{v.inspect}" }
+        end
+        auto_delete ? 0u32 : UInt32::MAX
       end
 
       def close : Bool
@@ -353,8 +395,30 @@ module LavinMQ
         @deletion_done.receive?
       end
 
-      def clean_session?
-        @auto_delete
+      def auto_delete? : Bool
+        @session_expiry_interval.zero?
+      end
+
+      # Whether the expiry clock has to run while no client is attached
+      private def expires? : Bool
+        !@session_expiry_interval.zero? && @session_expiry_interval != UInt32::MAX
+      end
+
+      # A reconnecting client may name a different interval, and so may its
+      # DISCONNECT [MQTT-3.14.2.2.2]. @arguments carries it, but the definitions
+      # log has no update frame for an existing queue, so it only reaches disk at
+      # the next compaction.
+      #
+      # auto_delete? and the expiry clock follow this; durable? deliberately does
+      # not, so narrowing to 0 still writes a persisted deletion frame rather than
+      # leaving the original declare to replay.
+      def session_expiry_interval=(interval : UInt32) : Nil
+        return if interval == @session_expiry_interval
+        @session_expiry_interval = interval
+        # clone, never mutate: @arguments may be the shared ARGUMENTS constant.
+        args = @arguments.clone
+        args[SESSION_EXPIRY_ARG] = interval
+        @arguments = args
       end
 
       # Registration waits for any previous queue deletion under the
@@ -365,18 +429,28 @@ module LavinMQ
         load_from_disk
       end
 
+      # ameba:disable Metrics/CyclomaticComplexity
       private def deliver_loop
         delivered_bytes = 0_i32
         loop do
           break if closed?
-          # Assign before any guard can raise. Because Crystal inlines loop,
-          # the rescue could otherwise close the previous iteration's client.
+          # Above every `next`: `loop` is inlined, so a raise from a guard below
+          # would leave the rescue holding the previous iteration's connection.
+          # Client before store: an offline session has to park on @has_client,
+          # both so the expiry clock runs and so it does not wake on a publish it
+          # cannot deliver.
           client = @client
-          if msg_store.empty?
-            client.try &.flush
-            next msg_store.empty.when_false.receive?
+          next wait_for_client if client.nil?
+          # Started for the expiry clock alone, so there may be no store yet.
+          # The first publish starts the loop again.
+          unless store = @msg_store
+            @deliver_loop_started = false
+            break
           end
-          next @has_client.when_true.receive? if client.nil?
+          if store.empty?
+            client.flush
+            next wait_for_messages(store)
+          end
           unless @has_capacity.value
             client.flush
             next @has_capacity.when_true.receive?
@@ -458,6 +532,46 @@ module LavinMQ
         @has_capacity.swap(@packet_ids.in_window < Config.instance.max_inflight_messages)
       end
 
+      # Parks until there is something to deliver. The detach arm matters: on its
+      # own, a park on @msg_store.empty never wakes when the client leaves, so the
+      # loop would never reach the top again to start the expiry clock.
+      private def wait_for_messages(store : SessionMessageStore) : Nil
+        select
+        when store.empty.when_false.receive?
+        when @has_client.when_false.receive?
+        end
+      end
+
+      # Parks until a client attaches, or until the session expires. This is the
+      # only place the expiry clock runs - exactly the window in which the session
+      # has no connection [MQTT-3.1.2.11.2]. Reattaching cancels the timer, and
+      # the next disconnect enters a fresh select, so the interval is measured
+      # from each disconnect rather than accumulated.
+      private def wait_for_client : Nil
+        ttl = @session_expiry_interval
+        # Unreachable in practice - Broker#remove_client deletes a 0-interval
+        # session - but expiring is the right answer if it is ever reached.
+        return expire if ttl.zero?
+        if ttl == UInt32::MAX
+          @has_client.when_true.receive?
+          return
+        end
+        select
+        when @has_client.when_true.receive?
+        when timeout ttl.seconds
+          expire
+        end
+      end
+
+      # Runs on the session's own fiber. `delete` closes @has_client and the
+      # message store, so deliver_loop's `break if closed?` exits on the next
+      # pass; the re-entrant q.delete from @vhost.delete_queue is a no-op via
+      # @deleted.
+      private def expire : Nil
+        @log.info { "Session expired after #{@session_expiry_interval}s offline" }
+        delete
+      end
+
       def client : MQTT::Client?
         @client
       end
@@ -487,10 +601,10 @@ module LavinMQ
           # Requeue on detach as well as attach so a durable session keeps
           # the original ids across a disconnect. [MQTT-4.4.0-1]
           # A clean session ends with its connection. [MQTT-3.1.2-6]
-          if clean_session?
-            @packet_ids.clear
-          else
+          if durable?
             @packet_ids.requeue_all { |sp| msg_store.requeue(sp) }
+          else
+            @packet_ids.clear
           end
           @unacked_count.set(0, :release)
           @unacked_bytesize.set(0, :release)
@@ -509,6 +623,9 @@ module LavinMQ
           pubrels.each { |id| client.queue_ack(Client::PendingAck::PacketType::PubRel, id) }
         end
         @has_client.set(!client.nil?)
+        # The expiry clock runs in the deliver_loop, which a session with
+        # nothing to deliver has not started
+        ensure_deliver_loop if client.nil? && @registered && expires?
         if client && (username = client.user.name) != @permission_context.username
           @permission_context = PermissionService::Context.new(username, @client_id)
         end
@@ -517,8 +634,8 @@ module LavinMQ
         @log.debug { "client set to '#{client.try &.name}'" }
       end
 
-      def durable?
-        !clean_session?
+      def durable? : Bool
+        @durable
       end
 
       # The .metadata file holds the last attached username, so a restored
@@ -1235,7 +1352,7 @@ module LavinMQ
       end
 
       def match?(durable, exclusive, auto_delete, arguments) : Bool
-        durable? == durable && @auto_delete == auto_delete
+        durable? == durable && auto_delete? == auto_delete
       end
 
       def unacked_messages
@@ -1268,7 +1385,7 @@ module LavinMQ
           name:                         @name,
           durable:                      durable?,
           exclusive:                    false,
-          auto_delete:                  @auto_delete,
+          auto_delete:                  auto_delete?,
           arguments:                    NamedTuple.new, # "empty" AMQP::Table
           consumers:                    consumer_count,
           vhost:                        @vhost.name,
