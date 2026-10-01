@@ -270,7 +270,7 @@ module MqttSpecs
       end
     end
 
-    it "drops a clean session on disconnect, leaving nothing to resend [MQTT-3.1.2-6]" do
+    it "drops a clean session on disconnect, leaving nothing to resend [MQTT-3.1.2-4]" do
       with_server do |server|
         with_client_io(server) do |io|
           connect(io, client_id: "cleaner", clean_session: true)

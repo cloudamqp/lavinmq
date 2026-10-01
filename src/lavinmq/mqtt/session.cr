@@ -405,7 +405,7 @@ module LavinMQ
       end
 
       # A reconnecting client may name a different interval, and so may its
-      # DISCONNECT [MQTT-3.14.2.2.2]. @arguments carries it, but the definitions
+      # DISCONNECT (§3.14.2.2.2). @arguments carries it, but the definitions
       # log has no update frame for an existing queue, so it only reaches disk at
       # the next compaction.
       #
@@ -544,7 +544,7 @@ module LavinMQ
 
       # Parks until a client attaches, or until the session expires. This is the
       # only place the expiry clock runs - exactly the window in which the session
-      # has no connection [MQTT-3.1.2.11.2]. Reattaching cancels the timer, and
+      # has no connection (§3.1.2.11.2). Reattaching cancels the timer, and
       # the next disconnect enters a fresh select, so the interval is measured
       # from each disconnect rather than accumulated.
       private def wait_for_client : Nil
@@ -705,7 +705,7 @@ module LavinMQ
       end
 
       # Returns whether a matching subscription existed, so the v5 UNSUBACK can
-      # report Success vs NoSubscriptionExisted per topic filter [MQTT-3.11.3].
+      # report Success vs NoSubscriptionExisted per topic filter [MQTT-3.11.3-2].
       def unsubscribe(tf) : Bool
         @vhost.synchronize_definitions do
           if options = @subscriptions[tf]?
