@@ -1,5 +1,6 @@
 require "digest/sha1"
 require "./protocol"
+require "./publish_headers"
 require "../mqtt"
 require "../amqp/queue/queue"
 require "../error"
@@ -706,6 +707,14 @@ module LavinMQ
       # and log up to MAX_QOS2_BATCH consecutive deliveries in total.
       private def prepare_batch(batch : Array(Delivery)) : Nil
         env = msg_store.shift_leased? || return
+        if exceeds_max_packet_size?(env)
+          # Dropped before an id is reserved, so never redelivered [MQTT-3.1.2-25]
+          sp = env.segment_position
+          env.release
+          msg_store.delete(sp)
+          dropped(sp)
+          return
+        end
         qos = delivery_qos(env)
         if qos.zero?
           batch << Delivery.new(env)
@@ -730,6 +739,8 @@ module LavinMQ
         while batch.size < MAX_QOS2_BATCH
           next_env = msg_store.first?
           break unless next_env && requires_durability?(next_env)
+          # Left for `prepare_batch` to drop
+          break if exceeds_max_packet_size?(next_env)
 
           # Reserve before shifting. Requeueing a message for lack of an
           # id would incorrectly mark its first delivery as a retry.
@@ -802,6 +813,17 @@ module LavinMQ
       end
 
       # Called under the store lock when we couldn't reserve an id.
+
+      # A v5 client's Maximum Packet Size caps the packets we may send it
+      # [MQTT-3.1.2-24]. Only v5 clients set it, so size against v5 framing.
+      private def exceeds_max_packet_size?(env : Envelope) : Bool
+        max = @client.try(&.max_packet_size) || return false
+        id = delivery_qos(env).zero? ? nil : 1u16
+        return false unless build_packet(env, id).bytesize(Protocol::Version::V5) > max
+        @log.debug { "Dropping PUBLISH exceeding client Maximum Packet Size (#{max} bytes)" }
+        true
+      end
+
       private def requeue_without_packet_id(sp : SegmentPosition) : Nil
         msg_store.requeue(sp)
         # Without this the deliver_loop spins: the store is non-empty and
@@ -840,13 +862,21 @@ module LavinMQ
         retained = msg.properties.try &.headers.try &.["mqtt.retain"]? == true
         qos = delivery_qos(env)
         dup = qos.zero? ? false : (dup || env.redelivered)
+        # IO::V3#write_properties discards these, so a v3 subscriber should not
+        # pay six Table#fetch linear scans per delivery to build them.
+        properties = if @client.try(&.version.v5?)
+                       PublishHeaders.restore(msg.properties.headers)
+                     else
+                       Protocol::PublishProperties.new
+                     end
         Protocol::Publish.new(
           packet_id: packet_id,
           payload: msg.body,
           dup: dup,
           qos: qos,
           retain: retained,
-          topic: msg.routing_key
+          topic: msg.routing_key,
+          properties: properties
         )
       end
 

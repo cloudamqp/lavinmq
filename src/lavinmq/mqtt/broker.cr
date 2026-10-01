@@ -123,7 +123,8 @@ module LavinMQ
           session,
           client_id,
           packet.keepalive,
-          packet.will)
+          packet.will,
+          packet.properties.maximum_packet_size)
         @clients.lock { |clients| clients[client_id] = client }
         @vhost.add_connection client
         {client, !existing.nil?}
@@ -182,15 +183,15 @@ module LavinMQ
         @vhost.rm_connection(client)
       end
 
-      # Returns false, without storing or routing the packet, during a disk alarm
-      def publish(packet : Protocol::Publish, ctx : PublishContext) : Bool
+      # The number of matched subscriptions, or nil without storing or routing
+      # the packet during a disk alarm
+      def publish(packet : Protocol::Publish, ctx : PublishContext) : UInt32?
         if packet.topic.bytesize > MAX_TOPIC_BYTESIZE
           raise TopicTooLong.new("topic is #{packet.topic.bytesize} bytes, max #{MAX_TOPIC_BYTESIZE}")
         end
-        return false unless @vhost.flow?
+        return unless @vhost.flow?
         @retain_store.retain(packet) if packet.retain?
         @exchange.publish(packet, ctx)
-        true
       end
 
       def subscribe(client, topics) : Array(Protocol::SubAck::ReasonCode)
