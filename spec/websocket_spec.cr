@@ -25,7 +25,7 @@ private def connect_mqtt(http, will : MQTT::Protocol::Will? = nil, &)
     ws.run
   rescue IO::Error
   end
-  ws.stream { |io| connect.to_io(MQTT::Protocol::IO.new(io)) }
+  ws.stream { |io| connect.to_io(MQTT::Protocol::IO.v3(io)) }
   connack.receive
   connack.close
   yield ws
@@ -50,7 +50,7 @@ describe "Websocket support" do
     it "when an MQTT client disconnects" do
       with_http_server do |http, _|
         code = connect_mqtt(http) do |ws|
-          ws.stream { |io| MQTT::Protocol::Disconnect.new.to_io(MQTT::Protocol::IO.new(io)) }
+          ws.stream { |io| MQTT::Protocol::Disconnect.new.to_io(MQTT::Protocol::IO.v3(io)) }
         end
         code.should eq HTTP::WebSocket::CloseCode::NormalClosure
       end
@@ -73,7 +73,7 @@ describe "Websocket support" do
           frames = IO::Memory.new
           protocol = HTTP::WebSocket::Protocol.new(frames, masked: true)
           disconnect = IO::Memory.new
-          MQTT::Protocol::Disconnect.new.to_io(MQTT::Protocol::IO.new(disconnect))
+          MQTT::Protocol::Disconnect.new.to_io(MQTT::Protocol::IO.v3(disconnect))
           protocol.send(disconnect.to_slice)
           protocol.send(Bytes[0x03, 0xe8], HTTP::WebSocket::Protocol::Opcode::CLOSE)
           socket = ws.@ws.@io
@@ -361,7 +361,7 @@ describe "Websocket support" do
 
           ch = Channel(Nil).new
           websocket.on_binary do |bytes|
-            pkt = MQTT::Protocol::Packet.from_io(MQTT::Protocol::IO::V3.new(IO::Memory.new(bytes)))
+            pkt = MQTT::Protocol::Packet.from_io(MQTT::Protocol::IO.v3(IO::Memory.new(bytes)))
             fail("received unexpected #{pkt}")
           rescue
             ch.close # close to signal "failure"
@@ -375,7 +375,7 @@ describe "Websocket support" do
             # The server closes the connection right after its close frame
           end
 
-          websocket.stream { |io| connect.to_io(MQTT::Protocol::IO::V3.new(io)) }
+          websocket.stream { |io| connect.to_io(MQTT::Protocol::IO.v3(io)) }
 
           expect_raises(Channel::ClosedError) do
             select
@@ -433,7 +433,7 @@ describe "Websocket support" do
 
             ch = Channel(Nil).new
             websocket.on_binary do |bytes|
-              pkt = MQTT::Protocol::Packet.from_io(MQTT::Protocol::IO::V3.new(IO::Memory.new(bytes)))
+              pkt = MQTT::Protocol::Packet.from_io(MQTT::Protocol::IO.v3(IO::Memory.new(bytes)))
               fail("received unexpected #{pkt}")
             rescue
               ch.close # close to signal "failure"
@@ -447,7 +447,7 @@ describe "Websocket support" do
               # The server closes the connection right after its close frame
             end
 
-            websocket.stream { |io| connect.to_io(MQTT::Protocol::IO::V3.new(io)) }
+            websocket.stream { |io| connect.to_io(MQTT::Protocol::IO.v3(io)) }
 
             expect_raises(Channel::ClosedError) do
               select
@@ -496,12 +496,12 @@ describe "Websocket support" do
 
             ch = Channel(MQTT::Protocol::Packet).new
             websocket.on_binary do |bytes|
-              ch.send MQTT::Protocol::Packet.from_io(MQTT::Protocol::IO::V3.new(IO::Memory.new(bytes)))
+              ch.send MQTT::Protocol::Packet.from_io(MQTT::Protocol::IO.v3(IO::Memory.new(bytes)))
               websocket.close
             end
             spawn { websocket.run }
 
-            websocket.stream { |io| connect.to_io(MQTT::Protocol::IO::V3.new(io)) }
+            websocket.stream { |io| connect.to_io(MQTT::Protocol::IO.v3(io)) }
 
             select
             when pkt = ch.receive

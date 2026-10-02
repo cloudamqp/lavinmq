@@ -102,7 +102,7 @@ module MqttSpecs
             connect(pub, client_id: "pub")
             packet = publish_packet(topic: "a/b", payload: payload, qos: 1u8)
             buf = IO::Memory.new
-            packet.to_io(MQTT::Protocol::IO.new(buf))
+            packet.to_io(MQTT::Protocol::IO.v3(buf))
             bytes = buf.to_slice
             # Split after the type byte, in the remaining length, in the topic
             # and in the payload, with a pause so the server reads each part

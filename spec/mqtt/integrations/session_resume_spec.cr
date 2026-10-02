@@ -10,8 +10,7 @@ private class ReplacedClient < LavinMQ::MQTT::Client
 
   def initialize(@owner, @replacement, broker, user)
     addr = Socket::IPAddress.new("127.0.0.1", 1)
-    super(MQTT::Protocol::IO.new(IO::Memory.new), LavinMQ::ConnectionInfo.new(addr, addr), user, broker, @owner, "swap",
-      LavinMQ::MQTT::ProtocolVersion::V3_1_1)
+    super(MQTT::Protocol::IO.v3(IO::Memory.new), LavinMQ::ConnectionInfo.new(addr, addr), user, broker, @owner, "swap")
   end
 
   def send(packet, flush = true)

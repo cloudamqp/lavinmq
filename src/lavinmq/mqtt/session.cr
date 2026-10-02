@@ -995,8 +995,8 @@ module LavinMQ
         retained = msg.properties.try &.headers.try &.[RETAIN_HEADER]? == true
         qos = delivery_qos(env)
         dup = qos.zero? ? false : (dup || env.redelivered)
-        # IO::V3#write_properties discards these, so a v3 subscriber should not
-        # pay six Table#fetch linear scans per delivery to build them.
+        # IO::Framing::V3#write_properties discards these, so a v3 subscriber
+        # should not pay six Table#fetch linear scans per delivery to build them.
         properties = if @client.try(&.version.v5?)
                        PublishHeaders.restore(msg.properties.headers)
                      else
