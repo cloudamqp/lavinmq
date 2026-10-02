@@ -94,7 +94,7 @@ module LavinMQ
       @subscriptions = Hash(String, UInt8).new
       # Packet ids of QoS 2 PUBLISHes answered with PUBREC and not yet released.
       # Holding the id is the whole of the guarantee: a re-sent PUBLISH carrying
-      # one is answered again and not routed twice [MQTT-4.3.3-1].
+      # one is answered again and not routed twice [MQTT-4.3.3-2].
       @qos2_received = Set(UInt16).new
 
       def to_s(io : IO) : Nil
@@ -639,7 +639,7 @@ module LavinMQ
         inflight = @unacked[id]?
         raise ::IO::Error.new("No message inflight for id '#{id}'") if inflight.nil?
         sp = inflight.sp
-        # A QoS 2 delivery is settled by PUBREC [MQTT-4.3.3-2], so a PUBACK for
+        # A QoS 2 delivery is settled by PUBREC [MQTT-4.3.3-1], so a PUBACK for
         # one is a protocol violation. Checked before the delete, so it cannot
         # drop an obligation the session still owes.
         if sp.nil? || inflight.qos != 1u8
@@ -663,7 +663,7 @@ module LavinMQ
         end
       end
 
-      # The receiver owns the message from PUBREC on [MQTT-4.3.3-1], so it is
+      # The receiver owns the message from PUBREC on [MQTT-4.3.3-2], so it is
       # deleted here, not at PUBCOMP; the id stays booked until then.
       #
       # Returns rather than raises for an unknown id: nothing in the window
