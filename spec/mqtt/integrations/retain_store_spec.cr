@@ -6,12 +6,12 @@ def open_msg_fds(dir : String) : Int32
   {% if flag?(:linux) %}
     Dir.children("/proc/self/fd").count do |fd|
       target = File.readlink(File.join("/proc/self/fd", fd)) rescue nil
-      !target.nil? && target.starts_with?(path) && target.ends_with?(".msg")
+      !target.nil? && target.starts_with?(path) && (target.ends_with?(".msg") || target.ends_with?(".rmsg"))
     end
   {% else %}
     output = `lsof -nP -p #{Process.pid}`
     output.lines.count do |line|
-      line.includes?(path) && line.ends_with?(".msg")
+      line.includes?(path) && (line.ends_with?(".msg") || line.ends_with?(".rmsg"))
     end
   {% end %}
 end
@@ -19,6 +19,16 @@ end
 module MqttSpecs
   extend MqttHelpers
   alias IndexTree = LavinMQ::MQTT::TopicTree(String)
+
+  # A retained message as LavinMQ wrote it before the store kept a header: the
+  # topic in the index and its payload alone in `<md5>.msg`.
+  def self.write_legacy_retained(topic : String, payload : String) : String
+    Dir.mkdir_p("tmp/retain_store")
+    File.write(File.join("tmp/retain_store", "index"), "#{topic}\n", mode: "a")
+    path = File.join("tmp/retain_store", "#{Digest::MD5.hexdigest(topic)}.msg")
+    File.write(path, payload)
+    path
+  end
 
   context "retain_store" do
     after_each do
@@ -63,7 +73,8 @@ module MqttSpecs
         store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil, index)
         store.retain(publish_packet(topic: "a", payload: "body".to_slice, retain: true))
         10.times do
-          store.each("a") do |_topic, body_io, body_bytesize|
+          store.each("a") do |retained|
+            body_io, body_bytesize = retained.body_io, retained.bodysize
             body = Bytes.new(body_bytesize)
             body_io.read(body)
             body.should eq "body".to_slice
@@ -80,7 +91,8 @@ module MqttSpecs
         store.retain(publish_packet(topic: "b", payload: "body".to_slice, retain: true))
 
         called = [] of Tuple(String, Bytes)
-        store.each("a") do |topic, body_io, body_bytesize|
+        store.each("a") do |retained|
+          topic, body_io, body_bytesize = retained.topic, retained.body_io, retained.bodysize
           body = Bytes.new(body_bytesize)
           body_io.read(body)
           called << {topic, body}
@@ -100,7 +112,7 @@ module MqttSpecs
         store.retain(publish_packet(topic: "sport/tennis", payload: "body".to_slice, retain: true))
 
         topics = Array(String).new
-        store.each("sport/#") { |topic, _io, _size| topics << topic }
+        store.each("sport/#") { |retained| topics << retained.topic }
 
         topics.sort.should eq ["sport", "sport/tennis"]
       ensure
@@ -113,12 +125,12 @@ module MqttSpecs
         store.retain(publish_packet(topic: "$x/y", payload: "body".to_slice, retain: true))
 
         topics = Array(String).new
-        store.each("#") { |topic, _io, _size| topics << topic }
-        store.each("+/y") { |topic, _io, _size| topics << topic }
+        store.each("#") { |retained| topics << retained.topic }
+        store.each("+/y") { |retained| topics << retained.topic }
         topics.should be_empty
 
-        store.each("$x/#") { |topic, _io, _size| topics << topic }
-        store.each("$x/+") { |topic, _io, _size| topics << topic }
+        store.each("$x/#") { |retained| topics << retained.topic }
+        store.each("$x/+") { |retained| topics << retained.topic }
         topics.should eq ["$x/y", "$x/y"]
       ensure
         store.try &.close
@@ -135,10 +147,10 @@ module MqttSpecs
 
         called = Array(Tuple(String, String)).new
         {"é/1", "é/2", "é/3"}.each do |topic_filter|
-          store.each(topic_filter) do |topic, body_io, body_bytesize|
-            body = Bytes.new(body_bytesize)
-            body_io.read(body)
-            called << {topic, String.new(body)}
+          store.each(topic_filter) do |retained|
+            body = Bytes.new(retained.bodysize)
+            retained.body_io.read(body)
+            called << {retained.topic, String.new(body)}
           end
         end
 
@@ -154,12 +166,14 @@ module MqttSpecs
         store.retain(publish_packet(topic: "b", payload: "body".to_slice, retain: true))
 
         called = [] of Tuple(String, Bytes)
-        store.each("a") do |topic, body_io, body_bytesize|
+        store.each("a") do |retained|
+          topic, body_io, body_bytesize = retained.topic, retained.body_io, retained.bodysize
           body = Bytes.new(body_bytesize)
           body_io.read(body)
           called << {topic, body}
         end
-        store.each("b") do |topic, body_io, body_bytesize|
+        store.each("b") do |retained|
+          topic, body_io, body_bytesize = retained.topic, retained.body_io, retained.bodysize
           body = Bytes.new(body_bytesize)
           body_io.read(body)
           called << {topic, body}
@@ -183,7 +197,7 @@ module MqttSpecs
           store.retain(publish_packet(topic: "t/#{i}", payload: "body".to_slice, retain: true))
         end
         read = 0
-        store.each("t/#") do |_topic, _io, _size|
+        store.each("t/#") do |_retained|
           read += 1
         end
         read.should eq 50
@@ -222,7 +236,7 @@ module MqttSpecs
 
         index.size.should eq(1)
         topics = Array(String).new
-        store.each("#") { |topic, _io, _size| topics << topic }
+        store.each("#") { |retained| topics << retained.topic }
         topics.should eq ["ok/topic"]
         File.exists?(File.join(dir, long_file)).should be_false
       ensure
@@ -240,7 +254,8 @@ module MqttSpecs
       # Reopen
       index = IndexTree.new
       store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil, index)
-      store.each("topic") do |topic, body_io, body_bytesize|
+      store.each("topic") do |retained|
+        topic, body_io, body_bytesize = retained.topic, retained.body_io, retained.bodysize
         body = Bytes.new(body_bytesize)
         body_io.read(body)
         body.should eq "body".to_slice
@@ -273,6 +288,112 @@ module MqttSpecs
       store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil)
       File.read(index_path).should eq "topic1\ntopic2\n"
       store.close
+    end
+
+    describe "format" do
+      it "keeps the publisher's QoS, the v5 properties and the publish time" do
+        store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil, IndexTree.new)
+        props = MQTT::Protocol::PublishProperties.new
+        props.content_type = "text/plain"
+        props.user_properties = [{"k", "v"}]
+        before = RoughTime.unix_ms
+        store.retain(MQTT::Protocol::Publish.new("a", "body".to_slice, qos: 1u8, retain: true,
+          packet_id: 1u16, properties: props))
+
+        seen = 0
+        store.each("a") do |retained|
+          seen += 1
+          retained.properties.delivery_mode.should eq 1u8
+          retained.properties.headers.try(&.[LavinMQ::MQTT::RETAIN_HEADER]?).should be_true
+          restored = LavinMQ::MQTT::PublishHeaders.restore(retained.properties.headers)
+          restored.content_type.should eq "text/plain"
+          restored.user_properties.should eq [{"k", "v"}]
+          retained.timestamp.should be >= before
+          retained.body_io.read_string(retained.bodysize).should eq "body"
+        end
+        seen.should eq 1
+      ensure
+        store.try &.close
+      end
+
+      it "reads a legacy payload-only file as QoS 1 without properties" do
+        write_legacy_retained("a", "old")
+        store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil, IndexTree.new)
+
+        seen = 0
+        store.each("a") do |retained|
+          seen += 1
+          retained.properties.delivery_mode.should eq 1u8
+          retained.body_io.read_string(retained.bodysize).should eq "old"
+        end
+        seen.should eq 1
+      ensure
+        store.try &.close
+      end
+
+      it "replaces a legacy file the next time its topic is retained" do
+        legacy = write_legacy_retained("a", "old")
+        store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil, IndexTree.new)
+        store.retain(publish_packet(topic: "a", payload: "new".to_slice, retain: true))
+
+        File.exists?(legacy).should be_false
+        bodies = [] of String
+        store.each("a") { |retained| bodies << retained.body_io.read_string(retained.bodysize) }
+        bodies.should eq ["new"]
+      ensure
+        store.try &.close
+      end
+
+      it "prefers the new file over a legacy one left by a crash, and deletes it" do
+        store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil, IndexTree.new)
+        store.retain(publish_packet(topic: "a", payload: "new".to_slice, retain: true))
+        store.close
+        # As if the process died between writing the new file and deleting the
+        # legacy one.
+        legacy = File.join("tmp/retain_store", "#{Digest::MD5.hexdigest("a")}.msg")
+        File.write(legacy, "old")
+
+        store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil, IndexTree.new)
+        File.exists?(legacy).should be_false
+        bodies = [] of String
+        store.each("a") { |retained| bodies << retained.body_io.read_string(retained.bodysize) }
+        bodies.should eq ["new"]
+      ensure
+        store.try &.close
+      end
+
+      it "skips a file it cannot read instead of raising" do
+        store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil, IndexTree.new)
+        store.retain(publish_packet(topic: "a", payload: "body".to_slice, retain: true))
+        store.retain(publish_packet(topic: "b", payload: "body".to_slice, retain: true))
+        store.close
+        File.write(File.join("tmp/retain_store", "#{Digest::MD5.hexdigest("a")}.rmsg"), "\x07garbage")
+
+        store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil, IndexTree.new)
+        topics = [] of String
+        store.each("#") { |retained| topics << retained.topic }
+        topics.should eq ["b"]
+      ensure
+        store.try &.close
+      end
+
+      it "discards a retained message past its Message Expiry Interval (§3.3.1.3)", tags: "slow" do
+        index = IndexTree.new
+        store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil, index)
+        props = MQTT::Protocol::PublishProperties.new
+        props.message_expiry_interval = 1u32
+        store.retain(MQTT::Protocol::Publish.new("a", "body".to_slice, retain: true, properties: props))
+        entry = index["a"]?.should be_a String
+        sleep 1.1.seconds
+
+        seen = 0
+        store.each("a") { seen += 1 }
+        seen.should eq 0
+        index.size.should eq 0
+        File.exists?(File.join("tmp/retain_store", entry)).should be_false
+      ensure
+        store.try &.close
+      end
     end
 
     it "subscribing to topic with retained message does not crash" do

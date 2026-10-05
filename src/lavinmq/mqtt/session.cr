@@ -1008,10 +1008,9 @@ module LavinMQ
       # Under the store lock.
       private def expired_undelivered?(env : Envelope) : Bool
         msg = env.message
-        interval = PublishHeaders.message_expiry_interval(msg.properties.headers) || return false
-        return false if RoughTime.unix_ms - msg.timestamp < interval.to_i64 * 1000
+        return false unless PublishHeaders.expired?(msg.properties.headers, msg.timestamp)
         return false if @packet_ids.resend?(env.segment_position)
-        @log.debug { "Dropping message past its #{interval}s Message Expiry Interval" }
+        @log.debug { "Dropping message past its Message Expiry Interval" }
         true
       end
 
