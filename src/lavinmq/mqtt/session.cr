@@ -529,7 +529,18 @@ module LavinMQ
       # On the delivery and ack paths, swap avoids taking both channel locks
       # when the value is unchanged.
       private def refresh_capacity : Nil
-        @has_capacity.swap(@packet_ids.in_window < Config.instance.max_inflight_messages)
+        @has_capacity.swap(@packet_ids.in_window < inflight_limit)
+      end
+
+      # The client's Receive Maximum caps unacknowledged QoS 1 and 2 PUBLISHes,
+      # counting a QoS 2 one until PUBCOMP [MQTT-3.3.4-9], which is exactly what
+      # the window counts. Our own limit still applies when it is lower.
+      private def inflight_limit : UInt16
+        limit = Config.instance.max_inflight_messages
+        if (receive_maximum = @client.try(&.receive_maximum)) && receive_maximum < limit
+          limit = receive_maximum
+        end
+        limit
       end
 
       # Parks until there is something to deliver. The detach arm matters: on its
@@ -608,10 +619,12 @@ module LavinMQ
           end
           @unacked_count.set(0, :release)
           @unacked_bytesize.set(0, :release)
-          refresh_capacity
           # Switch clients and collect PUBRELs together so concurrent PUBRECs
           # and drops always target the right connection.
           @client = client
+          # After the assignment: the window depends on the client's Receive
+          # Maximum.
+          refresh_capacity
           @packet_ids.each_pubrel { |id| pubrels << id } if client
           @packet_id_log.try &.release_mapping unless client
         end
@@ -909,7 +922,7 @@ module LavinMQ
 
       # Under the lock
       private def reserve(sp : SegmentPosition, qos : UInt8) : {UInt16, Bool}?
-        reservation = @packet_ids.reserve(sp, qos, Config.instance.max_inflight_messages) || return
+        reservation = @packet_ids.reserve(sp, qos, inflight_limit) || return
         @packet_ids_exhausted = false
         @unacked_count.add(1, :relaxed)
         @unacked_bytesize.add(sp.bytesize, :relaxed)
@@ -1093,8 +1106,33 @@ module LavinMQ
             raise ProtocolViolation.new(Protocol::Disconnect::ReasonCode::ProtocolError, "PUBREC for QoS 1 packet id '#{id}'")
           end
           return false unless sp = entry.sp
+          # A reason code of 0x80 or above refuses the message, which ends the
+          # delivery like a PUBACK: the id is freed and no PUBREL follows
+          # [MQTT-4.3.3-4]. Only v5 PUBREC carries one.
+          return finish_refused_pubrec(id, sp) if packet.reason_code.value >= 0x80
           finish_pubrec(id, sp)
         end
+      end
+
+      # Under the store lock. Ends the exchange like PUBCOMP, so the log
+      # owes no PUBREL after a restart. Like a PUBACK, a failed delete leaves
+      # the message to come back after a restart of the broker.
+      private def finish_refused_pubrec(id : UInt16, sp : SegmentPosition) : Bool
+        log_packet_id &.pubcomp_received(id)
+        @packet_ids.delete(id)
+        @ack_count.add(1, :relaxed)
+        @unacked_count.sub(1, :relaxed)
+        @unacked_bytesize.sub(sp.bytesize, :relaxed)
+        @vhost.event_tick(EventType::ClientAck)
+        refresh_capacity
+        begin
+          msg_store.delete(sp)
+        rescue ex : MessageStore::Error
+          @log.debug(exception: ex) { "Failed to delete #{sp}" }
+          pause_on_store_error(ex)
+        rescue MessageStore::ClosedError
+        end
+        true
       end
 
       # Under the store lock. A retry on resume must follow the same
