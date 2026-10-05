@@ -853,7 +853,7 @@ module LavinMQ
       # and log up to MAX_QOS2_BATCH consecutive deliveries in total.
       private def prepare_batch(batch : Array(Delivery)) : Nil
         env = msg_store.shift_leased? || return
-        if exceeds_max_packet_size?(env)
+        if expired_undelivered?(env) || exceeds_max_packet_size?(env)
           # Dropped before an id is reserved, so never redelivered [MQTT-3.1.2-25]
           sp = env.segment_position
           env.release
@@ -886,7 +886,7 @@ module LavinMQ
           next_env = msg_store.first?
           break unless next_env && requires_durability?(next_env)
           # Left for `prepare_batch` to drop
-          break if exceeds_max_packet_size?(next_env)
+          break if expired_undelivered?(next_env) || exceeds_max_packet_size?(next_env)
 
           # Reserve before shifting. Requeueing a message for lack of an
           # id would incorrectly mark its first delivery as a retry.
@@ -1001,6 +1001,20 @@ module LavinMQ
         Persister::ConfirmTarget.offer(@durable_mailbox, msgid)
       end
 
+      # [MQTT-3.3.2-5] deletes an expired message only while onward delivery has
+      # not started. A message held for resend under its original id was sent
+      # before, so [MQTT-4.4.0-1] still owes it. Not `env.redelivered`: a
+      # message requeued for want of a packet id was never sent.
+      # Under the store lock.
+      private def expired_undelivered?(env : Envelope) : Bool
+        msg = env.message
+        interval = PublishHeaders.message_expiry_interval(msg.properties.headers) || return false
+        return false if RoughTime.unix_ms - msg.timestamp < interval.to_i64 * 1000
+        return false if @packet_ids.resend?(env.segment_position)
+        @log.debug { "Dropping message past its #{interval}s Message Expiry Interval" }
+        true
+      end
+
       # A restart loses the envelope's redelivery flag. Set DUP when reusing
       # the original packet id even in that case. [MQTT-3.3.1-1]
       def build_packet(env, packet_id, dup = false) : Protocol::Publish
@@ -1015,6 +1029,12 @@ module LavinMQ
                      else
                        Protocol::PublishProperties.new
                      end
+        if interval = properties.message_expiry_interval
+          # Less the time spent here [MQTT-3.3.2-6]. 0 for an expired message
+          # we still owe, and never above the original if the clock went back.
+          remaining = interval.to_i64 - (RoughTime.unix_ms - msg.timestamp) // 1000
+          properties.message_expiry_interval = remaining.clamp(0_i64, interval.to_i64).to_u32
+        end
         Protocol::Publish.new(
           packet_id: packet_id,
           payload: msg.body,

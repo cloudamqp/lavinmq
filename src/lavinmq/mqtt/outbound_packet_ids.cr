@@ -170,6 +170,11 @@ module LavinMQ
         end
       end
 
+      # Whether `sp` waits to be resent under the id the client already holds
+      def resend?(sp : SegmentPosition) : Bool
+        !@resend.empty? && @resend.has_key?(sp)
+      end
+
       def resend_size : Int32
         @resend.size
       end
