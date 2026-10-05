@@ -15,8 +15,8 @@ end
 
 private def connect_mqtt(http, will : MQTT::Protocol::Will? = nil, &)
   ws = HTTP::WebSocket.new(http.addr.address, path: "/mqtt", port: http.addr.port)
-  connect = MQTT::Protocol::Connect.new(client_id: "ws-close", clean_session: true, keepalive: 30u16,
-    username: "guest", password: "guest".to_slice, will: will)
+  connect = MQTT::Protocol::Connect.new("ws-close", clean_start: true, keep_alive: 30u16,
+    username: "guest", password: "guest".to_slice, will: will, version: MQTT::Protocol::Version::V3_1_1)
   connack = Channel(Nil).new(1)
   closed = Channel(HTTP::WebSocket::CloseCode).new(1)
   ws.on_binary { |_| connack.send nil unless connack.closed? }
@@ -351,12 +351,12 @@ describe "Websocket support" do
           websocket = ::HTTP::WebSocket.new(http.addr.address, path: "", port: http.addr.port, headers: headers)
 
           connect = MQTT::Protocol::Connect.new(
-            client_id: "client_id",
-            clean_session: false,
-            keepalive: 30u16,
+            "client_id",
+            clean_start: false,
+            keep_alive: 30u16,
             username: "guest",
             password: "guest".to_slice,
-            will: nil,
+            version: MQTT::Protocol::Version::V3_1_1,
           )
 
           ch = Channel(Nil).new
@@ -423,12 +423,12 @@ describe "Websocket support" do
             websocket = ::HTTP::WebSocket.new(http.addr.address, path: "", port: http.addr.port, headers: headers)
 
             connect = MQTT::Protocol::Connect.new(
-              client_id: "client_id",
-              clean_session: false,
-              keepalive: 30u16,
+              "client_id",
+              clean_start: false,
+              keep_alive: 30u16,
               username: "guest",
               password: "guest".to_slice,
-              will: nil,
+              version: MQTT::Protocol::Version::V3_1_1,
             )
 
             ch = Channel(Nil).new
@@ -486,12 +486,12 @@ describe "Websocket support" do
             websocket = ::HTTP::WebSocket.new(http.addr.address, path: "", port: http.addr.port, headers: headers)
 
             connect = MQTT::Protocol::Connect.new(
-              client_id: "client_id",
-              clean_session: false,
-              keepalive: 30u16,
+              "client_id",
+              clean_start: false,
+              keep_alive: 30u16,
               username: "guest",
               password: "guest".to_slice,
-              will: nil,
+              version: MQTT::Protocol::Version::V3_1_1,
             )
 
             ch = Channel(MQTT::Protocol::Packet).new
@@ -506,7 +506,7 @@ describe "Websocket support" do
             select
             when pkt = ch.receive
               pkt.should be_a MQTT::Protocol::Connack
-              pkt.as(MQTT::Protocol::Connack).return_code.should eq MQTT::Protocol::Connack::ReturnCode::Accepted
+              pkt.as(MQTT::Protocol::Connack).reason_code.should eq MQTT::Protocol::Connack::ReasonCode::Success
             when timeout(1.second)
               websocket.close
               fail("no response?")

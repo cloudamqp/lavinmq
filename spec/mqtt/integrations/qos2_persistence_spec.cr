@@ -383,12 +383,12 @@ module MqttSpecs
         vhost.session("mqtt.sub").closed?.should be_false
         with_client_io(server) do |io|
           connack = connect(io, client_id: "pub", clean_session: false).as(MQTT::Protocol::Connack)
-          connack.return_code.should eq MQTT::Protocol::Connack::ReturnCode::ServerUnavailable
+          connack.reason_code.should eq MQTT::Protocol::Connack::ReasonCode::ServerUnavailable
         end
         # A clean CONNECT replaces it
         with_client_io(server) do |io|
           connack = connect(io, client_id: "pub", clean_session: true).as(MQTT::Protocol::Connack)
-          connack.return_code.should eq MQTT::Protocol::Connack::ReturnCode::Accepted
+          connack.reason_code.should eq MQTT::Protocol::Connack::ReasonCode::Success
           disconnect(io)
         end
       end
@@ -439,7 +439,7 @@ module MqttSpecs
         with_client_io(server) do |io|
           connect(io, client_id: "pub", clean_session: false)
           suback = subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8})).as(MQTT::Protocol::SubAck)
-          suback.return_codes.should eq [MQTT::Protocol::SubAck::ReturnCode::QoS1]
+          suback.reason_codes.should eq [MQTT::Protocol::SubAck::ReasonCode::GrantedQos1]
         end
       end
     ensure
@@ -529,7 +529,7 @@ module MqttSpecs
         server.vhosts["/"].session("mqtt.sub").state.should eq LavinMQ::QueueState::Failed
         with_client_io(server) do |io|
           connack = connect(io, client_id: "sub", clean_session: false).as(MQTT::Protocol::Connack)
-          connack.return_code.should eq MQTT::Protocol::Connack::ReturnCode::Accepted
+          connack.reason_code.should eq MQTT::Protocol::Connack::ReasonCode::Success
           # No PUBREL for a message the store never loaded, and nothing delivered
           expect_no_packet(io)
         end

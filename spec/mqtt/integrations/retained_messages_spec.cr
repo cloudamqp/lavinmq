@@ -90,7 +90,7 @@ module MqttSpecs
         with_client_io(server) do |io|
           connect(io, client_id: "subscriber")
           suback = subscribe(io, topic_filters: [subtopic("#")])
-          suback.as(MQTT::Protocol::SubAck).return_codes.should eq [MQTT::Protocol::SubAck::ReturnCode::QoS0]
+          suback.as(MQTT::Protocol::SubAck).reason_codes.should eq [MQTT::Protocol::SubAck::ReasonCode::GrantedQos0]
           read_publish(io).topic.should eq "a/b"
           disconnect(io)
         end
