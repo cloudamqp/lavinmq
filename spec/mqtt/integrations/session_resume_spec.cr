@@ -300,7 +300,7 @@ module MqttSpecs
         wait_for { session.client.nil? }
 
         session.purge.should eq 1
-        session.@msg_store.@packet_ids.should be_empty
+        session.@msg_store.@original_packet_ids.should be_empty
 
         with_client_io(server) do |io|
           connect(io, client_id: "resumer")
@@ -553,7 +553,7 @@ module MqttSpecs
         vhost.apply_policies
 
         session.message_count.should eq 0
-        session.@msg_store.@packet_ids.should be_empty
+        session.@msg_store.@original_packet_ids.should be_empty
       end
     end
 
@@ -567,8 +567,8 @@ module MqttSpecs
         # Planted, as `next_id` never hands out 0. Guards the zero check in
         # `delivery_id`: reissued from memory, the client would reject the
         # illegal id and get it again on every reconnect.
-        sp = session.@msg_store.@packet_ids.keys.first
-        session.@msg_store.@packet_ids[sp] = 0u16
+        sp = session.@msg_store.@original_packet_ids.keys.first
+        session.@msg_store.@original_packet_ids[sp] = 0u16
 
         with_client_io(server) do |io|
           connect(io, client_id: "resumer")
@@ -591,7 +591,7 @@ module MqttSpecs
         # A purge takes the requeued messages first, in delivery order, so "0"
         # goes and the two the client still holds ids for stay.
         session.purge(1).should eq 1
-        session.@msg_store.@packet_ids.size.should eq 2
+        session.@msg_store.@original_packet_ids.size.should eq 2
 
         with_client_io(server) do |io|
           connect(io, client_id: "resumer")
@@ -619,7 +619,7 @@ module MqttSpecs
         # that were published while the session was offline.
         session.purge(3).should eq 3
         session.message_count.should eq 2
-        session.@msg_store.@packet_ids.should be_empty
+        session.@msg_store.@original_packet_ids.should be_empty
       end
     end
 
@@ -636,8 +636,8 @@ module MqttSpecs
         # Point the second message at the first one's id. Resends go out in sp
         # order, so the first delivery books that id and the second one arrives
         # to find it taken.
-        second_sp = session.@msg_store.@packet_ids.keys.last
-        session.@msg_store.@packet_ids[second_sp] = first_id
+        second_sp = session.@msg_store.@original_packet_ids.keys.last
+        session.@msg_store.@original_packet_ids[second_sp] = first_id
 
         with_client_io(server) do |io|
           connect(io, client_id: "resumer")
@@ -645,10 +645,12 @@ module MqttSpecs
           resent = read_publishes(io, 2)
           resent.map { |p| String.new(p.payload) }.should eq ["0", "1"]
           resent.first.packet_id.should eq first_id
-          # Both still booked, under different ids. `wait_for` because
-          # `@unacked[id] = sp` is written after the yielding send.
+          # Both still booked, under different ids. The booking precedes the
+          # yielding send, so this holds by the time the client has the packets;
+          # `wait_for` is kept because it costs nothing and does not depend on
+          # that ordering.
           resent.last.packet_id.should_not eq first_id
-          wait_for { session.@unacked.size == 2 }
+          wait_for { session.@inflight.size == 2 }
 
           disconnect(io)
         end

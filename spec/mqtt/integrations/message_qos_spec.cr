@@ -1,10 +1,10 @@
 require "../spec_helper.cr"
 
 class LavinMQ::MQTT::Session
-  # Called directly, as a delivery through a `next_id` that wrongly returns
-  # nil spins the deliver loop and hangs the spec instead of failing it
+  # Called directly, as a delivery through a `next_packet_id` that wrongly
+  # returns nil spins the deliver loop and hangs the spec instead of failing it
   def next_id_for_spec
-    next_id
+    next_packet_id
   end
 end
 
@@ -433,7 +433,7 @@ module MqttSpecs
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
           session = server.vhosts["/"].session("mqtt.subscriber")
           # As after handing out 65535 ids
-          pointerof(session.@count).value = UInt16::MAX
+          pointerof(session.@last_packet_id).value = UInt16::MAX
 
           with_client_io(server) do |pub_io|
             connect(pub_io, client_id: "publisher")
@@ -456,13 +456,13 @@ module MqttSpecs
           # Every id but the last one handed out is held, one short of the
           # default window of 65535
           free = 100u16
-          pointerof(session.@count).value = free
-          held = LavinMQ::SegmentPosition.new(0u32, 0u32, 0u32)
-          (1u16..UInt16::MAX).each { |id| session.@unacked[id] = held unless id == free }
+          pointerof(session.@last_packet_id).value = free
+          held = LavinMQ::MQTT::Session::Inflight.new(LavinMQ::MQTT::Session::Inflight::Awaiting::PubComp, nil)
+          (1u16..UInt16::MAX).each { |id| session.@inflight[id] = held unless id == free }
 
           session.next_id_for_spec.should eq free
           # Nothing to requeue for the planted ids on disconnect
-          session.@unacked.clear
+          session.@inflight.clear
           disconnect(io)
         end
       end

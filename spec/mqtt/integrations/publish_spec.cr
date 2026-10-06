@@ -172,7 +172,7 @@ module MqttSpecs
           received.should eq payload
           # Still connected, and the message was acked
           pingpong(sub)
-          server.vhosts["/"].session("mqtt.fast").@unacked.should be_empty
+          server.vhosts["/"].session("mqtt.fast").@inflight.should be_empty
           disconnect(sub)
         end
       end
@@ -196,7 +196,7 @@ module MqttSpecs
           session = s
           packet_id, _ = read_publish_up_to_packet_id(sub.io)
           puback(sub, packet_id)
-          wait_for { s.@unacked.empty? }
+          wait_for { s.@inflight.empty? }
           # Gone without reading the payload, so the send fails
         end
         s = session.should_not be_nil
