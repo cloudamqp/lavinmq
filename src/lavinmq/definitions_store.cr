@@ -6,7 +6,7 @@ require "./event_type"
 require "./queue_factory"
 require "./amqp/exchange/*"
 require "./amqp/queue"
-require "./mqtt/exchange"
+require "./mqtt/definitions_store"
 
 module LavinMQ
   class DefinitionsStore
@@ -14,18 +14,12 @@ module LavinMQ
 
     @definitions_file : File
 
-    # The vhost's MQTT exchange. Created with the store rather than declared, so
-    # that it's always there when the definitions are loaded — bindings with it
-    # as source would be dropped otherwise. It isn't durable, which is what keeps
-    # it out of the definitions file.
-    getter mqtt_exchange : MQTT::Exchange
-
-    def initialize(@vhost : VHost, @data_dir : String, @replicator : Clustering::Replicator?, @log : Logger)
+    # MQTT sessions and subscriptions live in `@mqtt`; this store owns the file
+    # they are still persisted to, as `Queue::Declare` and `Queue::Bind` frames.
+    def initialize(@vhost : VHost, @data_dir : String, @replicator : Clustering::Replicator?,
+                   @log : Logger, @mqtt : MQTT::DefinitionsStore)
       @exchanges = Hash(String, Exchange).new
       @queues = Hash(String, AMQP::Queue).new
-      @sessions = Hash(String, MQTT::Session).new
-      @mqtt_exchange = MQTT::Exchange.new(@vhost, MQTT::EXCHANGE)
-      @exchanges[MQTT::EXCHANGE] = @mqtt_exchange
       @definitions_lock = Mutex.new(:reentrant)
       @definitions_file_path = File.join(@data_dir, "definitions.amqp")
       # Unbuffered (sync) writes: replication offsets (store_definition) and a
@@ -140,36 +134,6 @@ module LavinMQ
       @queues.clear
     end
 
-    # Session accessors
-
-    def session?(name : String) : MQTT::Session?
-      @sessions[name]?
-    end
-
-    def session(name : String) : MQTT::Session
-      @sessions[name]
-    end
-
-    def session_exists?(name : String) : Bool
-      @sessions.has_key?(name)
-    end
-
-    def each_session(& : MQTT::Session ->) : Nil
-      @sessions.each_value { |v| yield v }
-    end
-
-    def sessions : Array(MQTT::Session)
-      @sessions.values
-    end
-
-    def sessions_size : Int32
-      @sessions.size
-    end
-
-    def sessions_clear : Nil
-      @sessions.clear
-    end
-
     def declare_exchange(f : AMQP::Frame::Exchange::Declare, *, fsync = true) : Bool
       @definitions_lock.synchronize do
         e = add_exchange(f) || return false
@@ -223,7 +187,7 @@ module LavinMQ
       @definitions_lock.synchronize do
         return false if queue_or_session?(f.queue_name)
         remove_leftover_queue_dir(f.queue_name) if f.durable
-        q = add_queue(f)
+        q = add_queue(f) || return false
         @vhost.apply_policies([q] of Queue)
         store_definition(f, fsync: fsync) if f.durable && !f.exclusive
         @vhost.event_tick(EventType::QueueDeclared)
@@ -233,14 +197,8 @@ module LavinMQ
 
     def delete_queue(f : AMQP::Frame::Queue::Delete) : Bool
       @definitions_lock.synchronize do
-        q = @queues.delete(f.queue_name) || @sessions.delete(f.queue_name) || return false
-        unless @vhost.closed?
-          if q.is_a?(MQTT::Session)
-            # Only the MQTT exchange binds a session, and the session
-            # knows its filters, so a session delete, which every clean
-            # disconnect does, doesn't walk every binding in the vhost
-            @mqtt_exchange.unbind_all(q)
-          else
+        if q = @queues.delete(f.queue_name)
+          unless @vhost.closed?
             @exchanges.each_value do |ex|
               ex.bindings_details.each do |binding|
                 next unless binding.destination == q
@@ -248,41 +206,62 @@ module LavinMQ
               end
             end
           end
+          store_definition(f, dirty: true) if q.durable? && !q.exclusive?
+          @vhost.event_tick(EventType::QueueDeleted)
+          q.delete
+        elsif s = @mqtt.delete_session(f.queue_name)
+          # delete_session has already dropped the session's subscriptions
+          store_definition(f, dirty: true) if persist_subscription?(s)
+          @vhost.event_tick(EventType::QueueDeleted)
+          s.delete
+        else
+          return false
         end
-        store_definition(f, dirty: true) if q.durable? && !q.exclusive?
-        @vhost.event_tick(EventType::QueueDeleted)
-        q.delete
         true
       end
     end
 
     def bind_queue(f : AMQP::Frame::Queue::Bind, *, fsync = true) : Bool
       @definitions_lock.synchronize do
-        x = @exchanges[f.exchange_name]? || return false
-        q = @queues[f.queue_name]? || @sessions[f.queue_name]? || return false
-        return false unless x.bind(q, f.routing_key, f.arguments)
-        store_definition(f, fsync: fsync) if persist_binding?(x, q)
+        if f.exchange_name == MQTT::EXCHANGE
+          s = @mqtt.session?(f.queue_name) || return false
+          return false unless @mqtt.subscribe(s, f.routing_key, MQTT.qos(f.arguments))
+          store_definition(f, fsync: fsync) if persist_subscription?(s)
+        else
+          x = @exchanges[f.exchange_name]? || return false
+          q = @queues[f.queue_name]? || @mqtt.session?(f.queue_name) || return false
+          return false unless x.bind(q, f.routing_key, f.arguments)
+          store_definition(f, fsync: fsync) if persist_binding?(x, q)
+        end
         true
       end
     end
 
     def unbind_queue(f : AMQP::Frame::Queue::Unbind) : Bool
       @definitions_lock.synchronize do
-        x = @exchanges[f.exchange_name]? || return false
-        q = @queues[f.queue_name]? || @sessions[f.queue_name]? || return false
-        return false unless x.unbind(q, f.routing_key, f.arguments)
-        store_definition(f, dirty: true) if persist_binding?(x, q)
+        if f.exchange_name == MQTT::EXCHANGE
+          s = @mqtt.session?(f.queue_name) || return false
+          return false unless @mqtt.unsubscribe(s, f.routing_key)
+          store_definition(f, dirty: true) if persist_subscription?(s)
+        else
+          x = @exchanges[f.exchange_name]? || return false
+          q = @queues[f.queue_name]? || @mqtt.session?(f.queue_name) || return false
+          return false unless x.unbind(q, f.routing_key, f.arguments)
+          store_definition(f, dirty: true) if persist_binding?(x, q)
+        end
         true
       end
     end
 
     private def queue_or_session?(name : String) : Bool
-      @queues.has_key?(name) || @sessions.has_key?(name)
+      @queues.has_key?(name) || @mqtt.session_exists?(name)
     end
 
     # The in-memory part of a declare, also used when loading the definitions
     private def add_exchange(f : AMQP::Frame::Exchange::Declare) : Exchange?
       return if @exchanges.has_key? f.exchange_name
+      # Taken by the MQTT exchange, which isn't held in @exchanges
+      return if f.exchange_name == MQTT::EXCHANGE
       refuse_delayed_mqtt_topic!(f.exchange_type, f.arguments)
       @exchanges[f.exchange_name] =
         make_exchange(@vhost, f.exchange_name, f.exchange_type, f.durable, f.auto_delete, f.internal, f.arguments)
@@ -290,35 +269,33 @@ module LavinMQ
 
     # The in-memory part of a declare, also used when loading the definitions.
     # The name must be free, or the queue that has it is lost.
-    private def add_queue(f : AMQP::Frame::Queue::Declare) : Queue
-      q = QueueFactory.make(@vhost, f)
-      if q.is_a?(MQTT::Session)
-        @sessions[f.queue_name] = q
+    private def add_queue(f : AMQP::Frame::Queue::Declare) : Queue?
+      if mqtt_session? f
+        @mqtt.declare_session(f.queue_name, f.auto_delete)
       else
-        @queues[f.queue_name] = q.as(AMQP::Queue)
+        @queues[f.queue_name] = QueueFactory.make(@vhost, f)
       end
-      q
     end
 
-    # Bindings are stored so they can be restored on boot. The MQTT exchange is
-    # not durable — it's created with the store, never declared — but bindings
-    # from durable sessions to it must survive a restart.
     private def persist_binding?(x : Exchange, q : Queue) : Bool
-      q.durable? && !q.exclusive? && (x.durable? || x.same?(@mqtt_exchange))
+      x.durable? && q.durable? && !q.exclusive?
     end
 
-    def queue_bindings(queue : Queue)
+    # A durable (non-clean) session and its subscriptions must survive a
+    # restart. Unlike an AMQP binding there's no source durability to check: the
+    # MQTT exchange is created with the vhost, never declared, and is never
+    # itself persisted.
+    private def persist_subscription?(session : MQTT::Session) : Bool
+      session.durable?
+    end
+
+    # How both the MQTT broker and definition imports declare a session.
+    private def mqtt_session?(frame) : Bool
+      frame.arguments["x-queue-type"]? == "mqtt"
+    end
+
+    def queue_bindings(queue : AMQP::Queue)
       default_binding = AMQP::BindingDetails.new("", @vhost.name, AMQP::BindingKey.new(queue.name), queue)
-      if queue.is_a?(MQTT::Session)
-        bindings = [default_binding] of AMQP::BindingDetails | MQTT::SubscriptionDetails
-        # The MQTT exchange changes the session's filters under this lock
-        @definitions_lock.synchronize do
-          queue.each_subscription do |filter, qos|
-            bindings << MQTT::SubscriptionDetails.new(@mqtt_exchange.name, @vhost.name, MQTT::SubscriptionKey.new(filter, qos), queue)
-          end
-        end
-        return bindings
-      end
       bindings = @exchanges.values.flat_map do |ex|
         ex.bindings_details.select { |binding| binding.destination == queue }
       end
@@ -433,9 +410,14 @@ module LavinMQ
     end
 
     private def restore_queue_binding(f : AMQP::Frame::Queue::Bind) : Nil
-      x = @exchanges[f.exchange_name]? || return
-      q = @queues[f.queue_name]? || @sessions[f.queue_name]? || return
-      x.bind(q, f.routing_key, f.arguments)
+      if f.exchange_name == MQTT::EXCHANGE
+        s = @mqtt.session?(f.queue_name) || return
+        @mqtt.subscribe(s, f.routing_key, MQTT.qos(f.arguments))
+      else
+        x = @exchanges[f.exchange_name]? || return
+        q = @queues[f.queue_name]? || @mqtt.session?(f.queue_name) || return
+        x.bind(q, f.routing_key, f.arguments)
+      end
     end
 
     private def load_default_definitions
@@ -455,8 +437,6 @@ module LavinMQ
         # @definitions_file after the rename.
         io = File.open("#{@definitions_file_path}.tmp", "a+").tap &.sync = true
         SchemaVersion.prefix(io, :definition)
-        # Durable only, which is what keeps the MQTT exchange out: it's created
-        # with the store, and `make_exchange` can't build its type from a frame.
         @exchanges.each_value.select(&.durable?).each do |e|
           f = AMQP::Frame::Exchange::Declare.new(0_u16, 0_u16, e.name, e.type,
             false, e.durable?, e.auto_delete?, e.internal?,
@@ -468,14 +448,12 @@ module LavinMQ
             q.auto_delete?, false, q.arguments)
           io.write_bytes f
         end
-        @sessions.each_value.select(&.durable?).each do |s|
+        @mqtt.each_session do |s|
+          next unless persist_subscription?(s)
           f = AMQP::Frame::Queue::Declare.new(0_u16, 0_u16, s.name, false, s.durable?, s.exclusive?,
             s.auto_delete?, false, s.arguments)
           io.write_bytes f
         end
-        # Not filtered on the source being durable: the bindings written here
-        # are the ones `bind_queue` and `bind_exchange` would have stored, which
-        # includes bindings from durable sessions to the (non-durable) MQTT exchange.
         @exchanges.each_value do |e|
           e.bindings_details.each do |binding|
             args = binding.arguments || AMQP::Table.new
@@ -495,6 +473,13 @@ module LavinMQ
               io.write_bytes f
             end
           end
+        end
+        # MQTT subscriptions, written in the same shape `bind_queue` stores
+        # them: bindings from the MQTT exchange, which is itself never written here.
+        @mqtt.each_subscription do |session, topic_filter, qos|
+          next unless persist_subscription?(session)
+          io.write_bytes AMQP::Frame::Queue::Bind.new(0_u16, 0_u16, session.name, MQTT::EXCHANGE,
+            topic_filter, false, MQTT.qos_arguments(qos))
         end
         FileSystem.durable_rename(io, @definitions_file_path)
         @replicator.try &.replace_file @definitions_file_path
