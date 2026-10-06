@@ -123,6 +123,40 @@ module MqttSpecs
       end
     end
 
+    it "sends the PUBCOMP once the release is durable [MQTT-4.3.3-2]" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io)
+          publish(io, topic: "a/b", payload: "a".to_slice, qos: 2u8, packet_id: 1u16)
+          with_drain_held do |gate|
+            pubrel(io, 1u16)
+            ping(io)
+            read_packet(io).should be_a(MQTT::Protocol::PingResp)
+            read_packet(io).should be_nil # no PUBCOMP while the drain is held
+            release_drain(gate)
+            read_packet(io).as(MQTT::Protocol::PubComp).packet_id.should eq 1u16
+          end
+        end
+      end
+    end
+
+    it "sends the PUBREL to a subscriber once the PUBREC is durable" do
+      with_server do |server|
+        with_client_io(server) do |sub_io|
+          connect(sub_io, client_id: "sub")
+          pub = deliver_qos2(server, sub_io)
+          with_drain_held do |gate|
+            pubrec(sub_io, pub.packet_id.as(UInt16))
+            ping(sub_io)
+            read_packet(sub_io).should be_a(MQTT::Protocol::PingResp)
+            read_packet(sub_io).should be_nil
+            release_drain(gate)
+            read_packet(sub_io).as(MQTT::Protocol::PubRel).packet_id.should eq pub.packet_id
+          end
+        end
+      end
+    end
+
     it "answers a PUBLISH re-sent before the first copy is durable only once it is" do
       with_server do |server|
         with_client_io(server) do |io|
