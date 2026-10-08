@@ -672,6 +672,7 @@ module LavinMQ
         @last_get_time = RoughTime.instant
         # Collect outstanding PUBRELs under the lock and queue them after releasing it.
         pubrels = Array(UInt16).new
+        unknown_pubrecs = Array(UInt16).new
         @msg_store_lock.synchronize do
           # Requeue on detach as well as attach so a durable session keeps
           # the original ids across a disconnect. [MQTT-4.4.0-1]
@@ -683,39 +684,54 @@ module LavinMQ
           end
           @unacked_count.set(0, :release)
           @unacked_bytesize.set(0, :release)
-          # A detach, or a claim that ends without attaching, starts the offline
-          # window with the interval of this moment: a DISCONNECT has applied its own.
-          if client.nil? && (@client || @resuming.value)
-            @offline_since = Time.instant
-            @offline_ttl = @session_expiry_interval
-          end
+          start_offline_window if client.nil?
           # Switch clients and collect PUBRELs together so concurrent PUBRECs
           # and drops always target the right connection.
           @client = client
           # After the assignment: the window depends on the client's Receive
           # Maximum.
           refresh_capacity
-          @packet_ids.each_pubrel { |id| pubrels << id } if client
+          if client
+            @packet_ids.each_pubrel { |id, unknown| (unknown ? unknown_pubrecs : pubrels) << id }
+          end
           @packet_id_log.try &.release_mapping unless client
         end
-        if client && !pubrels.empty?
-          # The ack writer waits for each deletion to become durable.
-          # Client#run attaches after CONNACK. MQTT allows these PUBRELs
-          # and replayed PUBLISHes in either order. [MQTT-4.4.0-1]
-          @log.info { "resending #{pubrels.size} PUBREL" }
-          pubrels.each { |id| client.queue_ack(Client::PendingAck::PacketType::PubRel, id) }
-        end
+        resend_pubrels(client, pubrels, unknown_pubrecs) if client
         @resuming.set(false)
         @has_client.set(!client.nil?)
-        # The expiry clock and a pending will's timer run in the deliver_loop,
-        # which a session with nothing to deliver has not started
-        ensure_deliver_loop if client.nil? && @registered && (expires? || @pending_will)
+        start_offline_timers if client.nil?
         if client && (username = client.user.name) != @permission_context.username
           @permission_context = PermissionService::Context.new(username, @client_id)
         end
         persist_username if client
 
         @log.debug { "client set to '#{client.try &.name}'" }
+      end
+
+      # A detach, or a claim that ends without attaching, starts the offline
+      # window with the interval of this moment: a DISCONNECT has applied its own.
+      private def start_offline_window : Nil
+        return unless @client || @resuming.value
+        @offline_since = Time.instant
+        @offline_ttl = @session_expiry_interval
+      end
+
+      # The expiry clock and a pending will's timer run in the deliver_loop,
+      # which a session with nothing to deliver has not started
+      private def start_offline_timers : Nil
+        ensure_deliver_loop if @registered && (expires? || @pending_will)
+      end
+
+      # The ack writer waits for each deletion to become durable.
+      # Client#run attaches after CONNACK. MQTT allows these PUBRELs
+      # and replayed PUBLISHes in either order. [MQTT-4.4.0-1]
+      private def resend_pubrels(client : MQTT::Client, pubrels : Array(UInt16), unknown_pubrecs : Array(UInt16)) : Nil
+        unless pubrels.empty?
+          @log.info { "resending #{pubrels.size} PUBREL" }
+          pubrels.each { |id| client.queue_ack(Client::PendingAck::PacketType::PubRel, id) }
+        end
+        not_found = Protocol::PubRel::ReasonCode::PacketIdentifierNotFound.value
+        unknown_pubrecs.each { |id| client.queue_ack(Client::PendingAck::PacketType::PubRel, id, reason: not_found) }
       end
 
       def durable? : Bool
@@ -1174,18 +1190,28 @@ module LavinMQ
         @msg_store_lock.synchronize do
           entry = @packet_ids[id]
           if entry.nil?
+            if packet.reason_code.value >= 0x80
+              # The client already ended this exchange, so nothing is owed
+              # [MQTT-4.3.3-4]. Only v5 PUBREC carries one.
+              @log.debug { "Refusing PUBREC for unknown packet id '#{id}'" }
+              return false
+            end
             @log.debug { "PUBREC for unknown packet id '#{id}', answering PUBREL" }
             # Reserve the id until PUBCOMP. Otherwise the queued PUBREL
             # could release a new PUBLISH that reused the same id.
             @packet_ids.unknown_pubrec(id)
-            send_pubrel(id)
+            # v5 sees 0x92 (3.6.2.1); the shard drops the reason tail on v3.
+            send_pubrel(id, Protocol::PubRel::ReasonCode::PacketIdentifierNotFound)
             return false
           end
           state = entry.state
           case state
-          when .awaiting_pub_comp?, .unknown_pub_rec?
+          when .awaiting_pub_comp?
             # The previous PUBREL may have been lost.
             send_pubrel(id)
+            return false
+          when .unknown_pub_rec?
+            send_pubrel(id, Protocol::PubRel::ReasonCode::PacketIdentifierNotFound)
             return false
           when .resend?
             # Sending PUBREL now would make the subscriber treat the
@@ -1337,8 +1363,8 @@ module LavinMQ
 
       # The ack writer waits until the deletion is durable. If the client
       # disconnected, attach will resend PUBREL. [MQTT-4.4.0-1]
-      private def send_pubrel(id : UInt16) : Nil
-        @client.try &.queue_ack(Client::PendingAck::PacketType::PubRel, id)
+      private def send_pubrel(id : UInt16, reason = Protocol::PubRel::ReasonCode::Success) : Nil
+        @client.try &.queue_ack(Client::PendingAck::PacketType::PubRel, id, reason: reason.value)
       end
 
       private def delete_message(sp : SegmentPosition) : Nil

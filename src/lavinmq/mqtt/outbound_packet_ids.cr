@@ -142,9 +142,10 @@ module LavinMQ
       end
 
       # Resend PUBREL for these ids when the client reconnects.
-      def each_pubrel(& : UInt16 ->) : Nil
+      # Yields each id owed a PUBREL, and whether it is one of an unknown PUBREC
+      def each_pubrel(& : UInt16, Bool ->) : Nil
         @entries.each do |id, entry|
-          yield id if entry.state.awaiting_pub_comp? || entry.state.unknown_pub_rec?
+          yield id, entry.state.unknown_pub_rec? if entry.state.awaiting_pub_comp? || entry.state.unknown_pub_rec?
         end
       end
 
