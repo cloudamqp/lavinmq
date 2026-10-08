@@ -18,7 +18,7 @@ private class ReplacedClient < LavinMQ::MQTT::Client
     raise IO::Error.new("Closed stream")
   end
 
-  def close(reason = "")
+  def close(reason = "", disconnect_reason : MQTT::Protocol::Disconnect::ReasonCode? = nil)
     @closed_reason = reason
   end
 end
