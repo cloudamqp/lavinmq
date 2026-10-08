@@ -52,7 +52,7 @@ module MqttSpecs
             disconnect(io2)
           end
 
-          read_packet(io).should be_nil
+          expect_no_packet(io)
 
           disconnect(io)
         end

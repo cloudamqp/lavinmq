@@ -6,7 +6,9 @@ module MqttMatchers
 
     def match(actual : MQTT::Protocol::IO)
       return true if actual.closed?
-      read_packet(actual)
+      MQTT::Protocol::Packet.from_io(actual)
+      false
+    rescue IO::TimeoutError
       false
     rescue IO::Error
       true

@@ -78,7 +78,7 @@ module MqttHelpers
       password:      "guest".to_slice,
       will:          nil,
     }.merge(args)).to_io(io)
-    MQTT::Protocol::Packet.from_io(io) if expect_response
+    read_packet(io) if expect_response
   end
 
   def disconnect(io)
