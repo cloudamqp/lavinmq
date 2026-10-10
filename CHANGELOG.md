@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- MQTT permissions pages in the management UI, to manage topic permission groups with their members and rules, under Administration
+- MQTT permissions pages in the management UI, to manage topic permission groups with their members and rules, under Administration [#2421](https://github.com/cloudamqp/lavinmq/pull/2421)
 
 ### Changed
 
