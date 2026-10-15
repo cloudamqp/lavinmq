@@ -126,6 +126,23 @@ module MqttSpecs
       end
     end
 
+    it "syncs the directory entries and .metadata of a new durable session with the next confirm" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "client1", clean_session: false)
+          # A session creates its directory and .metadata at its first subscription
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
+          publish(io, topic: "c/d", payload: "a".to_slice, qos: 1u8)
+          data_dir = server.vhosts["/"].data_dir
+          session_dir = File.join(data_dir, Digest::SHA1.hexdigest("#{LavinMQ::MQTT::SESSION_PREFIX}client1"))
+          sync = server.persister.last_sync.should_not be_nil
+          sync.paths.should contain data_dir
+          sync.paths.should contain session_dir
+          sync.paths.should contain File.join(session_dir, ".metadata")
+        end
+      end
+    end
+
     # A QoS 1 publisher that stops reading PUBACKs: the blocked PUBACK write
     # raises in the writer fiber, which must close the connection rather than
     # die silently and starve all later PUBACKs
