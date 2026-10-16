@@ -3,6 +3,7 @@ require "./mqtt_client_spec"
 require "../../spec_helper"
 
 module MqttHelpers
+  # From 1: a QoS 1 or 2 PUBLISH with id 0 is a protocol violation [MQTT-2.3.1-1]
   GENERATOR = (1u16..).each
 
   def next_packet_id
