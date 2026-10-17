@@ -84,6 +84,35 @@ module MqttSpecs
   extend SessionResumeHelpers
 
   describe "session resume" do
+    it "starts a session empty when a deleted one left its directory behind" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
+          disconnect(io)
+        end
+        publish_from(server, "a/b", ["old"])
+        vhost = server.vhosts["/"]
+        session = vhost.session("mqtt.sub")
+        wait_for { session.message_count == 1 }
+        dir = session.@data_dir
+        # As after a crash between the delete's definition write and its rm_rf
+        leftover = "#{dir}.leftover"
+        FileUtils.cp_r(dir, leftover)
+        vhost.delete_queue("mqtt.sub")
+        FileUtils.mv(leftover, dir)
+
+        with_client_io(server) do |io|
+          connack = connect(io, client_id: "sub", clean_session: false).as(MQTT::Protocol::Connack)
+          connack.session_present?.should be_false
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
+          vhost.session("mqtt.sub").message_count.should eq 0
+          expect_no_packet(io)
+          disconnect(io)
+        end
+      end
+    end
+
     it "keeps the replacing client when a send to the replaced one fails" do
       with_server do |server|
         with_client_io(server) do |io|

@@ -38,5 +38,35 @@ module MqttSpecs
         end
       end
     end
+
+    it "disconnects a client that attaches while its session is being deleted" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "deleted", clean_session: false)
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
+          disconnect(io)
+        end
+        session = server.vhosts["/"].session("mqtt.deleted")
+        wait_for { session.client.nil? }
+        # Held as by a purge yielding under it, so the attach parks on it
+        lock = session.@msg_store_lock
+        lock.lock
+        locked = true
+        begin
+          attaches = session.@attach_count
+          with_client_io(server) do |io|
+            connect(io, client_id: "deleted", clean_session: false)
+            wait_for { session.@attach_count != attaches }
+            spawn { server.vhosts["/"].delete_queue("mqtt.deleted") }
+            wait_for { session.closed? }
+            lock.unlock
+            locked = false
+            io.should be_closed
+          end
+        ensure
+          lock.unlock if locked
+        end
+      end
+    end
   end
 end

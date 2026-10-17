@@ -6,6 +6,11 @@ module MqttHelpers
   # From 1: a QoS 1 or 2 PUBLISH with id 0 is a protocol violation [MQTT-2.3.1-1]
   GENERATOR = (1u16..).each
 
+  # The session of a connected client, also one that is not a queue yet
+  def client_session(server, client_id, vhost = "/") : LavinMQ::MQTT::Session
+    server.mqtt_server.broker(vhost).@clients[client_id].session
+  end
+
   def next_packet_id
     GENERATOR.next.as(UInt16)
   end
