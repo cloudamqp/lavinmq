@@ -57,7 +57,7 @@ If a client connects with a client ID that already has an active connection, the
 
 ### Session Limits
 
-Sessions count towards the vhost's `max-queues` [limit](vhosts.md#vhost-limits), together with AMQP queues. A session is created on the client's first SUBSCRIBE, so CONNECT still succeeds when the vhost is at the limit, but the SUBSCRIBE is answered with a SUBACK where every topic filter gets return code `0x80` (failure). Clients that already have a session can keep subscribing, since reusing a session consumes no new resource.
+Sessions count towards the vhost's `max-queues` [limit](vhosts.md#vhost-limits), together with AMQP queues. A persistent session is created at CONNECT, and a clean session at the client's first SUBSCRIBE. When the vhost is at the limit, CONNECT still succeeds, but without a session. Each SUBSCRIBE then tries to create it, and while the limit is reached the SUBSCRIBE is answered with a SUBACK where every topic filter gets return code `0x80` (failure). Clients that already have a session can keep subscribing, since reusing a session consumes no new resource.
 
 A client also gets no session when a queue that isn't a session already has the name `mqtt.<client_id>`, for example from a definitions import. Every topic filter in each SUBSCRIBE then gets return code `0x80` (failure) too, and the broker logs a warning. After the queue is deleted, the client's next SUBSCRIBE creates its session.
 

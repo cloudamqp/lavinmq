@@ -31,6 +31,7 @@ module LavinMQ
         if session = self[client.client_id]?
           return session
         end
+        return if @vhost.closed?
         name = "#{SESSION_PREFIX}#{client.client_id}"
         if @vhost.queue_exists?(name)
           Log.warn { "No session for client_id=#{client.client_id}, a queue named '#{name}' exists in vhost '#{@vhost.name}'" }

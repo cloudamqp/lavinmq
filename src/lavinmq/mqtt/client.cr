@@ -115,6 +115,7 @@ module LavinMQ
           # 50% grace period according to [MQTT-3.1.2-24]
           socket.read_timeout = @keepalive.zero? ? nil : (@keepalive * 1.5).seconds
         end
+        @broker.open_session(self)
         loop do
           @log.trace { "waiting for packet" }
           packet = read_and_handle_packet
