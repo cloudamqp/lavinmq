@@ -40,6 +40,10 @@ Known issue: a data directory that lost its `schema_version` file in a crash is 
 
 - `lavinmqctl add_user`, `change_password` and `hash_password` read the password from stdin when it isn't given as an argument, so it no longer has to be exposed in the process list or in sudo's log. In a terminal they prompt for it without echoing
 
+### Added
+
+- OAuth authentication against several identity providers, each configured in an `[oauth.<name>]` section. A token is validated by the provider matching its `iss` claim [#2501](https://github.com/cloudamqp/lavinmq/pull/2501)
+
 ### Changed
 
 - A queue, stream or MQTT session is no longer closed when its message store fails. After a temporary store error it's paused, resume it to try again. If its message data can't be read it's in the new `failed` state: delete it, or fail over to a node with a good copy. Publishes to a failed queue are nacked, and a purge or resume is refused. `paused_reason` in the HTTP API, and the queue and stream pages, say why a queue is paused, and the queue list marks failed queues [#2781](https://github.com/cloudamqp/lavinmq/pull/2781) [#2869](https://github.com/cloudamqp/lavinmq/pull/2869)
