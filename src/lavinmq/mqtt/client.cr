@@ -40,7 +40,7 @@ module LavinMQ
       # the persister's cumulative confirm releases every PUBACK up to it.
       record PendingPubAck, seq : UInt64, packet_id : UInt16
 
-      getter log, name, user, client_id, socket, connection_info
+      getter log, name, user, client_id, socket, connection_info, session_name
       getter? clean_session
       @connected_at = RoughTime.unix_ms
       @channels = Hash(UInt16, Client::Channel).new
@@ -84,6 +84,7 @@ module LavinMQ
                      @keepalive : UInt16 = 30,
                      @will : Protocol::Will? = nil)
         @protocol = protocol_version.name
+        @session_name = "#{SESSION_PREFIX}#{@client_id}"
         @permission_context = PermissionService::Context.new(@user.name, @client_id)
         @lock = Mutex.new
         @waitgroup = WaitGroup.new(1)
@@ -304,19 +305,18 @@ module LavinMQ
 
       def recieve_puback(packet : Protocol::PubAck)
         # No session means we never delivered anything to ack
-        unless session = @broker.sessions[@client_id]?
+        unless @broker.ack(self, packet)
           @log.warn { "Received PubAck from client without a session" }
           disconnect
           return
         end
-        session.ack(packet)
         vhost.event_tick(EventType::ClientAck)
       end
 
       # Also required to own a session, which only subscriptions need
       def can_subscribe? : Bool
         return true unless Config.instance.mqtt_permission_check_enabled?
-        user.can_read?(vhost.name, EXCHANGE) && user.can_write?(vhost.name, "#{SESSION_PREFIX}#{@client_id}")
+        user.can_read?(vhost.name, EXCHANGE) && user.can_write?(vhost.name, @session_name)
       end
 
       def recieve_subscribe(packet : Protocol::Subscribe)
@@ -333,7 +333,7 @@ module LavinMQ
       end
 
       def recieve_unsubscribe(packet : Protocol::Unsubscribe)
-        @broker.unsubscribe(client_id, packet.topics)
+        @broker.unsubscribe(self, packet.topics)
         send(Protocol::UnsubAck.new(packet.packet_id))
       end
 

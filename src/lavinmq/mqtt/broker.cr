@@ -19,7 +19,8 @@ module LavinMQ
     # It decides when sessions are created, attached, detached and deleted.
     # It routes publishes, and sends retained messages to new subscriptions.
     class Broker
-      getter vhost, sessions
+      getter vhost
+      private getter sessions
       Log = LavinMQ::Log.for "mqtt.broker"
 
       def initialize(@vhost : VHost)
@@ -69,7 +70,7 @@ module LavinMQ
       # this one registered, to replace it.
       private def open_session(client : Client) : Nil
         if client.clean_session?
-          sessions[client.client_id]?.try &.delete
+          sessions[client]?.try &.delete
         else
           # The session exists from CONNECT on, even if empty [MQTT-3.1.2-4].
           # If it can't be created now, the first SUBSCRIBE tries again.
@@ -91,7 +92,7 @@ module LavinMQ
 
       def remove_client(client)
         client_id = client.client_id
-        if (session = sessions[client_id]?) && session.detach(client)
+        if (session = sessions[client]?) && session.detach(client)
           session.delete if session.clean_session?
         end
         @clients.delete(client_id) if @clients[client_id]? == client
@@ -132,11 +133,18 @@ module LavinMQ
         Protocol::SubAck::ReturnCode.from_int(qos)
       end
 
-      def unsubscribe(client_id, topics)
-        session = sessions[client_id]? || return
+      def unsubscribe(client, topics)
+        session = sessions[client]? || return
         topics.each do |tf|
           session.unsubscribe(tf)
         end
+      end
+
+      # Returns false if the client has no session
+      def ack(client : Client, packet : Protocol::PubAck) : Bool
+        session = sessions[client]? || return false
+        session.ack(packet)
+        true
       end
 
       def close
