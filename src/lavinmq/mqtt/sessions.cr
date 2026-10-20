@@ -13,10 +13,6 @@ module LavinMQ
         find(MQTT.session_name(client_id))
       end
 
-      def [](client_id : String) : Session
-        @vhost.session("#{SESSION_PREFIX}#{client_id}")
-      end
-
       # Runs per PUBACK, so it uses the name the client built once
       def []?(client : Client) : Session?
         find(client.session_name)
