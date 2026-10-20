@@ -254,7 +254,7 @@ module LavinMQ
       end
 
       private def can_publish_to?(topic : String) : Bool
-        return true if @broker.permission_service.can_write?(@permission_context, topic)
+        return true if vhost.mqtt_permission_service.can_write?(@permission_context, topic)
         Log.debug { "Publish refused: no topic permission rule allows user '#{@user.name}' (client '#{@client_id}') to write topic '#{topic}'" }
         false
       end

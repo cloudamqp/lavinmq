@@ -14,29 +14,19 @@ module LavinMQ
     # connection factory handle like a packet that can't be decoded
     class TopicTooLong < ::MQTT::Protocol::Error::PacketDecode; end
 
+    # The MQTT broker of one vhost. It keeps track of the vhost's MQTT clients,
+    # and replaces a client when another one connects with the same client id.
+    # It decides when sessions are created, attached, detached and deleted.
+    # It routes publishes, and sends retained messages to new subscriptions.
     class Broker
       getter vhost, sessions
       Log = LavinMQ::Log.for "mqtt.broker"
 
-      # The `Broker` class acts as an intermediary between the `Server` and MQTT connections.
-      # It is initialized by the `Server` and manages client connections, sessions, and message exchange.
-      # Responsibilities include:
-      # - Handling client connections and disconnections
-      # - Managing client sessions (clean and persistent)
-      # - Publishing messages to the exchange
-      # - Subscribing and unsubscribing clients to/from topics
-      # - Handling the retain store
-      # - Interfacing with the virtual host (vhost) and the exchange to route messages
-      # The `Broker` class helps keep the MQTT client concise and focused on the protocol.
       def initialize(@vhost : VHost)
         @sessions = Sessions.new(@vhost)
         @clients = Hash(String, Client).new
         @retain_store = RetainStore.new(File.join(@vhost.data_dir, "mqtt_retained_store"), @vhost.replicator, persister: @vhost.persister)
         @exchange = @vhost.mqtt_exchange
-      end
-
-      def permission_service : PermissionService
-        @vhost.mqtt_permission_service
       end
 
       def session_present?(client_id : String, clean_session) : Bool
