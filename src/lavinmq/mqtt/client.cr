@@ -84,7 +84,7 @@ module LavinMQ
                      @keepalive : UInt16 = 30,
                      @will : Protocol::Will? = nil)
         @protocol = protocol_version.name
-        @session_name = "#{SESSION_PREFIX}#{@client_id}"
+        @session_name = MQTT.session_name(@client_id)
         @permission_context = PermissionService::Context.new(@user.name, @client_id)
         @lock = Mutex.new
         @waitgroup = WaitGroup.new(1)

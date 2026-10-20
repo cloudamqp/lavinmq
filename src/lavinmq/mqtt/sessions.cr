@@ -10,7 +10,7 @@ module LavinMQ
       end
 
       def []?(client_id : String) : Session?
-        find("#{SESSION_PREFIX}#{client_id}")
+        find(MQTT.session_name(client_id))
       end
 
       def [](client_id : String) : Session
