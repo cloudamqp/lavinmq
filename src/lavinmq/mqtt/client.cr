@@ -220,14 +220,12 @@ module LavinMQ
       end
 
       def recieve_publish(packet : Protocol::Publish)
-        if Config.instance.mqtt_permission_check_enabled? && !user.can_write?(@broker.vhost.name, EXCHANGE)
-          Log.debug { "Access refused: user '#{user.name}' does not have permissions" }
+        unless can_publish?
           disconnect
           return
         end
         # A topic denial acks and drops, it never closes the connection.
-        unless @broker.permission_service.can_write?(@permission_context, packet.topic)
-          Log.debug { "Publish refused: no topic permission rule allows user '#{@user.name}' (client '#{@client_id}') to write topic '#{packet.topic}'" }
+        unless can_publish_to?(packet.topic)
           # Queued like the others, as PUBACKs must be sent in publish order
           if packet.qos > 0 && (packet_id = packet.packet_id)
             enqueue_puback(packet_id)
@@ -246,6 +244,19 @@ module LavinMQ
         if packet.qos > 0 && (packet_id = packet.packet_id)
           enqueue_puback(packet_id)
         end
+      end
+
+      private def can_publish? : Bool
+        return true unless Config.instance.mqtt_permission_check_enabled?
+        return true if user.can_write?(@broker.vhost.name, EXCHANGE)
+        Log.debug { "Access refused: user '#{user.name}' does not have permissions" }
+        false
+      end
+
+      private def can_publish_to?(topic : String) : Bool
+        return true if @broker.permission_service.can_write?(@permission_context, topic)
+        Log.debug { "Publish refused: no topic permission rule allows user '#{@user.name}' (client '#{@client_id}') to write topic '#{topic}'" }
+        false
       end
 
       # QoS 1 publishes are acked like publish confirms, once durable. The
@@ -363,14 +374,7 @@ module LavinMQ
 
       private def publish_will
         if will = @will
-          if Config.instance.mqtt_permission_check_enabled? && !user.can_write?(@broker.vhost.name, EXCHANGE)
-            Log.debug { "Access refused: user '#{user.name}' does not have permissions" }
-            return
-          end
-          unless @broker.permission_service.can_write?(@permission_context, will.topic)
-            Log.debug { "Will publish refused: no topic permission rule allows user '#{@user.name}' (client '#{@client_id}') to write topic '#{will.topic}'" }
-            return
-          end
+          return unless can_publish? && can_publish_to?(will.topic)
           published = @broker.publish(Protocol::Publish.new(
             topic: will.topic,
             payload: will.payload,
