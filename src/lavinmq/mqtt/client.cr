@@ -93,7 +93,8 @@ module LavinMQ
         @log = Logger.new(Log, metadata)
       end
 
-      def run : Nil
+      # Yields once before the first read, under the read loop's error handling
+      def run(&) : Nil
         @log.info { "Connection established for user=#{@user.name}" }
         case user = @user
         when Auth::OAuthUser
@@ -101,21 +102,21 @@ module LavinMQ
             close("token expired")
           end
         end
-        read_loop
+        read_loop { yield }
       end
 
       def client_name
         "mqtt-client-#{@client_id}"
       end
 
-      private def read_loop
+      private def read_loop(&)
         received_bytes = 0_u32
         socket = @io.io
         if socket.responds_to?(:"read_timeout=")
           # 50% grace period according to [MQTT-3.1.2-24]
           socket.read_timeout = @keepalive.zero? ? nil : (@keepalive * 1.5).seconds
         end
-        @broker.open_session(self)
+        yield
         loop do
           @log.trace { "waiting for packet" }
           packet = read_and_handle_packet

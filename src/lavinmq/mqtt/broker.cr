@@ -74,10 +74,10 @@ module LavinMQ
         client
       end
 
-      # Called from the client's read loop, as it can wait for the disk and
-      # the followers. A client connecting meanwhile with the same id must
-      # find this one registered, to replace it.
-      def open_session(client : Client) : Nil
+      # Runs after `add_client`, as it can wait for the disk and the
+      # followers: a client connecting meanwhile with the same id must find
+      # this one registered, to replace it.
+      private def open_session(client : Client) : Nil
         if client.clean_session?
           sessions[client.client_id]?.try &.delete
         elsif session = sessions[client.client_id]?
@@ -92,7 +92,9 @@ module LavinMQ
       def run_client(io, connection_info, user, packet) : Client
         client = add_client(io, connection_info, user, packet)
         begin
-          client.run
+          # Inside `run`: a failure must end the client like a read error does,
+          # or `Client#close` would wait for a read loop that never runs
+          client.run { open_session(client) }
         ensure
           remove_client(client)
         end
