@@ -283,8 +283,9 @@ module LavinMQ
         @client
       end
 
+      # A no-op for the attached client, whose in-flight messages must not be resent
       def attach(client : MQTT::Client) : Nil
-        @client_lock.synchronize { self.client = client }
+        @client_lock.synchronize { self.client = client unless @client.same?(client) }
       end
 
       # Returns false if another client has taken the session over

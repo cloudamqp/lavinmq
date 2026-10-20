@@ -80,12 +80,10 @@ module LavinMQ
       private def open_session(client : Client) : Nil
         if client.clean_session?
           sessions[client.client_id]?.try &.delete
-        elsif session = sessions[client.client_id]?
-          session.attach(client)
         else
           # The session exists from CONNECT on, even if empty [MQTT-3.1.2-4].
           # If it can't be created now, the first SUBSCRIBE tries again.
-          sessions.declare(client)
+          sessions.declare(client).try &.attach(client)
         end
       end
 
@@ -127,6 +125,7 @@ module LavinMQ
           Log.debug { "Rejecting subscribe from client_id=#{client.client_id}, it has no session" }
           return topics.map { Protocol::SubAck::ReturnCode::Failure }
         end
+        session.attach(client)
         topics.map { |tf| grant(session, tf) }
       end
 
