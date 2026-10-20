@@ -48,7 +48,7 @@ module LavinMQ
         end
         @vhost.declare_queue(name, !client.clean_session?, client.clean_session?, AMQP::Table.new({"x-queue-type": "mqtt"}))
         session = self[client.client_id]? || return
-        session.client = client
+        session.attach(client)
         session
       end
     end
