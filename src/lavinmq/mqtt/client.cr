@@ -176,10 +176,10 @@ module LavinMQ
         end
 
         case packet
-        when Protocol::Publish     then recieve_publish(packet)
-        when Protocol::PubAck      then recieve_puback(packet)
-        when Protocol::Subscribe   then recieve_subscribe(packet)
-        when Protocol::Unsubscribe then recieve_unsubscribe(packet)
+        when Protocol::Publish     then receive_publish(packet)
+        when Protocol::PubAck      then receive_puback(packet)
+        when Protocol::Subscribe   then receive_subscribe(packet)
+        when Protocol::Unsubscribe then receive_unsubscribe(packet)
         when Protocol::PingReq     then receive_pingreq(packet)
         when Protocol::Disconnect  then return packet
         else                            raise "received unexpected packet: #{packet}"
@@ -216,11 +216,11 @@ module LavinMQ
         @io.io.is_a?(LavinMQ::WebSocketIO)
       end
 
-      def receive_pingreq(packet : Protocol::PingReq)
+      private def receive_pingreq(packet : Protocol::PingReq)
         send Protocol::PingResp.new
       end
 
-      def recieve_publish(packet : Protocol::Publish)
+      private def receive_publish(packet : Protocol::Publish)
         unless can_publish?
           disconnect
           return
@@ -303,7 +303,7 @@ module LavinMQ
         end
       end
 
-      def recieve_puback(packet : Protocol::PubAck)
+      private def receive_puback(packet : Protocol::PubAck)
         # No session means we never delivered anything to ack
         unless @broker.ack(self, packet)
           @log.warn { "Received PubAck from client without a session" }
@@ -319,7 +319,7 @@ module LavinMQ
         user.can_read?(vhost.name, EXCHANGE) && user.can_write?(vhost.name, @session_name)
       end
 
-      def recieve_subscribe(packet : Protocol::Subscribe)
+      private def receive_subscribe(packet : Protocol::Subscribe)
         unless can_subscribe?
           Log.debug { "Access refused: user '#{user.name}' does not have permissions" }
           disconnect
@@ -332,7 +332,7 @@ module LavinMQ
         send(Protocol::SubAck.new(qos, packet.packet_id))
       end
 
-      def recieve_unsubscribe(packet : Protocol::Unsubscribe)
+      private def receive_unsubscribe(packet : Protocol::Unsubscribe)
         @broker.unsubscribe(self, packet.topics)
         send(Protocol::UnsubAck.new(packet.packet_id))
       end
