@@ -44,6 +44,10 @@ module LavinMQ
         @flow_change.close
       end
 
+      def inspect(io : IO)
+        io << "#<" << self.class << ": " << "@tag=" << @tag << " @queue=" << @queue.name << ">"
+      end
+
       def ensure_deliver_loop
         return if @closed
         return if @deliver_loop_running.swap(true, :acquire_release)

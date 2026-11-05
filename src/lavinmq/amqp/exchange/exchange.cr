@@ -44,6 +44,10 @@ module LavinMQ
         handle_arguments
       end
 
+      def inspect(io : IO)
+        io << "#<" << self.class << ": " << "@name=" << @name << " @vhost=" << @vhost.name << ">"
+      end
+
       private def apply_policy_argument(key : String, value : JSON::Any) : Bool
         case key
         when "alternate-exchange"

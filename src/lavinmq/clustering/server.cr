@@ -55,6 +55,10 @@ module LavinMQ
         @file_index = Sync::Shared.new({Hash(String, MFile?).new, Checksums.new(@data_dir)}, :unchecked)
       end
 
+      def inspect(io : IO)
+        io << "#<" << self.class << ": " << "@id=" << @id.to_s(36) << ">"
+      end
+
       def clear
         @file_index.lock do |files, checksums|
           files.clear
