@@ -402,7 +402,7 @@ module LavinMQ::AMQP
       end
     end
 
-    private def start_message_expire_loop
+    protected def start_message_expire_loop
       return if @message_expire_fiber_active.swap(true)
       @log.debug { "Starting message expire loop" }
       spawn message_expire_loop, name: "Queue#message_expire_loop #{@vhost.name}/#{@name}"
@@ -462,7 +462,8 @@ module LavinMQ::AMQP
     # Ensure the expire fiber is running if there are messages that need expiring
     private def ensure_expire_fiber
       if !closed? && !@message_expire_fiber_active.get(:acquire)
-        start_message_expire_loop if should_start_expire_fiber?
+        # Through Queue+, or delayed queues get their own copies of the expire loop fiber
+        self.as(Queue).start_message_expire_loop if should_start_expire_fiber?
       end
     end
 
