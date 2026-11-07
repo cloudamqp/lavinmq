@@ -359,15 +359,18 @@ module LavinMQ::AMQP
       @msg_store = init_msg_store(@data_dir)
       @empty = @msg_store.empty
       @dead_letter = Argument::DeadLettering::DeadLetterer.new(@vhost, @name, @log)
+      # Dispatch through Queue+ so the compiler instantiates these once, not per subclass
+      # The cast hides self from the ivar initialization check: keep this last
+      queue = self.as(Queue)
       begin
-        start
+        queue.start
       rescue ex
-        fresh ? delete : close
+        fresh ? queue.delete : queue.close
         raise ex
       end
     end
 
-    private def start : Nil
+    protected def start : Nil
       restore_state
       handle_arguments
       init_retry_queue if settings.delayed_retry_min
