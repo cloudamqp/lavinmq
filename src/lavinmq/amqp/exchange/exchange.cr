@@ -14,7 +14,6 @@ module LavinMQ
     abstract class Exchange < LavinMQ::Exchange
       include PolicyTarget
       include Stats
-      include SortableJSON
 
       getter name, arguments, vhost, type, alternate_exchange
       getter? durable, internal, auto_delete

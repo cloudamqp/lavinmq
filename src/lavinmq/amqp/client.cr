@@ -18,7 +18,6 @@ module LavinMQ
   module AMQP
     class Client < LavinMQ::Client
       include Stats
-      include SortableJSON
       getter vhost, log, name
       getter user
       getter max_frame_size : UInt32
