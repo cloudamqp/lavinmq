@@ -41,7 +41,9 @@ module LavinMQ
       def initialize(@vhost : VHost, @name : String, @durable = false,
                      @auto_delete = false, @internal = false,
                      @arguments = AMQP::Table.new)
-        handle_arguments
+        # Dispatch through Exchange+ so the compiler instantiates it once, not per subclass
+        # The cast hides self from the ivar initialization check: keep this last
+        self.as(Exchange).handle_arguments
       end
 
       def inspect(io : IO)
