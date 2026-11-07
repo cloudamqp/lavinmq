@@ -40,7 +40,7 @@ class PageSpecController < LavinMQ::HTTP::Controller
   class_property items = Array(LavinMQ::SortableJSON).new
 
   private def register_routes
-    get "/api/page-spec" { |context, _| page(context, self.class.items.dup) }
+    get "/api/page-spec" { |context, _| page(context, self.class.items) }
   end
 end
 
