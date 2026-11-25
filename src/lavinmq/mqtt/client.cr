@@ -303,13 +303,17 @@ module LavinMQ
         vhost.event_tick(EventType::ClientAck)
       end
 
+      # Also required to own a session, which only subscriptions need
+      def can_subscribe? : Bool
+        return true unless Config.instance.mqtt_permission_check_enabled?
+        user.can_read?(vhost.name, EXCHANGE) && user.can_write?(vhost.name, "#{SESSION_PREFIX}#{@client_id}")
+      end
+
       def recieve_subscribe(packet : Protocol::Subscribe)
-        if Config.instance.mqtt_permission_check_enabled?
-          unless user.can_read?(@broker.vhost.name, EXCHANGE) && user.can_write?(@broker.vhost.name, "mqtt.#{client_id}")
-            Log.debug { "Access refused: user '#{user.name}' does not have permissions" }
-            disconnect
-            return
-          end
+        unless can_subscribe?
+          Log.debug { "Access refused: user '#{user.name}' does not have permissions" }
+          disconnect
+          return
         end
         # Topic permissions are enforced at delivery, not at SUBSCRIBE, so a client
         # may subscribe to a filter it cannot read. Mosquitto also filters at

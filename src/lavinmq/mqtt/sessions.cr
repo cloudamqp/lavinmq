@@ -24,14 +24,19 @@ module LavinMQ
         @vhost.session("#{SESSION_PREFIX}#{client_id}")
       end
 
-      # Returns nil if the session can't be created: the vhost's max-queues
-      # limit is reached, or an AMQP queue has the session's name. An existing
-      # session is always returned, reusing one consumes no new resource.
+      # Returns nil if the session can't be created: the client may not
+      # subscribe, the vhost's max-queues limit is reached, or an AMQP queue has
+      # the session's name. An existing session is always returned, reusing one
+      # consumes no new resource.
       def declare(client : Client) : Session?
         if session = self[client.client_id]?
           return session
         end
         return if @vhost.closed?
+        unless client.can_subscribe?
+          Log.debug { "No session for client_id=#{client.client_id}, user '#{client.user.name}' may not subscribe" }
+          return
+        end
         name = "#{SESSION_PREFIX}#{client.client_id}"
         if @vhost.queue_exists?(name)
           Log.warn { "No session for client_id=#{client.client_id}, a queue named '#{name}' exists in vhost '#{@vhost.name}'" }
