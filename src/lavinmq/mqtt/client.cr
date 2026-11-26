@@ -381,11 +381,14 @@ module LavinMQ
       end
 
       # should only be used when server needs to froce close client
+      # Also waits when a close is under way: callers, like a client taking
+      # over this one's session, rely on the read loop having ended
       def close(reason = "")
-        return if @closed
-        @log.info { "Closing connection: #{reason}" }
-        @closed = true
-        close_socket
+        unless @closed
+          @log.info { "Closing connection: #{reason}" }
+          @closed = true
+          close_socket
+        end
         @waitgroup.wait
       end
 

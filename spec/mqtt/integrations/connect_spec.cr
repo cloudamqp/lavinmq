@@ -48,6 +48,37 @@ module MqttSpecs
         end
       end
 
+      it "waits for the read loop of a client that is already closing" do
+        with_server do |server|
+          broker = server.mqtt_server.broker("/")
+          with_client_io(server) do |io|
+            connect(io, client_id: "closing")
+            subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
+            client = broker.@clients["closing"]
+            # Holding the definitions lock stalls the read loop in the next SUBSCRIBE
+            lock = server.vhosts["/"].@definitions.not_nil!("definitions not initialized").@definitions_lock
+            lock.lock
+            second_close_done = Channel(Nil).new
+            begin
+              received = client.@recv_oct_count.get
+              subscribe(io, expect_response: false, topic_filters: mk_topic_filters({"c/d", 1u8}))
+              wait_for { client.@recv_oct_count.get > received }
+              spawn client.close("first")
+              wait_for { client.@closed }
+              spawn do
+                client.close("second")
+                second_close_done.close
+              end
+              3.times { Fiber.yield }
+              second_close_done.closed?.should be_false
+            ensure
+              lock.unlock
+            end
+            wait_for { second_close_done.closed? }
+          end
+        end
+      end
+
       it "keeps the replacement client registered after the old client cleanup runs" do
         with_server do |server|
           client_id = "reconnect-race"
