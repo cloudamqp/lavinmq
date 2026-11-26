@@ -64,7 +64,7 @@ module MqttSpecs
               subscribe(io, expect_response: false, topic_filters: mk_topic_filters({"c/d", 1u8}))
               wait_for { client.@recv_oct_count.get > received }
               spawn client.close("first")
-              wait_for { client.@closed }
+              wait_for { client.@closed.get }
               spawn do
                 client.close("second")
                 second_close_done.close
