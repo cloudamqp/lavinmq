@@ -65,4 +65,18 @@ describe LavinMQ::SchemaVersion do
       end
     end
   end
+
+  describe "data directory" do
+    it "keeps the messages when schema_version is lost" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("q", durable: true)
+          5.times { q.publish_confirm "m" }
+        end
+        File.delete(File.join(s.@data_dir, "schema_version"))
+        restart_server(s)
+        s.vhosts["/"].queue("q").message_count.should eq 5
+      end
+    end
+  end
 end
