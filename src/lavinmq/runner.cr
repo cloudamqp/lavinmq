@@ -12,8 +12,8 @@ module LavinMQ
 
     # Shuts down gracefully. The block closes what serves clients, e.g. the
     # listeners and the broker, while this node still has its role, so what
-    # closing writes is still replicated, and losing leadership from the
-    # block on is expected. Then the node gives up its role and #run returns.
+    # closing writes is still replicated. Then the node gives up its role
+    # and #run returns.
     def shutdown(& : -> _) : Nil
       stopping
       begin

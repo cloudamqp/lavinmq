@@ -67,22 +67,17 @@ private class UnmonitoredRunner < LavinMQ::Clustering::EtcdRunner
     @repli_client.set(client)
   end
 
-  def lease_for_spec=(lease : LavinMQ::Etcd::Lease)
-    @lease.set(lease)
-  end
-
   private def follow_leader_changes
   end
 end
 
 # Revoking a lease fails, as when etcd is unreachable
 private class FailingRevokeEtcd < LavinMQ::Etcd
-  def initialize
-    super("localhost:1")
-  end
+  getter watching_isr = Channel(Nil).new
 
-  def lease_keepalive(id) : Int32
-    10
+  def watch(key, &)
+    @watching_isr.close if key.ends_with?("/isr")
+    super(key) { |value| yield value }
   end
 
   def lease_revoke(id) : Nil
@@ -179,6 +174,31 @@ ensure
 end
 
 describe LavinMQ::Clustering::EtcdRunner do
+  it "keeps the previous follower visible to promotion until close finishes" do
+    with_datadir do |data_dir|
+      config = lease_spec_config(data_dir, 5687)
+      uri = config.clustering_advertised_uri.to_s
+      etcd = SelfLeaderEtcd.new(uri)
+      runner = SelfLeaderRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd))
+      client = LavinMQ::Clustering::Client.new(config, runner.id, "secret", proxy: false)
+      client.@follow_claimed.set(true)
+      runner.@repli_client.set(client)
+      runner.mark_elected_for_spec
+      done = Channel(Nil).new
+      spawn do
+        runner.follow_leader_public
+        done.close
+      end
+      client.@closing.receive?
+      begin
+        runner.@repli_client.get.should eq client
+      ensure
+        client.@follower_done.send(nil)
+        done.receive?
+      end
+    end
+  end
+
   # Its proxies would hold the client ports the broker binds next
   it "makes no replication client once elected while it waited for the secret" do
     with_datadir do |data_dir|
@@ -243,20 +263,6 @@ describe LavinMQ::Clustering::EtcdRunner do
     end
   end
 
-  # The SIGTERM handler would never get to exit
-  it "stops when releasing its lease fails" do
-    with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      config.clustering_advertised_uri = "tcp://127.0.0.1:5679"
-      etcd = FailingRevokeEtcd.new
-      runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd))
-      runner.lease_for_spec = LavinMQ::Etcd::Lease.grant(etcd, 1i64, 10)
-      runner.shutdown { }
-      runner.close
-    end
-  end
-
   it "reports follower proxy bind failures without the generic unhandled exception log" do
     blocker = TCPServer.new("127.0.0.1", 0)
     with_datadir do |data_dir|
@@ -286,6 +292,46 @@ end
 
 describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
   add_etcd_around_each
+
+  it "returns from run when revoking an out-of-sync follower's lease fails" do
+    with_datadir do |data_dir|
+      config = lease_spec_config(data_dir, 5687)
+      etcd = FailingRevokeEtcd.new(config.clustering_etcd_endpoints)
+      runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd))
+      etcd.put("lavinmq/isr", (runner.id + 1).to_s(36))
+      returned = Channel(Nil).new
+      spawn do
+        runner.run { fail "out-of-sync follower became leader" }
+        returned.close
+      end
+      etcd.watching_isr.receive?
+      runner.shutdown { }
+      select
+      when returned.receive?
+      when timeout(5.seconds)
+        fail "runner did not return after revoke failed"
+      end
+      runner.close
+    end
+  end
+
+  it "binds the replication port before starting the broker" do
+    with_datadir do |data_dir|
+      config = lease_spec_config(data_dir, 5687)
+      config.clustering_bind = "127.0.0.1"
+      probe = TCPServer.new("127.0.0.1", 0)
+      config.clustering_port = probe.local_address.port
+      probe.close
+      runner = LavinMQ::Clustering::EtcdRunner.new(config)
+      runner.run do
+        expect_raises(Socket::BindError) { TCPServer.new("127.0.0.1", config.clustering_port).close }
+      ensure
+        runner.shutdown { }
+      end
+    ensure
+      runner.try &.close
+    end
+  end
 
   it "will failover", tags: "slow" do
     config1 = LavinMQ::Config.new
@@ -486,8 +532,6 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd))
       client = LavinMQ::Clustering::Client.new(config, runner.id, "secret", proxy: false)
       runner.following_for_spec(client)
-      # follow was never called, satisfy close's follower-done handshake
-      spawn(name: "follower done feeder") { client.@follower_done.send(nil) }
       metrics = Channel(String).new(1)
       spawn(name: "promoted runner") do
         runner.run do
@@ -562,6 +606,15 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       end
     end
 
+    it "exits when the leader loses its lease while draining the broker" do
+      with_leader_and_candidate("lease-drain") do |leader, _, etcd|
+        leader.shutdown do
+          etcd.lease_revoke(leader.id)
+          exit_code(leader, within: 12.seconds).should eq 3
+        end
+      end
+    end
+
     it "does not exit when a follower is stopped" do
       with_leader_and_candidate("lease-stop") do |_leader, candidate, _etcd|
         candidate.shutdown { }
@@ -604,7 +657,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       hook_ran = File.join(data_dir, "leader_elected")
       config.clustering_on_leader_elected = "touch #{hook_ran}"
       runner = LavinMQ::Clustering::EtcdRunner.new(config)
-      # As a SIGTERM while it waits for the replication client to close
+      LavinMQ::Etcd.new(config.clustering_etcd_endpoints).put("lavinmq/isr", (runner.id + 1).to_s(36))
       runner.shutdown { }
 
       started = Channel(Nil).new
