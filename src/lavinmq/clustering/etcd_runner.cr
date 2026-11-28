@@ -10,6 +10,8 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   # Granted by #run, released by #stop from the shutdown fiber
   @lease = Atomic(Etcd::Lease?).new(nil)
 
+  @releasing_lease = Atomic(Bool).new(false)
+
   def self.new(config : Config)
     etcd = Etcd.new(config.clustering_etcd_endpoints)
     new(config, etcd, EtcdCoordinator.new(config, etcd))
@@ -31,12 +33,12 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     @coordinator.password
     lease = @etcd.lease_grant(ttl: @config.clustering_etcd_lease_ttl, id: @id)
     @lease.set(lease)
+    release_lease if @releasing_lease.get # shutdown may have completed before the grant
     lease_released = WaitGroup.new
     lease_released.spawn(name: "Lease watcher") { watch_lease(lease) }
     spawn(follow_leader, name: "Follower monitor")
-    if !wait_to_be_insync(lease) || @stopping.get
-      lease.release if @stopping.get # #stop has no lease to release if it came before the grant
-      lease_released.wait            # exits if it was lost, see #watch_lease
+    if @stopping.get || !wait_to_be_insync(lease) || @stopping.get
+      lease_released.wait
       return
     end
     unless campaign       # blocks until becoming leader, or stopped
@@ -50,15 +52,24 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     # A stop before this point, e.g. while the replication client closed, must
     # not make this node leader: it would set the ISR to only itself and exit
     if @stopping.get
-      lease.release # #stop has no lease to release if it came before the grant
       lease_released.wait
       return
     end
     @announced_leader.set(true)
     execute_shell_command(@config.clustering_on_leader_elected, "leader_elected")
     replicator = new_replicator
-    yield replicator
-    listen(replicator)
+    listener = bind_listener
+    begin
+      yield replicator
+      if socket = listener
+        unless @stopping.get
+          spawn(name: "Clustering listener") { replicator.listen(socket) }
+          listener = nil # the listener fiber owns the socket
+        end
+      end
+    ensure
+      listener.try &.close
+    end
     lease_released.wait # until #stop releases the lease
   rescue Etcd::LeaseAlreadyExists
     Log.fatal { "Cluster ID #{@id.to_s(36)} used by another node" }
@@ -77,7 +88,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   rescue ex : Etcd::Lease::Expired
     return if @stepping_down.get # never led, so no leader_lost hook
     execute_shell_command(@config.clustering_on_leader_lost, "leader_lost") if @announced_leader.get
-    unless @stopping.get
+    unless @releasing_lease.get
       Log.fatal { "Lease expired: #{ex.cause.try(&.message) || ex.message}" }
       exit 3
     end
@@ -96,11 +107,14 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     end
     @stopped.close
     client.try &.close
-    begin
-      @lease.get.try &.release
-    rescue ex
-      Log.warn(exception: ex) { "Failed to release lease while stopping, it will expire on its own" }
-    end
+    @releasing_lease.set(true)
+    release_lease
+  end
+
+  private def release_lease : Nil
+    @lease.swap(nil).try &.release
+  rescue ex
+    Log.warn(exception: ex) { "Failed to release lease while stopping, it will expire on its own" }
   end
 
   # Captures the fencing token. False if stopped first: the campaign is a
@@ -130,9 +144,8 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
         if repli_client.follows? uri
           next # if lost connection to etcd we continue follow the leader as is
         else
-          # #run or #stop may have taken it, and closes it then
-          taken = @follow_lock.synchronize { @repli_client.compare_and_set(repli_client, nil)[1] }
-          repli_client.close if taken
+          repli_client.close
+          @repli_client.compare_and_set(repli_client, nil)
           leader_changed
         end
       end

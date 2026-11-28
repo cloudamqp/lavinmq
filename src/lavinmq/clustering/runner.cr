@@ -37,21 +37,16 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   @replicator = Atomic(Server?).new(nil)
 
   # The replication server for a term this node leads, which #run yields to
-  # the broker. See #listen and #close.
+  # the broker. See #close.
   private def new_replicator : Server
     Server.new(@config, coordinator, @id).tap { |r| @replicator.set(r) }
   end
 
-  # Accepts followers once the broker has loaded, unless stopped meanwhile
-  private def listen(replicator : Server) : Nil
-    return if @stopping.get
+  private def bind_listener : TCPServer?
     bind = @config.clustering_bind || return
-    listener = begin
-      TCPServer.new(bind, @config.clustering_port)
-    rescue ex : Socket::BindError
-      abort "Error: #{ex.message}"
-    end
-    spawn(name: "Clustering listener") { replicator.listen(listener) }
+    TCPServer.new(bind, @config.clustering_port)
+  rescue ex : Socket::BindError
+    abort "Error: #{ex.message}"
   end
 
   # Disconnects the followers and stores the checksums, after the broker's
@@ -91,8 +86,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   abstract def run(& : Replicator? -> _)
 
   # A graceful shutdown starts, before client connections are closed, see
-  # #shutdown. Peers may be shutting down at the same time, so losing
-  # leadership from here on is expected and not a reason to exit with an error.
+  # #shutdown.
   private def stopping : Nil
     @stopping.set(true)
   end
