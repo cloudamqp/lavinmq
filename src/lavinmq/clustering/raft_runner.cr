@@ -223,12 +223,18 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     started = Channel(Nil).new
     spawn(watchdog(started, "Lost leadership while starting to serve, and the startup didn't stop, exiting",
       armed: @node.serving.when_false), name: "Startup watchdog")
+    # Bound before the broker starts, accepting once it has
+    listener = bind_listener
     begin
       yield
+      if (socket = listener) && !@stopping.get
+        spawn(name: "Clustering listener") { replicator.listen(socket) }
+        listener = nil # the listener fiber owns the socket
+      end
     ensure
       started.close
+      listener.try &.close
     end
-    listen(replicator)
     # Leadership lost and won again while starting isn't seen below, as the
     # node serves again, but the replicator of the lost term stays fenced
     if (now = @node.term) != term

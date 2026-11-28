@@ -70,8 +70,8 @@ private class RunnerCluster
   getter demotions = Channel(RunnerDemotion).new(8)
   getter dirs = Array(String).new
   getter configs = Array(LavinMQ::Config).new
-  # Replication listeners of the nodes that haven't led yet, by config index,
-  # released for the runner to bind once it leads
+  # Replication ports of the nodes that haven't started, by config index,
+  # held bound until they do, like the raft ports
   @replication_listeners = Hash(Int32, TCPServer).new
   # Raft ports picked for nodes that haven't started, held bound until they
   # do so a listener bound meanwhile, e.g. a replication listener, can't get one
@@ -165,9 +165,10 @@ private class RunnerCluster
   def start(runner, startup : Proc(Nil) = -> { })
     config = @configs[@runners.index!(runner)]
     @reserved_ports.delete(config.clustering_raft_port).try &.close
+    # The runner binds it before its broker starts, once it leads
+    @replication_listeners.delete(@configs.index!(config)).try &.close
     spawn(name: "runner spec #{runner.id}") do
       runner.run do
-        release_replication_port(runner)
         @serving.send runner
         startup.call
       end
@@ -181,11 +182,6 @@ private class RunnerCluster
   end
 
   # The runner binds it once its startup is done, see Clustering::Runner#listen
-  private def release_replication_port(runner)
-    config = @configs[@runners.index!(runner)]
-    @replication_listeners.delete(@configs.index!(config)).try &.close
-  end
-
   def start_all(startup : Proc(Nil) = -> { })
     @runners.each { |c| start(c, startup) }
   end
