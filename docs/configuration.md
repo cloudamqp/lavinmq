@@ -135,7 +135,7 @@ A reload reads the file on top of the running configuration, so a setting remove
 | `on_leader_elected` | `--clustering-on-leader-elected` | — | String | (empty) | Shell command on leader election |
 | `on_leader_lost` | `--clustering-on-leader-lost` | — | String | (empty) | Shell command on losing leadership |
 
-`backend`, `etcd_endpoints`, `etcd_prefix` and `etcd_lease_ttl` were removed in 3.0 with the etcd backend. `backend = etcd`, or `etcd_*` settings with clustering enabled but no `seeds`, stop LavinMQ from starting, other uses only log a warning. See [Upgrading](upgrading.md).
+`backend`, `etcd_endpoints`, `etcd_prefix` and `etcd_lease_ttl` were removed in 3.0 with the etcd backend. With clustering enabled, `backend = etcd`, or `etcd_*` settings without `seeds`, stop LavinMQ from starting. Other uses, also any with clustering disabled, only log a warning. See [Upgrading](upgrading.md).
 
 ## [oauth] Section
 

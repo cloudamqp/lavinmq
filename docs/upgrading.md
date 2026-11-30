@@ -14,7 +14,7 @@ LavinMQ 3.0 removes the etcd clustering backend. Clusters elect their leader and
 
 - The etcd backend is removed, and with it the `[clustering]` settings `backend`, `etcd_endpoints`, `etcd_prefix` and `etcd_lease_ttl` (and their `--clustering-*` flags and `LAVINMQ_CLUSTERING_*` variables).
 - With clustering enabled, `seeds` and `password` (or `password_file`) are required, see [Enabling Clustering](clustering.md#enabling-clustering).
-- `backend = etcd` stops LavinMQ from starting. So do `etcd_*` settings with clustering enabled but no `seeds`, which is how an etcd node's config looks: the error points to this page. Next to `seeds`, `backend = raft` and `etcd_*` settings are ignored, with a warning. Remove them at your convenience.
+- With clustering enabled, `backend = etcd` stops LavinMQ from starting. So do `etcd_*` settings without `seeds`, which is how an etcd node's config looks: the error points to this page. Next to `seeds`, or with clustering disabled, `backend` and `etcd_*` settings are ignored, with a warning. Remove them at your convenience.
 - The leader only accepts followers that speak replication protocol version 3, the challenge-response one, which every raft node uses. Nodes before 2.13, and nodes on the etcd backend, send the clustering password in clear text, and the leader refuses them with a log line saying so.
 - `advertised_uri` defaults to `tcp://<bind>:<port>`, or the hostname when `bind` is all interfaces (`::` or `0.0.0.0`). The etcd backend always used the hostname.
 - `GET /api/cluster` and the other `/api/cluster` endpoints no longer return `400`. They return `404` without clustering, as before.

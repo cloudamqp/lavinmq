@@ -123,10 +123,11 @@ module LavinMQ
     # The etcd backend and its settings were removed in 3.0. A node upgraded
     # with its etcd config unchanged mustn't start: without seeds it would
     # fail on them anyway, so it's told how to upgrade instead. Left over next
-    # to seeds, e.g. after a migration on 2.13, they're only warned about.
+    # to seeds, e.g. after a migration on 2.13, or without clustering, where
+    # they never had an effect, they're only warned about.
     private def validate_removed_clustering_options! : Nil
       backend = @clustering_backend.try &.strip.downcase
-      if backend && backend != "raft"
+      if @clustering && backend && backend != "raft"
         raise Error.new("clustering backend '#{@clustering_backend}' isn't supported: the etcd backend was removed " \
                         "in LavinMQ 3.0, raft is the only one. To upgrade an etcd cluster, see docs/upgrading.md")
       end

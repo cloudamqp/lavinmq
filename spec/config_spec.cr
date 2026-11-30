@@ -679,11 +679,13 @@ describe LavinMQ::Config do
       File.delete?(password_file) if password_file
     end
 
-    it "only warns about etcd settings without clustering" do
+    # A single node upgrades in place, see docs/upgrading.md
+    it "only warns about etcd settings and backend = etcd without clustering" do
       io = IO::Memory.new
       config = LavinMQ::Config.new(io)
-      config.parse(["--clustering-etcd-endpoints=etcd1:2379"])
+      config.parse(["--clustering-etcd-endpoints=etcd1:2379", "--clustering-backend=etcd"])
       io.to_s.should contain "etcd_endpoints is ignored"
+      io.to_s.should contain "backend is ignored"
     end
   end
 
