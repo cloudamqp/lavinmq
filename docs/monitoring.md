@@ -101,9 +101,8 @@ follower, bulk transfer included.
 
 #### Raft
 
-Leader election state, on every node of a cluster that uses the Raft backend
-(`backend = raft`), also while there's no leader, so a cluster that can't elect
-one can still be monitored.
+Leader election state, on every node of a cluster, also while there's no
+leader, so a cluster that can't elect one can still be monitored.
 
 | Metric | Type | Description |
 |--------|------|-------------|

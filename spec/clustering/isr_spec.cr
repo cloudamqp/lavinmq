@@ -53,10 +53,7 @@ end
 # so the follower reaches the Synced state on the leader.
 private def sync_follower(server, port, id : Int32) : TCPSocket
   io = TCPSocket.new("localhost", port)
-  io.write LavinMQ::Clustering::Start
-  io.write_bytes server.password.bytesize.to_u8, IO::ByteFormat::LittleEndian
-  io.write server.password.to_slice
-  io.read_byte # password-accepted byte
+  fake_follower_handshake(io, server.password).should eq 0u8
   io.write_bytes id, IO::ByteFormat::LittleEndian
   io.flush
   lz4 = Compress::LZ4::Reader.new(io)
@@ -156,8 +153,8 @@ describe LavinMQ::Clustering::Server do
   end
 
   describe "closing the broker" do
-    # E.g. etcd unreachable on shutdown: committing the ISR without a
-    # follower that didn't ack would be retried until the lease expires
+    # E.g. no raft quorum on shutdown: committing the ISR without a
+    # follower that didn't ack would wait until leadership is lost
     it "doesn't wait on a follower that doesn't ack, nor on the coordinator" do
       data_dir = LavinMQ::Config.instance.data_dir
       Dir.mkdir_p(data_dir)

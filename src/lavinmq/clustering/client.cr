@@ -97,10 +97,6 @@ module LavinMQ
       # closing @data_dir_fd, since it may sync (syncfs on that fd) before acks
       # it sends — even acks still buffered in @acks after the stream ends.
       @ack_loops = WaitGroup.new
-      # Replication protocol version to connect with, the latest unless the
-      # leader turned out to be older. Leaders that only speak version 1 don't
-      # send fsync requests, so we sync before every ack then.
-      @protocol_version = PROTOCOL_VERSION
       # Files this client created whose directory entry isn't fsynced yet,
       # fsynced along with the file when the leader requests it
       @created_files = Set(String).new
@@ -179,7 +175,6 @@ module LavinMQ
         host = leader.host
         port = leader.port
         Log.info { "Following #{host}:#{port}" }
-        @protocol_version = PROTOCOL_VERSION # a new leader may speak it
         @leader.set(leader)
         handshake_retry = 1.second
         loop do
@@ -750,7 +745,7 @@ module LavinMQ
         fsync_paths = Set(String).new
         while item = acks.receive?
           ack_bytes = 0i64
-          syncfs = @protocol_version < 2
+          syncfs = false
           loop do
             case item
             in Int64  then ack_bytes += item
@@ -827,17 +822,10 @@ module LavinMQ
       end
 
       private def authenticate(socket)
-        nonces = nil
-        if @protocol_version < 3
-          socket.write(@protocol_version < 2 ? Start : StartV2)
-          socket.write_bytes @password.bytesize.to_u8, IO::ByteFormat::LittleEndian
-          socket.write @password.to_slice
-        else
-          socket.write StartV3
-          nonces = answer_challenge(socket)
-        end
+        socket.write StartV3
+        leader_nonce, nonce = answer_challenge(socket)
         case byte = socket.read_byte
-        when 0   then nonces.try { |(leader, follower)| verify_leader(socket, leader, follower) }
+        when 0   then verify_leader(socket, leader_nonce, nonce)
         when 1   then raise AuthenticationError.new
         when nil then raise IO::EOFError.new
         when Start[0]
@@ -878,8 +866,10 @@ module LavinMQ
         raise AuthenticationError.new("The leader doesn't know the clustering password")
       end
 
-      # The leader replied with the header of an older version: reconnect
-      # with that version, which sends the password
+      # The leader replied with the header of an older version, which would
+      # need the password sent in clear text. Every raft node, 2.13 and later,
+      # speaks version 3, so that's a pre-raft node or someone trying to get
+      # the password: refuse.
       private def older_leader(header : Bytes) : NoReturn
         version =
           case header
@@ -887,15 +877,7 @@ module LavinMQ
           when Start   then 1
           else              raise Error.new("Unsupported replication protocol: #{String.new(header).inspect}")
           end
-        raise Error.new("Unsupported replication protocol: #{String.new(header).inspect}") if version >= @protocol_version
-        # Raft clusters have no older nodes, so an older "leader" would be
-        # someone trying to get the password in clear text
-        if @config.clustering_backend.raft?
-          Log.error { "Leader only supports replication protocol version #{version}, refusing to send it the password" }
-          raise IO::Error.new("Replication protocol version mismatch")
-        end
-        Log.warn { "Leader only supports replication protocol version #{version}, reconnecting with it" }
-        @protocol_version = version
+        Log.error { "Leader only supports replication protocol version #{version}, refusing to send it the password" }
         raise IO::Error.new("Replication protocol version mismatch")
       end
 

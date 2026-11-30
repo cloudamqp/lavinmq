@@ -4,7 +4,7 @@
     tags:
     - cluster
     description: |
-      The leader, the members of the cluster and how far they have caught up. Only available with the raft clustering backend.
+      The leader, the members of the cluster and how far they have caught up.
       Requests to a follower are proxied to the leader, which is the node that knows how far the others have caught up.
       Requires administrator permission.
     summary: Cluster status
@@ -16,12 +16,6 @@
           application/json:
             schema:
               "$ref": "../openapi.yaml#/components/schemas/cluster"
-      '400':
-        description: The node uses the etcd clustering backend.
-        content:
-          application/json:
-            schema:
-              "$ref": "../openapi.yaml#/components/schemas/ErrorResponse"
       '404':
         description: Clustering is not enabled.
         content:

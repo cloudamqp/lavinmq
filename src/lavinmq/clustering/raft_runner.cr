@@ -3,7 +3,6 @@ require "./cluster_admin"
 require "./raft_coordinator"
 require "./raft/node"
 require "./raft/transport"
-require "../etcd"
 require "../../stdlib/channel"
 
 # Leader election and ISR storage by the nodes themselves, with Raft.
@@ -49,15 +48,11 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
       fresh_state
     end
     has_data = Clustering.broker_data?(config.data_dir)
-    # Its raft state has its id from the first start, but no log until the
-    # cluster has a first leader
-    no_log = state.snapshot_index == 0 && state.entries.empty?
-    prior_in_sync = has_data && no_log && self.class.prior_in_sync?(config)
     super(config, state.node_id)
     @node = Raft::Node.new(@id, @config.clustering_raft_address, @config.clustering_seed_addresses,
       @advertised_uri, storage,
       @config.clustering_election_timeout.milliseconds, @config.clustering_heartbeat_interval.milliseconds,
-      has_data: has_data, prior_in_sync: prior_in_sync, state: state, execution_context: raft_context)
+      has_data: has_data, state: state, execution_context: raft_context)
     @coordinator = RaftCoordinator.new(@node, @config.clustering_secret)
   end
 
@@ -71,23 +66,6 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
       "before, remove its old id from the cluster and add it again, see docs/clustering.md"
     end
     id
-  end
-
-  # Whether this node was in the ISR of the etcd backend, read when it starts
-  # raft with broker data but no raft log, as after a migration, by the id it
-  # had there, in .clustering_id. That tells the nodes whose data is current,
-  # see Raft::Core#bootstrap_choice.
-  protected def self.prior_in_sync?(config : Config) : Bool
-    return false if config.clustering_seed_addresses.all?(config.clustering_raft_address)
-    id = stored_clustering_id(config) || return false
-    key = "#{config.clustering_etcd_prefix}/isr"
-    raw = Etcd.new(config.clustering_etcd_endpoints).try_get(key) || return false
-    in_sync = raw.split(',').any? { |i| i.to_i?(36) == id }
-    Log.info { "The etcd backend's ISR (#{raw}) #{in_sync ? "includes" : "doesn't include"} this node" }
-    in_sync
-  rescue ex : ArgumentError
-    Log.warn { "Can't read the etcd backend's ISR: #{ex.message}" }
-    false
   end
 
   # Checks that `target` (a clustering id or raft address, or without one any

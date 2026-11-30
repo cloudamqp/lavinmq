@@ -71,7 +71,7 @@ module LavinMQ::Clustering::Raft
       in SeedsSilent          then "waiting to hear from every seed"
       in SeedHasElectionState then "a seed has election state"
       in AmbiguousData
-        "several seeds have broker data but no election state, and none was in the ISR of the etcd backend"
+        "several seeds have broker data but no election state"
       end
     end
 
@@ -137,7 +137,7 @@ module LavinMQ::Clustering::Raft
   #   votes from.
   # - A node that has never been part of the cluster (empty log) can't tell
   #   whether its data is current, e.g. when starting a new cluster or after
-  #   migrating from etcd. So while no seed has a log, the nodes agree on
+  #   an upgrade from an etcd cluster. So while no seed has a log, the nodes agree on
   #   the first leader from what each seed tells the others, see
   #   #bootstrap_choice, and only that node campaigns and gets votes.
   # - Membership changes one server at a time (Raft dissertation §4.1): add as
@@ -665,7 +665,8 @@ module LavinMQ::Clustering::Raft
     # may already exist. A node with broker data goes before nodes without,
     # so a new node never takes over another's data. When several have data
     # there's no telling whose is current, unless they were in the etcd ISR
-    # before a migration. Among equals the lowest clustering id leads, so
+    # before a migration, which a 2.13 seed reads and tells the others (3.0
+    # always says no, but still honours it, see SeedInfo). Among equals the lowest clustering id leads, so
     # every node makes the same choice.
     def bootstrap_choice : Int32?
       bootstrap_state.as?(Int32)

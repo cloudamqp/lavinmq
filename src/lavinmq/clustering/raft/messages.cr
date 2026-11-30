@@ -52,7 +52,9 @@ module LavinMQ::Clustering::Raft
   # What a node without a log tells the seeds while there's no cluster yet,
   # so they can agree on the first leader, see Core#bootstrap_choice.
   # `has_data`: it has broker data. `prior_in_sync`: it was in the ISR of
-  # the etcd backend before a migration.
+  # the etcd backend before a migration. Only 2.13 nodes, which still read
+  # the etcd ISR, ever set it, but it stays on the wire so 2.13 and 3.0
+  # nodes understand each other, see docs/upgrading.md.
   record SeedInfo, from : Int32, term : Int64, last_index : Int64, has_data : Bool, prior_in_sync : Bool
 
   alias Message = RequestVote | VoteResponse | AppendEntries | AppendResponse | InstallSnapshot | TimeoutNow |

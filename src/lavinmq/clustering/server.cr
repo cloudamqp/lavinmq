@@ -16,7 +16,8 @@ module LavinMQ
   module Clustering
     # When a follower connects:
     # It sends a static header (wrong header disconnects the client)
-    # It sends its password (servers closes the connection if the password is wrong)
+    # Both sides prove they know the password (the server closes the
+    # connection if the follower doesn't), see StartV3
     # Server sends a list of files in its data directory and the sha1 hash of those files
     # Client requests files that is missing or has mismatching checksums of
     # In the meantime the server queues up changes (all publishes/consumes are paused)

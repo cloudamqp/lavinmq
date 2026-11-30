@@ -7,10 +7,7 @@ require "lz4"
 # socket and the LZ4 reader positioned at the start of the change stream.
 private def sync_fake_follower(server, port, id : Int32) : {TCPSocket, Compress::LZ4::Reader}
   io = TCPSocket.new("localhost", port)
-  io.write LavinMQ::Clustering::Start
-  io.write_bytes server.password.bytesize.to_u8, IO::ByteFormat::LittleEndian
-  io.write server.password.to_slice
-  io.read_byte # password-accepted byte
+  fake_follower_handshake(io, server.password).should eq 0u8
   io.write_bytes id, IO::ByteFormat::LittleEndian
   io.flush
   lz4 = Compress::LZ4::Reader.new(io)

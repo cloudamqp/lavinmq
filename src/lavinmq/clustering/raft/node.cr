@@ -629,8 +629,8 @@ module LavinMQ::Clustering::Raft
       return unless wait
       if wait.blocked?
         Log.warn do
-          "No first leader: #{wait.message}. Keep etcd_endpoints set until the cluster has a leader, or empty " \
-          "the data dirs of all but one of them, see \"Forming a cluster\" in docs/clustering.md"
+          "No first leader: #{wait.message}. Keep the data dir of the node that should lead and empty those of " \
+          "the others, see \"Forming a cluster\" in docs/clustering.md and docs/upgrading.md"
         end
       else
         Log.info { "No first leader yet: #{wait.message}" }

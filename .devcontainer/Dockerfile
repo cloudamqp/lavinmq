@@ -13,7 +13,6 @@ RUN apt-get update && apt-get install -y \
     liblz4-dev \
     dpkg-dev \
     git \
-    etcd-server \
     tcpdump \
     && rm -rf /var/lib/apt/lists/*
 

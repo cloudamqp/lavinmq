@@ -1,6 +1,6 @@
 module LavinMQ::Clustering
-  # What Clustering::Server uses to write ISR and read/write the shared
-  # replication secret.
+  # What Clustering::Server uses to write the ISR, read the shared password
+  # and check membership.
   #
   # All methods are safe to call from any thread.
   abstract class Coordinator
@@ -13,7 +13,7 @@ module LavinMQ::Clustering
     # Replace the ISR set wholesale with the given node ids.
     abstract def update_isr(synced_node_ids : Set(Int32)) : Nil
 
-    # Read the cluster's shared replication secret, generating one if missing.
+    # The clustering password shared by all nodes, see Config#clustering_secret.
     abstract def password : String
 
     # Whether the node with this clustering id belongs to the cluster. Only

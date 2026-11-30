@@ -49,7 +49,6 @@ module LavinMQ
       # Fsync requests not yet written to the stream, guarded by @write_lock
       @pending_fsyncs = Array(String).new
       getter id = -1
-      getter protocol_version = 1
       getter remote_address
       getter state
 
@@ -66,11 +65,7 @@ module LavinMQ
       def negotiate!(password, on_authenticated : Proc(Nil)? = nil) : Nil
         @socket.read_timeout = 5.seconds # prevent idling non-authed sockets
         validate_header!
-        if @protocol_version < 3
-          authenticate_password!(password, on_authenticated)
-        else
-          authenticate_challenge!(password, on_authenticated)
-        end
+        authenticate_challenge!(password, on_authenticated)
         @id = @socket.read_bytes Int32, IO::ByteFormat::LittleEndian
         Config.instance.apply_tcp_keepalive(@socket)
         @socket.read_timeout = nil # assumed authed followers are well behaving
@@ -204,21 +199,11 @@ module LavinMQ
         buf = uninitialized UInt8[8]
         slice = buf.to_slice
         @socket.read_fully(slice)
-        case slice
-        when StartV3 then @protocol_version = 3
-        when StartV2 then @protocol_version = 2
-        when Start   then @protocol_version = 1
-        else
-          @socket.write(StartV3)
-          raise InvalidStartHeaderError.new(slice)
-        end
-      end
-
-      # Versions 1 and 2 send the password
-      private def authenticate_password!(password, on_authenticated) : Nil
-        len = @socket.read_bytes UInt8, IO::ByteFormat::LittleEndian
-        client_password = @socket.read_string(len)
-        authenticated!(Crypto::Subtle.constant_time_compare(password, client_password), on_authenticated)
+        return if slice == StartV3
+        # Versions 1 and 2 (before 2.13, or the etcd backend) would send the
+        # password in clear text, see InvalidStartHeaderError
+        @socket.write(StartV3)
+        raise InvalidStartHeaderError.new(slice)
       end
 
       # The follower proves it knows the password, then the leader does,
@@ -383,10 +368,8 @@ module LavinMQ
       # away, so a later wait_for_confirm covers them, and they're written
       # before anything sent after them (see #write_pending_fsyncs). Only
       # buffers, never touches the socket, so it's safe to call from the
-      # isolated publish confirm loop. Version 1 followers sync before every
-      # ack and don't understand fsync requests.
+      # isolated publish confirm loop.
       def request_fsync(paths : Enumerable(String)) : Nil
-        return if @protocol_version < 2
         @write_lock.synchronize do
           paths.each do |path|
             @sent_bytes.add(fsync_record_size(path))
