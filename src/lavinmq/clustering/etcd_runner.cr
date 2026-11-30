@@ -16,6 +16,10 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   @releasing_lease = Atomic(Bool).new(false)
 
   def self.new(config : Config)
+    Log.warn do
+      "The etcd clustering backend is deprecated and will be removed in LavinMQ 3.0. Migrate the cluster " \
+      "to the raft backend, see \"Migrating from etcd to raft\" in docs/clustering.md"
+    end
     etcd = Etcd.new(config.clustering_etcd_endpoints)
     new(config, etcd, EtcdCoordinator.new(config, etcd))
   end
