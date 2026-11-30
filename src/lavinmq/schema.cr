@@ -101,6 +101,7 @@ module LavinMQ
         end
 
         def migrate
+          return unless File.exists?(File.join(@vhost_dir, "definitions.amqp"))
           vhost_segments = Hash(UInt32, MFile).new { |h, k| h[k] = MFile.new("#{@vhost_dir}/msgs.#{k.to_s.rjust(10, '0')}") }
           queues.each do |queue|
             queue_dir = File.join(@vhost_dir, Digest::SHA1.hexdigest queue)
