@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.12.0-rc.2] - 2026-11-30
+
+Pausing or resuming a queue, MQTT session or shovel is no longer lost on a failover right after the call, and a stream no longer fails at an empty segment left by an unclean stop. The queue page has a refreshed layout.
+
+Before you upgrade from 2.11, look for streams that have a `paused` file in their directory, or resume them after the upgrade. 2.11 ran such a stream again after a restart but left the file, so 2.12 starts it paused.
+
+### Changed
+
+- In a cluster, pausing or resuming a queue, MQTT session or shovel returns once the followers have the change, which takes about 3 s when a follower doesn't respond [#2861](https://github.com/cloudamqp/lavinmq/pull/2861)
+- The queue page has a refreshed layout: new card headers, a combined Queue actions card, argument pills, and chart legends beside the graph on wide screens [#2787](https://github.com/cloudamqp/lavinmq/pull/2787)
+
+### Fixed
+
+- Pausing or resuming a queue, MQTT session or shovel through the API could be lost on a failover right after the call [#2861](https://github.com/cloudamqp/lavinmq/pull/2861)
+- A stream with an empty segment left by an unclean stop failed when a consumer read across it [#2860](https://github.com/cloudamqp/lavinmq/pull/2860)
+
 ## [2.12.0-rc.1] - 2026-11-24
 
 This release candidate is about memory. A broker with many idle queues and connections uses far less of it, and stops for shorter garbage collections.
