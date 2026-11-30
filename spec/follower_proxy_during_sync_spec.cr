@@ -292,10 +292,7 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
     password = replicator.password
     socket = TCPSocket.new("127.0.0.1", listener.local_address.port)
     socket.read_timeout = 5.seconds
-    socket.write LavinMQ::Clustering::StartV2
-    socket.write_byte password.bytesize.to_u8
-    socket.write password.to_slice
-    socket.read_byte.should eq 0u8
+    fake_follower_handshake(socket, password).should eq 0u8
     replicator.follower_address?("::ffff:127.0.0.1").should be_true
   ensure
     socket.try &.close rescue nil

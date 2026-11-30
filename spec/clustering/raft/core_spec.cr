@@ -236,6 +236,7 @@ describe Raft::Core do
     sim.leader.should_not(be_nil).id.should eq 2
   end
 
+  # Only 2.13 nodes read the etcd ISR, 3.0 still honours what they tell
   it "elects no first leader when several seeds have data, unless they were in the etcd ISR" do
     sim = SimCluster.new(3, data: [1, 3])
     sim.advance(2.seconds)

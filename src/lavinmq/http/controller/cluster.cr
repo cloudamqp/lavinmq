@@ -3,8 +3,7 @@ require "../../clustering/cluster_admin"
 
 module LavinMQ
   module HTTP
-    # Operator API for a cluster that keeps its own membership (the raft
-    # backend, see Clustering::ClusterAdmin): the membership and leadership
+    # Operator API for the cluster (see Clustering::ClusterAdmin): the membership and leadership
     # transfer. The requests are handled by the leader, a follower proxies
     # them to it.
     class ClusterController < Controller
@@ -82,14 +81,7 @@ module LavinMQ
       end
 
       private def require_cluster(context) : Clustering::ClusterAdmin
-        if cluster = @cluster
-          return cluster
-        end
-        if Config.instance.clustering?
-          bad_request(context, "Requires the raft clustering backend")
-        else
-          not_found(context, "Clustering is not enabled")
-        end
+        @cluster || not_found(context, "Clustering is not enabled")
       end
 
       private def require_status(context, cluster : Clustering::ClusterAdmin) : Clustering::Raft::Status

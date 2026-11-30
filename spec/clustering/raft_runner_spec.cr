@@ -79,12 +79,10 @@ private class RunnerCluster
   @closed = Channel(Nil).new
 
   # `data`: the nodes with broker data, so with one the first leader is
-  # known, see Raft::Core#bootstrap_choice. `etcd_endpoints`: where they read
-  # the etcd backend's ISR from, nothing listens there by default. `ids`:
-  # the nodes' etcd backend clustering ids (.clustering_id), as before a
-  # migration, none by default.
-  def initialize(size : Int32, data = [0], @election_timeout = 300,
-                 @etcd_endpoints = "localhost:1", @ids = [] of Int32)
+  # known, see Raft::Core#bootstrap_choice. `ids`: the nodes' etcd backend
+  # clustering ids (.clustering_id), as in an etcd cluster's data dirs, none
+  # by default.
+  def initialize(size : Int32, data = [0], @election_timeout = 300, @ids = [] of Int32)
     ports = Array.new(size) { reserve_port }
     # Another process can take a reserved port between its release and the
     # node binding it, so don't let a node join someone else's cluster
@@ -112,7 +110,6 @@ private class RunnerCluster
     @dirs << dir
     config = LavinMQ::Config.new
     @configs << config
-    config.clustering_etcd_endpoints = @etcd_endpoints
     config.data_dir = dir
     config.clustering = true
     config.clustering_bind = "127.0.0.1"
@@ -216,9 +213,8 @@ private class RunnerCluster
   end
 end
 
-private def with_runners(size = 3, data = [0], election_timeout = 300,
-                         etcd_endpoints = "localhost:1", ids = [] of Int32, &)
-  cluster = RunnerCluster.new(size, data, election_timeout, etcd_endpoints, ids)
+private def with_runners(size = 3, data = [0], election_timeout = 300, ids = [] of Int32, &)
+  cluster = RunnerCluster.new(size, data, election_timeout, ids)
   yield cluster
 ensure
   cluster.try &.close
@@ -492,26 +488,13 @@ describe LavinMQ::Clustering::RaftRunner do
     end
   end
 
-  it "elects a node that was in the etcd backend's ISR first, after a migration", tags: %w[etcd slow] do
-    with_etcd do
-      # Not the lowest id, which leads among equals
-      LavinMQ::Etcd.new("127.0.0.1:12379").put("lavinmq/isr", 200.to_s(36))
-      with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300]) do |cluster|
-        cluster.start_all
-        cluster.next_leader.should eq cluster.runners[1]
-      end
-    end
-  end
-
-  # Its raft state has its clustering id by then, but no log
-  it "elects the node in the etcd backend's ISR also when the nodes restarted before the first leader",
-    tags: %w[etcd slow] do
-    with_etcd do
-      LavinMQ::Etcd.new("127.0.0.1:12379").put("lavinmq/isr", 200.to_s(36))
-      with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300]) do |cluster|
-        cluster.runners.dup.each { |c| cluster.restart(c) }
-        cluster.next_leader.should eq cluster.runners[1]
-      end
+  # An etcd cluster upgraded straight to 3.0, see docs/upgrading.md: only
+  # the former leader kept its data dir. The etcd backend's ids are ignored,
+  # also the lowest.
+  it "elects the only node with data first, after an etcd cluster was upgraded", tags: "slow" do
+    with_runners(data: [1], ids: [100, 1, 300]) do |cluster|
+      cluster.start_all
+      cluster.next_leader.should eq cluster.runners[1]
     end
   end
 

@@ -92,13 +92,13 @@ Authentication uses `--user` and `--password` flags (default: `guest`/`guest`).
 | `export_definitions` | Export all definitions as JSON |
 | `import_definitions <file>` | Import definitions from a JSON file |
 
-### Cluster (raft backend)
+### Cluster
 
 Run against the leader, or any node with `--uri`, followers proxy the requests to the leader. Addresses are the nodes' raft addresses (`host:port`). See [clustering](clustering.md#changing-the-cluster-membership).
 
 | Command | Description |
 |---------|-------------|
-| `cluster_status` | Show the leader and the members: role, whether in the ISR, how far they have caught up (with the etcd backend: the followers) |
+| `cluster_status` | Show the leader and the members: role, whether in the ISR, how far they have caught up |
 | `add_cluster_member <address>` | Add a running node, by its raft address, as a non-voting learner |
 | `promote_cluster_member <address\|node_id>` | Make a learner that is in the ISR and has caught up a voter |
 | `remove_cluster_member <address\|node_id>` | Remove a node from the cluster |

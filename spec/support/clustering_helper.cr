@@ -10,6 +10,25 @@ ensure
   s.try &.close
 end
 
+# The follower's side of the replication handshake, protocol version 3, up
+# to the leader's answer: 0 when it accepted the follower, which then sends
+# its id. Reads the leader's proof too, unchecked.
+def fake_follower_handshake(io : IO, password : String) : UInt8?
+  io.write LavinMQ::Clustering::StartV3
+  io.flush
+  header = Bytes.new(LavinMQ::Clustering::StartV3.size)
+  io.read_fully(header)
+  leader_nonce = Bytes.new(LavinMQ::Clustering::CHALLENGE_SIZE)
+  io.read_fully(leader_nonce)
+  nonce = Random::Secure.random_bytes(LavinMQ::Clustering::CHALLENGE_SIZE)
+  io.write nonce
+  io.write LavinMQ::Clustering.challenge_response(password, :follower, leader_nonce, nonce)
+  io.flush
+  accepted = io.read_byte
+  io.skip(LavinMQ::Clustering::RESPONSE_SIZE) if accepted == 0
+  accepted
+end
+
 # Shared by the clustering client specs; `extend` it in the spec module.
 module ClusteringSpecHelper
   class TestClient < LavinMQ::Clustering::Client
@@ -68,13 +87,6 @@ module ClusteringSpecHelper
     # Paths fsynced on the leader's fsync requests, in order
     getter fsynced_paths = Array(String).new
 
-    def protocol_version=(@protocol_version : Int32)
-    end
-
-    def protocol_version : Int32
-      @protocol_version
-    end
-
     def authenticate_public(socket)
       authenticate(socket)
     end
@@ -95,11 +107,10 @@ module ClusteringSpecHelper
     end
   end
 
-  def make_client(data_dir : String, sync = true, backend = LavinMQ::ClusteringBackend::Etcd) : TestClient
+  def make_client(data_dir : String, sync = true) : TestClient
     config = LavinMQ::Config.instance.dup
     config.data_dir = data_dir
     config.sync = sync
-    config.clustering_backend = backend
     config.metrics_http_port = -1
     TestClient.new(config, 1, "password")
   end

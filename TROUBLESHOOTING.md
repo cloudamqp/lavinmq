@@ -248,9 +248,11 @@ For clustered LavinMQ instances:
 # Replace 'username:password' with your actual credentials
 curl -u username:password http://localhost:15672/api/cluster
 
-# Check etcd ISR (In-Sync Replicas)
-etcdctl get lavinmq/isr
+# Leader, ISR (In-Sync Replicas) and members, also on a node without a leader
+lavinmqctl cluster_status
 ```
+
+A cluster that doesn't elect a leader logs why, see [Forming a cluster](docs/clustering.md#forming-a-cluster) and [Upgrading](docs/upgrading.md#when-an-upgrade-goes-wrong).
 
 ## Debugging Tools
 

@@ -6,12 +6,6 @@ require "../http/constants"
 require "../mqtt/client_id_validation"
 
 module LavinMQ
-  # Where the cluster elects its leader and keeps the in-sync replica set
-  enum ClusteringBackend
-    Etcd
-    Raft
-  end
-
   class Config
     # Marks a config property as settable from a command-line argument.
     #
@@ -431,63 +425,68 @@ module LavinMQ
       @[EnvOpt("LAVINMQ_CLUSTERING_BIND")]
       property clustering_bind = "127.0.0.1"
 
-      @[CliOpt("", "--clustering-backend=BACKEND", "Leader election backend, etcd or raft (default: raft when seeds are set, else etcd)", ->parse_clustering_backend(String), section: "clustering")]
-      @[IniOpt(ini_name: backend, section: "clustering", transform: ->parse_clustering_backend(String))]
-      @[EnvOpt("LAVINMQ_CLUSTERING_BACKEND", ->parse_clustering_backend(String))]
-      # Nil when not configured, see Config#clustering_backend
-      property clustering_backend : ClusteringBackend? = nil
+      # Removed in 3.0, raft is the only backend. Kept so `backend = raft`
+      # only warns and `backend = etcd` gets a clear error, see
+      # Config#validate_removed_clustering_options!
+      @[CliOpt("", "--clustering-backend=BACKEND", "(Removed) Raft is the only clustering backend", section: "clustering")]
+      @[IniOpt(ini_name: backend, section: "clustering")]
+      @[EnvOpt("LAVINMQ_CLUSTERING_BACKEND")]
+      setter clustering_backend : String? = nil
 
-      @[CliOpt("", "--clustering-seeds=ADDRESSES", "Comma separated raft addresses (port defaults to 5680) to form or join a cluster with: all nodes of a new cluster, or any member when joining, raft backend only", section: "clustering")]
+      @[CliOpt("", "--clustering-seeds=ADDRESSES", "Comma separated raft addresses (port defaults to 5680) to form or join a cluster with: all nodes of a new cluster, or any member when joining (required)", section: "clustering")]
       @[IniOpt(ini_name: seeds, section: "clustering")]
       @[EnvOpt("LAVINMQ_CLUSTERING_SEEDS")]
       property clustering_seeds = ""
 
-      @[CliOpt("", "--clustering-raft-port=PORT", "Listen for leader election traffic on this port, raft backend only (default: 5680)", section: "clustering")]
+      @[CliOpt("", "--clustering-raft-port=PORT", "Listen for leader election traffic on this port (default: 5680)", section: "clustering")]
       @[IniOpt(ini_name: raft_port, section: "clustering")]
       @[EnvOpt("LAVINMQ_CLUSTERING_RAFT_PORT")]
       property clustering_raft_port = DEFAULT_CLUSTERING_RAFT_PORT
 
-      @[CliOpt("", "--clustering-raft-advertised-address=ADDRESS", "The host:port other nodes reach this node's raft port at, raft backend only (default: the advertised URI's host with raft_port)", section: "clustering")]
+      @[CliOpt("", "--clustering-raft-advertised-address=ADDRESS", "The host:port other nodes reach this node's raft port at (default: the advertised URI's host with raft_port)", section: "clustering")]
       @[IniOpt(ini_name: raft_advertised_address, section: "clustering")]
       @[EnvOpt("LAVINMQ_CLUSTERING_RAFT_ADVERTISED_ADDRESS")]
       property clustering_raft_advertised_address : String? = nil
 
-      @[CliOpt("", "--clustering-election-timeout=MS", "Leader election timeout in milliseconds, raft backend only (default: 1500)", section: "clustering")]
+      @[CliOpt("", "--clustering-election-timeout=MS", "Leader election timeout in milliseconds (default: 1500)", section: "clustering")]
       @[IniOpt(ini_name: election_timeout, section: "clustering")]
       @[EnvOpt("LAVINMQ_CLUSTERING_ELECTION_TIMEOUT")]
       property clustering_election_timeout = 1500
 
-      @[CliOpt("", "--clustering-heartbeat-interval=MS", "Leader heartbeat interval in milliseconds, raft backend only (default: 250)", section: "clustering")]
+      @[CliOpt("", "--clustering-heartbeat-interval=MS", "Leader heartbeat interval in milliseconds (default: 250)", section: "clustering")]
       @[IniOpt(ini_name: heartbeat_interval, section: "clustering")]
       @[EnvOpt("LAVINMQ_CLUSTERING_HEARTBEAT_INTERVAL")]
       property clustering_heartbeat_interval = 250
 
       # Password shared by all nodes, authenticating election and replication.
       # A configured password_file overrides this value.
-      @[CliOpt("", "--clustering-password=PASSWORD", "Clustering password shared by all nodes, raft backend only", section: "clustering")]
+      @[CliOpt("", "--clustering-password=PASSWORD", "Clustering password shared by all nodes", section: "clustering")]
       @[IniOpt(ini_name: password, section: "clustering")]
       @[EnvOpt("LAVINMQ_CLUSTERING_PASSWORD")]
       property clustering_secret = ""
 
-      @[CliOpt("", "--clustering-password-file=PATH", "File with the clustering password shared by all nodes (mode 0600 recommended), overrides password, raft backend only", section: "clustering")]
+      @[CliOpt("", "--clustering-password-file=PATH", "File with the clustering password shared by all nodes (mode 0600 recommended), overrides password", section: "clustering")]
       @[IniOpt(ini_name: password_file, section: "clustering")]
       @[EnvOpt("LAVINMQ_CLUSTERING_PASSWORD_FILE")]
       property clustering_password_file = ""
 
-      @[CliOpt("", "--clustering-etcd-endpoints=URIs", "Comma separated host/port pairs, etcd backend only (default: 127.0.0.1:2379)", section: "clustering")]
+      # The etcd backend's settings, removed in 3.0. Only recorded, so that a
+      # node upgraded with its etcd config gets told how to upgrade, see
+      # Config#validate_removed_clustering_options!
+      @[CliOpt("", "--clustering-etcd-endpoints=URIs", "(Removed) The etcd backend was removed in 3.0", section: "clustering")]
       @[IniOpt(ini_name: etcd_endpoints, section: "clustering")]
       @[EnvOpt("LAVINMQ_CLUSTERING_ETCD_ENDPOINTS")]
-      property clustering_etcd_endpoints = "localhost:2379"
+      setter clustering_etcd_endpoints : String? = nil
 
-      @[CliOpt("", "--clustering-etcd-prefix=KEY", "Key prefix used in etcd, etcd backend only (default: lavinmq)", section: "clustering")]
+      @[CliOpt("", "--clustering-etcd-prefix=KEY", "(Removed) The etcd backend was removed in 3.0", section: "clustering")]
       @[IniOpt(ini_name: etcd_prefix, section: "clustering")]
       @[EnvOpt("LAVINMQ_CLUSTERING_ETCD_PREFIX")]
-      property clustering_etcd_prefix = "lavinmq"
+      setter clustering_etcd_prefix : String? = nil
 
-      @[CliOpt("", "--clustering-etcd-lease-ttl=SECONDS", "TTL of the etcd lease, leadership is lost if not renewed within it (default: 10)", section: "clustering")]
+      @[CliOpt("", "--clustering-etcd-lease-ttl=SECONDS", "(Removed) The etcd backend was removed in 3.0", section: "clustering")]
       @[IniOpt(ini_name: etcd_lease_ttl, section: "clustering")]
       @[EnvOpt("LAVINMQ_CLUSTERING_ETCD_LEASE_TTL")]
-      property clustering_etcd_lease_ttl = 10
+      setter clustering_etcd_lease_ttl : String? = nil
 
       # Deprecated: still accepted (CLI/INI/ENV) so existing configs don't break,
       # but has no effect. The follower ack buffer is a fixed size now and how far

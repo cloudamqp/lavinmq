@@ -5,13 +5,17 @@ require "openssl/hmac"
 
 module LavinMQ
   module Clustering
+    # Versions 1 and 2 are no longer accepted, as their followers send the
+    # password in clear text. Kept to recognize them, see
+    # InvalidStartHeaderError and Client#older_leader.
     Start = Bytes['R'.ord, 'E'.ord, 'P'.ord, 'L'.ord, 'I'.ord, 1, 0, 0]
     # Version 2 followers don't sync to disk before every ack; they fsync the
     # files named by fsync request records (a `$` prefixed path and a zero
     # length), and syncfs on a bare `$`. Like version 1 they send the
     # password, as 2.11.0-rc.1 does.
     StartV2 = Bytes['R'.ord, 'E'.ord, 'P'.ord, 'L'.ord, 'I'.ord, 2, 0, 0]
-    # Version 3 is version 2, but instead of sending the password both sides
+    # Version 3, the only one spoken since 3.0 (and with raft in 2.13), is
+    # version 2, but instead of sending the password both sides
     # prove they know it, see `challenge_response`: the leader sends a nonce,
     # the follower its own nonce and its MAC over both, and the leader
     # accepts with its MAC over both, which the follower checks before it
@@ -69,8 +73,13 @@ module LavinMQ
     class Error < Exception; end
 
     class InvalidStartHeaderError < Error
-      def initialize(bytes)
-        super("Invalid start header: #{bytes} #{String.new(bytes)} ")
+      def initialize(bytes : Bytes)
+        if bytes == Start || bytes == StartV2
+          super("Follower speaks replication protocol version #{bytes[5]}, which sends the password in clear text " \
+                "and is no longer supported: upgrade it to LavinMQ 2.13 with raft, or later, see docs/upgrading.md")
+        else
+          super("Invalid start header: #{bytes} #{String.new(bytes)} ")
+        end
       end
     end
 

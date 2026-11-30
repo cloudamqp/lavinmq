@@ -52,17 +52,6 @@ describe LavinMQ::HTTP::ClusterController do
     end
   end
 
-  it "returns 400 on the etcd backend" do
-    config = LavinMQ::Config.instance
-    config.clustering = true
-    with_http_server do |http, _|
-      http.get("/api/cluster").status_code.should eq 400
-      http.delete("/api/cluster/members/a:1").status_code.should eq 400
-    end
-  ensure
-    LavinMQ::Config.instance.clustering = false
-  end
-
   it "requires an administrator" do
     with_cluster_api do |http, _|
       http.get("/api/cluster", headers: {"Authorization" => "Basic bm9ib2R5Om5vYm9keQ=="}).status_code.should eq 401

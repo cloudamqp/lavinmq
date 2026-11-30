@@ -859,3 +859,23 @@ describe Raft::Codec do
     expect_raises(IO::Error) { Raft::Codec.decode(bytes) }
   end
 end
+
+# 2.13 and 3.0 nodes run side by side during a rolling upgrade or downgrade,
+# and read each other's data dirs, see docs/upgrading.md. Changing any of
+# these breaks that: update the upgrade docs, and keep reading the old format.
+describe "compatibility with 2.13" do
+  it "keeps the raft state, transport and replication protocol versions" do
+    Raft::Storage::VERSION.should eq 6u8
+    String.new(Raft::TCPTransport::MAGIC).should eq "LMQRAFT3"
+    LavinMQ::Clustering::Client::PROTOCOL_VERSION.should eq 3
+    LavinMQ::Clustering::StartV3.should eq Bytes['R'.ord, 'E'.ord, 'P'.ord, 'L'.ord, 'I'.ord, 3, 0, 0]
+    LavinMQ::Schema::VERSION.should eq 4
+  end
+
+  # Still with prior_in_sync, which only 2.13 nodes set
+  it "keeps the SeedInfo encoding" do
+    bytes = Raft::Codec.encode(Raft::SeedInfo.new(2, 3, 4, true, true))
+    bytes.should eq Bytes[8, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 1]
+    Raft::Codec.decode(bytes).should eq Raft::SeedInfo.new(2, 3, 4, true, true)
+  end
+end

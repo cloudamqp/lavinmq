@@ -5,17 +5,13 @@ require "./coordinator"
 require "./server"
 require "../runner"
 
-# Elects the leader and makes the other nodes follow it. The leader election
-# and ISR storage are done by an etcd cluster (EtcdRunner) or by the nodes
-# themselves with Raft (RaftRunner), chosen by `[clustering] backend`.
+# Elects the leader and makes the other nodes follow it. The nodes elect the
+# leader and keep the ISR themselves with Raft, see RaftRunner.
 abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   Log = LavinMQ::Log.for "clustering.runner"
 
   def self.create(config : Config) : Runner
-    case config.clustering_backend
-    in .etcd? then EtcdRunner.new(config)
-    in .raft? then RaftRunner.new(config)
-    end
+    RaftRunner.new(config)
   end
 
   getter id : Int32
@@ -34,8 +30,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # never keeps serving
   property demotion_timeout : Time::Span = 60.seconds
 
-  # *id*: this node's unique id, for tracking the ISR. The etcd backend keeps
-  # it in .clustering_id, see .clustering_id, the raft backend in its raft
+  # *id*: this node's unique id, for tracking the ISR, kept in its raft
   # state, see RaftRunner.
   def initialize(@config : Config, @id : Int32)
     @advertised_uri = Runner.advertised_uri(@config)
@@ -166,24 +161,6 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     a.hostname == b.hostname && (a.port || 5679) == (b.port || 5679)
   end
 
-  # The id in .clustering_id, generated if there's none
-  protected def self.clustering_id(config : Config) : Int32
-    stored_clustering_id(config) || begin
-      id = rand(Int32::MAX)
-      FileSystem.mkdir_p config.data_dir
-      FileSystem.replace(File.join(config.data_dir, ".clustering_id"), &.print(id.to_s(36)))
-      Log.info { "Generated new clustering ID" }
-      id
-    end
-  end
-
-  # The id in .clustering_id, nil if there's none
-  protected def self.stored_clustering_id(config : Config) : Int32?
-    File.read(File.join(config.data_dir, ".clustering_id")).to_i(36)
-  rescue File::NotFoundError
-    nil
-  end
-
   # Runs a follower monitor, which replicates from the leader until this node
   # becomes the leader itself
   private def follow_leader(&)
@@ -235,5 +212,4 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   class Error < Exception; end
 end
 
-require "./etcd_runner"
 require "./raft_runner"

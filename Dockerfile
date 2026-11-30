@@ -13,7 +13,6 @@ COPY ./src ./src
 
 # Run specs on build platform
 FROM base AS spec
-RUN apt-get install -y etcd-server
 COPY ./spec ./spec
 ARG spec_args="--order random"
 RUN CRYSTAL_LIBRARY_PATH=$PWD/ext:$(crystal env CRYSTAL_LIBRARY_PATH) crystal spec -Dpatched_libgc ${spec_args}

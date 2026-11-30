@@ -10,23 +10,15 @@ private def read_data_size(io) : Int64
   io.read_bytes Int64, IO::ByteFormat::LittleEndian
 end
 
-private def negotiate(follower, client_socket, header) : Nil
+private def negotiate(follower, client_socket) : Nil
   password = "foo"
-  client_socket.write header
-  if header == LavinMQ::Clustering::StartV3
-    spawn(name: "answer challenge") { answer_challenge(client_socket, password) }
-  else
-    client_socket.write_bytes password.bytesize.to_u8, IO::ByteFormat::LittleEndian
-    client_socket.write password.to_slice
-    client_socket.write_bytes 1, IO::ByteFormat::LittleEndian # id
-  end
+  client_socket.write LavinMQ::Clustering::StartV3
+  spawn(name: "answer challenge") { answer_challenge(client_socket, password) }
   follower.negotiate!(password)
   client_socket.read_byte.should eq 0u8
-  if header == LavinMQ::Clustering::StartV3
-    leader_proof = Bytes.new(LavinMQ::Clustering::RESPONSE_SIZE)
-    client_socket.read_fully(leader_proof)
-    leader_proof.should eq LavinMQ::Clustering.challenge_response(password, :leader, *ANSWERED_NONCES.pop)
-  end
+  leader_proof = Bytes.new(LavinMQ::Clustering::RESPONSE_SIZE)
+  client_socket.read_fully(leader_proof)
+  leader_proof.should eq LavinMQ::Clustering.challenge_response(password, :leader, *ANSWERED_NONCES.pop)
 end
 
 # The nonces of each answered challenge, leader's first
@@ -69,45 +61,14 @@ module FollowerSpec
         end
       end
 
-      it "should raise AuthenticationError and send 1 on wrong password" do
-        with_datadir do |data_dir|
-          follower_socket, client_socket = FakeSocket.pair
-          file_index = FakeFileIndex.new(data_dir)
-          follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
-
-          password = "foo"
-          client_socket.write LavinMQ::Clustering::Start
-          client_socket.write_bytes password.bytesize.to_u8, IO::ByteFormat::LittleEndian
-          client_socket.write password.to_slice
-
-          expect_raises(LavinMQ::Clustering::AuthenticationError) do
-            follower.negotiate!("bar")
-          end
-
-          response = client_socket.read_bytes UInt8, IO::ByteFormat::LittleEndian
-          response.should eq 1u8
-        ensure
-          follower_socket.try &.close
-          client_socket.try &.close
-        end
-      end
-
       it "should send 0 on succesful negotiation" do
         with_datadir do |data_dir|
           follower_socket, client_socket = FakeSocket.pair
           file_index = FakeFileIndex.new(data_dir)
           follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
 
-          password = "foo"
-          client_socket.write LavinMQ::Clustering::Start
-          client_socket.write_bytes password.bytesize.to_u8, IO::ByteFormat::LittleEndian
-          client_socket.write password.to_slice
-          client_socket.write_bytes 1, IO::ByteFormat::LittleEndian # id
-
-          follower.negotiate!("foo")
-
-          response = client_socket.read_byte
-          response.should eq 0u8
+          negotiate(follower, client_socket)
+          follower.id.should eq 1
         ensure
           follower_socket.try &.close
           client_socket.try &.close
@@ -848,24 +809,33 @@ module FollowerSpec
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
         follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, FakeFileIndex.new(data_dir))
-        negotiate(follower, client_socket, LavinMQ::Clustering::StartV3)
-        follower.protocol_version.should eq 3
+        negotiate(follower, client_socket)
       ensure
         follower_socket.try &.close
         client_socket.try &.close
       end
     end
 
-    # As 2.11.0-rc.1 followers connect
-    it "negotiates version 2 from a version 2 header, with the password" do
-      with_datadir do |data_dir|
-        follower_socket, client_socket = FakeSocket.pair
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, FakeFileIndex.new(data_dir))
-        negotiate(follower, client_socket, LavinMQ::Clustering::StartV2)
-        follower.protocol_version.should eq 2
-      ensure
-        follower_socket.try &.close
-        client_socket.try &.close
+    # Pre-2.13 and etcd backend followers, which send the password in clear text
+    {LavinMQ::Clustering::Start, LavinMQ::Clustering::StartV2}.each do |older|
+      it "refuses a version #{older[5]} header, replying with its own" do
+        with_datadir do |data_dir|
+          follower_socket, client_socket = FakeSocket.pair
+          follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, FakeFileIndex.new(data_dir))
+          client_socket.write older
+          client_socket.write_byte "foo".bytesize.to_u8
+          client_socket.write "foo".to_slice
+          expect_raises(LavinMQ::Clustering::InvalidStartHeaderError, /version #{older[5]}.*docs\/upgrading.md/) do
+            follower.negotiate!("foo")
+          end
+          header = Bytes.new(8)
+          client_socket.read_fully(header)
+          header.should eq LavinMQ::Clustering::StartV3
+          follower.id.should eq -1
+        ensure
+          follower_socket.try &.close
+          client_socket.try &.close
+        end
       end
     end
 
@@ -879,18 +849,6 @@ module FollowerSpec
           follower.negotiate!("foo")
         end
         client_socket.read_byte.should eq 1u8
-      ensure
-        follower_socket.try &.close
-        client_socket.try &.close
-      end
-    end
-
-    it "accepts a version 1 header" do
-      with_datadir do |data_dir|
-        follower_socket, client_socket = FakeSocket.pair
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, FakeFileIndex.new(data_dir))
-        negotiate(follower, client_socket, LavinMQ::Clustering::Start)
-        follower.protocol_version.should eq 1
       ensure
         follower_socket.try &.close
         client_socket.try &.close
@@ -920,7 +878,7 @@ module FollowerSpec
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
         follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, FakeFileIndex.new(data_dir))
-        negotiate(follower, client_socket, LavinMQ::Clustering::StartV2)
+        negotiate(follower, client_socket)
         spawn { follower.ack_loop }
 
         follower.request_fsync({"vhost/queue/msgs.0000000001", "vhost/queue"})
@@ -950,7 +908,7 @@ module FollowerSpec
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
         follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, FakeFileIndex.new(data_dir))
-        negotiate(follower, client_socket, LavinMQ::Clustering::StartV2)
+        negotiate(follower, client_socket)
 
         follower.request_fsync({"file"})
         follower.append("other", "data".to_slice)
@@ -960,27 +918,6 @@ module FollowerSpec
         client_lz4 = Compress::LZ4::Reader.new(client_socket)
         read_filename(client_lz4).should eq "$file"
         read_data_size(client_lz4).should eq 0i64
-        read_filename(client_lz4).should eq "other"
-      ensure
-        follower_socket.try &.close
-        client_socket.try &.close
-      end
-    end
-
-    it "sends nothing to a version 1 follower, which syncs before every ack" do
-      with_datadir do |data_dir|
-        follower_socket, client_socket = FakeSocket.pair
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, FakeFileIndex.new(data_dir))
-        negotiate(follower, client_socket, LavinMQ::Clustering::Start)
-
-        follower.request_fsync({"file"})
-        follower.request_syncfs
-        follower.sent_bytes.should eq 0
-        follower.delete("other")
-        spawn { follower.ack_loop }
-        follower.request_flush
-
-        client_lz4 = Compress::LZ4::Reader.new(client_socket)
         read_filename(client_lz4).should eq "other"
       ensure
         follower_socket.try &.close

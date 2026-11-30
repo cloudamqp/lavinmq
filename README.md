@@ -220,7 +220,7 @@ Use [lavinmqperf](https://lavinmq.com/documentation/lavinmqperf) to benchmark yo
 
 LavinMQ can be fully clustered with multiple other LavinMQ nodes. One node is always the leader and the others stream all changes in real-time. Failover happens instantly when the leader is unavailable.
 
-Leader election and the In-Sync-Replica (ISR) set are handled either by the nodes themselves with a built-in Raft implementation (selected by setting `seeds`, recommended for new clusters, no external coordination service needed) or by [etcd](https://etcd.io/) (without `seeds`, kept for existing clusters). LavinMQ then uses a custom replication protocol between the nodes. When a follower disconnects it will fall out of the ISR set, and will then not be eligible to be a new leader.
+Leader election and the In-Sync-Replica (ISR) set are handled by the nodes themselves with a built-in Raft implementation, no external coordination service needed. LavinMQ then uses a custom replication protocol between the nodes. When a follower disconnects it will fall out of the ISR set, and will then not be eligible to be a new leader.
 
 See [Setting up Clustering with LavinMQ](https://lavinmq.com/documentation/clustering) for more information on Clustering in LavinMQ.
 
@@ -246,6 +246,8 @@ lavinmq --data-dir /var/lib/lavinmq --clustering --clustering-bind :: --clusteri
 ```
 
 The first leader of a new cluster is elected once every node in `seeds` is up.
+
+LavinMQ 3.0 removed the etcd backend of earlier releases, see [Upgrading](docs/upgrading.md) to upgrade a cluster that uses it.
 
 ### Stream Queues
 

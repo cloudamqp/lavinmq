@@ -115,11 +115,31 @@ module LavinMQ
       if unsupported = @auth_backends.find { |b| !AUTH_BACKENDS.includes?(b) }
         raise Error.new("Unsupported auth_backends value '#{unsupported}', expected one of #{AUTH_BACKENDS.join(", ")}")
       end
-      unless @clustering_etcd_lease_ttl.positive?
-        raise Error.new("clustering etcd_lease_ttl must be positive (got #{@clustering_etcd_lease_ttl})")
-      end
       validate_sni_tls!
-      validate_raft_clustering! if @clustering && clustering_backend.raft?
+      validate_removed_clustering_options!
+      validate_raft_clustering! if @clustering
+    end
+
+    # The etcd backend and its settings were removed in 3.0. A node upgraded
+    # with its etcd config unchanged mustn't start: without seeds it would
+    # fail on them anyway, so it's told how to upgrade instead. Left over next
+    # to seeds, e.g. after a migration on 2.13, they're only warned about.
+    private def validate_removed_clustering_options! : Nil
+      backend = @clustering_backend.try &.strip.downcase
+      if backend && backend != "raft"
+        raise Error.new("clustering backend '#{@clustering_backend}' isn't supported: the etcd backend was removed " \
+                        "in LavinMQ 3.0, raft is the only one. To upgrade an etcd cluster, see docs/upgrading.md")
+      end
+      etcd = {"etcd_endpoints" => @clustering_etcd_endpoints, "etcd_prefix" => @clustering_etcd_prefix,
+              "etcd_lease_ttl" => @clustering_etcd_lease_ttl}.compact.keys
+      if @clustering && !etcd.empty? && @clustering_seeds.strip.empty?
+        raise Error.new("clustering #{etcd.join(", ")} set but no seeds: the etcd backend was removed in LavinMQ " \
+                        "3.0. To upgrade an etcd cluster, see docs/upgrading.md")
+      end
+      etcd.each do |name|
+        @io.puts "WARNING: clustering #{name} is ignored, the etcd backend was removed in LavinMQ 3.0"
+      end
+      @io.puts "WARNING: clustering backend is ignored, raft is the only backend" if backend
     end
 
     private def validate_raft_clustering! : Nil
@@ -139,7 +159,7 @@ module LavinMQ
       # Without it a node would silently form a cluster of its own, e.g. when
       # it's left out of one node's config
       if @clustering_seeds.strip.empty?
-        raise Error.new("clustering seeds is required with the raft backend: the raft addresses of the nodes to form " \
+        raise Error.new("clustering seeds is required: the raft addresses of the nodes to form " \
                         "or join a cluster with (#{clustering_raft_address} alone for a single node cluster)")
       end
       clustering_seed_addresses.each do |seed|
@@ -196,16 +216,9 @@ module LavinMQ
       raise Error.new("Cannot read clustering password_file: #{ex.message}")
     end
 
-    # The configured backend, or raft when `seeds` are set, as they're required
-    # with raft and ignored by etcd, so `backend` rarely needs to be set.
-    def clustering_backend : ClusteringBackend
-      @clustering_backend || (@clustering_seeds.strip.empty? ? ClusteringBackend::Etcd : ClusteringBackend::Raft)
-    end
-
-    # The URI followers replicate from. Defaults to this host's name, which
-    # is also where followers forward clients to. With the raft backend, to
-    # the address bound to unless that's all interfaces, as its host is this
-    # node's raft address too.
+    # The URI followers replicate from, and whose host followers forward
+    # clients to. Defaults to the address bound to, or this host's name when
+    # bound to all interfaces, as its host is this node's raft address too.
     def clustering_advertised_uri_or_default : String
       @clustering_advertised_uri || "tcp://#{bracket_ipv6(default_clustering_host)}:#{@clustering_port}"
     end
@@ -220,7 +233,6 @@ module LavinMQ
     end
 
     private def default_clustering_host : String
-      return System.hostname unless clustering_backend.raft?
       case bind = @clustering_bind
       when "::", "0.0.0.0", "" then System.hostname
       else                          bind
@@ -234,7 +246,7 @@ module LavinMQ
     # Raft addresses to form or join a cluster with. A new cluster's first
     # leader makes them its voters, a joining node finds the cluster through
     # them. Once there's a membership in the raft log it's used instead.
-    # Required with the raft backend, see validate_raft_clustering!.
+    # Required, see validate_raft_clustering!.
     # Omitted ports default to 5680, independently of this node's raft_port.
     def clustering_seed_addresses : Array(String)
       seeds = @clustering_seeds.split(',').map(&.strip).reject(&.empty?)
@@ -511,10 +523,6 @@ module LavinMQ
       @amqp_bind = value
       @http_bind = value
       @mqtt_bind = value
-    end
-
-    private def parse_clustering_backend(value : String) : ClusteringBackend
-      ClusteringBackend.parse?(value) || raise Error.new("clustering backend must be etcd or raft, got '#{value}'")
     end
 
     # Rebuild the config the way #parse built it, starting from the defaults,

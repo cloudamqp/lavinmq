@@ -39,10 +39,7 @@ private def do_full_sync(tcp_server, replicator, wg : WaitGroup? = nil) : Fiber:
     client_io = TCPSocket.new("localhost", tcp_server.local_address.port)
     begin
       # Handshake and authentication
-      client_io.write LavinMQ::Clustering::Start
-      client_io.write_bytes replicator.password.bytesize.to_u8, IO::ByteFormat::LittleEndian
-      client_io.write replicator.password.to_slice
-      client_io.read_byte
+      fake_follower_handshake(client_io, replicator.password).should eq 0u8
       client_io.write_bytes 2i32, IO::ByteFormat::LittleEndian
       client_io.flush
       # Signal that full sync is about to start
@@ -234,10 +231,7 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
     # Fake follower: handshake, read the file list, then hang without finishing
     # the file-request phase, so it stays in the Syncing state on the leader.
     client_io = TCPSocket.new("localhost", tcp_server.local_address.port)
-    client_io.write LavinMQ::Clustering::Start
-    client_io.write_bytes replicator.password.bytesize.to_u8, IO::ByteFormat::LittleEndian
-    client_io.write replicator.password.to_slice
-    client_io.read_byte
+    fake_follower_handshake(client_io, replicator.password).should eq 0u8
     client_io.write_bytes 2i32, IO::ByteFormat::LittleEndian
     client_io.flush
     client_lz4 = Compress::LZ4::Reader.new(client_io)
@@ -406,11 +400,7 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
 
     client_io = TCPSocket.new("localhost", tcp_server.local_address.port)
     # This is raw clustering negotiation
-    client_io.write LavinMQ::Clustering::Start
-    client_io.write_bytes replicator.password.bytesize.to_u8, IO::ByteFormat::LittleEndian
-    client_io.write replicator.password.to_slice
-    # Read the password accepted byte (we assume it's correct)
-    client_io.read_byte
+    fake_follower_handshake(client_io, replicator.password).should eq 0u8
     # Send the follower id
     client_io.write_bytes 2i32, IO::ByteFormat::LittleEndian
     client_io.flush
