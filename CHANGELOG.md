@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.12.0] - Unreleased
+## [2.12.0] - 2026-12-01
 
 This release is about memory. A broker with many idle queues and connections uses far less of it, and stops for shorter garbage collections.
 
@@ -25,6 +25,8 @@ Three things to check before you upgrade:
 - A data directory from LavinMQ before 1.0 is refused; upgrade it with 2.11 first.
 - A stream paused on 2.11 starts paused on 2.12, even if 2.11 ran it again after a restart. 2.11 left a `paused` file in the stream's directory. Look for streams that have one, or resume them after the upgrade.
 
+Known issue: a data directory that lost its `schema_version` file in a crash is refused as created by LavinMQ < 1.0, and the error says to upgrade it with 2.11. Don't downgrade: [#2870](https://github.com/cloudamqp/lavinmq/pull/2870) fixes it in the next patch [#2763](https://github.com/cloudamqp/lavinmq/issues/2763)
+
 ### Added
 
 - MQTT sessions can be paused and resumed through the HTTP API, the management UI and `lavinmqctl`, like queues. The pause is kept when the broker restarts [#2781](https://github.com/cloudamqp/lavinmq/pull/2781)
@@ -37,9 +39,9 @@ Three things to check before you upgrade:
 ### Changed
 
 - A queue, stream or MQTT session is no longer closed when its message store fails. After a temporary store error it's paused, resume it to try again. If its message data can't be read it's in the new `failed` state: delete it, or fail over to a node with a good copy. Publishes to a failed queue are nacked, and a purge or resume is refused. `paused_reason` in the HTTP API, and the queue and stream pages, say why a queue is paused, and the queue list marks failed queues [#2781](https://github.com/cloudamqp/lavinmq/pull/2781) [#2869](https://github.com/cloudamqp/lavinmq/pull/2869)
-- In a cluster, pausing or resuming a queue, MQTT session or shovel returns once the followers have the change, which takes about 3 s when a follower doesn't respond [#2861](https://github.com/cloudamqp/lavinmq/pull/2861)
 - An unrecognised value for a boolean setting now stops LavinMQ from starting, or fails a config reload, with an error naming the setting and the accepted values (`1`/`true`/`yes`/`on`/`y` and `0`/`false`/`no`/`off`/`n`, in any case). This includes an empty value, e.g. `LAVINMQ_SYNC=` or `log_exchange =`, and a value followed by an inline comment, e.g. `sync = false # note`. All of these were silently read as `false`. This covers the config file, including `[sni:]` sections, environment variables and command line flags [#2338](https://github.com/cloudamqp/lavinmq/pull/2338)
 - A `SIGHUP` config reload now applies changes to `auth_backends`, enabling or disabling OAuth (and local) authentication, and to the `[oauth]` `issuer` and `jwks_cache_ttl`, fetching keys from the new issuer, including for token refreshes on existing connections. An unsupported `auth_backends` value is now rejected when the config is parsed [#2451](https://github.com/cloudamqp/lavinmq/pull/2451)
+- In a cluster, pausing or resuming a queue, MQTT session or shovel returns once the followers have the change, which takes about 3 s when a follower doesn't respond [#2861](https://github.com/cloudamqp/lavinmq/pull/2861)
 - Less memory and CPU for stats history: a stat keeps a history buffer only while its value changes, so idle queues, exchanges, channels and connections cost almost nothing. At 100k idle queues that saves about 1.4 GB. The `*_log` history of a new object, such as a queue or a connection, now starts one `stats_interval` later, because its first sample covers only part of an interval. Vhost and server totals still count every message, including from objects removed before their history starts [#2618](https://github.com/cloudamqp/lavinmq/pull/2618)
 - Idle queues release the segment they write to from memory: when a consumer's deliver loop has been idle for `deliver_loop_idle_timeout` on the empty queue, or when the last consumer leaves. The written part of that segment otherwise stayed mapped until the segment filled up, up to `segment_size` per queue, which with many idle queues added up to gigabytes of resident memory [#2702](https://github.com/cloudamqp/lavinmq/pull/2702)
 - Requeuing many messages from a stream at once, e.g. a `basic.nack` of 65,535 unacknowledged messages, no longer stalls the stream consumer for 32 s; they are redelivered in milliseconds [#2699](https://github.com/cloudamqp/lavinmq/pull/2699)
