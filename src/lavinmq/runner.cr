@@ -32,7 +32,7 @@ module LavinMQ
 
     # How the Launcher stops serving when this node stops leading, while the
     # process keeps running, see Clustering::Runner#on_demote
-    def on_demote(&_block : Proc(Nil)? ->) : Nil
+    def on_demote(&_block : Proc(Nil)? -> Bool) : Nil
     end
 
     # Called once the Launcher is done with the broker, before the process

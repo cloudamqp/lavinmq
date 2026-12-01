@@ -144,6 +144,7 @@ private class RunnerCluster
     runner.on_demote do |hand_over|
       hand_over.try &.call
       @demotions.send({runner, hand_over.nil?})
+      true
     end
   end
 

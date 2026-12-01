@@ -149,9 +149,10 @@ module LavinMQ
     # disconnected first, and leadership is handed over once the followers
     # have acked everything and before they're disconnected, so the target
     # is still in the ISR.
-    private def demote(hand_over : Proc(Nil)?) : Nil
+    # False if a shutdown under way got there first, it closes the broker
+    private def demote(hand_over : Proc(Nil)?) : Bool
       @role_lock.synchronize do
-        return if @closed
+        return false if @closed
         # Scrapes would get the closed broker's metrics until it's done
         @metrics_server.try &.broker = nil
         close_listeners
@@ -165,6 +166,7 @@ module LavinMQ
         @amqp_server = nil
         @mqtt_server = nil
         @server = nil
+        true
       end
     end
 
