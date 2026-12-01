@@ -408,6 +408,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         # next term's replication client trusts the stored checksums
         open_at_demote = !runner.@replicator.get.nil?
         demoted.send hand_over
+        true
       end
       served = Channel(Nil).new(2)
       done = Channel(Int32?).new(1)
@@ -464,7 +465,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       coordinator = StaleOnDemandCoordinator.new(config, etcd)
       runner = UnmonitoredRunner.new(config, etcd, coordinator)
       demoted = Channel(Nil).new(1)
-      runner.on_demote { demoted.send nil }
+      runner.on_demote { demoted.send nil; true }
       served = Channel(LavinMQ::Clustering::Server).new(1)
       spawn(name: "fenced runner") do
         runner.run { |replicator| served.send replicator.as(LavinMQ::Clustering::Server) }
@@ -491,6 +492,52 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
 
   # Revoking the lost lease retries while etcd is unavailable, which is when
   # leases are lost, and a node that isn't the leader must not keep serving
+
+  # A shutdown under way closes the broker, after which #close stores the
+  # checksums: the broker still writes files until then
+  it "keeps its replication server open when a shutdown under way closes the broker" do
+    with_datadir do |data_dir|
+      config = LavinMQ::Config.new
+      config.data_dir = data_dir
+      config.clustering_etcd_endpoints = "localhost:12379"
+      config.clustering_advertised_uri = "tcp://localhost:5698"
+      # Holds it between terms, as revoking the lost lease hangs
+      etcd = HangingRevokeEtcd.new(config.clustering_etcd_endpoints)
+      coordinator = StaleOnDemandCoordinator.new(config, etcd)
+      runner = UnmonitoredRunner.new(config, etcd, coordinator)
+      demoted = Channel(Nil).new(1)
+      runner.on_demote { demoted.send nil; false } # the broker wasn't closed
+      served = Channel(LavinMQ::Clustering::Server).new(1)
+      spawn(name: "fenced runner") do
+        runner.run { |replicator| served.send replicator.as(LavinMQ::Clustering::Server) }
+      rescue SpecExit
+      end
+      replicator = select
+      when r = served.receive
+        r
+      when timeout(10.seconds)
+        fail "wasn't elected"
+      end
+      coordinator.stale = true
+      expect_raises(LavinMQ::Clustering::Coordinator::StaleLeadership) { replicator.flush_isr }
+      select
+      when demoted.receive
+      when timeout(10.seconds)
+        fail "kept serving with fenced replication"
+      end
+      sleep 100.milliseconds # the demotion returns
+      runner.@replicator.get.should eq replicator
+      runner.close
+      runner.@replicator.get.should be_nil
+    ensure
+      etcd.try &.gate.close
+      runner.try { |o| o.shutdown { } }
+      runner.try &.close
+    end
+  end
+
+  # Revoking the lost lease retries while etcd is unavailable, which is when
+  # leases are lost, and a node that isn't the leader must not keep serving
   it "stops serving when its lease expires, also while the lease can't be revoked" do
     with_datadir do |data_dir|
       config = LavinMQ::Config.new
@@ -501,7 +548,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       etcd = HangingRevokeEtcd.new("localhost:12379")
       runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd))
       demoted = Channel(Nil).new(1)
-      runner.on_demote { demoted.send nil }
+      runner.on_demote { demoted.send nil; true }
       served = Channel(Nil).new(2)
       spawn(name: "hanging revoke runner") do
         runner.run { served.send nil }

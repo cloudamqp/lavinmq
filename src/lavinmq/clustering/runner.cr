@@ -21,7 +21,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # the HTTP API's fibers
   @stopping = Atomic(Bool).new(false)
   # Stops serving as the leader, see #on_demote
-  @demote : (Proc(Nil)? ->)? = nil
+  @demote : (Proc(Nil)? -> Bool)? = nil
   # See #on_leader_change, set before #run
   @leader_change : Proc(Nil)? = nil
 
@@ -106,9 +106,10 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # leader, without exiting: this node then follows the new leader. When
   # leadership is handed over the block gets the handover to call once
   # clients are disconnected, while the followers are still connected (the
-  # target has to stay in the ISR). When it was lost, it gets nil. The
-  # broker is closed once the block returns.
-  def on_demote(&block : Proc(Nil)? ->) : Nil
+  # target has to stay in the ISR). When it was lost, it gets nil. It
+  # returns whether it closed the broker: a shutdown under way closes it
+  # instead, see #close.
+  def on_demote(&block : Proc(Nil)? -> Bool) : Nil
     @demote = block
   end
 
@@ -140,12 +141,14 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
       # Nothing more is confirmed. Closed once the broker is, it writes files
       # until then.
       @replicator.get.try &.fence unless hand_over
-      if demote = @demote
-        demote.call(hand_over)
-      else
-        hand_over.try &.call
-      end
-      close_replicator
+      broker_closed = if demote = @demote
+                        demote.call(hand_over)
+                      else
+                        hand_over.try &.call
+                        true
+                      end
+      # Else stored by #close, after the shutdown closed the broker
+      close_replicator if broker_closed
     rescue ex
       Log.fatal(exception: ex) { "Failed to stop serving, exiting" }
       exit 3
