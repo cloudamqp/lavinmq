@@ -41,10 +41,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
       lease_released.wait
       return
     end
-    unless campaign       # blocks until becoming leader, or stopped
-      lease_released.wait # #stop released the lease
-      return
-    end
+    return unless win_election(lease_released)
     @elected_leader.set(true)
     ensure_in_isr!
     @follow_lock.synchronize { @repli_client.swap(nil) }.try &.close
@@ -117,10 +114,13 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     Log.warn(exception: ex) { "Failed to release lease while stopping, it will expire on its own" }
   end
 
-  # Captures the fencing token. False if stopped first: the campaign is a
-  # long poll that releasing the lease doesn't end, as etcd waits for the
-  # current leader's key, not ours. The process exits after #run returns.
-  private def campaign : Bool
+  # Campaigns in the leader election until this node wins it, which
+  # captures the fencing token. False if #stop comes first, once the lease
+  # watcher has seen it release the lease. The campaign is a long poll that
+  # releasing the lease doesn't end, as etcd waits for the current leader's
+  # key, not ours, so it runs in a fiber of its own, left behind once
+  # stopped. The process exits after #run returns.
+  private def win_election(lease_released : WaitGroup) : Bool
     result = Channel(Exception?).new(1)
     spawn(name: "Leader campaign") do
       @coordinator.campaign(@advertised_uri, @id)
@@ -133,6 +133,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
       raise ex if ex
       true
     when @stopped.receive?
+      lease_released.wait
       false
     end
   end
