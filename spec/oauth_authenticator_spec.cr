@@ -291,6 +291,23 @@ describe LavinMQ::Auth::OAuthAuthenticator do
       authenticator.verifiers.should eq verifiers
       authenticator.verifiers.map(&.provider).should eq providers
     end
+
+    it "turns SSO off while the config has no provider" do
+      ini = "[oauth]\nissuer = http://127.0.0.1:1\nclient_id = ui\nmgmt_base_url = https://mq.example.com\n"
+      authenticator = LavinMQ::Auth::OAuthAuthenticator.create(parse_oauth_test_config(ini).oauth_providers)
+      begin
+        verifier = authenticator.sso_verifier.should_not be_nil
+
+        authenticator.reload(LavinMQ::Config.new)
+        authenticator.sso_verifier.should be_nil
+        authenticator.verifiers.should eq [verifier]
+
+        authenticator.reload(parse_oauth_test_config(ini))
+        authenticator.sso_verifier.should be verifier
+      ensure
+        authenticator.cleanup
+      end
+    end
   end
 
   describe "#authenticate with invalid tokens" do

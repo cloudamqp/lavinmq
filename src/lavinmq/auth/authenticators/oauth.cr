@@ -13,6 +13,10 @@ module LavinMQ
       # Verifiers by provider name, in config order. Replaced, never mutated,
       # so an authentication in progress keeps the hash it started with.
       @verifiers : Hash(String, JWT::TokenVerifier)
+      # Set while a reload without any provider keeps the current ones: their
+      # SSO settings are no longer in the config, so SSO is off until it's
+      # configured again
+      @sso_off = false
 
       def initialize(verifiers : Hash(String, JWT::TokenVerifier))
         raise ArgumentError.new("OAuthAuthenticator needs at least one verifier") if verifiers.empty?
@@ -43,6 +47,7 @@ module LavinMQ
       # The verifier of the provider management UI SSO logs in with: the first
       # provider where SSO is configured, nil if its SSO settings are invalid
       def sso_verifier : JWT::TokenVerifier?
+        return if @sso_off
         @verifiers.each_value do |verifier|
           next unless verifier.provider.sso_configured?
           return verifier if verifier.provider.sso_enabled?
@@ -90,13 +95,15 @@ module LavinMQ
       # unchanged issuer are reloaded, others started, and the verifiers no
       # longer used disabled, which also rejects token refreshes from the
       # connections they authenticated. Without any provider in the config (no
-      # issuer) the current ones are kept.
+      # issuer) the current ones are kept, but management UI SSO is turned off.
       def reload(config : Config) : Nil
         providers = config.oauth_providers
         if providers.empty?
-          Log.warn { "No OAuth issuer in the config, keeping the current OAuth providers" }
+          Log.warn { "No OAuth issuer in the config, keeping the current OAuth providers, management UI SSO is off" }
+          @sso_off = true
           return
         end
+        @sso_off = false
         current = @verifiers
         verifiers = providers.to_h do |provider|
           verifier = current[provider.name]?
