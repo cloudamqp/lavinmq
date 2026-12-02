@@ -110,10 +110,30 @@ test.describe("queues", _ => {
       }
     })
 
-    test('header checkbox action dialog opens and closes', async ({ page }) => {
+    test('bulk actions show while rows are selected', async ({ page }) => {
+      const controls = page.locator('#multiselect-controls')
+      await expect(controls).toBeHidden()
       await page.locator('#multi-check-all').check()
+      await expect(controls).toBeVisible()
+      await expect(page.locator('#multi-queue-count')).toHaveText('10')
+      await page.locator('#multi-check-all').uncheck()
+      await expect(controls).toBeHidden()
+    })
+
+    test('clear button deselects all rows', async ({ page }) => {
+      await page.locator('#multi-check-all').check()
+      await page.locator('#multi-clear').click()
+      await expect(page.locator('#multiselect-controls')).toBeHidden()
+      await expect(page.locator('#multi-check-all')).not.toBeChecked()
+      await expect(page.locator('#table tbody').getByRole('checkbox').first()).not.toBeChecked()
+    })
+
+    test('bulk actions hide when the last row is unchecked', async ({ page }) => {
+      const rows = page.locator('#table tbody').getByRole('checkbox')
+      await rows.first().check()
       await expect(page.locator('#multiselect-controls')).toBeVisible()
-      await page.locator('#multiselect-controls .popup-close').click()
+      await expect(page.locator('#multi-queue-count')).toHaveText('1')
+      await rows.first().uncheck()
       await expect(page.locator('#multiselect-controls')).toBeHidden()
     })
   })
