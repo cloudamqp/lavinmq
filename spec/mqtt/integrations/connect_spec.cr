@@ -88,7 +88,6 @@ module MqttSpecs
               connect(io, expect_response: false, username: "creds-user", password: password.to_slice)
               io.should be_closed
               entries = logs.@entries
-              # The client's read loop logs after the socket is closed
               wait_for { entries.any?(&.message.starts_with?("Connection disconnected")) }
 
               password_bytes = password.to_slice.join(", ")

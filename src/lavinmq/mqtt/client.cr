@@ -133,7 +133,6 @@ module LavinMQ
         @log.warn(exception: ex) { "Packet decode error" }
         publish_will
       rescue ex : UnexpectedPacket
-        # A client protocol violation, not a broker error, so no backtrace
         @log.warn { ex.message }
         publish_will
       rescue ex : ::IO::TimeoutError

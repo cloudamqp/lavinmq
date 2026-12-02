@@ -14,9 +14,6 @@ module LavinMQ
     # connection factory handle like a packet that can't be decoded
     class TopicTooLong < ::MQTT::Protocol::Error::PacketDecode; end
 
-    # Raised for a packet a connected client must not send, e.g. a second
-    # CONNECT [MQTT-3.1.0-2]. The message names the packet type only, as the
-    # packet's own inspect/to_s prints every field, password included.
     class UnexpectedPacket < ::MQTT::Protocol::Error
       def initialize(packet : ::MQTT::Protocol::Packet)
         super("received unexpected packet: #{packet.class.name}")
