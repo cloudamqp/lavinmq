@@ -328,6 +328,14 @@ module LavinMQ
       @[IniOpt(section: "main")]
       property tcp_send_timeout : Int32 = 15 # seconds
 
+      # A systemd memory pressure event collects and unmaps the GC heap at most
+      # this often, and only when this percentage of the heap is reclaimable
+      @[IniOpt(section: "main")]
+      property memory_pressure_gc_interval : Int32 = 30 # seconds
+
+      @[IniOpt(section: "main")]
+      property memory_pressure_gc_min_reclaim : Int32 = 10 # percent of heap
+
       @[IniOpt(section: "amqp")]
       property max_message_size = 128 * 1024**2
 

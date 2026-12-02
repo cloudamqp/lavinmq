@@ -55,6 +55,8 @@ A reload reads the file on top of the running configuration, so a setting remove
 | `tcp_recv_buffer_size` | — | — | Int | (system) | TCP receive buffer size |
 | `tcp_send_buffer_size` | — | — | Int | (system) | TCP send buffer size |
 | `tcp_send_timeout` | — | — | Int | `15` | Seconds a client may go without reading what the server sends before it's disconnected (must be positive) |
+| `memory_pressure_gc_interval` | — | — | Int | `30` | Minimum seconds between garbage collections triggered by systemd memory pressure events. Read at startup. |
+| `memory_pressure_gc_min_reclaim` | — | — | Int | `10` | A memory pressure event only collects when at least this percentage of the heap is free or allocated since the last collection (0-100). Read at startup. |
 | `segment_size` | — | — | Int | `8388608` | Message store segment size (bytes, 8MB) |
 | `sync` | `--no-sync` | `LAVINMQ_SYNC` | Bool | `true` | Sync (fsync/msync/syncfs) data to disk before confirming publishes. Disabling leaves durability to the OS (unsafe). See [Publisher Confirms](publisher-confirms.md#durability-and-synchronization) |
 | `syncfs_threshold` | — | — | Int | `64` | Files a publish confirm depends on above which the whole filesystem is synced (syncfs) instead of each file individually |

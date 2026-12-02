@@ -369,7 +369,9 @@ module LavinMQ
     end
 
     private def monitor_memory_pressure
-      reclaimer = MemoryPressureReclaimer.new
+      reclaimer = MemoryPressureReclaimer.new(
+        @config.memory_pressure_gc_interval.seconds,
+        @config.memory_pressure_gc_min_reclaim / 100)
       SystemD::MemoryPressure.monitor { reclaimer.on_pressure }
     end
 
