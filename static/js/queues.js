@@ -19,7 +19,7 @@ const tableOptions = {
   search: true
 }
 const performMultiAction = (el) => {
-  const action = el.target.dataset.action
+  const action = el.currentTarget.dataset.action
   const elems = document.querySelectorAll('input[data-name]:checked')
   const totalCount = elems.length
   let performed = 0

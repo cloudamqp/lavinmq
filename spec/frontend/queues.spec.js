@@ -128,6 +128,15 @@ test.describe("queues", _ => {
       await expect(page.locator('#table tbody').getByRole('checkbox').first()).not.toBeChecked()
     })
 
+    test('clicking the icon in a bulk action button performs the action', async ({ page }) => {
+      page.on('dialog', async dialog => await dialog.accept())
+      await page.locator('#table tbody').getByRole('checkbox').first().check()
+      const purgeRequest = helpers.waitForPathRequest(page, '/api/queues/%2F/queue-0/contents', { method: 'DELETE' })
+      // The click lands on the <img>, not on the button carrying data-action
+      await page.locator('#multiselect-controls [data-action="purge"] img').click()
+      await expect(purgeRequest).toBeRequested()
+    })
+
     test('bulk actions hide when the last row is unchecked', async ({ page }) => {
       const rows = page.locator('#table tbody').getByRole('checkbox')
       await rows.first().check()
