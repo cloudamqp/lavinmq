@@ -169,14 +169,13 @@ module LavinMQ
 
     private def accept_loop(l : Listener) : Nil
       AcceptLoop.each(l.server, "#{l.kind} listener", @accepting) do |client|
-        dispatch(l, client)
+        dispatch(l, client.as(Socket))
       end
     rescue ex : IO::Error
       Log.error(exception: ex) { "#{l.kind} listener failed" } unless @lock.synchronize { @closed }
     end
 
-    private def dispatch(l : Listener, io : IO) : Nil
-      client = io.as(Socket)
+    private def dispatch(l : Listener, client : Socket) : Nil
       loop do
         case dest = destination
         in Brokers
