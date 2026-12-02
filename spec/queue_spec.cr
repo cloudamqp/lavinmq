@@ -114,7 +114,7 @@ describe LavinMQ::AMQP::Queue do
         should_eventually(be_true) { queue.closed? }
         elapsed = (Time.instant - start).total_milliseconds
         elapsed.should be >= 250
-        elapsed.should be < 1000
+        elapsed.should be < 750
       end
     end
   end
