@@ -83,14 +83,17 @@ module LavinMQ
       end
 
       private def vhosts(&)
-        File.open(File.join(@data_dir, "vhosts.json")) do |f|
+        path = File.join(@data_dir, "vhosts.json")
+        unless File.exists?(path)
+          Log.debug { "Can't migrate data directory, vhosts.json is missing" }
+          return
+        end
+        File.open(path) do |f|
           JSON.parse(f).as_a.each do |vhost|
             dir = vhost["dir"].as_s
             yield File.join(@data_dir, dir)
           end
         end
-      rescue File::NotFoundError
-        Log.debug { "Can't migrate data directory, vhosts.json is missing" }
       end
 
       class VhostMigrator
@@ -98,9 +101,11 @@ module LavinMQ
         end
 
         def migrate
+          return unless File.exists?(File.join(@vhost_dir, "definitions.amqp"))
           vhost_segments = Hash(UInt32, MFile).new { |h, k| h[k] = MFile.new("#{@vhost_dir}/msgs.#{k.to_s.rjust(10, '0')}") }
           queues.each do |queue|
             queue_dir = File.join(@vhost_dir, Digest::SHA1.hexdigest queue)
+            next unless File.exists?(File.join(queue_dir, "enq"))
             QueueMigrator.new(queue_dir, vhost_segments).migrate
           end
           vhost_segments.each_value &.delete
@@ -133,11 +138,12 @@ module LavinMQ
           end
 
           def migrate
+            acks = acks()
             i = 0
             wfile_id = 1u32
             wfile = File.new("#{@queue_dir}/msgs.#{wfile_id.to_s.rjust(10, '0')}", "w").tap &.sync = true
             wfile.write_bytes Schema::VERSION
-            enqs do |sp|
+            enqs(acks) do |sp|
               vseg = @vhost_segments[sp.segment]
               vseg.seek sp.position
               IO.copy(vseg, wfile, sp.bytesize) == sp.bytesize || raise IO::EOFError.new
@@ -155,8 +161,7 @@ module LavinMQ
             Log.info { "Migrated #{i} messages in #{@queue_dir}" }
           end
 
-          private def enqs(& : SegmentPositionBase -> Nil) : Nil
-            acks = acks()
+          private def enqs(acks, & : SegmentPositionBase -> Nil) : Nil
             MFile.open("#{@queue_dir}/enq") do |f|
               segment_position_class = segment_position_class(f)
               loop do

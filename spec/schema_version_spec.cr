@@ -65,4 +65,26 @@ describe LavinMQ::SchemaVersion do
       end
     end
   end
+
+  describe "data directory" do
+    it "keeps the messages when schema_version is lost" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("q", durable: true)
+          5.times { q.publish_confirm "m" }
+        end
+        File.delete(File.join(s.@data_dir, "schema_version"))
+        restart_server(s)
+        s.vhosts["/"].queue("q").message_count.should eq 5
+      end
+    end
+
+    it "skips a vhost in vhosts.json without definitions" do
+      with_datadir do |data_dir|
+        File.write(File.join(data_dir, "vhosts.json"), %([{"name":"gone","dir":"gone"}]))
+        LavinMQ::Schema.migrate(data_dir, nil)
+        File.read(File.join(data_dir, "schema_version")).should eq LavinMQ::Schema::VERSION.to_s
+      end
+    end
+  end
 end
