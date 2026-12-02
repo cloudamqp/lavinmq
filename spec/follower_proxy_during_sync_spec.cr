@@ -49,7 +49,7 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
         begin
           follower_config = leader_config.dup.tap &.data_dir = follower_data_dir
           follower_config.metrics_http_port = -1
-          follower_client = LavinMQ::Clustering::Client.new(follower_config, 2, slow_replicator.password)
+          follower_client = LavinMQ::Clustering::Client.new(follower_config, 2, slow_replicator.password, -> { })
 
           spawn(name: "slow follower sync") do
             follower_client.follow("localhost", leader_tcp_server.local_address.port)
@@ -317,7 +317,7 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
       clients = data_dirs.map_with_index do |dir, i|
         Dir.mkdir dir
         config = leader_config.dup.tap &.data_dir = dir
-        LavinMQ::Clustering::Client.new(config, i + 2, slow_replicator.password)
+        LavinMQ::Clustering::Client.new(config, i + 2, slow_replicator.password, -> { })
       end
       begin
         first, second = clients

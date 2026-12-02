@@ -108,7 +108,8 @@ module LavinMQ
       # fsynced yet, fsynced with the next fsync request (see #make_dirs)
       @created_dirs = Set(String).new
 
-      def initialize(@config : Config, @id : Int32, @password : String)
+      # *on_leader_change* is called after #leader changed
+      def initialize(@config : Config, @id : Int32, @password : String, @on_leader_change : Proc(Nil))
         System.maximize_fd_limit
         @data_dir = config.data_dir
         @files = Hash(String, File).new do |h, k|
@@ -148,12 +149,9 @@ module LavinMQ
       # a membership.
       property member_check : Proc(Bool)? = nil
 
-      # Called after #leader changed, set before #follow
-      property on_leader_change : Proc(Nil)? = nil
-
       private def connected_leader=(leader : Leader?) : Nil
         @connected_leader.set(leader)
-        @on_leader_change.try &.call
+        @on_leader_change.call
       end
 
       def follow(uri : String)

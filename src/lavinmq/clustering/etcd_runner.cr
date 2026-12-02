@@ -259,10 +259,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     # checksums.sha1
     r = @follow_lock.synchronize do
       next if elected.value || @stopping.get
-      client = Clustering::Client.new(@config, @id, secret)
-      client.on_leader_change = ->leader_changed
-      @repli_client.set(client)
-      client
+      Clustering::Client.new(@config, @id, secret, ->leader_changed).tap { |c| @repli_client.set(c) }
     end
     return false unless r
     spawn r.follow(uri), name: "Clustering client #{uri}"

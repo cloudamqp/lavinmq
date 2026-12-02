@@ -369,9 +369,8 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
       raise Error.new("Another node in the cluster is advertising the same URI")
     end
     Log.info { "Leader: #{uri}" }
-    r = Clustering::Client.new(@config, @id, @coordinator.password)
+    r = Clustering::Client.new(@config, @id, @coordinator.password, ->leader_changed)
     r.member_check = -> { @node.self_member? }
-    r.on_leader_change = ->leader_changed
     @repli_client.set(r)
     spawn r.follow(uri), name: "Clustering client #{uri}"
     SystemD.notify_ready
