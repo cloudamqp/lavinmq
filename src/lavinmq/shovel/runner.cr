@@ -296,8 +296,9 @@ module LavinMQ
 
       # Does not trigger reconnect, but a graceful close
       def terminate
+        already_terminated = terminated?
         halt(State::Terminated)
-        return if terminated?
+        return if already_terminated
         Log.info &.emit("Terminated", name: @name, vhost: @vhost.name)
       end
 
