@@ -50,10 +50,13 @@ describe "Alternate Exchange policy" do
       ex.apply_policy(policy, nil)
       unrouted = Atomic(Int32).new(0)
       stop = Atomic(Bool).new(false)
-      # Bounded by publish progress; the deadline only caps a slow runner
+      # Runs for both a publish count and a minimum time, so a fast runner
+      # doesn't cut the race short; the deadline only caps a slow runner
       published = Atomic(Int32).new(0)
       publish_target = 20_000
-      deadline = Time.instant + 2.seconds
+      start = Time.instant
+      min_until = start + 500.milliseconds
+      deadline = start + 2.seconds
       # Re-applying a policy must never expose the exchange without its
       # alternate exchange, so publishes on other threads are never dropped.
       ctx = Fiber::ExecutionContext::Parallel.new("ae-reapply", 4)
@@ -78,7 +81,7 @@ describe "Alternate Exchange policy" do
           until stop.get || Time.instant >= deadline
             msg = LavinMQ::Message.new(ex.name, "rk", "body")
             unrouted.add(1) unless ex.route_msg(msg).routed?
-            stop.set(true) if published.add(1) + 1 >= publish_target
+            stop.set(true) if published.add(1) + 1 >= publish_target && Time.instant >= min_until
             Fiber.yield
           end
         ensure

@@ -299,9 +299,13 @@ describe "Queue policy re-apply" do
       accepted = Atomic(Int32).new(0)
       stop = Atomic(Bool).new(false)
       # A re-applied policy must never expose the queue without its limits, so publishes keep being rejected
+      # Runs for both a publish count and a minimum time, so a fast runner
+      # doesn't cut the race short; the deadline only caps a slow runner
       published = Atomic(Int32).new(0)
       publish_target = 20_000
-      deadline = Time.instant + 2.seconds
+      start = Time.instant
+      min_until = start + 500.milliseconds
+      deadline = start + 2.seconds
       ctx = Fiber::ExecutionContext::Parallel.new("reapply-limits", 4)
       wg = WaitGroup.new
       2.times do
@@ -325,7 +329,7 @@ describe "Queue policy re-apply" do
             unless queue.publish(LavinMQ::Message.new("", queue.name, "body")).overflow?
               accepted.add(1)
             end
-            stop.set(true) if published.add(1) + 1 >= publish_target
+            stop.set(true) if published.add(1) + 1 >= publish_target && Time.instant >= min_until
             Fiber.yield
           end
         ensure

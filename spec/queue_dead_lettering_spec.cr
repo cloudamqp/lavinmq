@@ -1289,10 +1289,13 @@ module DeadLetteringSpec
         src = vhost.queue("dl-src").as(LavinMQ::AMQP::Queue)
         dead_letter = src.@dead_letter
         stop = Atomic(Bool).new(false)
-        # Bounded by publish progress; the deadline only caps a slow runner
+        # Runs for both a publish count and a minimum time, so a fast runner
+        # doesn't cut the race short; the deadline only caps a slow runner
         published = Atomic(Int32).new(0)
         publish_target = 10_000
-        deadline = Time.instant + 2.seconds
+        start = Time.instant
+        min_until = start + 500.milliseconds
+        deadline = start + 2.seconds
         ctx = Fiber::ExecutionContext::Parallel.new("dlx-dlrk-race", 4)
         wg = WaitGroup.new
         wg.add(1)
@@ -1313,7 +1316,7 @@ module DeadLetteringSpec
             # isn't starved on a runner with fewer cores than threads
             until stop.get || Time.instant >= deadline
               src.publish(LavinMQ::Message.new("", src.name, "body"))
-              stop.set(true) if published.add(1) + 1 >= publish_target
+              stop.set(true) if published.add(1) + 1 >= publish_target && Time.instant >= min_until
               Fiber.yield
             end
           ensure
