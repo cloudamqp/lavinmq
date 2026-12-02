@@ -178,7 +178,7 @@ module LavinMQ
     private def dispatch(l : Listener, client : Socket) : Nil
       loop do
         case dest = destination
-        in Brokers
+        in Brokers # Leader or standalone: this node's brokers serve it
           case l.kind
           in .amqp? then dest.amqp.accept(client, l.tls)
           in .mqtt? then dest.mqtt.accept(client, l.tls)
@@ -186,14 +186,15 @@ module LavinMQ
           end
           return
         in Clustering::Client::Leader
-          # Serving or closed meanwhile: it goes where things go now
+          # Follower: forward it to the leader. Unless this node began
+          # serving or closed meanwhile, then it goes where things go now.
           next unless track(client)
           leader = dest
           spawn(name: "Forward #{l.kind} to the leader") { forward(l, client, leader) }
           return
         in Nil
-          # Accepted just as there stopped being anywhere to send it, it
-          # waits like the ones in the backlog
+          # Follower with no known leader, e.g. during an election: it waits
+          # like the ones in the backlog
           update_accepting
           @accepting.when_true.receive
           return client.close if @lock.synchronize { @closed }
