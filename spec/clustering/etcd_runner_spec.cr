@@ -166,7 +166,7 @@ describe LavinMQ::Clustering::EtcdRunner do
       uri = config.clustering_advertised_uri.to_s
       etcd = SelfLeaderEtcd.new(uri)
       runner = SelfLeaderRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd))
-      client = LavinMQ::Clustering::Client.new(config, runner.id, "secret")
+      client = LavinMQ::Clustering::Client.new(config, runner.id, "secret", -> { })
       client.@follow_claimed.set(true)
       runner.@repli_client.set(client)
       runner.mark_elected_for_spec
@@ -522,7 +522,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.clustering_advertised_uri = "tcp://localhost:5686"
       etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
       runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd))
-      client = LavinMQ::Clustering::Client.new(config, runner.id, "secret")
+      client = LavinMQ::Clustering::Client.new(config, runner.id, "secret", -> { })
       runner.following_for_spec(client)
       metrics = Channel(String).new(1)
       spawn(name: "promoted runner") do
@@ -554,7 +554,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.clustering_advertised_uri = "tcp://localhost:5687"
       etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
       runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd))
-      client = LavinMQ::Clustering::Client.new(config, runner.id, "secret")
+      client = LavinMQ::Clustering::Client.new(config, runner.id, "secret", -> { })
       runner.following_for_spec(client)
       # follow was never called, satisfy close's follower-done handshake
       spawn(name: "follower done feeder") { client.@follower_done.send(nil) }
