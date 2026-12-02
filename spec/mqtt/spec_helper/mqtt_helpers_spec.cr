@@ -26,8 +26,9 @@ module MqttHelpers
     socket.sync = true
     socket.read_buffering = false
     socket.buffer_size = 16384
-    # Only caps expected packets; use expect_no_packet to assert that none arrive
-    socket.read_timeout = 10.seconds
+    # Only caps expected packets; use expect_no_packet to assert that none arrive.
+    # Two missing packets still fail at the read, before the 15 s example timeout.
+    socket.read_timeout = 5.seconds
     socket
   end
 
