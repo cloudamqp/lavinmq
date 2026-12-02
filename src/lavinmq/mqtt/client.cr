@@ -164,8 +164,7 @@ module LavinMQ
 
       def read_and_handle_packet
         packet = @io.read_packet
-        # A CONNECT's inspect would print the password
-        @log.trace { "Received packet: #{packet.is_a?(Protocol::Connect) ? packet.class.name : packet.inspect}" }
+        @log.trace { "Received packet: #{packet.inspect}" }
         @recv_oct_count.add(packet.bytesize, :relaxed)
         vhost.add_recv_bytes(packet.bytesize.to_u64)
 

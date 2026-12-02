@@ -23,11 +23,7 @@ module LavinMQ
         begin
           io = Protocol::IO.new(socket, @config.mqtt_max_packet_size)
           if packet = io.read_packet.as?(Protocol::Connect)
-            # Not packet.inspect, which prints the password and will payload
-            logger.trace do
-              "recv Connect client_id=#{packet.client_id} username=#{packet.username} " \
-              "clean_session=#{packet.clean_session?} keepalive=#{packet.keepalive} will=#{!packet.will.nil?}"
-            end
+            logger.trace { "recv #{packet.inspect}" }
             if (will = packet.will) && will.topic.bytesize > MAX_TOPIC_BYTESIZE
               # No CONNACK return code fits in MQTT 3.1.1, so refuse without one
               raise TopicTooLong.new("will topic is #{will.topic.bytesize} bytes, max #{MAX_TOPIC_BYTESIZE}")
