@@ -116,17 +116,19 @@ module MqttSpecs
         )
         server.vhosts["/"].mqtt_permission_service.put(writer_group)
 
+        # Seeded at QoS 1: the PUBACK shows the broker is done with the publish,
+        # or alice could subscribe in the middle of it and get the message twice
         # Seed a retained message on a topic alice is NOT allowed to read
         with_client_io(server) do |seed_io|
           connect(seed_io, client_id: "seeder")
-          publish(seed_io, topic: "chat/bob/old", payload: "retained-bob".to_slice, qos: 0u8, retain: true)
+          publish(seed_io, topic: "chat/bob/old", payload: "retained-bob".to_slice, qos: 1u8, retain: true)
           disconnect(seed_io)
         end
 
         # Also seed a retained message alice IS allowed to read
         with_client_io(server) do |seed_io|
           connect(seed_io, client_id: "seeder2")
-          publish(seed_io, topic: "chat/alice/news", payload: "retained-alice".to_slice, qos: 0u8, retain: true)
+          publish(seed_io, topic: "chat/alice/news", payload: "retained-alice".to_slice, qos: 1u8, retain: true)
           disconnect(seed_io)
         end
 
