@@ -9,9 +9,9 @@ module MqttSpecs
       with_server do |server|
         with_client_io(server) do |io|
           connect(io, clean_session: false, keepalive: 1u16)
-          io.io.as(TCPSocket).read_timeout = 10.seconds
           elapsed = Time.measure { io.should be_closed }
-          elapsed.should be < 2.5.seconds
+          elapsed.should be >= 1.4.seconds
+          elapsed.should be < 2.seconds
         end
       end
     end
