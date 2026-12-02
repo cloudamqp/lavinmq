@@ -147,6 +147,8 @@ There is no in-place retry of a failed request; a `Retry` goes straight back to 
 
 Shovels automatically reconnect on failure with a default base delay of 5 seconds. After 10 consecutive retries, the delay grows exponentially, starting from at least 2 seconds, up to 300 seconds. It is never shorter than `reconnect-delay`.
 
+A consumer cancelled by the source broker, for example because the source queue was deleted or its node went away, counts as a failure: the reason is reported in `error` and the shovel reconnects, declaring the source queue again if it is missing.
+
 A reconnect is a fresh start: both the source and the destination are stopped before the delay, and a [multi-destination](#multi-destination) shovel draws a destination at random again when it restarts.
 
 ## Management
