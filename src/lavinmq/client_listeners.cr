@@ -157,8 +157,7 @@ module LavinMQ
     # the lock, so the last one leaves it right whatever order they ran in.
     private def update_accepting : Nil
       @lock.synchronize do
-        open = @closed || !(@brokers || @leader.call).nil?
-        @accepting.set(open) unless @accepting.value == open
+        @accepting.set(@closed || !(@brokers || @leader.call).nil?)
       end
     end
 
