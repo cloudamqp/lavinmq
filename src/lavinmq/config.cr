@@ -386,7 +386,7 @@ module LavinMQ
         when "preferred_username_claims" then provider.preferred_username_claims = parse_value(v, Array(String))
         when "additional_scopes_keys"    then provider.additional_scopes_keys = parse_value(v, Array(String))
         when "scope_prefix"              then provider.scope_prefix = v
-        when "verify_aud"                then provider.verify_aud = parse_value(v, Bool)
+        when "verify_aud"                then provider.verify_aud = parse_bool(v, "'verify_aud'")
         when "audience"                  then provider.audience = v
         when "jwks_cache_ttl"            then provider.jwks_cache_ttl = parse_value(v, Time::Span)
         when "client_id"                 then provider.client_id = v
