@@ -857,6 +857,7 @@ module PrometheusMqttSpecs
           s.vhosts.delete("mqtt_gone")
           metric_value(http, "lavinmq_mqtt_connections").should eq 0
           metric_value(http, "lavinmq_global_mqtt_messages_published_total", {"qos" => "1"}).should eq 1
+          metric_value(http, "lavinmq_global_messages_published_total").should eq 1
         end
       end
     end
