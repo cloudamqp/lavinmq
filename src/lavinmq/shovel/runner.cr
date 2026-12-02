@@ -289,8 +289,14 @@ module LavinMQ
           @vhost.replicator.try &.replace_file(@paused_file_path)
           Log.info { "Pausing shovel #{@name} vhost=#{@vhost.name}" }
           stop_run(State::Paused)
+          @stop_lock.lock # before a #resume can start a run
         end
-        stop_ends
+        begin
+          @source.stop
+          @destination.stop
+        ensure
+          @stop_lock.unlock
+        end
         Log.info &.emit("Paused", name: @name, vhost: @vhost.name)
       end
 
