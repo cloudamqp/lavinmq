@@ -49,8 +49,8 @@ module LavinMQ
     @lock = Mutex.new
     @closed = false
     @listening = Atomic(Bool).new(false)
-    # Open while what's accepted has somewhere to go, see #destination. The
-    # accept loops wait for it, so that meanwhile connections wait in the
+    # Open while what's accepted has somewhere to go, see #update_accepting.
+    # The accept loops wait for it, so that meanwhile connections wait in the
     # listen backlog instead of being closed. Also open once closed, for them
     # to see that.
     @accepting = BoolChannel.new(false)
@@ -108,7 +108,7 @@ module LavinMQ
     # #leader_changed. #serve also starts it.
     def listen : Nil
       return if @listening.swap(true)
-      destination
+      update_accepting
       @listeners.each do |l|
         spawn(name: "#{l.kind} listener #{l.address}") { accept_loop(l) }
       end
@@ -120,9 +120,9 @@ module LavinMQ
     def serve(brokers : Brokers?) : Nil
       forwarded = @lock.synchronize do
         @brokers = brokers
-        destination_locked
         @forwarded.dup.tap { @forwarded.clear if brokers }
       end
+      update_accepting
       return unless brokers
       forwarded.each { |io| io.close rescue nil }
       listen
@@ -139,9 +139,9 @@ module LavinMQ
       forwarded = @lock.synchronize do
         @closed = true
         @brokers = nil
-        destination_locked
         @forwarded.dup.tap { @forwarded.clear }
       end
+      update_accepting
       @listeners.each { |l| l.server.close rescue nil }
       forwarded.each { |io| io.close rescue nil }
     end
@@ -149,21 +149,22 @@ module LavinMQ
     # Called after what *leader* returns may have changed, see
     # Runner#on_leader_change
     def leader_changed : Nil
-      destination
+      update_accepting
     end
 
-    # Where what's accepted goes now, nil when nowhere. Opens or shuts
-    # @accepting in the same step, so that a change notified meanwhile isn't
-    # lost.
+    # Opens @accepting while what's accepted has somewhere to go, see
+    # #destination, and shuts it otherwise. Each call reads the state under
+    # the lock, so the last one leaves it right whatever order they ran in.
+    private def update_accepting : Nil
+      @lock.synchronize do
+        open = @closed || !(@brokers || @leader.call).nil?
+        @accepting.set(open) unless @accepting.value == open
+      end
+    end
+
+    # Where what's accepted goes now, nil when nowhere
     private def destination : (Brokers | Clustering::Client::Leader)?
-      @lock.synchronize { destination_locked }
-    end
-
-    private def destination_locked : (Brokers | Clustering::Client::Leader)?
-      dest = @closed ? nil : (@brokers || @leader.call)
-      open = @closed || !dest.nil?
-      @accepting.set(open) unless @accepting.value == open
-      dest
+      @lock.synchronize { @closed ? nil : (@brokers || @leader.call) }
     end
 
     private def accept_loop(l : Listener) : Nil
@@ -194,6 +195,7 @@ module LavinMQ
         in Nil
           # Accepted just as there stopped being anywhere to send it, it
           # waits like the ones in the backlog
+          update_accepting
           @accepting.when_true.receive
           return client.close if @lock.synchronize { @closed }
         end
