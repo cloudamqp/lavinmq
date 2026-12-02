@@ -36,10 +36,14 @@ describe "stream queue policy/publish concurrency" do
 
       stop = Atomic(Bool).new(false)
       errors = Atomic(Int32).new(0)
-      # Bounded by publisher progress (~1000 segment rolls); the deadline only caps a slow runner
+      # Runs for both publisher progress (~1000 segment rolls) and a minimum
+      # time, so a fast runner doesn't cut the race short; the deadline only
+      # caps a slow runner
       published = Atomic(Int32).new(0)
       publish_target = 8_000
-      deadline = Time.instant + 8.seconds
+      start = Time.instant
+      min_until = start + 2.seconds
+      deadline = start + 8.seconds
 
       ctx = Fiber::ExecutionContext::Parallel.new("stream-race-test", 6)
       wg = WaitGroup.new
@@ -52,7 +56,7 @@ describe "stream queue policy/publish concurrency" do
           until stop.get
             begin
               q.publish(LavinMQ::Message.new("", q.name, body))
-              stop.set(true) if published.add(1) + 1 >= publish_target
+              published.add(1)
             rescue
               errors.add(1)
             end
@@ -83,10 +87,14 @@ describe "stream queue policy/publish concurrency" do
         end
       end
 
-      # Stopper: end the race at the deadline if the publishers haven't yet.
+      # Stopper: end the race once the publishers reach the target and the
+      # minimum time has passed, or at the deadline.
       wg.add(1)
       ctx.spawn do
-        until stop.get || Time.instant >= deadline
+        loop do
+          now = Time.instant
+          break if now >= deadline
+          break if now >= min_until && published.get >= publish_target
           sleep 10.milliseconds
         end
         stop.set(true)

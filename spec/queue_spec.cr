@@ -1029,16 +1029,19 @@ describe LavinMQ::AMQP::Queue do
         done = Atomic(Bool).new(false)
         published = Atomic(Int32).new(0)
         purged = Atomic(Int64).new(0)
-        # Bounded by publish progress; the deadline only caps a slow runner
+        # Runs for both a publish count and a minimum time, so a fast runner
+        # doesn't cut the race short; the deadline only caps a slow runner
         publish_target = 200_000
-        deadline = Time.instant + 2.seconds
+        start = Time.instant
+        min_until = start + 500.milliseconds
+        deadline = start + 2.seconds
         wg = WaitGroup.new(4)
         3.times do
           ctx.spawn do
             msg = LavinMQ::Message.new("", q.name, "body")
             until done.get(:acquire)
               q.publish(msg)
-              done.set(true, :release) if published.add(1) + 1 >= publish_target
+              published.add(1)
             end
           ensure
             wg.done
@@ -1051,7 +1054,10 @@ describe LavinMQ::AMQP::Queue do
         ensure
           wg.done
         end
-        until done.get(:acquire) || Time.instant >= deadline
+        loop do
+          now = Time.instant
+          break if now >= deadline
+          break if now >= min_until && published.get >= publish_target
           sleep 1.millisecond
         end
         done.set(true, :release)
