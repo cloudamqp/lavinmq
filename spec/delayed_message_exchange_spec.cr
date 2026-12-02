@@ -64,21 +64,17 @@ describe "Delayed Message Exchange" do
 
     it "should rebuild index on restart", tags: "slow" do
       with_amqp_server do |s|
-        RoughTime.paused do |t|
-          hdrs = AMQP::Client::Arguments.new({"x-delay" => 1000})
-          with_channel(s) do |ch|
-            ex = ch.exchange(x_name, "topic", args: x_args)
-            ex.publish_confirm "test message", "rk", props: AMQP::Client::Properties.new(headers: hdrs)
-            s.vhosts["/"].queue(delay_q_name).message_count.should eq 1
-          end
-          restart_server(s)
+        # On the real clock, so only a timer armed by the restart delivers the message
+        hdrs = AMQP::Client::Arguments.new({"x-delay" => 300})
+        with_channel(s) do |ch|
+          ex = ch.exchange(x_name, "topic", args: x_args)
+          ch.queue("restart_q", durable: true).bind(ex.name, "#")
+          ex.publish_confirm "test message", "rk", props: AMQP::Client::Properties.new(headers: hdrs)
           s.vhosts["/"].queue(delay_q_name).message_count.should eq 1
-          t.travel 1.1.seconds
-          wait_for do
-            nudge_expire_loop(s, delay_q_name)
-            s.vhosts["/"].queue(delay_q_name).message_count == 0
-          end
         end
+        restart_server(s)
+        wait_for { s.vhosts["/"].queue("restart_q").message_count == 1 }
+        s.vhosts["/"].queue(delay_q_name).message_count.should eq 0
       end
     end
 
