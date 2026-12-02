@@ -137,7 +137,7 @@ describe LavinMQ::Clustering::Client do
     with_datadir do |data_dir|
       config = LavinMQ::Config.new
       config.data_dir = data_dir
-      client = LavinMQ::Clustering::Client.new(config, 1, "secret")
+      client = LavinMQ::Clustering::Client.new(config, 1, "secret", -> { })
       spawn client.follow("tcp://127.0.0.1:1?amqp=5682") # no leader there, keeps retrying
       # The follow fiber may not have run yet, e.g. on another thread
       wait_for { client.follows?("tcp://127.0.0.1:1?amqp=5682") }
@@ -386,7 +386,7 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
   it "names the leader, for forwarding clients, only while connected to it" do
     with_datadir do |data_dir|
       config = LavinMQ::Config.instance.dup.tap &.data_dir = data_dir
-      repli = LavinMQ::Clustering::Client.new(config, 1, "secret")
+      repli = LavinMQ::Clustering::Client.new(config, 1, "secret", -> { })
       spawn(name: "follow unreachable spec") { repli.follow("tcp://localhost:#{free_port}?amqp=5682") }
       sleep 100.milliseconds # retrying the refused connection
       repli.leader.should be_nil
@@ -837,7 +837,7 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
         wait_for { s.vhosts["/"].shovels["paused_before_upgrade"]?.try &.state.paused? }
 
         spawn(replicator.listen(tcp_server), name: "repli server spec")
-        client = follower = LavinMQ::Clustering::Client.new(follower_config, 1, replicator.password)
+        client = follower = LavinMQ::Clustering::Client.new(follower_config, 1, replicator.password, -> { })
         spawn(name: "follow spec") { follower.follow("localhost", tcp_server.local_address.port) }
         wait_for { replicator.followers.first?.try &.synced? }
 
