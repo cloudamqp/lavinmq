@@ -159,6 +159,7 @@ module MqttSpecs
           subscribe(sub, topic_filters: mk_topic_filters({"t", 1u8}))
           with_client_io(server) do |pub|
             connect(pub, client_id: "publisher")
+            pub.io.as(TCPSocket).read_timeout = 10.seconds
             publish(pub, topic: "t", payload: payload, qos: 1u8)
             disconnect(pub)
           end
@@ -187,6 +188,7 @@ module MqttSpecs
           subscribe(sub, topic_filters: mk_topic_filters({"t", 1u8}))
           with_client_io(server) do |pub|
             connect(pub, client_id: "publisher")
+            pub.io.as(TCPSocket).read_timeout = 10.seconds
             publish(pub, topic: "t", payload: payload, qos: 1u8)
             disconnect(pub)
           end
