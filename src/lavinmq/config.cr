@@ -113,6 +113,11 @@ module LavinMQ
       oauth_providers.find &.sso_configured?
     end
 
+    # mgmt_base_url of the provider SSO is configured in, also when SSO is off
+    def oauth_sso_mgmt_base_url : URI?
+      oauth_sso_candidate.try &.mgmt_base_url
+    end
+
     # Why SSO is off although some of its settings are configured, nil if it's
     # on or not configured at all
     private def oauth_mgmt_ui_disabled_reason : String?
