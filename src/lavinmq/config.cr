@@ -480,6 +480,10 @@ module LavinMQ
       # federation/shovel layers (lmq.*), so keep the library's redundant
       # connection log out of the broker log.
       ::Log.builder.bind("amqp.client.*", :fatal, broadcast_backend)
+      # systemd.cr logs every memory pressure event at INFO, which is every
+      # few seconds under sustained pressure. MemoryPressureReclaimer logs
+      # each collection it makes instead.
+      ::Log.builder.bind("systemd.memory_pressure", :warn, broadcast_backend)
       # Closed once the new backend is bound so no entry in flight is lost
       @log_backend.try &.close
       @log_backend = backend
