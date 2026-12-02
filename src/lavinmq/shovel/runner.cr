@@ -282,16 +282,19 @@ module LavinMQ
           File.write(@paused_file_path, @name)
           @vhost.replicator.try &.replace_file(@paused_file_path)
           Log.info { "Pausing shovel #{@name} vhost=#{@vhost.name}" }
-          halt(State::Paused)
+          end_run(State::Paused)
         end
+        # Outside the lock: a stalled source can't block resume or delete
+        stop_connections
         Log.info &.emit("Paused", name: @name, vhost: @vhost.name)
       end
 
       def delete
         @pause_lock.synchronize do
-          terminate
+          end_run(State::Terminated)
           delete_paused_file
         end
+        stop_connections
       end
 
       # Does not trigger reconnect, but a graceful close
@@ -305,8 +308,16 @@ module LavinMQ
       # generation makes the run loop exit without deleting the parameter or
       # terminating, and stops it from reconnecting.
       private def halt(state : State)
+        end_run(state)
+        stop_connections
+      end
+
+      private def end_run(state : State)
         @state = state
         @stop_generation.add(1_u64, :release)
+      end
+
+      private def stop_connections
         @source.stop
         @destination.stop
       end

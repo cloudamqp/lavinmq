@@ -61,6 +61,42 @@ module ShovelSpecHelpers
     end
   end
 
+  # A source whose first stop waits until released, like a close that waits
+  # for a close-ok from a stalled broker.
+  class StallingStopSource < LavinMQ::Shovel::Source
+    @stops = Atomic(UInt32).new(0_u32)
+    @stopped = Channel(Bool).new(1)
+
+    getter delete_after = LavinMQ::Shovel::DeleteAfter::Never
+    getter stop_entered = Channel(Bool).new(1)
+    getter release_stop = Channel(Bool).new(1)
+
+    def start
+    end
+
+    def stop
+      if @stops.add(1_u32, :relaxed).zero?
+        @stop_entered.send true
+        @release_stop.receive
+      end
+      @stopped.try_send? true
+    end
+
+    def started? : Bool
+      true
+    end
+
+    def ack(delivery_tag, batch = true)
+    end
+
+    def reject(delivery_tag, requeue)
+    end
+
+    def each(&_blk : ::AMQP::Client::DeliverMessage -> Nil)
+      @stopped.receive?
+    end
+  end
+
   # A source whose first run hands the Runner a single message, on cue, and
   # then blocks until stopped; later runs only block. Lets a test hold the run
   # at a chosen point of the delivery block.
@@ -851,6 +887,29 @@ describe LavinMQ::Shovel do
         10.times { Fiber.yield }
         shovel.running?.should be_true
       ensure
+        shovel.try &.terminate
+      end
+    end
+
+    it "resumes while a pause waits for the source to stop" do
+      with_amqp_server do |s|
+        source = ShovelSpecHelpers::StallingStopSource.new
+        dest = ShovelSpecHelpers::StubDestination.new
+        shovel = LavinMQ::Shovel::Runner.new(source, dest, "stalled-pause", s.vhosts["/"])
+        spawn shovel.run
+        wait_for { shovel.running? }
+
+        spawn shovel.pause
+        source.stop_entered.receive
+        resumed = Channel(Nil).new(1)
+        spawn { shovel.resume; resumed.send nil }
+        select
+        when resumed.receive
+        when timeout(2.seconds)
+          fail "resume waited for the paused source to stop"
+        end
+      ensure
+        source.try &.release_stop.send true
         shovel.try &.terminate
       end
     end
