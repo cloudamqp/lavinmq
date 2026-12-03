@@ -11,10 +11,10 @@ require "../runner"
 abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   Log = LavinMQ::Log.for "clustering.runner"
 
-  def self.create(config : Config) : Runner
+  def self.create(config : Config, on_leader_change : Proc(Nil)) : Runner
     case config.clustering_backend
-    in .etcd? then EtcdRunner.new(config)
-    in .raft? then RaftRunner.new(config)
+    in .etcd? then EtcdRunner.new(config, on_leader_change)
+    in .raft? then RaftRunner.new(config, on_leader_change)
     end
   end
 
@@ -26,8 +26,6 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   @stopping = Atomic(Bool).new(false)
   # Stops serving as the leader, see #on_demote
   @demote : (Proc(Nil)? -> Bool)? = nil
-  # See #on_leader_change, set before #run
-  @leader_change : Proc(Nil)? = nil
 
   # How long stopping to serve, or a startup that lost leadership, may take
   # before the process exits instead, so a node that isn't the leader anymore
@@ -36,8 +34,9 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
 
   # *id*: this node's unique id, for tracking the ISR. The etcd backend keeps
   # it in .clustering_id, see .clustering_id, the raft backend in its raft
-  # state, see RaftRunner.
-  def initialize(@config : Config, @id : Int32)
+  # state, see RaftRunner. *on_leader_change* is called after #leader may
+  # have changed.
+  def initialize(@config : Config, @id : Int32, @on_leader_change : Proc(Nil))
     @advertised_uri = Runner.advertised_uri(@config)
     Log.info { "ID: #{@id.to_s(36)}" }
   end
@@ -204,13 +203,9 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     @repli_client.get.try &.leader
   end
 
-  def on_leader_change(&block : ->) : Nil
-    @leader_change = block
-  end
-
   # After a change of the replication client, or of its leader host
   private def leader_changed : Nil
-    @leader_change.try &.call
+    @on_leader_change.call
   end
 
   # The replication client's while following

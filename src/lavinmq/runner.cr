@@ -51,10 +51,6 @@ module LavinMQ
     def leader : Clustering::Client::Leader?
     end
 
-    # Registers what to call after what #leader returns may have changed
-    def on_leader_change(&_block : ->) : Nil
-    end
-
     # This node's view of the cluster, which the lavinmqctl socket answers
     # GET /api/cluster with while this node doesn't serve, see
     # HTTP::ControlSocket. Nil to answer as a follower.

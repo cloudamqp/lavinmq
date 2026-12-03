@@ -19,7 +19,7 @@ private def with_cluster_api(&)
     config.clustering_port = free_port
     config.clustering_advertised_uri = "tcp://127.0.0.1:#{config.clustering_port}"
     config.metrics_http_port = -1
-    runner = LavinMQ::Clustering::RaftRunner.new(config)
+    runner = LavinMQ::Clustering::RaftRunner.new(config, -> { })
     serving = Channel(Nil).new
     spawn(name: "cluster api spec") { runner.run { serving.send nil } }
     select

@@ -39,7 +39,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     @@raft_context_lock.synchronize { @@raft_context ||= Fiber::ExecutionContext::Concurrent.new("Raft") }
   end
 
-  def initialize(config : Config)
+  def initialize(config : Config, on_leader_change : Proc(Nil))
     FileSystem.mkdir_p config.data_dir
     storage = Raft::Storage.new(config.data_dir)
     # Saved before anyone learns the id, so it's never another id after a restart
@@ -53,7 +53,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     # cluster has a first leader
     no_log = state.snapshot_index == 0 && state.entries.empty?
     prior_in_sync = has_data && no_log && self.class.prior_in_sync?(config)
-    super(config, state.node_id)
+    super(config, state.node_id, on_leader_change)
     @node = Raft::Node.new(@id, @config.clustering_raft_address, @config.clustering_seed_addresses,
       @advertised_uri, storage,
       @config.clustering_election_timeout.milliseconds, @config.clustering_heartbeat_interval.milliseconds,
