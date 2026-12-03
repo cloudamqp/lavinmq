@@ -25,8 +25,21 @@ module LavinMQ
         @uri = URI.parse(raw_uri)
       end
 
-      def inspect(io : IO)
-        io << "#<" << self.class << ": " << "@name=" << @name << " @vhost=" << @vhost.name << ">"
+      def to_s(io : IO) : Nil
+        io << @name
+      end
+
+      # Leaves out the URI, which holds a password
+      def inspect(io : IO) : Nil
+        io << "#<" << self.class << ": @name="
+        @name.inspect(io)
+        io << ", @vhost="
+        @vhost.name.inspect(io)
+        io << ", @exchange="
+        @exchange.inspect(io)
+        io << ", @queue="
+        @queue.inspect(io)
+        io << ", @ack_mode=" << @ack_mode << ">"
       end
 
       # Copy the upstream's configuration but give the copy its own, empty link

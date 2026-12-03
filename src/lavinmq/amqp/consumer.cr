@@ -43,8 +43,17 @@ module LavinMQ
         @flow_change.close
       end
 
-      def inspect(io : IO)
-        io << "#<" << self.class << ": " << "@tag=" << @tag << " @queue=" << @queue.name << ">"
+      def to_s(io : IO) : Nil
+        io << @tag
+      end
+
+      def inspect(io : IO) : Nil
+        io << "#<" << self.class << ": @tag="
+        @tag.inspect(io)
+        io << ", @queue="
+        @queue.name.inspect(io)
+        io << ", @no_ack=" << @no_ack << ", @exclusive=" << @exclusive << ", @priority=" << @priority
+        io << ", @prefetch_count=" << @prefetch_count << ">"
       end
 
       def ensure_deliver_loop
