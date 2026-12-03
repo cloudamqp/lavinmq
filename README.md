@@ -66,6 +66,10 @@ Fetch and run the latest version with:
 docker run --rm -it -p 5672:5672 -p 15672:15672 -v /tmp/amqp:/var/lib/lavinmq cloudamqp/lavinmq
 ```
 
+Tags with a `-debian13` suffix, e.g. `cloudamqp/lavinmq:main-debian13`, are based on
+Debian 13-slim instead of Ubuntu 24.04. Its OpenSSL 3.5 gives TLS clients post-quantum
+key exchange (X25519MLKEM768). It becomes the default image in 2.13.
+
 #### Docker Compose
 
 Minimal example on how to run LavinMQ with Docker compose.
