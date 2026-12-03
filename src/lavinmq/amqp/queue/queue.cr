@@ -1178,14 +1178,14 @@ module LavinMQ::AMQP
       return false unless settings.reject_on_overflow?
       if ml = settings.max_length
         if @msg_store.size >= ml
-          @log.debug { "Overflow reject message msg=#{msg}" }
+          @log.debug { "Overflow reject message #{msg}" }
           return true
         end
       end
 
       if mlb = settings.max_length_bytes
         if @msg_store.bytesize + msg.bytesize >= mlb
-          @log.debug { " Overflow reject message msg=#{msg}" }
+          @log.debug { "Overflow reject message #{msg}" }
           return true
         end
       end
