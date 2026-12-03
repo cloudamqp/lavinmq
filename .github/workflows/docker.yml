@@ -33,21 +33,6 @@ concurrency:
   cancel-in-progress: true
 jobs:
   main:
-    name: ${{ matrix.base_image }}
-    strategy:
-      fail-fast: false
-      # One Depot build at a time: connections to Depot dropped when
-      # several ran at once
-      max-parallel: 1
-      matrix:
-        include:
-          - build_os: ubuntu-24.04
-            base_image: ubuntu:24.04
-            tag_suffix: ""
-          # Becomes the default image in 2.13
-          - build_os: debian-13
-            base_image: debian:13-slim
-            tag_suffix: -debian13
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -69,9 +54,7 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: cloudamqp/lavinmq
-          flavor: |
-            latest=false
-            suffix=${{ matrix.tag_suffix }}
+          flavor: latest=false
           tags: |
             type=raw,value=latest,enable=${{ steps.latest.outputs.enable == 'true' }}
             type=ref,event=branch
@@ -99,6 +82,4 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            build_image=84codes/crystal:1.22.2-${{ matrix.build_os }}
-            base_image=${{ matrix.base_image }}
             MAKEFLAGS=-j1

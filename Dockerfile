@@ -1,8 +1,5 @@
-ARG build_image=84codes/crystal:1.22.2-ubuntu-24.04
-ARG base_image=ubuntu:24.04
-
 # Base layer
-FROM $build_image AS base
+FROM 84codes/crystal:1.22.2-debian-13 AS base
 RUN apt-get update && apt-get install -y liblz4-dev dpkg-dev
 WORKDIR /usr/src/lavinmq
 COPY shard.yml shard.lock .
@@ -35,7 +32,7 @@ ARG MAKEFLAGS=-j2
 RUN make all
 
 # Resulting image with minimal layers
-FROM $base_image
+FROM debian:13-slim
 RUN apt-get update && \
     apt-get install -y libssl3t64 ca-certificates liblz4-1 && \
     rm -rf /var/lib/apt/lists/* /var/cache/debconf/* /var/log/*
