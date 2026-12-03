@@ -44,6 +44,8 @@ module LavinMQ
 
     @listeners = Array(Listener).new
     @brokers : Brokers? = nil
+    # Where connections are forwarded while not serving, see #leader=
+    @leader : Clustering::Client::Leader? = nil
     # Forwarded client connections, closed when this node starts to serve
     @forwarded = Set(IO).new
     @lock = Mutex.new
@@ -55,9 +57,7 @@ module LavinMQ
     # to see that.
     @accepting = BoolChannel.new(false)
 
-    # *leader* is where connections are forwarded while not serving, see
-    # Runner#leader
-    def initialize(@config : Config, @leader : Proc(Clustering::Client::Leader?))
+    def initialize(@config : Config)
     end
 
     # Raises Socket::BindError if a port is in use
@@ -105,7 +105,7 @@ module LavinMQ
     end
 
     # Starts accepting, while this node serves or knows the leader, see
-    # #leader_changed. #serve also starts it.
+    # #leader=. #serve also starts it.
     def listen : Nil
       return if @listening.swap(true)
       update_accepting
@@ -146,9 +146,10 @@ module LavinMQ
       forwarded.each { |io| io.close rescue nil }
     end
 
-    # Called after what *leader* returns may have changed, see
+    # The leader to forward to while not serving, nil when there's none, see
     # Clustering::Runner.new
-    def leader_changed : Nil
+    def leader=(leader : Clustering::Client::Leader?) : Nil
+      @lock.synchronize { @leader = leader }
       update_accepting
     end
 
@@ -157,13 +158,13 @@ module LavinMQ
     # the lock, so the last one leaves it right whatever order they ran in.
     private def update_accepting : Nil
       @lock.synchronize do
-        @accepting.set(@closed || !(@brokers || @leader.call).nil?)
+        @accepting.set(@closed || !(@brokers || @leader).nil?)
       end
     end
 
     # Where what's accepted goes now, nil when nowhere
     private def destination : (Brokers | Clustering::Client::Leader)?
-      @lock.synchronize { @closed ? nil : (@brokers || @leader.call) }
+      @lock.synchronize { @closed ? nil : (@brokers || @leader) }
     end
 
     private def accept_loop(l : Listener) : Nil

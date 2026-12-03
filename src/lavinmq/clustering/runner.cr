@@ -10,7 +10,7 @@ require "../runner"
 abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   Log = LavinMQ::Log.for "clustering.runner"
 
-  def self.create(config : Config, on_leader_change : Proc(Nil)) : Runner
+  def self.create(config : Config, on_leader_change : Proc(Client::Leader?, Nil)) : Runner
     EtcdRunner.new(config, on_leader_change)
   end
 
@@ -29,9 +29,10 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   property demotion_timeout : Time::Span = 60.seconds
 
   # *id*: this node's unique id, for tracking the ISR, e.g. the one in
-  # .clustering_id, see .clustering_id. *on_leader_change* is called after
-  # #leader may have changed.
-  def initialize(@config : Config, @id : Int32, @on_leader_change : Proc(Nil))
+  # .clustering_id, see .clustering_id. *on_leader_change* is called with
+  # the leader client connections are forwarded to, after it may have changed,
+  # nil when there's none.
+  def initialize(@config : Config, @id : Int32, @on_leader_change : Proc(Client::Leader?, Nil))
     @advertised_uri = Runner.advertised_uri(@config)
     Log.info { "ID: #{@id.to_s(36)}" }
   end
@@ -194,14 +195,15 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     exit 36 # 36 for CF (Cluster Follower)
   end
 
-  # The leader it replicates from, which client connections are forwarded to
-  def leader : Client::Leader?
-    @repli_client.get.try &.leader
-  end
+  # Serializes #leader_changed's calls, so the last one tells the latest
+  # leader, whatever order they ran in
+  @leader_lock = Mutex.new
 
   # After a change of the replication client, or of its leader host
   private def leader_changed : Nil
-    @on_leader_change.call
+    @leader_lock.synchronize do
+      @on_leader_change.call(@repli_client.get.try &.leader)
+    end
   end
 
   # The replication client's while following
