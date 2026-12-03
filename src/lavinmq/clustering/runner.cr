@@ -4,6 +4,7 @@ require "./client"
 require "./coordinator"
 require "./server"
 require "../runner"
+require "../client_listeners"
 
 # Elects the leader and makes the other nodes follow it. The leader election
 # and ISR storage are done by an etcd cluster (EtcdRunner) or by the nodes
@@ -11,10 +12,10 @@ require "../runner"
 abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   Log = LavinMQ::Log.for "clustering.runner"
 
-  def self.create(config : Config, on_leader_change : Proc(Client::Leader?, Nil)) : Runner
+  def self.create(config : Config, client_listeners : ClientListeners) : Runner
     case config.clustering_backend
-    in .etcd? then EtcdRunner.new(config, on_leader_change)
-    in .raft? then RaftRunner.new(config, on_leader_change)
+    in .etcd? then EtcdRunner.new(config, client_listeners)
+    in .raft? then RaftRunner.new(config, client_listeners)
     end
   end
 
@@ -34,10 +35,9 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
 
   # *id*: this node's unique id, for tracking the ISR. The etcd backend keeps
   # it in .clustering_id, see .clustering_id, the raft backend in its raft
-  # state, see RaftRunner. *on_leader_change* is called with the leader
-  # client connections are forwarded to, after it may have changed, nil when
-  # there's none.
-  def initialize(@config : Config, @id : Int32, @on_leader_change : Proc(Client::Leader?, Nil))
+  # state, see RaftRunner. *client_listeners* are told the leader to forward
+  # client connections to, see #leader_changed.
+  def initialize(@config : Config, @id : Int32, @client_listeners : ClientListeners)
     @advertised_uri = Runner.advertised_uri(@config)
     Log.info { "ID: #{@id.to_s(36)}" }
   end
@@ -206,7 +206,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # After a change of the replication client, or of its leader host
   private def leader_changed : Nil
     @leader_lock.synchronize do
-      @on_leader_change.call(@repli_client.get.try &.leader)
+      @client_listeners.leader = @repli_client.get.try &.leader
     end
   end
 
