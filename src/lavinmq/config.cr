@@ -133,6 +133,12 @@ module LavinMQ
       unless @clustering_etcd_lease_ttl.positive?
         raise Error.new("clustering etcd_lease_ttl must be positive (got #{@clustering_etcd_lease_ttl})")
       end
+      if @memory_pressure_gc_interval.negative?
+        raise Error.new("memory_pressure_gc_interval can't be negative (got #{@memory_pressure_gc_interval})")
+      end
+      unless 0 <= @memory_pressure_gc_min_reclaim <= 100
+        raise Error.new("memory_pressure_gc_min_reclaim must be between 0 and 100 (got #{@memory_pressure_gc_min_reclaim})")
+      end
       validate_sni_tls!
     end
 
@@ -496,6 +502,10 @@ module LavinMQ
       # federation/shovel layers (lmq.*), so keep the library's redundant
       # connection log out of the broker log.
       ::Log.builder.bind("amqp.client.*", :fatal, broadcast_backend)
+      # systemd.cr logs every memory pressure event at INFO, which is every
+      # few seconds under sustained pressure. MemoryPressureReclaimer logs
+      # each collection it makes instead.
+      ::Log.builder.bind("systemd.memory_pressure", :warn, broadcast_backend)
       # Closed once the new backend is bound so no entry in flight is lost
       @log_backend.try &.close
       @log_backend = backend

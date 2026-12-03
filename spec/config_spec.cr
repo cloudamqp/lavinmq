@@ -159,6 +159,8 @@ describe LavinMQ::Config do
           tcp_recv_buffer_size = 65536
           tcp_send_buffer_size = 65536
           tcp_send_timeout = 30
+          memory_pressure_gc_interval = 60
+          memory_pressure_gc_min_reclaim = 25
           log_exchange = true
           free_disk_min = 1073741824
           free_disk_warn = 5368709120
@@ -250,6 +252,8 @@ describe LavinMQ::Config do
     config.tcp_recv_buffer_size.should eq 65536
     config.tcp_send_buffer_size.should eq 65536
     config.tcp_send_timeout.should eq 30
+    config.memory_pressure_gc_interval.should eq 60
+    config.memory_pressure_gc_min_reclaim.should eq 25
     config.log_exchange?.should be_true
     config.free_disk_min.should eq 1073741824
     config.free_disk_warn.should eq 5368709120
@@ -711,6 +715,36 @@ describe LavinMQ::Config do
       end
       config = LavinMQ::Config.new
       expect_raises(LavinMQ::Config::Error, /tcp_send_timeout/) do
+        config.parse(["-c", config_file.path])
+      end
+    end
+  end
+
+  describe "memory_pressure_gc_min_reclaim" do
+    it "rejects a percentage above 100" do
+      config_file = File.tempfile do |file|
+        file.print <<-CONFIG
+          [main]
+          memory_pressure_gc_min_reclaim = 101
+          CONFIG
+      end
+      config = LavinMQ::Config.new
+      expect_raises(LavinMQ::Config::Error, /memory_pressure_gc_min_reclaim/) do
+        config.parse(["-c", config_file.path])
+      end
+    end
+  end
+
+  describe "memory_pressure_gc_interval" do
+    it "rejects a negative interval" do
+      config_file = File.tempfile do |file|
+        file.print <<-CONFIG
+          [main]
+          memory_pressure_gc_interval = -1
+          CONFIG
+      end
+      config = LavinMQ::Config.new
+      expect_raises(LavinMQ::Config::Error, /memory_pressure_gc_interval/) do
         config.parse(["-c", config_file.path])
       end
     end
