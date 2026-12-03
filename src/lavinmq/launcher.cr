@@ -60,15 +60,12 @@ module LavinMQ
       acquire_data_dir_lock if @config.data_dir_lock?
       print_data_dir_read_ahead
 
-      # They refer to each other, so through locals the procs read once set
-      runner : Runner? = nil
-      listeners = ClientListeners.new(@config, -> { runner.try(&.leader).as(Clustering::Client::Leader?) })
-      @client_listeners = listeners
-      @runner = runner = if @config.clustering?
-                           Clustering::Runner.create(@config, -> { listeners.leader_changed })
-                         else
-                           StandaloneRunner.new
-                         end
+      @client_listeners = listeners = ClientListeners.new(@config)
+      @runner = if @config.clustering?
+                  Clustering::Runner.create(@config, ->listeners.leader=(Clustering::Client::Leader?))
+                else
+                  StandaloneRunner.new
+                end
       @runner.on_demote { |hand_over| demote(hand_over) }
       @metrics_server = LavinMQ::HTTP::MetricsServer.new(metrics: runner_metrics) unless @config.metrics_http_port == -1
       @control_socket = HTTP::ControlSocket.new(@config.control_unix_path)

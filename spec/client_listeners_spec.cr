@@ -61,7 +61,7 @@ private def forward_through_follower(payload : Bytes, *, tls = false, trusted = 
   config.proxy_protocol_trusted_sources = LavinMQ::IPMatcher.parse_list(trusted) unless trusted.empty?
   configure.call(config)
   leader = TCPServer.new("127.0.0.1", 0)
-  listeners = LavinMQ::ClientListeners.new(config, -> { leader_at("127.0.0.1", {"amqp" => leader.local_address.port}) })
+  listeners = LavinMQ::ClientListeners.new(config).tap { |l| l.leader = leader_at("127.0.0.1", {"amqp" => leader.local_address.port}) }
   listeners.bind(tls_context, nil, nil)
   listeners.listen
   socket = TCPSocket.new("127.0.0.1", tls ? config.amqps_port : config.amqp_port)
@@ -133,7 +133,7 @@ describe LavinMQ::ClientListeners do
       with_proxy_protocol do # how the leader trusts a follower's PROXY header
         s.@config.default_user_only_loopback = false
         config = listener_config
-        listeners = LavinMQ::ClientListeners.new(config, -> { leader_at("localhost", {"amqp" => amqp_port(s)}) })
+        listeners = LavinMQ::ClientListeners.new(config).tap { |l| l.leader = leader_at("localhost", {"amqp" => amqp_port(s)}) }
         listeners.bind(tls_context, nil, nil)
         listeners.listen
         begin
@@ -164,7 +164,7 @@ describe LavinMQ::ClientListeners do
   it "forwards to this node's own port when the leader doesn't advertise it" do
     config = listener_config
     config.amqp_port = -1 # AMQPS passes TLS through, to the leader's AMQPS port
-    listeners = PortListeners.new(config, -> { nil.as(Leader?) })
+    listeners = PortListeners.new(config)
     listeners.bind(tls_context, nil, nil)
     listeners.leader_ports(Leader.new("leader", 5679)).should eq [config.amqps_port]
     listeners.leader_ports(Leader.new("leader", 5679, {"amqps" => 30671})).should eq [30671]
@@ -178,7 +178,7 @@ describe LavinMQ::ClientListeners do
         s.@config.default_user_only_loopback = false
         config = listener_config
         config.amqp_port = -1
-        listeners = LavinMQ::ClientListeners.new(config, -> { leader_at("localhost", {"amqps" => amqp_tls_port(s)}) })
+        listeners = LavinMQ::ClientListeners.new(config).tap { |l| l.leader = leader_at("localhost", {"amqps" => amqp_tls_port(s)}) }
         listeners.bind(tls_context, nil, nil)
         listeners.listen
         begin
@@ -274,7 +274,7 @@ describe LavinMQ::ClientListeners do
       config.amqp_port = config.amqps_port = -1
       config.http_bind = "127.0.0.1"
       config.http_port = free_port
-      listeners = LavinMQ::ClientListeners.new(config, -> { nil.as(Leader?) })
+      listeners = LavinMQ::ClientListeners.new(config)
       listeners.bind(nil, nil, nil)
       listeners.listen
       listeners.serve(LavinMQ::ClientListeners::Brokers.new(s.amqp_server, s.mqtt_server, s.http_server))
@@ -293,7 +293,7 @@ describe LavinMQ::ClientListeners do
     config.http_bind = "127.0.0.1"
     config.http_port = free_port
     # Knows a leader, so that it accepts
-    listeners = NodelayListeners.new(config, -> { leader_at("127.0.0.1", {} of String => Int32) })
+    listeners = NodelayListeners.new(config).tap { |l| l.leader = leader_at("127.0.0.1", {} of String => Int32) }
     listeners.bind(nil, nil, nil)
     listeners.listen
     TCPSocket.new("127.0.0.1", config.http_port).close
@@ -306,7 +306,7 @@ describe LavinMQ::ClientListeners do
     with_amqp_server do |s|
       config = listener_config
       config.amqps_port = -1
-      listeners = LavinMQ::ClientListeners.new(config, -> { nil.as(Leader?) })
+      listeners = LavinMQ::ClientListeners.new(config)
       listeners.bind(nil, nil, nil)
       connected = Channel(AMQP::Client::Connection).new(1)
       spawn { connected.send AMQP::Client.new(host: "127.0.0.1", port: config.amqp_port).connect }
@@ -329,7 +329,7 @@ describe LavinMQ::ClientListeners do
     config.amqps_port = -1
     config.tcp_send_timeout = 1
     leader = TCPServer.new("127.0.0.1", 0)
-    listeners = LavinMQ::ClientListeners.new(config, -> { leader_at("127.0.0.1", {"amqp" => leader.local_address.port}) })
+    listeners = LavinMQ::ClientListeners.new(config).tap { |l| l.leader = leader_at("127.0.0.1", {"amqp" => leader.local_address.port}) }
     listeners.bind(nil, nil, nil)
     listeners.listen
     client = TCPSocket.new("127.0.0.1", config.amqp_port)
@@ -362,25 +362,18 @@ describe LavinMQ::ClientListeners do
       config = listener_config
       config.amqps_port = -1
       leader = TCPServer.new("127.0.0.1", 0)
-      leader_host : String? = nil
-      listeners = LavinMQ::ClientListeners.new(config, -> {
-        if host = leader_host
-          leader_at(host, {"amqp" => leader.local_address.port})
-        end.as(Leader?)
-      })
+      listeners = LavinMQ::ClientListeners.new(config)
       listeners.bind(nil, nil, nil)
       listeners.listen
       early = TCPSocket.new("127.0.0.1", config.amqp_port)
       early.read_timeout = 100.milliseconds
       expect_raises(IO::TimeoutError) { early.read_byte } # not closed
 
-      leader_host = "127.0.0.1"
-      listeners.leader_changed
+      listeners.leader = leader_at("127.0.0.1", {"amqp" => leader.local_address.port})
       leader.accept.close # forwarded once there's a leader
 
       # The leader is gone, e.g. this node won the election and loads its data
-      leader_host = nil
-      listeners.leader_changed
+      listeners.leader = nil
       promoted = TCPSocket.new("127.0.0.1", config.amqp_port)
       promoted.read_timeout = 100.milliseconds
       expect_raises(IO::TimeoutError) { promoted.read_byte }
