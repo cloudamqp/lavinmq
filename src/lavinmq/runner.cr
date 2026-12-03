@@ -41,10 +41,6 @@ module LavinMQ
     def leader : Clustering::Client::Leader?
     end
 
-    # Registers what to call after what #leader returns may have changed
-    def on_leader_change(&_block : ->) : Nil
-    end
-
     # Writes the runner's own metrics to every Prometheus scrape, whatever the
     # node's role, see HTTP::MetricsServer
     def write_metrics(writer) : Nil
