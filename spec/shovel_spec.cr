@@ -825,6 +825,27 @@ describe LavinMQ::Shovel do
       end
     end
 
+    it "should keep reconnecting when the source broker answers 404" do
+      with_amqp_server do |s|
+        vhost = s.vhosts.create("x")
+        source = LavinMQ::Shovel::AMQPSource.new("spec", [URI.parse(s.amqp_server.url)], nil, "nf_x", "nf", direct_user: s.users.direct_user)
+        dest = LavinMQ::Shovel::AMQPDestination.new("spec", URI.parse(s.amqp_server.url), "nf_q2", direct_user: s.users.direct_user)
+        shovel = LavinMQ::Shovel::Runner.new(source, dest, "nf_shovel", vhost, reconnect_delay: 100.milliseconds)
+        with_channel(s) do |ch|
+          q2 = ch.queue("nf_q2")
+          spawn shovel.run
+          error = wait_for { shovel.details_tuple[:error] }
+          error.should start_with "404"
+          x = ch.exchange("nf_x", "direct")
+          wait_for { shovel.running? }
+          x.publish_confirm "shovel me", "nf"
+          should_eventually(eq 1) { q2.message_count }
+        ensure
+          shovel.terminate
+        end
+      end
+    end
+
     it "should shovel forever" do
       with_amqp_server do |s|
         vhost = s.vhosts.create("x")
