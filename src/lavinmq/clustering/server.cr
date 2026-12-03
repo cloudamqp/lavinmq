@@ -349,13 +349,15 @@ module LavinMQ
 
       private def handle_socket(socket : TCPSocket)
         Log.context.set(follower: socket.remote_address.to_s)
-        authenticated = false
         address = Replicator.plain_address(socket.remote_address.address)
         follower = Follower.new(socket, @data_dir, self)
+        follower.authenticate!(@password)
         # Before the follower hears that it authenticated, as it starts to
         # forward client connections then, which the full sync of another
         # follower, under @sync_lock, mustn't hold up
-        follower.negotiate!(@password, -> { authenticated = add_follower_address(address) })
+        add_follower_address(address)
+        authenticated = true
+        follower.accept!
         if follower.id == @id
           Log.error { "Disconnecting follower with the clustering id of the leader" }
           return
@@ -387,9 +389,8 @@ module LavinMQ
         @lock.synchronize { @follower_addresses.has_key?(address) }
       end
 
-      private def add_follower_address(address : String) : Bool
+      private def add_follower_address(address : String) : Nil
         @lock.synchronize { @follower_addresses[address] += 1 }
-        true
       end
 
       private def remove_follower_address(address : String) : Nil
