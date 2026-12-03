@@ -147,7 +147,7 @@ module LavinMQ
     end
 
     # Called after what *leader* returns may have changed, see
-    # Runner#on_leader_change
+    # Clustering::Runner.new
     def leader_changed : Nil
       update_accepting
     end

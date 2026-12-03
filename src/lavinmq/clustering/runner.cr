@@ -10,8 +10,8 @@ require "../runner"
 abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   Log = LavinMQ::Log.for "clustering.runner"
 
-  def self.create(config : Config) : Runner
-    EtcdRunner.new(config)
+  def self.create(config : Config, on_leader_change : Proc(Nil)) : Runner
+    EtcdRunner.new(config, on_leader_change)
   end
 
   getter id : Int32
@@ -22,8 +22,6 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   @stopping = Atomic(Bool).new(false)
   # Stops serving as the leader, see #on_demote
   @demote : (Proc(Nil)? -> Bool)? = nil
-  # See #on_leader_change, set before #run
-  @leader_change : Proc(Nil)? = nil
 
   # How long stopping to serve, or a startup that lost leadership, may take
   # before the process exits instead, so a node that isn't the leader anymore
@@ -31,8 +29,9 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   property demotion_timeout : Time::Span = 60.seconds
 
   # *id*: this node's unique id, for tracking the ISR, e.g. the one in
-  # .clustering_id, see .clustering_id
-  def initialize(@config : Config, @id : Int32)
+  # .clustering_id, see .clustering_id. *on_leader_change* is called after
+  # #leader may have changed.
+  def initialize(@config : Config, @id : Int32, @on_leader_change : Proc(Nil))
     @advertised_uri = Runner.advertised_uri(@config)
     Log.info { "ID: #{@id.to_s(36)}" }
   end
@@ -200,13 +199,9 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     @repli_client.get.try &.leader
   end
 
-  def on_leader_change(&block : ->) : Nil
-    @leader_change = block
-  end
-
   # After a change of the replication client, or of its leader host
   private def leader_changed : Nil
-    @leader_change.try &.call
+    @on_leader_change.call
   end
 
   # The replication client's while following
