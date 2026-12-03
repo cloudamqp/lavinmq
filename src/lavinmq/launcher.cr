@@ -369,9 +369,10 @@ module LavinMQ
     end
 
     private def monitor_memory_pressure
-      reclaimer = MemoryPressureReclaimer.new(
-        @config.memory_pressure_gc_interval.seconds,
-        @config.memory_pressure_gc_min_reclaim / 100)
+      # systemd.cr's own startup line is filtered out with its per-event lines
+      watch = ENV["MEMORY_PRESSURE_WATCH"]?
+      Log.info { "Monitoring memory pressure on #{watch}" } if watch && watch != "/dev/null"
+      reclaimer = MemoryPressureReclaimer.new(@config)
       SystemD::MemoryPressure.monitor { reclaimer.on_pressure }
     end
 

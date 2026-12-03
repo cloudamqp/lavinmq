@@ -25,7 +25,7 @@ Settings of type Bool accept `1`, `true`, `yes`, `on` or `y` for true and `0`, `
 
 Send `SIGHUP` (or `systemctl reload lavinmq`) to re-read the configuration file without restarting. The reload is atomic: if the new file is missing, unreadable, or invalid, LavinMQ logs a warning and keeps running with the configuration it already had. The configuration is rebuilt the same way as at startup: a setting removed from the file goes back to its default, and command line arguments and environment variables take precedence over the file.
 
-Not every setting takes effect on reload. The log level, TLS certificates, `auth_backends`, and the `[oauth]` settings (see [OAuth2 / OIDC Authentication](authentication.md#oauth2--oidc-authentication)) are applied to the running broker (see [Reloading certificates](tls.md#reloading-certificates) for the TLS details and limits). Settings that are only read at startup - ports, bind addresses, the data directory, and similar - require a full restart.
+Not every setting takes effect on reload. The log level, TLS certificates, `auth_backends`, `memory_pressure_gc_interval`, `memory_pressure_gc_min_reclaim`, and the `[oauth]` settings (see [OAuth2 / OIDC Authentication](authentication.md#oauth2--oidc-authentication)) are applied to the running broker (see [Reloading certificates](tls.md#reloading-certificates) for the TLS details and limits). Settings that are only read at startup - ports, bind addresses, the data directory, and similar - require a full restart.
 
 A reload reads the file on top of the running configuration, so a setting removed from the file keeps its current value instead of going back to its default. To change a setting with a reload, set the new value explicitly. `[sni:...]` sections are the exception: a removed SNI host is removed on reload.
 
@@ -55,8 +55,8 @@ A reload reads the file on top of the running configuration, so a setting remove
 | `tcp_recv_buffer_size` | — | — | Int | (system) | TCP receive buffer size |
 | `tcp_send_buffer_size` | — | — | Int | (system) | TCP send buffer size |
 | `tcp_send_timeout` | — | — | Int | `15` | Seconds a client may go without reading what the server sends before it's disconnected (must be positive) |
-| `memory_pressure_gc_interval` | — | — | Int | `30` | Minimum seconds between garbage collections triggered by systemd memory pressure events. Read at startup. |
-| `memory_pressure_gc_min_reclaim` | — | — | Int | `10` | A memory pressure event only collects when at least this percentage of the heap is free or allocated since the last collection (0-100). Read at startup. |
+| `memory_pressure_gc_interval` | — | — | Int | `30` | Minimum seconds between garbage collections triggered by systemd memory pressure events. `0` collects on every event that passes `memory_pressure_gc_min_reclaim`, which under sustained pressure can mean back-to-back stop-the-world collections. Applied on reload. |
+| `memory_pressure_gc_min_reclaim` | — | — | Int | `10` | A memory pressure event only collects when at least this percentage of the heap is free or allocated since the last collection (0-100). Applied on reload. |
 | `segment_size` | — | — | Int | `8388608` | Message store segment size (bytes, 8MB) |
 | `sync` | `--no-sync` | `LAVINMQ_SYNC` | Bool | `true` | Sync (fsync/msync/syncfs) data to disk before confirming publishes. Disabling leaves durability to the OS (unsafe). See [Publisher Confirms](publisher-confirms.md#durability-and-synchronization) |
 | `syncfs_threshold` | — | — | Int | `64` | Files a publish confirm depends on above which the whole filesystem is synced (syncfs) instead of each file individually |
