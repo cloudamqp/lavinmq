@@ -275,6 +275,9 @@ module LavinMQ
       @[IniOpt(section: "amqp")]
       property heartbeat = 300_u16 # second
 
+      # Not in the config file. Grace on top of the heartbeat timeout before a silent client is disconnected
+      property heartbeat_timeout_grace : Time::Span = 5.seconds
+
       @[IniOpt(section: "amqp")]
       property frame_max = 131_072_u32 # bytes
 
@@ -335,6 +338,9 @@ module LavinMQ
 
       @[IniOpt(section: "main")]
       property memory_pressure_gc_min_reclaim : Int32 = 10 # percent of heap
+
+      # Not in the config file. How long an HTTP API close waits for the Close frame to reach the client
+      property http_api_force_close_timeout : Time::Span = 5.seconds
 
       @[IniOpt(section: "amqp")]
       property max_message_size = 128 * 1024**2

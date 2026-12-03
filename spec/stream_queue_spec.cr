@@ -310,10 +310,12 @@ describe LavinMQ::AMQP::Stream do
         q = ch.queue("stream-ts-across-segments", args: stream_queue_args)
         # Half-segment payload so each publish lands in its own segment.
         data = Bytes.new(LavinMQ::Config.instance.segment_size // 2)
-        q.publish_confirm data
-        # Sleep > 1s so the two messages land in distinct whole seconds
-        sleep 1.02.seconds
-        q.publish_confirm data
+        RoughTime.paused do |t|
+          q.publish_confirm data
+          # Move the clock > 1s so the two messages land in distinct whole seconds
+          t.travel 1.02.seconds
+          q.publish_confirm data
+        end
         # Derive target from msg1's stored timestamp; Time.utc here could race the
         # coarse clock and land inside segment 2's bucket, hanging the consumer.
         store = s.vhosts["/"].queue("stream-ts-across-segments").as(LavinMQ::AMQP::Stream).stream_msg_store
@@ -327,6 +329,38 @@ describe LavinMQ::AMQP::Stream do
         end
         msg = msgs.receive
         StreamSpecHelpers.offset_from_headers(msg.properties.headers).should eq 2
+      end
+    end
+  end
+
+  it "wakes a consumer at the end of the stream after publishes whose segment couldn't be created" do
+    with_amqp_server do |s|
+      body = "a" * (LavinMQ::Config.instance.segment_size // 2)
+      with_channel(s) do |ch|
+        ch.prefetch 1
+        q = ch.queue("no-segment", args: stream_queue_args)
+        q.publish_confirm(body).should be_true
+        stream = s.vhosts["/"].queue("no-segment").as(LavinMQ::AMQP::Stream)
+        offsets = Channel(Int64).new(4)
+        q.subscribe(no_ack: false, args: AMQP::Client::Arguments.new({"x-stream-offset" => "first"})) do |msg|
+          offsets.send StreamSpecHelpers.offset_from_headers(msg.properties.headers)
+          msg.ack
+        end
+        offsets.receive.should eq 1
+        # Waiting for a new message
+        wait_for { stream.unacked_count.zero? }
+        # MFile can't open a directory, as when out of file descriptors
+        next_segment = File.join(stream.@data_dir, "msgs.0000000002")
+        Dir.mkdir(next_segment)
+        3.times do
+          expect_raises(File::Error) { stream.publish(LavinMQ::Message.new("", "no-segment", body)) }
+        end
+        Dir.delete(next_segment)
+        q.publish_confirm(body).should be_true
+        select
+        when offset = offsets.receive then offset.should eq 2
+        when timeout(5.seconds) then fail "the consumer wasn't woken"
+        end
       end
     end
   end
@@ -629,10 +663,12 @@ describe LavinMQ::AMQP::Stream do
           args = {"x-queue-type": "stream", "x-max-age": "1s"}
           q = ch.queue("stream-max-age", args: AMQP::Client::Arguments.new(args))
           data = Bytes.new(LavinMQ::Config.instance.segment_size)
-          2.times { q.publish_confirm data }
-          sleep 1.02.seconds
-          q.publish_confirm data
-          q.message_count.should eq 1
+          RoughTime.paused do |t|
+            2.times { q.publish_confirm data }
+            t.travel 1.02.seconds
+            q.publish_confirm data
+            q.message_count.should eq 1
+          end
         end
       end
     end
@@ -644,10 +680,12 @@ describe LavinMQ::AMQP::Stream do
           args = {"x-queue-type": "stream", "x-max-age": "1M"}
           q = ch.queue("stream-max-age-policy", args: AMQP::Client::Arguments.new(args))
           data = Bytes.new(LavinMQ::Config.instance.segment_size)
-          2.times { q.publish_confirm data }
-          sleep 1.02.seconds
-          q.publish_confirm data
-          q.message_count.should eq 1
+          RoughTime.paused do |t|
+            2.times { q.publish_confirm data }
+            t.travel 1.02.seconds
+            q.publish_confirm data
+            q.message_count.should eq 1
+          end
         end
       end
     end
@@ -658,11 +696,14 @@ describe LavinMQ::AMQP::Stream do
           args = {"x-queue-type": "stream", "x-max-age": "1M"}
           q = ch.queue("stream-max-age-policy", args: AMQP::Client::Arguments.new(args))
           data = Bytes.new(LavinMQ::Config.instance.segment_size)
-          2.times { q.publish_confirm data }
-          q.message_count.should eq 2
-          sleep 1.02.seconds
-          s.vhosts["/"].add_policy("max", "stream-max-age-policy", "queues", {"max-age" => JSON::Any.new("1s")}, 0i8)
-          q.message_count.should eq 1
+          RoughTime.paused do |t|
+            2.times { q.publish_confirm data }
+            q.message_count.should eq 2
+            t.travel 1.02.seconds
+            s.vhosts["/"].add_policy("max", "stream-max-age-policy", "queues", {"max-age" => JSON::Any.new("1s")}, 0i8)
+            # The policy is applied by a spawned fiber, and must see the paused clock
+            should_eventually(eq 1) { q.message_count }
+          end
         end
       end
     end
@@ -1111,6 +1152,24 @@ describe LavinMQ::AMQP::Stream do
         count_before = MFile.mmap_count
         expect_raises(File::Error) { LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil) }
         MFile.mmap_count.should eq count_before
+      end
+    end
+
+    it "doesn't count an offset for a push whose segment can't be created" do
+      with_datadir do |data_dir|
+        store = LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil)
+        bodysize = LavinMQ::Config.instance.segment_size // 2
+        StreamSpecHelpers.push(store, 2, bodysize)
+        # MFile can't open a directory, as when out of file descriptors
+        next_segment = File.join(data_dir, "msgs.0000000003")
+        Dir.mkdir(next_segment)
+        expect_raises(Exception) { StreamSpecHelpers.push(store, 1, bodysize) }
+        Dir.delete(next_segment)
+        StreamSpecHelpers.push(store, 1, bodysize)
+        store.last_offset.should eq 3
+        store.@segment_first_offset[3].should eq 3
+      ensure
+        store.try &.close
       end
     end
 
@@ -1743,6 +1802,67 @@ describe LavinMQ::AMQP::Stream do
             store.close
           end
         end
+      end
+    end
+
+    it "reads past an empty segment that isn't the write segment" do
+      with_datadir do |data_dir|
+        store = LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil)
+        StreamSpecHelpers.push(store, 3, LavinMQ::Config.instance.segment_size // 2)
+        store.@segments.size.should eq 3
+        store.close
+        # A crash right after a rollover leaves a segment with only the schema version
+        File.open(File.join(data_dir, "msgs.0000000004"), "w", &.write_bytes(LavinMQ::Schema::VERSION))
+
+        store = LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil)
+        # Larger than a segment: rolls over and leaves the empty segment behind
+        StreamSpecHelpers.push(store, 1, LavinMQ::Config.instance.segment_size + 1)
+        store.@segments.last_key.should eq 5
+        cursor = store.cursor(LavinMQ::AMQP::StreamOffset::First.new)
+        offsets = Array(Int64).new
+        while env = store.shift?(cursor)
+          offsets << StreamSpecHelpers.offset_from_headers(env.message.properties.headers)
+        end
+        offsets.should eq [1, 2, 3, 4]
+        # Finding an offset walks the segments too
+        store.find_offset(LavinMQ::AMQP::StreamOffset::Absolute.new(4)).should eq({4i64, 5u32, 4u32})
+        store.find_offset(LavinMQ::AMQP::StreamOffset::Timestamp.new(StreamSpecHelpers::T0 + 1.hour)).should eq({5i64, 5u32, store.@segments[5u32].size.to_u32})
+        store.close
+      end
+    end
+
+    it "keeps the stream running when a consumer reads past an empty segment [#2839]" do
+      queue_name = Random::Secure.hex
+      args = AMQP::Client::Arguments.new({"x-queue-type" => "stream"})
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue(queue_name, args: args)
+          3.times { |i| q.publish_confirm "m#{i}" }
+        end
+        data_dir = s.vhosts["/"].queue(queue_name).as(LavinMQ::AMQP::Stream).@data_dir
+        s.stop
+        # A crash right after a rollover leaves a segment with only the schema version
+        File.open(File.join(data_dir, "msgs.0000000002"), "w", &.write_bytes(LavinMQ::Schema::VERSION))
+        restart_server(s)
+        with_channel(s) do |ch|
+          q = ch.queue(queue_name, args: args)
+          # Larger than a segment: rolls over and leaves the empty segment behind
+          q.publish_confirm "x" * (LavinMQ::Config.instance.segment_size + 1)
+          ch.prefetch 10
+          offsets = Channel(Int64).new(10)
+          q.subscribe(no_ack: false, args: AMQP::Client::Arguments.new({"x-stream-offset" => "first"})) do |msg|
+            offsets.send StreamSpecHelpers.offset_from_headers(msg.properties.headers)
+            msg.ack
+          end
+          {1i64, 2i64, 3i64, 4i64, 5i64}.each do |offset|
+            q.publish_confirm "new" if offset == 5 # the consumer waits at the tail for it
+            select
+            when got = offsets.receive then got.should eq offset
+            when timeout(5.seconds) then fail "no message at offset #{offset}"
+            end
+          end
+        end
+        s.vhosts["/"].queue(queue_name).as(LavinMQ::AMQP::Stream).state.running?.should be_true
       end
     end
 

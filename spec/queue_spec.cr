@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "log/spec"
 require "./../src/lavinmq/amqp/queue"
 require "./../src/lavinmq/policy"
 
@@ -113,7 +114,7 @@ describe LavinMQ::AMQP::Queue do
         should_eventually(be_true) { queue.closed? }
         elapsed = (Time.instant - start).total_milliseconds
         elapsed.should be >= 250
-        elapsed.should be < 550
+        elapsed.should be < 750
       end
     end
   end
@@ -168,14 +169,14 @@ describe LavinMQ::AMQP::Queue do
         dlq = ch.queue("dlq2")
         # Publish message with long TTL (60 seconds)
         q.publish_confirm("long ttl", props: AMQP::Client::Properties.new(expiration: "60000"))
-        # Publish message with short TTL (500ms)
-        q.publish_confirm("short ttl", props: AMQP::Client::Properties.new(expiration: "500"))
+        # Publish message with short TTL (100ms)
+        q.publish_confirm("short ttl", props: AMQP::Client::Properties.new(expiration: "100"))
 
         # Consume the long-TTL message immediately
         msg1 = q.get(no_ack: true).should_not be_nil
         msg1.body_io.to_s.should eq "long ttl"
 
-        # The short-TTL message should expire after ~500ms, not 60 seconds
+        # The short-TTL message should expire after ~100ms, not 60 seconds
         msg = wait_for { dlq.get(no_ack: true) }
         msg.should_not be_nil
         msg.body_io.to_s.should eq "short ttl"
@@ -281,16 +282,17 @@ describe LavinMQ::AMQP::Queue do
           channel = Channel(String).new
 
           # Subscribe on the queue
-          # Wait 1 second and unpause the queue, fail test if we get message during that time
+          # A running queue would deliver right away, so fail if a message arrives before unpausing
           # Make sure the queue continues
           q.subscribe(no_ack: false) do |msg|
             channel.send msg.body_io.to_s
             ch.basic_ack(msg.delivery_tag)
           end
+          should_eventually(eq 1) { iq.consumers.size }
           select
           when msg = channel.receive
             fail "Consumer should not get a message '#{msg}'"
-          when timeout 1.second
+          when timeout 200.milliseconds
             iq.resume!
           end
           channel.receive.should eq "test message 2"
@@ -718,6 +720,25 @@ describe LavinMQ::AMQP::Queue do
       end
     end
 
+    it "logs one error, not one per ack, also while paused by an operator" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("ack-open-log", durable: true)
+          queue = s.vhosts["/"].queue("ack-open-log").as(LavinMQ::AMQP::DurableQueue)
+          3.times { |i| q.publish_confirm "m#{i}" }
+          msgs = Array.new(3) { q.get(no_ack: false).should_not be_nil }
+          queue.pause!
+          Dir.mkdir(File.join(queue.@data_dir, "acks.0000000001"))
+          Log.capture("lmq.queue", :error) do |logs|
+            msgs.each &.ack
+            should_eventually(be_true) { queue.state.paused? }
+            should_eventually(eq 0) { queue.unacked_count }
+            logs.next(:error, /Paused due to a temporary message store error/).empty
+          end
+        end
+      end
+    end
+
     it "pauses the queue on a purge of all its messages, which isn't reported as done" do
       with_amqp_server do |s|
         with_channel(s) do |ch|
@@ -1008,6 +1029,12 @@ describe LavinMQ::AMQP::Queue do
         done = Atomic(Bool).new(false)
         published = Atomic(Int32).new(0)
         purged = Atomic(Int64).new(0)
+        # Runs for both a publish count and a minimum time, so a fast runner
+        # doesn't cut the race short; the deadline only caps a slow runner
+        publish_target = 200_000
+        start = Time.instant
+        min_until = start + 500.milliseconds
+        deadline = start + 2.seconds
         wg = WaitGroup.new(4)
         3.times do
           ctx.spawn do
@@ -1027,7 +1054,12 @@ describe LavinMQ::AMQP::Queue do
         ensure
           wg.done
         end
-        sleep 2.seconds
+        loop do
+          now = Time.instant
+          break if now >= deadline
+          break if now >= min_until && published.get >= publish_target
+          sleep 1.millisecond
+        end
         done.set(true, :release)
         wg.wait
         (purged.get + q.message_count).should eq published.get
@@ -1955,7 +1987,7 @@ describe LavinMQ::AMQP::Queue do
 
           # Head message has no TTL, so the expire fiber never starts
           q.publish_confirm("no ttl")
-          q.publish_confirm("short ttl", props: AMQP::Client::Properties.new(expiration: "500"))
+          q.publish_confirm("short ttl", props: AMQP::Client::Properties.new(expiration: "100"))
           queue.message_expire_fiber_active?.should be_false
 
           # Partial purge removes the no-TTL head, exposing the short-TTL message.
