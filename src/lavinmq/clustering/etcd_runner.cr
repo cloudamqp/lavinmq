@@ -12,12 +12,12 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
 
   @releasing_lease = Atomic(Bool).new(false)
 
-  def self.new(config : Config, on_leader_change : Proc(Nil))
+  def self.new(config : Config, on_leader_change : Proc(Client::Leader?, Nil))
     etcd = Etcd.new(config.clustering_etcd_endpoints)
     new(config, etcd, EtcdCoordinator.new(config, etcd), on_leader_change)
   end
 
-  def initialize(config : Config, @etcd : Etcd, @coordinator : EtcdCoordinator, on_leader_change : Proc(Nil))
+  def initialize(config : Config, @etcd : Etcd, @coordinator : EtcdCoordinator, on_leader_change : Proc(Client::Leader?, Nil))
     super(config, Runner.clustering_id(config), on_leader_change)
     @elected_leader = BoolChannel.new(false)
     # Closed by #stop
