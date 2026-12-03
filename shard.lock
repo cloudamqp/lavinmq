@@ -18,7 +18,7 @@ shards:
 
   mqtt-protocol:
     git: https://github.com/84codes/mqtt-protocol.cr.git
-    version: 0.3.1+git.commit.5dff04e0b21a298cde71a939b20fed150fb371a4
+    version: 0.3.1+git.commit.9b972d1e50c36cf207510d82334b5837e4aa3060
 
   systemd:
     git: https://github.com/84codes/systemd.cr.git
