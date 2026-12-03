@@ -39,7 +39,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     @@raft_context_lock.synchronize { @@raft_context ||= Fiber::ExecutionContext::Concurrent.new("Raft") }
   end
 
-  def initialize(config : Config, on_leader_change : Proc(Nil))
+  def initialize(config : Config, on_leader_change : Proc(Client::Leader?, Nil))
     FileSystem.mkdir_p config.data_dir
     storage = Raft::Storage.new(config.data_dir)
     # Saved before anyone learns the id, so it's never another id after a restart
