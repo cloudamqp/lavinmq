@@ -14,6 +14,10 @@ module LavinMQ::AMQP
       # Redefine @requeued (defined in MessageStore)
       @requeued : RequeuedStore = DelayedRequeuedStore.new
 
+      # Set when a delayed message can't be decoded. Guarded by the queue's
+      # msg_store_lock, like the reads that set it.
+      getter? unreadable = false
+
       private def requeued : DelayedRequeuedStore
         @requeued.as(DelayedRequeuedStore)
       end
@@ -81,6 +85,7 @@ module LavinMQ::AMQP
           msg = BytesMessage.from_bytes(seg.to_slice + sp.position)
           Envelope.new(sp, msg, redelivered: true, segment: seg)
         rescue ex
+          @unreadable = true
           raise MessageStore::Error.new(seg, cause: ex)
         end
       end
@@ -96,6 +101,7 @@ module LavinMQ::AMQP
           @empty.set true if @size.zero?
           Envelope.new(sp, msg, redelivered: true, segment: segment)
         rescue ex
+          @unreadable = true
           raise MessageStore::Error.new(segment, cause: ex)
         end
       end
