@@ -45,6 +45,7 @@ lib LibLavinGC
     fiber_lo : UInt64 # the stack of the fiber the thread runs, set while marking
     fiber_hi : UInt64
     sp : UInt64         # where the thread was suspended
+    acked : Int32       # the stop the thread last suspended for
     cache : UInt32*     # block + 1 the thread allocates from, per kind and size class
     registers : UInt64* # of the thread when it started a collection
     next : ThreadRec*
@@ -145,6 +146,8 @@ module LavinGC
   SCAN_CHUNK = 65536_u64
   # What a collection scans before it wakes the other markers
   SOLO_BYTES = 2_u64 << 20
+  # Minor collections in a row, before a full one frees the old objects no longer in use
+  MAX_MINORS = 32
   NBINS      = 64
   # Written page ranges the kernel reports per call
   NREGIONS = 4096_u64
@@ -236,6 +239,8 @@ module LavinGC
   @@ready = uninitialized LibLavinGC::Marker # {object, finalizer}
   # {mark word, bit} of what a collection kept for finalizers only
   @@kept = uninitialized LibLavinGC::Marker
+  @@ready_count = uninitialized Atomic(UInt64) # of @@ready, to check without the lock
+  @@finalizing = uninitialized Atomic(Int32)   # a thread is running finalizers
 
   # Accounting, in bytes
   @@since_gc = uninitialized Atomic(UInt64)
@@ -263,6 +268,7 @@ module LavinGC
   @@regions = uninitialized LibLavinGC::PageRegion*
   @@full = uninitialized Bool           # the collection in progress
   @@old_live = uninitialized UInt64     # bytes the last full collection kept
+  @@minors = uninitialized UInt32       # minor collections since
   @@dirty_blocks = uninitialized UInt64 # blocks with old objects rescanned by the collection
   @@verify = uninitialized Bool
   {% if flag?(:gc_stress) %}
@@ -491,9 +497,11 @@ module LavinGC
     {% end %}
     # One byte more, so that a pointer just past the object still points into it
     need = size &+ 1
-    if need <= MAX_SMALL
+    if size < MAX_SMALL
       malloc_small(@@size_class[(need &+ 15) >> 4].to_i32, atomic)
     else
+      # Before rounding it up can overflow
+      GC.oom(size) if size >= @@max_blocks << BLOCK_SHIFT
       malloc_large(need, atomic)
     end
   end
@@ -546,6 +554,7 @@ module LavinGC
       @@partial[idx] = @@next[block]
     else
       block = alloc_blocks(1_u64)
+      @@clean_blocks &-= 1 if @@flags[block] & F_DIRTY == 0 && @@clean_blocks > 0
       @@kinds[block] = K_SMALL
       @@clss[block] = cls.to_u8
       @@flags[block] = atomic ? F_DIRTY | F_ATOMIC : F_DIRTY
@@ -591,7 +600,11 @@ module LavinGC
     flag = atomic ? F_DIRTY | F_ATOMIC : F_DIRTY
     dirty = false
     count.times do |i|
-      dirty = true if @@flags[block + i] & F_DIRTY != 0
+      if @@flags[block + i] & F_DIRTY != 0
+        dirty = true
+      elsif @@clean_blocks > 0
+        @@clean_blocks &-= 1
+      end
       @@flags[block + i] = flag
       if i > 0
         @@kinds[block + i] = K_CONT
@@ -878,6 +891,7 @@ module LavinGC
     @@nmarkers = 1
     # The kernel doesn't track the child's writes
     @@generational = false
+    @@finalizing.set(0, :relaxed)
     LibC.pthread_mutex_init(pointerof(@@lock), nil)
   end
 
@@ -904,6 +918,9 @@ module LavinGC
     errno = Errno.value
     rec = @@current
     gen = @@suspend_gen
+    # A signal the collector didn't send, or sent for a stop that's over
+    return if rec.null? || rec.value.acked == gen || @@resume_gen.get(:acquire) == gen
+    rec.value.acked = gen
     rec.value.sp = stack_pointer
     LibC.sem_post(pointerof(@@ack))
     mask = uninitialized LibC::SigsetT
@@ -930,6 +947,8 @@ module LavinGC
   def self.stop_world : Nil
     me = @@current
     @@suspend_gen &+= 1
+    # A suspend signal from elsewhere must not stop the thread that collects
+    me.value.acked = @@suspend_gen
     count = 0
     rec = @@threads
     until rec.null?
@@ -988,10 +1007,14 @@ module LavinGC
     started = Crystal::System::Time.ticks
     full ||= !@@generational || @@gc_no == 0
     full ||= @@live &- @@old_live >= Math.max(4_u64 << 20, @@old_live // 200 &* @@growth_percent) if @@live > @@old_live
+    # Or else old objects that aren't replaced when they're dropped would never be freed
+    full ||= @@minors >= MAX_MINORS
     @@full = full
     @@dirty_blocks = 0_u64
     # What this thread's callers have in registers and on the stack is scanned
     # from here: the collector's own frames below hold no references
+    # Not once the world is stopped: pthread_create takes libc's locks
+    start_helpers unless @@helpers_started || @@nmarkers == 1
     me = @@current
     save_registers(me.value.registers)
     me.value.sp = stack_pointer
@@ -1007,10 +1030,14 @@ module LavinGC
     pause = Crystal::System::Time.ticks &- started
     sweep
     unmark_kept
+    @@ready_count.set(@@ready.top, :relaxed)
     @@gc_no &+= 1
     if full
       @@olds.copy_from(@@marks, @@frontier &* 4)
       @@old_live = @@live
+      @@minors = 0_u32
+    else
+      @@minors &+= 1
     end
     @@before_gc = @@total
     @@since_gc.set(0_u64, :relaxed)
@@ -1301,7 +1328,7 @@ module LavinGC
   @[AlwaysInline]
   private def self.set_mark(index : UInt64, bit : UInt64) : Bool
     marks = @@marks + index
-    return false if marks.value & bit != 0
+    return false if Atomic::Ops.load(marks, :unordered, false) & bit != 0
     Atomic::Ops.atomicrmw(:or, marks, bit, :sequentially_consistent, false) & bit == 0
   end
 
@@ -1383,7 +1410,6 @@ module LavinGC
     # A little work is done sooner alone than by waking the others, which
     # takes long when the CPUs are busy
     return if drain_some(@@markers, SOLO_BYTES)
-    start_helpers unless @@helpers_started
     pool_lock
     @@mark_done = false
     @@idle.set(0, :relaxed)
@@ -1437,7 +1463,7 @@ module LavinGC
         done = @@mark_done
         pool_unlock
         return if done
-        spins += 1
+        spins &+= 1 if spins < 100
         spins < 100 ? Intrinsics.pause : LibLavinGC.sched_yield
         pool_lock
       end
@@ -1631,11 +1657,16 @@ module LavinGC
   # Runs the finalizers of the objects found dead, on the thread that
   # collected, like libgc does
   def self.run_finalizers : Nil
-    return if @@ready.top == 0
+    return if @@ready_count.get(:relaxed) == 0
+    # One at a time: a finalizer that allocates gets here again, and would
+    # run the next one on top of itself, and so on
+    return unless @@finalizing.swap(1, :acquire) == 0
     loop do
       lock
       top = @@ready.top
+      @@ready_count.set(top == 0 ? 0_u64 : top &- 1, :relaxed)
       if top == 0
+        @@finalizing.set(0, :release)
         unlock
         return
       end
@@ -1655,6 +1686,7 @@ module LavinGC
   private def self.sweep : Nil
     NBINS.times { |i| @@bins[i] = NONE }
     (NCLASSES * 2).times { |i| @@partial[i] = NONE }
+    @@clean_blocks = 0_u64 # counted anew, `release` adds what it returns to the OS
     live = 0_u64
     free_blocks = 0_u64
     clean_blocks = 0_u64
@@ -1713,7 +1745,7 @@ module LavinGC
     @@reclaimed = reclaimed > live ? reclaimed &- live : 0_u64
     @@live = live
     @@free_blocks = free_blocks
-    @@clean_blocks = clean_blocks
+    @@clean_blocks &+= clean_blocks
   end
 
   # True if the block is free, or holds nothing that was marked: it's freed then
@@ -1742,8 +1774,10 @@ module LavinGC
     lo = ((first << BLOCK_SHIFT) &+ @@os_page &- 1) & ~(@@os_page &- 1)
     hi = (stop << BLOCK_SHIFT) & ~(@@os_page &- 1)
     return unless hi > lo
-    LibC.madvise(Pointer(Void).new(@@heap_start &+ lo), hi &- lo, LibC::MADV_DONTNEED)
+    # Still holds the old contents if that fails, as it does for locked memory
+    return unless LibC.madvise(Pointer(Void).new(@@heap_start &+ lo), hi &- lo, LibC::MADV_DONTNEED) == 0
     (lo >> BLOCK_SHIFT).upto((hi >> BLOCK_SHIFT) &- 1) { |block| @@flags[block] = 0_u8 }
+    @@clean_blocks &+= (hi &- lo) >> BLOCK_SHIFT
   end
 
   {% if flag?(:gc_stress) %}

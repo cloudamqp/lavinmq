@@ -22,5 +22,6 @@
 # src/lavinmq/shovel/CONTEXT.md.
 
 require "./shovel_test/suite"
+require "../src/stdlib/gc_lavinmq" # the collector of `make GC=lavinmq`, skipped otherwise
 
 ShovelTest::Suite.main

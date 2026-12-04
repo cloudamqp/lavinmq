@@ -121,6 +121,17 @@ describe "GC" do
     table.each { |key, value| value[0].should eq key % 1000 }
   end
 
+  # A generational collector must get to the old objects without being asked to
+  it "frees old objects that were dropped, as allocation goes on" do
+    weak = GCSpec.old_weak_refs(1000)
+    cleared = false
+    2000.times do
+      100_000.times { |i| [i, i, i, i] }
+      break cleared = true if weak.count(&.value.nil?) > 900
+    end
+    cleared.should be_true
+  end
+
   it "reuses the memory of collected objects" do
     GCSpec.collect
     before = GC.stats.heap_size
@@ -172,6 +183,16 @@ module GCSpec
   @[NoInline]
   def self.weak_refs(count : Int32) : Array(WeakRef(Array(Int32)))
     Array.new(count) { |i| WeakRef.new([i]) }
+  end
+
+  # Weak references to objects that a full collection kept, and that nothing refers to anymore
+  @[NoInline]
+  def self.old_weak_refs(count : Int32) : Array(WeakRef(Array(Int32)))
+    objects = Array.new(count) { |i| [i] }
+    refs = objects.map { |object| WeakRef.new(object) }
+    collect
+    objects.clear
+    refs
   end
 
   # Finalizers run after a collection, and an object they freed is reclaimed by the next
