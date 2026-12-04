@@ -43,6 +43,7 @@ module LavinMQ
       getter log, name, user, client_id, socket, connection_info
       getter? clean_session
       @connected_at = RoughTime.unix_ms
+      @closed = Atomic(Bool).new(false)
       @channels = Hash(UInt16, Client::Channel).new
       @session : MQTT::Session?
       @publish_context = PublishContext.new
@@ -136,7 +137,7 @@ module LavinMQ
         @log.warn { "Keepalive timeout (keepalive:#{@keepalive}): #{ex.message}" }
         publish_will
       rescue ex : ::IO::Error
-        @log.error { "Client unexpectedly closed connection: #{ex.message}" } unless @closed
+        @log.error { "Client unexpectedly closed connection: #{ex.message}" } unless @closed.get
         publish_will
       rescue ex
         @log.error(exception: ex) { "Read Loop error" }
@@ -381,16 +382,19 @@ module LavinMQ
       end
 
       # should only be used when server needs to froce close client
+      # Also waits when a close is under way: callers, like a client taking
+      # over this one's session, rely on the read loop having ended
       def close(reason = "")
-        return if @closed
-        @log.info { "Closing connection: #{reason}" }
-        @closed = true
-        close_socket
+        # Several fibers can close at once; only the first logs and closes the socket
+        unless @closed.swap(true)
+          @log.info { "Closing connection: #{reason}" }
+          close_socket
+        end
         @waitgroup.wait
       end
 
       def state
-        @closed ? "closed" : (@broker.vhost.flow? ? "running" : "flow")
+        @closed.get ? "closed" : (@broker.vhost.flow? ? "running" : "flow")
       end
 
       def force_close
@@ -400,7 +404,7 @@ module LavinMQ
       # For closing from the read loop, which then doesn't log the close as
       # unexpected (see #close for closing from elsewhere)
       private def disconnect : Nil
-        @closed = true
+        @closed.set(true)
         close_socket
       end
 
