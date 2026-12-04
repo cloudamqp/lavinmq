@@ -1520,7 +1520,7 @@ module GC
   end
 
   # :nodoc:
-  def self.is_heap_ptr(pointer : Void*) : Bool
+  def self.is_heap_ptr(pointer : Void*) : Bool # ameba:disable Naming/PredicateName
     LavinGC.heap_ptr?(pointer)
   end
 
