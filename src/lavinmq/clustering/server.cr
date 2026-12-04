@@ -48,7 +48,6 @@ module LavinMQ
       def initialize(config : Config, @coordinator : Coordinator, @id : Int32,
                      @ack_timeout : Time::Span = Follower::ACK_TIMEOUT,
                      @isr_retry_interval : Time::Span = 0.5.seconds)
-        Log.info { "ID: #{@id.to_s(36)}" }
         @config = config
         @data_dir = @config.data_dir
         @password = password
@@ -327,14 +326,21 @@ module LavinMQ
         @coordinator.password
       end
 
+      # Guarded by @lock
       @listeners = Array(TCPServer).new(1)
+      @closed = false
 
+      # Closes *server* instead if this server was closed first
       def listen(server : TCPServer)
         server.listen
         # called before accepting followers, no lock needed
         @file_index.lock { |_files, checksums| checksums.restore }
+        listening = @lock.synchronize do
+          @listeners << server unless @closed
+          !@closed
+        end
+        return server.close unless listening
         Log.info { "Listening on #{server.local_address}" }
-        @listeners << server
 
         AcceptLoop.each(server, "Clustering listener") do |socket|
           spawn(name: "Clustering follower") { handle_socket(socket) }
@@ -493,8 +499,9 @@ module LavinMQ
       end
 
       def close
-        @listeners.each &.close
         @lock.synchronize do
+          @closed = true
+          @listeners.each &.close
           @followers.each &.close
           @followers.clear
         end
