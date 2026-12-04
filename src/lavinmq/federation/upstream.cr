@@ -25,6 +25,10 @@ module LavinMQ
         @uri = URI.parse(raw_uri)
       end
 
+      def inspect(io : IO)
+        io << "#<" << self.class << ": " << "@name=" << @name << " @vhost=" << @vhost.name << ">"
+      end
+
       # Copy the upstream's configuration but give the copy its own, empty link
       # tables. Used by upstream sets that override settings per entry; a plain
       # shallow dup would share @q_links/@ex_links with the original.
