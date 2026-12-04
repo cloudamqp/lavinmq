@@ -128,7 +128,7 @@ There is no in-place retry of a failed request; a `Retry` goes straight back to 
 |-----------|---------|
 | Publisher-confirm **ack** | `Confirmed` |
 | Publisher-confirm **nack** (e.g. `x-overflow: reject-publish` on a full destination queue) | `Retry` |
-| Connection or channel error mid-publish | Not an outcome. The error goes through the [reconnect](#reconnection) loop; a `404` channel-close ("queue deleted") stops the shovel. |
+| Connection or channel error mid-publish | Not an outcome. The error goes through the [reconnect](#reconnection) loop. |
 | Pending confirms voided by the destination connection closing | `Retry`. When the destination connection drops on its own the source is still open, so every message in flight on it is requeued there. When the whole shovel is stopping (pause, terminate, abort) the source has already been closed, which requeued them, and the shovel ignores the reports: they count neither as retries nor towards the backoff. |
 
 ## Shovel States
@@ -146,6 +146,10 @@ There is no in-place retry of a failed request; a `Retry` goes straight back to 
 ## Reconnection
 
 Shovels automatically reconnect on failure with a default base delay of 5 seconds. After 10 consecutive retries, the delay grows exponentially, starting from at least 2 seconds, up to 300 seconds. It is never shorter than `reconnect-delay`.
+
+A consumer cancelled by the source broker, for example because the source queue was deleted or its node went away, counts as a failure: the reason is reported in `error` and the shovel reconnects, declaring the source queue again if it is missing.
+
+A `404` from either broker is retried like any other error. A queue whose node is down answers `404` until the node is back, and a missing exchange can be declared later.
 
 A reconnect is a fresh start: both the source and the destination are stopped before the delay, and a [multi-destination](#multi-destination) shovel draws a destination at random again when it restarts.
 
