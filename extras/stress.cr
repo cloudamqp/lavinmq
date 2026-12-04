@@ -12,6 +12,7 @@
 #   bin/lavinmq --data-dir ./tmp/stress --debug
 
 require "amqp-client"
+require "../src/stdlib/gc_lavinmq" # the collector of `make GC=lavinmq`, skipped otherwise
 require "http/client"
 require "option_parser"
 require "uri"
