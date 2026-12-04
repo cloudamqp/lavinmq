@@ -63,6 +63,7 @@ module LavinMQ
           break if should_stop_loop?(run_generation)
           @state = State::Starting
           @stop_lock.synchronize { } # until a #pause has stopped both ends
+          break if should_stop_loop?(run_generation)
           @source.start
           @destination.start
 

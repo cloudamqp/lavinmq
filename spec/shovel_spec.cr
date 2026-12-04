@@ -922,6 +922,28 @@ describe LavinMQ::Shovel do
       end
     end
 
+    it "doesn't start a resumed run that is deleted while a pause waits for a stalled source" do
+      with_amqp_server do |s|
+        source = ShovelSpecHelpers::StallingStopSource.new
+        dest = ShovelSpecHelpers::PauseRaceDestination.new
+        shovel = LavinMQ::Shovel::Runner.new(source, dest, "stalled-delete", s.vhosts["/"])
+        spawn shovel.run
+        wait_for { shovel.running? }
+        spawn shovel.pause
+        source.stop_entered.receive
+        shovel.resume
+        deleted = Channel(Nil).new(1)
+        spawn { shovel.delete; deleted.send nil }
+        wait_for { shovel.terminated? }
+        source.release_stop.close
+        deleted.receive
+        source.starts.get.should eq 1
+      ensure
+        source.try &.release_stop.close
+        shovel.try &.terminate
+      end
+    end
+
     it "should shovel with ack mode on-publish" do
       with_amqp_server do |s|
         vhost = s.vhosts.create("x")
