@@ -55,7 +55,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
         watched.wait # exits if it was lost, see #watch_lease
         return
       end
-      return unless win_election(watched)
+      win_election(watched) || return
       stop_following(elected)
       ensure_in_isr!
       # A stop before this point, e.g. while the replication client closed,
