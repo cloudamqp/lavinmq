@@ -44,6 +44,9 @@ describe "clustering join-during-publish race" do
         end
       end
 
+      queue = s.vhosts["/"].queue("race")
+      wait_for { queue.message_count >= 400 } # publishers are running
+
       # Follower joins WHILE publishing is in flight.
       follower_config = config.dup.tap &.data_dir = follower_dir
       follower_config.metrics_http_port = -1 # no metrics server needed
@@ -54,7 +57,10 @@ describe "clustering join-during-publish race" do
         follower_done.done
       end
 
-      sleep 2.seconds # full-sync and stream while publishing continues
+      # full-sync and stream while publishing continues
+      wait_for { replicator.followers.first?.try &.synced? }
+      joined_at = queue.message_count
+      wait_for { queue.message_count >= joined_at + 200 }
       publishing = false
       publishers.wait
 

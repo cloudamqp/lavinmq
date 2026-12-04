@@ -63,6 +63,9 @@ module LavinMQ
     #   is used. To forward the old value to a replacement, define a setter (and no
     #   getter) on the deprecated property; an option with no replacement defines no
     #   setter and its value is dropped after the warning.
+    # - `reloadable: false` for a setting that's only applied at startup. A reload
+    #   keeps its running value and logs that a restart is required, as code that
+    #   reads it later (e.g. when a follower is promoted) expects the startup value.
     #
     # Parsed by `Config#parse_section`.
     #
@@ -120,7 +123,7 @@ module LavinMQ
       property config_file = ""
 
       @[CliOpt("-D DIRECTORY", "--data-dir=DIRECTORY", "Data directory", section: "options")]
-      @[IniOpt(section: "main")]
+      @[IniOpt(section: "main", reloadable: false)]
       @[EnvOpt("STATE_DIRECTORY")]
       @[EnvOpt("LAVINMQ_DATADIR")]
       property data_dir : String = "/var/lib/lavinmq"
@@ -133,7 +136,7 @@ module LavinMQ
       property bind = "127.0.0.1"
 
       @[CliOpt("-p PORT", "--amqp-port=PORT", "AMQP port to listen on (default: 5672)", section: "bindings")]
-      @[IniOpt(ini_name: port, section: "amqp")]
+      @[IniOpt(ini_name: port, section: "amqp", reloadable: false)]
       @[EnvOpt("LAVINMQ_AMQP_PORT")]
       property amqp_port = 5672
 
@@ -141,37 +144,37 @@ module LavinMQ
       property log_file : String? = nil
 
       @[CliOpt("", "--pidfile=FILE", "Write the process ID to FILE on startup. The file is removed upon graceful shutdown.", section: "options")]
-      @[IniOpt(section: "main")]
+      @[IniOpt(section: "main", reloadable: false)]
       property pidfile : String = ""
 
       @[CliOpt("", "--amqp-bind=BIND", "IP address that the AMQP server will listen on (default: 127.0.0.1)", section: "bindings")]
-      @[IniOpt(ini_name: bind, section: "amqp")]
+      @[IniOpt(ini_name: bind, section: "amqp", reloadable: false)]
       @[EnvOpt("LAVINMQ_AMQP_BIND")]
       property amqp_bind = "127.0.0.1"
 
       @[CliOpt("", "--amqp-unix-path=PATH", "AMQP UNIX path to listen to", section: "bindings")]
-      @[IniOpt(ini_name: unix_path, section: "amqp")]
+      @[IniOpt(ini_name: unix_path, section: "amqp", reloadable: false)]
       property unix_path : String = ""
 
       @[CliOpt("", "--amqps-port=PORT", "AMQPS port to listen on (default: -1)", section: "bindings")]
-      @[IniOpt(ini_name: tls_port, section: "amqp")]
+      @[IniOpt(ini_name: tls_port, section: "amqp", reloadable: false)]
       @[EnvOpt("LAVINMQ_AMQPS_PORT")]
       property amqps_port = 5671
 
       @[CliOpt("", "--mqtt-bind=BIND", "IP address that the MQTT server will listen on (default: 127.0.0.1)", section: "bindings")]
-      @[IniOpt(ini_name: bind, section: "mqtt")]
+      @[IniOpt(ini_name: bind, section: "mqtt", reloadable: false)]
       property mqtt_bind = "127.0.0.1"
 
       @[CliOpt("", "--mqtt-port=PORT", "MQTT port to listen on (default: 1883)", section: "bindings")]
-      @[IniOpt(ini_name: port, section: "mqtt")]
+      @[IniOpt(ini_name: port, section: "mqtt", reloadable: false)]
       property mqtt_port = 1883
 
       @[CliOpt("", "--mqtts-port=PORT", "MQTTS port to listen on (default: 8883)", section: "bindings")]
-      @[IniOpt(ini_name: tls_port, section: "mqtt")]
+      @[IniOpt(ini_name: tls_port, section: "mqtt", reloadable: false)]
       property mqtts_port = 8883
 
       @[CliOpt("", "--mqtt-unix-path=PATH", "MQTT UNIX path to listen to", section: "bindings")]
-      @[IniOpt(ini_name: unix_path, section: "mqtt")]
+      @[IniOpt(ini_name: unix_path, section: "mqtt", reloadable: false)]
       property mqtt_unix_path = ""
 
       @[IniOpt(section: "amqp", transform: ->(v : String) { true?(v) || v.to_u8? == 2 })]
@@ -181,26 +184,26 @@ module LavinMQ
       property proxy_protocol_trusted_sources = Array(IPMatcher).new
 
       @[CliOpt("", "--http-bind=BIND", "IP address that the HTTP server will listen on (default: 127.0.0.1)", section: "bindings")]
-      @[IniOpt(ini_name: bind, section: "mgmt")]
+      @[IniOpt(ini_name: bind, section: "mgmt", reloadable: false)]
       @[EnvOpt("LAVINMQ_HTTP_BIND")]
       property http_bind = "127.0.0.1"
 
       @[CliOpt("", "--http-port=PORT", "HTTP port to listen on (default: 15672)", section: "bindings")]
-      @[IniOpt(ini_name: port, section: "mgmt")]
+      @[IniOpt(ini_name: port, section: "mgmt", reloadable: false)]
       @[EnvOpt("LAVINMQ_HTTP_PORT")]
       property http_port = 15672
 
       @[CliOpt("", "--http-unix-path=PATH", "HTTP UNIX path to listen to", section: "bindings")]
-      @[IniOpt(ini_name: unix_path, section: "mgmt")]
+      @[IniOpt(ini_name: unix_path, section: "mgmt", reloadable: false)]
       property http_unix_path = ""
 
       @[CliOpt("", "--control-unix-path=PATH", "UNIX socket lavinmqctl connects to (default: /tmp/lavinmqctl.sock)", section: "bindings")]
-      @[IniOpt(section: "main")]
+      @[IniOpt(section: "main", reloadable: false)]
       @[EnvOpt("LAVINMQ_CONTROL_UNIX_PATH")]
       property control_unix_path : String = HTTP::DEFAULT_CONTROL_UNIX_PATH
 
       @[CliOpt("", "--https-port=PORT", "HTTPS port to listen on (default: -1)", section: "bindings")]
-      @[IniOpt(ini_name: tls_port, section: "mgmt")]
+      @[IniOpt(ini_name: tls_port, section: "mgmt", reloadable: false)]
       @[EnvOpt("LAVINMQ_HTTPS_PORT")]
       property https_port = 15671
 
@@ -241,11 +244,11 @@ module LavinMQ
       @[IniOpt(section: "main")]
       property? tls_ktls = false
 
-      @[IniOpt(section: "main")]
+      @[IniOpt(section: "main", reloadable: false)]
       @[CliOpt("", "--metrics-http-bind=BIND", "IP address that the Prometheus server will bind to (default: 127.0.0.1)")]
       property metrics_http_bind = "127.0.0.1"
 
-      @[IniOpt(section: "main")]
+      @[IniOpt(section: "main", reloadable: false)]
       @[CliOpt("", "--metrics-http-port=PORT", "HTTP port that prometheus will listen to (default: 15692)")]
       property metrics_http_port = 15692
 
@@ -274,6 +277,9 @@ module LavinMQ
 
       @[IniOpt(section: "amqp")]
       property heartbeat = 300_u16 # second
+
+      # Not in the config file. Grace on top of the heartbeat timeout before a silent client is disconnected
+      property heartbeat_timeout_grace : Time::Span = 5.seconds
 
       @[IniOpt(section: "amqp")]
       property frame_max = 131_072_u32 # bytes
@@ -328,10 +334,13 @@ module LavinMQ
       @[IniOpt(section: "main")]
       property tcp_send_timeout : Int32 = 15 # seconds
 
+      # Not in the config file. How long an HTTP API close waits for the Close frame to reach the client
+      property http_api_force_close_timeout : Time::Span = 5.seconds
+
       @[IniOpt(section: "amqp")]
       property max_message_size = 128 * 1024**2
 
-      @[IniOpt(section: "main")]
+      @[IniOpt(section: "main", reloadable: false)]
       property? log_exchange : Bool = false
 
       @[IniOpt(section: "main")]
@@ -340,7 +349,7 @@ module LavinMQ
       @[IniOpt(section: "main")]
       property free_disk_warn : Int64 = 0_i64 # bytes
 
-      @[IniOpt(section: "main")]
+      @[IniOpt(section: "main", reloadable: false)]
       property load_definitions = "" # path to a JSON definitions file to import on startup
 
       @[IniOpt(section: "main")]
@@ -384,7 +393,7 @@ module LavinMQ
       property default_password_hash : Auth::Password::SHA256Password = DEFAULT_PASSWORD_HASH # Hashed password for default user
 
       @[CliOpt("", "--default-user=USER", "Default user (default: guest)", section: "options")]
-      @[IniOpt(section: "main")]
+      @[IniOpt(section: "main", reloadable: false)]
       @[EnvOpt("LAVINMQ_DEFAULT_USER")]
       property default_user = "guest"
 
@@ -403,39 +412,39 @@ module LavinMQ
       end
 
       @[CliOpt("", "--no-data-dir-lock", "Don't put a file lock in the data directory (default true)", ->(_v : String) { false }, section: "options")]
-      @[IniOpt(section: "main")]
+      @[IniOpt(section: "main", reloadable: false)]
       property? data_dir_lock : Bool = true
 
       @[CliOpt("", "--raise-gc-warn", "Raise on GC warnings", ->(_v : String) { true }, section: "options")]
       property? raise_gc_warn : Bool = false
 
       @[CliOpt("", "--clustering", "Enable clustering", ->(_v : String) { true }, section: "clustering")]
-      @[IniOpt(ini_name: enabled, section: "clustering")]
+      @[IniOpt(ini_name: enabled, section: "clustering", reloadable: false)]
       @[EnvOpt("LAVINMQ_CLUSTERING")]
       property? clustering = false
 
       @[CliOpt("", "--clustering-advertised-uri=URI", "Advertised URI for the clustering server", section: "clustering")]
-      @[IniOpt(ini_name: advertised_uri, section: "clustering")]
+      @[IniOpt(ini_name: advertised_uri, section: "clustering", reloadable: false)]
       @[EnvOpt("LAVINMQ_CLUSTERING_ADVERTISED_URI")]
       property clustering_advertised_uri : String? = nil
 
       @[CliOpt("", "--clustering-bind=BIND", "Listen for clustering followers on this address (default: localhost)", section: "clustering")]
-      @[IniOpt(ini_name: bind, section: "clustering")]
+      @[IniOpt(ini_name: bind, section: "clustering", reloadable: false)]
       @[EnvOpt("LAVINMQ_CLUSTERING_BIND")]
       property clustering_bind = "127.0.0.1"
 
       @[CliOpt("", "--clustering-etcd-endpoints=URIs", "Comma separated host/port pairs (default: 127.0.0.1:2379)", section: "clustering")]
-      @[IniOpt(ini_name: etcd_endpoints, section: "clustering")]
+      @[IniOpt(ini_name: etcd_endpoints, section: "clustering", reloadable: false)]
       @[EnvOpt("LAVINMQ_CLUSTERING_ETCD_ENDPOINTS")]
       property clustering_etcd_endpoints = "localhost:2379"
 
       @[CliOpt("", "--clustering-etcd-prefix=KEY", "Key prefix used in etcd (default: lavinmq)", section: "clustering")]
-      @[IniOpt(ini_name: etcd_prefix, section: "clustering")]
+      @[IniOpt(ini_name: etcd_prefix, section: "clustering", reloadable: false)]
       @[EnvOpt("LAVINMQ_CLUSTERING_ETCD_PREFIX")]
       property clustering_etcd_prefix = "lavinmq"
 
       @[CliOpt("", "--clustering-etcd-lease-ttl=SECONDS", "TTL of the etcd lease, leadership is lost if not renewed within it (default: 10)", section: "clustering")]
-      @[IniOpt(ini_name: etcd_lease_ttl, section: "clustering")]
+      @[IniOpt(ini_name: etcd_lease_ttl, section: "clustering", reloadable: false)]
       @[EnvOpt("LAVINMQ_CLUSTERING_ETCD_LEASE_TTL")]
       property clustering_etcd_lease_ttl = 10
 
@@ -450,7 +459,7 @@ module LavinMQ
       @clustering_max_unsynced_actions = 8192 # deprecated, no longer used
 
       @[CliOpt("", "--clustering-port=PORT", "Listen for clustering followers on this port (default: 5679)", section: "clustering")]
-      @[IniOpt(ini_name: port, section: "clustering")]
+      @[IniOpt(ini_name: port, section: "clustering", reloadable: false)]
       @[EnvOpt("LAVINMQ_CLUSTERING_PORT")]
       property clustering_port = 5679
 
