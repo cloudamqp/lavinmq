@@ -41,7 +41,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
       lease_released.wait
       return
     end
-    return unless win_election(lease_released)
+    win_election(lease_released) || return
     @elected_leader.set(true)
     ensure_in_isr!
     @follow_lock.synchronize { @repli_client.swap(nil) }.try &.close
