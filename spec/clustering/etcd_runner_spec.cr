@@ -322,7 +322,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     rescue SpecExit
       # expect this when etcd nodes are terminated
     end
-    sleep 0.5.seconds
+    # No need to wait for the observer: it starts with the current leader
     spawn(name: "failover1") do
       runner1.run { }
     rescue SpecExit
@@ -331,7 +331,6 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       runner2.run { }
     rescue SpecExit
     end
-    sleep 0.1.seconds
     leader = listen.receive
     case leader
     when .try &.starts_with?(config1.clustering_advertised_uri.to_s)
@@ -385,7 +384,6 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       end
     rescue SpecExit
     end
-    sleep 0.1.seconds
     spawn(name: "stepdown ctrl1") do
       runner1.run { }
     rescue SpecExit
@@ -399,7 +397,8 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     rescue ex : SpecExit
       stepped_down.send ex.code
     end
-    sleep 0.5.seconds # let runner2 queue its election candidacy
+    # runner2's campaign key, named after its lease, shows it has queued its candidacy
+    wait_for { etcd.get("lavinmq/leader/#{runner2.id.to_s(16)}") == LavinMQ::Clustering::Runner.advertised_uri(config2) }
 
     # runner2 falls out of the ISR (e.g. lagging replication) while its
     # candidacy stays queued; the leader then dies.

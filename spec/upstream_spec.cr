@@ -26,6 +26,27 @@ module UpstreamSpecHelpers
     {upstream, upstream_vhost, downstream_vhost}
   end
 
+  class StopDuringPrefetchUpstream < LavinMQ::Federation::Upstream
+    @stop_sent = false
+
+    def prefetch
+      unless @stop_sent
+        @stop_sent = true
+        links.each { |link| spawn link.stop }
+      end
+      super
+    end
+  end
+
+  def self.stop_during_prefetch_upstream(s, **args) : {StopDuringPrefetchUpstream, LavinMQ::VHost}
+    cleanup_vhosts(s)
+    s.vhosts.create("upstream")
+    downstream_vhost = s.vhosts.create("downstream")
+    upstream = StopDuringPrefetchUpstream.new(downstream_vhost, "stop during prefetch",
+      "#{s.amqp_server.url}/upstream", **args, reconnect_delay: 1.millisecond)
+    {upstream, downstream_vhost}
+  end
+
   # A TCP proxy to the AMQP server that holds accepted connections until the
   # gate is closed, to park a link in its upstream connect. `accepted` gets
   # a value for each accepted connection
@@ -595,12 +616,11 @@ describe LavinMQ::Federation::Upstream do
 
     it "should continue after upstream restart", tags: "slow" do
       with_amqp_server do |s|
-        # Use reconnect delay so we have time to see state being stopped
-        # and that we can publish a message before it's reconnected
+        # A long reconnect delay, cut short once the stopped state and the publish are seen
         upstream, upstream_vhost, _downstream_vhost = \
            UpstreamSpecHelpers.setup_federation(s, "ef test upstream restart",
             "upstream_ex",
-            reconnect_delay: 1.second)
+            reconnect_delay: 5.seconds)
         UpstreamSpecHelpers.start_link(upstream)
         s.users.add_permission("guest", "upstream", /.*/, /.*/, /.*/)
         s.users.add_permission("guest", "downstream", /.*/, /.*/, /.*/)
@@ -646,10 +666,9 @@ describe LavinMQ::Federation::Upstream do
             # publish before reconnect
             upstream_ex.publish_confirm "msg2", "rk2"
 
-            # we can make it connect instantly (to speed up specs)
-            # this is because we know the internals of the link and that
-            # a timeout in a select is used together with the event channel
-            link.@state_changed.try_send nil
+            # Shorten the delay and wake the link's select, which only takes a send while it waits there
+            upstream.reconnect_delay = 1.millisecond
+            wait_for { link.@state_changed.try_send?(nil) || !link.state.stopped? }
 
             upstream_ex.publish_confirm "msg3", "rk3"
             msgs.should be_receiving "msg2"
@@ -790,6 +809,15 @@ describe LavinMQ::Federation::Upstream do
   end
 
   describe "QueueLink" do
+    it "stays stopped when it's stopped while it sets its prefetch" do
+      with_amqp_server do |s|
+        upstream, downstream_vhost = UpstreamSpecHelpers.stop_during_prefetch_upstream(s, queue: "uq")
+        downstream_vhost.declare_queue("dq", false, false)
+        link = upstream.link(downstream_vhost.queue("dq"))
+        wait_for { link.state.terminated? }
+      end
+    end
+
     it "terminates when it's stopped while it waits for a consumer" do
       with_amqp_server do |s|
         upstream, _, downstream_vhost = UpstreamSpecHelpers.setup_federation(s, "stop while idle", nil, "uq")
@@ -799,6 +827,17 @@ describe LavinMQ::Federation::Upstream do
         link.stop
         # It consumed from the closed connection, which never returned
         wait_for { link.state.terminated? }
+      end
+    end
+
+    it "stays terminated when it's stopped again" do
+      with_amqp_server do |s|
+        upstream, downstream_vhost = UpstreamSpecHelpers.stop_during_prefetch_upstream(s, queue: "uq")
+        downstream_vhost.declare_queue("dq", false, false)
+        link = upstream.link(downstream_vhost.queue("dq"))
+        wait_for { link.state.terminated? }
+        link.stop
+        link.state.terminated?.should be_true
       end
     end
 
@@ -884,6 +923,15 @@ describe LavinMQ::Federation::Upstream do
   end
 
   describe "ExchangeLink" do
+    it "stays stopped when it's stopped while it sets its prefetch" do
+      with_amqp_server do |s|
+        upstream, downstream_vhost = UpstreamSpecHelpers.stop_during_prefetch_upstream(s, exchange: "upstream_ex")
+        downstream_vhost.declare_exchange("downstream_ex", "topic", false, false)
+        link = upstream.link(downstream_vhost.exchange("downstream_ex"))
+        wait_for { link.state.terminated? }
+      end
+    end
+
     it "should reflect all bindings to upstream exchange" do
       with_amqp_server do |s|
         upstream, upstream_vhost, _ = UpstreamSpecHelpers.setup_federation(s, "ef test bindings", "upstream_ex")
