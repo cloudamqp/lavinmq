@@ -29,11 +29,11 @@ module LavinMQ
 
       record Segment, type : SegmentType, word : Bytes
 
-      @segments : Array(Segment)
+      @segments : Slice(Segment)
 
       def initialize(@key : Array(String))
-        @segments = @key.map do |v|
-          case v
+        @segments = Slice(Segment).new(@key.size) do |i|
+          case v = @key[i]
           when "#" then Segment.new(SegmentType::Hash, Bytes.empty)
           when "*" then Segment.new(SegmentType::Star, Bytes.empty)
           else          Segment.new(SegmentType::Word, v.to_slice)
@@ -41,23 +41,46 @@ module LavinMQ
         end
       end
 
-      # Only the most recent # is retried on a mismatch: an earlier # consuming
-      # more words can't help, since the later one can absorb the same words.
-      # This keeps matching O(words * segments) however many # there are.
       def matches?(rk : RkIterator?) : Bool
         return false unless rk
         segments = @segments
-        return false if segments.empty?
-        pos = 0
+        size = segments.size
         word = rk
+        pos = 0
+        # Fast path up to the first #, no backtracking state needed
+        while pos < size
+          segment = segments.unsafe_fetch(pos)
+          case segment.type
+          in .hash?
+            break
+          in .star?
+            w = word || return false
+            word = w.next
+          in .word?
+            w = word || return false
+            return false unless w.value == segment.word
+            word = w.next
+          end
+          pos += 1
+        end
+        return word.nil? if pos == size
+        match_from_hash(pos, word)
+      end
+
+      # Only the most recent # is retried on a mismatch: an earlier # consuming
+      # more words can't help, since the later one can absorb the same words.
+      # This keeps matching O(words * segments) however many # there are.
+      private def match_from_hash(pos : Int32, word : RkIterator?) : Bool
+        segments = @segments
+        size = segments.size
         hash_pos = -1
         hash_word : RkIterator? = nil
         loop do
-          if pos < segments.size
+          if pos < size
             segment = segments.unsafe_fetch(pos)
             case segment.type
             in .hash?
-              return true if pos == segments.size - 1
+              return true if pos == size - 1
               hash_pos = pos
               hash_word = word
               pos += 1
@@ -78,7 +101,6 @@ module LavinMQ
           elsif word.nil?
             return true
           end
-          return false if hash_pos < 0
           hw = hash_word
           return false unless hw
           hash_word = word = hw.next
