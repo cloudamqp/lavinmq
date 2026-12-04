@@ -57,6 +57,8 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
       @config.clustering_election_timeout.milliseconds, @config.clustering_heartbeat_interval.milliseconds,
       has_data: has_data, prior_in_sync: prior_in_sync, state: state, execution_context: raft_context)
     @coordinator = RaftCoordinator.new(@node, @config.clustering_secret)
+    # The replication server of a term this node leads disconnects it
+    @node.on_member_removed { |id| @replicator.get.try &.drop_follower(id) }
   end
 
   # The clustering id is kept in the raft state, see Raft::HardState. Without

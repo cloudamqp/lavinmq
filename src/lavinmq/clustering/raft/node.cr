@@ -166,7 +166,7 @@ module LavinMQ::Clustering::Raft
     @committed_isr : Set(Int32)? = nil
     @membership : Membership? = nil
     @committed_membership : Membership? = nil
-    @removed_callbacks = Array(Int32 ->).new
+    @member_removed : (Int32 -> Nil)? = nil
     @state_lock = Mutex.new
     @stopped = Channel(Nil).new
     @transport : Transport? = nil
@@ -253,14 +253,9 @@ module LavinMQ::Clustering::Raft
     end
 
     # Called, in a fiber of its own, with the clustering id of every node
-    # that a committed membership change removed, until removed with
-    # #remove_member_removed_listener.
-    def add_member_removed_listener(listener : Int32 ->) : Nil
-      @state_lock.synchronize { @removed_callbacks << listener }
-    end
-
-    def remove_member_removed_listener(listener : Int32 ->) : Nil
-      @state_lock.synchronize { @removed_callbacks.delete(listener) }
+    # that a committed membership change removed
+    def on_member_removed(&block : Int32 -> Nil) : Nil
+      @state_lock.synchronize { @member_removed = block }
     end
 
     # Replicate an ISR change. Blocks until committed (true) or until this
@@ -571,7 +566,7 @@ module LavinMQ::Clustering::Raft
       committed = @core.committed_membership
       changed = false
       removed = Array(Int32).new
-      callbacks = nil
+      callback = nil
       @state_lock.synchronize do
         changed = uri != @leader_uri || leader != @leader
         @leader_uri = uri
@@ -586,7 +581,7 @@ module LavinMQ::Clustering::Raft
             removed.concat(before.members - committed.members)
           end
           @committed_membership = committed
-          callbacks = @removed_callbacks.dup unless removed.empty?
+          callback = @member_removed
         end
       end
       if changed
@@ -596,12 +591,10 @@ module LavinMQ::Clustering::Raft
       log_seeds_if_different(committed)
       log_trust_moved
       log_bootstrap_wait
-      callbacks.try do |cbs|
-        removed.each do |id|
-          Log.info { "Node #{id.to_s(36)} was removed from the cluster" }
-          # Broker code, keep it off the raft context
-          cbs.each { |cb| Fiber::ExecutionContext.default.spawn(name: "raft member removed") { cb.call(id) } }
-        end
+      removed.each do |id|
+        Log.info { "Node #{id.to_s(36)} was removed from the cluster" }
+        # Broker code, keep it off the raft context
+        callback.try { |cb| Fiber::ExecutionContext.default.spawn(name: "raft member removed") { cb.call(id) } }
       end
       @serving.swap(@core.serving_leader?)
     end

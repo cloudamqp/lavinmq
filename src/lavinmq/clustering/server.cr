@@ -50,9 +50,6 @@ module LavinMQ
       # disk via fresh File handles; only the append hot path reads the mmap.
       @file_index : Sync::Shared(Tuple(Hash(String, MFile?), Checksums))
 
-      # Registered with the coordinator while this server is open
-      @member_removed : Int32 ->
-
       # ack_timeout and isr_retry_interval are only lowered by specs
       def initialize(config : Config, @coordinator : Coordinator, @id : Int32,
                      @ack_timeout : Time::Span = Follower::ACK_TIMEOUT,
@@ -64,13 +61,11 @@ module LavinMQ
         # the replication client stored them
         checksums = Checksums.new(@data_dir).tap &.restore
         @file_index = Sync::Shared.new({Hash(String, MFile?).new, checksums}, :unchecked)
-        @member_removed = ->drop_follower(Int32)
-        @coordinator.add_member_removed_listener(@member_removed)
       end
 
       # Disconnects a follower that was removed from the cluster. It stays out
       # of the ISR and is refused when it reconnects.
-      private def drop_follower(id : Int32) : Nil
+      def drop_follower(id : Int32) : Nil
         follower = @lock.synchronize { @followers.find { |f| f.id == id } }
         return unless follower
         Log.warn { "Disconnecting follower id=#{id.to_s(36)}, it was removed from the cluster" }
@@ -618,9 +613,6 @@ module LavinMQ
       # storing the checksums: later writes still change them, see #close
       def fence : Nil
         mark_fenced
-        # A node makes a new server for each term it leads, the coordinator
-        # outlives them
-        @coordinator.remove_member_removed_listener(@member_removed)
         @lock.synchronize do
           @listeners.each &.close
           @followers.each &.close

@@ -21,13 +21,5 @@ module LavinMQ::Clustering
     def member?(node_id : Int32) : Bool
       true
     end
-
-    # Called, from a fiber of its own, with the id of a node that was removed
-    # from the cluster, until removed with #remove_member_removed_listener.
-    def add_member_removed_listener(listener : Int32 ->) : Nil
-    end
-
-    def remove_member_removed_listener(listener : Int32 ->) : Nil
-    end
   end
 end

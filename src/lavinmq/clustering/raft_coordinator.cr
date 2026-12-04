@@ -28,13 +28,5 @@ module LavinMQ::Clustering
     def member?(node_id : Int32) : Bool
       @node.member?(node_id)
     end
-
-    def add_member_removed_listener(listener : Int32 ->) : Nil
-      @node.add_member_removed_listener(listener)
-    end
-
-    def remove_member_removed_listener(listener : Int32 ->) : Nil
-      @node.remove_member_removed_listener(listener)
-    end
   end
 end
