@@ -1,4 +1,5 @@
 require "../spec_helper"
+require "log/spec"
 
 module MqttSpecs
   extend MqttHelpers
@@ -70,6 +71,36 @@ module MqttSpecs
 
               broker.@clients[client_id]?.try(&.same?(new_client)).should be_true
               pingpong(io2).should be_a(MQTT::Protocol::PingResp)
+            end
+          end
+        end
+      end
+
+      it "disconnects on a second CONNECT without logging its credentials [MQTT-3.1.0-2]" do
+        with_server do |server|
+          password = "s3cr3t-pw"
+          server.users.create("creds-user", password)
+          server.users.add_permission "creds-user", "/", /.*/, /.*/, /.*/
+          with_client_io(server) do |io|
+            Log.capture("lmq.*", :trace) do |logs|
+              connack = connect(io, username: "creds-user", password: password.to_slice)
+              connack.as(MQTT::Protocol::Connack).return_code.should eq MQTT::Protocol::Connack::ReturnCode::Accepted
+              connect(io, expect_response: false, username: "creds-user", password: password.to_slice)
+              io.should be_closed
+              entries = logs.@entries
+              wait_for { entries.any?(&.message.starts_with?("Connection disconnected")) }
+
+              password_bytes = password.to_slice.join(", ")
+              entries.each do |entry|
+                text = "#{entry.message} #{entry.exception.try &.message}"
+                text.should_not contain(password)
+                text.should_not contain(password_bytes)
+              end
+              entries.count do |entry|
+                entry.severity.warn? && entry.exception.nil? &&
+                  entry.message == "received unexpected packet: MQTT::Protocol::Connect"
+              end.should eq 1
+              entries.any?(&.severity.error?).should be_false
             end
           end
         end

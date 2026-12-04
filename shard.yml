@@ -37,6 +37,7 @@ dependencies:
     github: 84codes/lz4.cr
   mqtt-protocol:
     github: 84codes/mqtt-protocol.cr
+    branch: claude/hopeful-newton-2gyx8m
 
 development_dependencies:
   ameba:
