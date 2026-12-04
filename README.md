@@ -107,6 +107,10 @@ and links it statically. The fork grows the GC mark stack when thousands of
 connections and queues overflow it, which otherwise makes every collection
 several times slower. `make LIBGC=` links the system libgc instead.
 
+`make GC=lavinmq` builds without libgc, with the experimental collector in
+`src/stdlib/gc_lavinmq.cr` (Linux on x86-64 and arm64 only). See
+[docs/configuration.md](docs/configuration.md#experimental-collector).
+
 `make deps` downloads the shards, JS libraries and libgc source, so that a
 package build can run without network access.
 

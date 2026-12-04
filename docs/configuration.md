@@ -196,6 +196,24 @@ libgc 8.2.12-lavinmq.1, mark stack growth: on
 
 Set the environment variable `GC_DISABLE_GROW_MARK_STACK=1` to switch growth off. libgc reads it at startup, like its other [environment variables](https://github.com/cloudamqp/bdwgc/blob/lavinmq/doc/README.environment) such as `GC_MARKERS`. To link the system libgc instead, build from source with `make LIBGC=`.
 
+### Experimental collector
+
+`make GC=lavinmq` builds LavinMQ without libgc, with a collector written in Crystal for LavinMQ (`src/stdlib/gc_lavinmq.cr`). It runs on Linux on x86-64 and arm64 only, and isn't in the packages or Docker images. Like libgc it's a conservative, non-moving mark and sweep collector that stops all threads while it marks, with parallel marker threads. The startup log shows it:
+
+```
+GC: lavinmq, markers: 4
+```
+
+The GC metrics, `lavinmqctl gc_collect` and the GC pause histogram work as with libgc. It reads these environment variables at startup:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `GC_MARKERS` | CPU cores, at most 16 | Threads that mark during a collection |
+| `LAVINMQ_GC_GROWTH` | `50` | A collection starts when this percentage of what the last one kept has been allocated since, and at least 4 MiB. A higher value collects less often and uses more memory. |
+| `LAVINMQ_GC_LOG` | unset | Set to print a line to stderr for each collection, with its pause, split in stopping the threads and marking, the sweep time, and the live and heap sizes |
+
+For debugging the collector, a build with `-Dgc_stress` reads `LAVINMQ_GC_STRESS=N`, collects on every Nth allocation and overwrites freed objects.
+
 ## Deprecated Options
 
 | Deprecated | Replacement |

@@ -1,6 +1,7 @@
-{% skip_file if flag?(:gc_lavinmq) %}
 require "spec"
+require "weak_ref"
 require "../src/stdlib/gc"
+require "../src/stdlib/gc_lavinmq"
 
 {% if flag?(:patched_libgc) %}
   lib LibGC
@@ -22,6 +23,8 @@ describe "libgc" do
         end
         mark_stack_overflows { GC.collect }.should eq 0
       end
+    {% elsif flag?(:gc_lavinmq) %}
+      with_refs_on_parked_stack { GC.collect }
     {% else %}
       pending!("system libgc, build with make to link cloudamqp/bdwgc") unless ENV["CI"]?
       fail "built without -Dpatched_libgc"
@@ -50,6 +53,108 @@ describe "libgc" do
       fibers.times { done.send nil }
       intact = Array.new(fibers) { results.receive }
       intact.count(false).should eq 0
+    end
+  end
+end
+
+# What LavinMQ relies on from any collector, libgc or `make GC=lavinmq`
+describe "GC" do
+  it "finalizes unreachable objects, and only those" do
+    before = GCSpec::Finalized.count
+    kept = GCSpec.finalizables(1000)
+    GCSpec.finalizables(1000)
+    GCSpec.collect
+    finalized = GCSpec::Finalized.count - before
+    # Conservative: a stale reference on the stack can keep a few
+    finalized.should be > 900
+    finalized.should be <= 1000
+    kept.size.should eq 1000
+  end
+
+  it "clears weak references to collected objects only" do
+    kept = Array.new(1000) { |i| [i] }
+    weak_kept = kept.map { |obj| WeakRef.new(obj) }
+    weak_dropped = GCSpec.weak_refs(1000)
+    GCSpec.collect
+    weak_kept.count { |ref| ref.value.nil? }.should eq 0
+    weak_dropped.count { |ref| ref.value.nil? }.should be > 900
+    kept.each_with_index { |obj, i| obj[0].should eq i }
+  end
+
+  it "keeps objects referenced only by a pointer into them" do
+    [48, 3000, 100_000].each do |size|
+      inside = Array.new(200) do |i|
+        buffer = Pointer(UInt8).malloc(size)
+        size.times { |j| buffer[j] = (i &+ j).to_u8! }
+        buffer + size // 2
+      end
+      GCSpec.collect
+      200.times { Pointer(UInt8).malloc(size).clear(size) }
+      inside.each_with_index do |pointer, i|
+        buffer = pointer - size // 2
+        size.times { |j| buffer[j].should eq (i &+ j).to_u8! }
+      end
+    end
+  end
+
+  it "reuses the memory of collected objects" do
+    GCSpec.collect
+    before = GC.stats.heap_size
+    2000.times { Bytes.new(1 << 20) }    # 2 GiB of large objects
+    2_000_000.times { |i| [i, i, i, i] } # and many small ones
+    (GC.stats.heap_size.to_i64 - before.to_i64).should be < 512_i64 << 20
+  end
+
+  it "keeps what threads allocate while other threads collect" do
+    threads = 4
+    results = Channel(Bool).new
+    threads.times do |t|
+      Fiber::ExecutionContext::Isolated.new("gc-spec-#{t}") do
+        intact = true
+        20.times do
+          list = Array.new(2000) { |i| {t, i, "#{t}-#{i}", Bytes.new(i % 300, t.to_u8)} }
+          Array.new(2000) { |i| "garbage #{i}" }
+          GC.collect if t == 0
+          intact &&= list.each_with_index.all? do |(owner, i, str, bytes), index|
+            owner == t && i == index && str == "#{t}-#{i}" && bytes.size == i % 300 && bytes.all?(t.to_u8)
+          end
+        end
+        results.send intact
+      end
+    end
+    threads.times { results.receive.should be_true }
+  end
+end
+
+module GCSpec
+  class Finalized
+    class_getter count = Atomic(Int32).new(0)
+
+    def self.count : Int32
+      @@count.get
+    end
+
+    def finalize
+      @@count.add(1)
+    end
+  end
+
+  # Not inlined, so that the objects aren't referenced from the caller's stack frame
+  @[NoInline]
+  def self.finalizables(count : Int32) : Array(Finalized)
+    Array.new(count) { Finalized.new }
+  end
+
+  @[NoInline]
+  def self.weak_refs(count : Int32) : Array(WeakRef(Array(Int32)))
+    Array.new(count) { |i| WeakRef.new([i]) }
+  end
+
+  # Finalizers run after a collection, and an object they freed is reclaimed by the next
+  def self.collect : Nil
+    3.times do
+      GC.collect
+      Fiber.yield
     end
   end
 end

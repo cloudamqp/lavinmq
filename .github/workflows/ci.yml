@@ -89,6 +89,14 @@ jobs:
           - arch: arm64
             runner: ubuntu-26.04-arm
             container: 84codes/crystal:1.22.2-ubuntu-26.04
+          - arch: amd64, GC=lavinmq
+            runner: ubuntu-26.04
+            container: 84codes/crystal:1.22.2-ubuntu-26.04
+            make_args: GC=lavinmq
+          - arch: arm64, GC=lavinmq
+            runner: ubuntu-26.04-arm
+            container: 84codes/crystal:1.22.2-ubuntu-26.04
+            make_args: GC=lavinmq
     steps:
       - name: Print Crystal version
         run: crystal -v
@@ -100,7 +108,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Spec
-        run: make test
+        run: make test ${{ matrix.make_args }}
 
   spec_osx:
     name: Spec macOS
