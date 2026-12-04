@@ -21,79 +21,90 @@ module LavinMQ
     end
 
     class TopicBindingKey
-      abstract class Segment
-        abstract def match?(rk) : Bool
+      enum SegmentType : UInt8
+        Word
+        Star
+        Hash
       end
 
-      class HashSegment < Segment
-        def initialize(@next : Segment?)
-        end
+      record Segment, type : SegmentType, word : Bytes
 
-        def match?(rk) : Bool
-          if n = @next
-            return true if n.match?(rk)
-            return false unless rk
-
-            loop do
-              rk = rk.next
-              break unless rk
-              return true if n.match?(rk)
-            end
-            return false
-          end
-          true
-        end
-      end
-
-      class StarSegment < Segment
-        def initialize(@next : Segment?)
-        end
-
-        def match?(rk) : Bool
-          return false unless rk
-          if check = @next
-            n = rk.next
-            check.match?(n)
-          else
-            rk.next.nil?
-          end
-        end
-      end
-
-      class StringSegment < Segment
-        def initialize(@s : Bytes, @next : Segment?)
-        end
-
-        def match?(rk) : Bool
-          return false unless rk
-          return false unless rk.value == @s
-          if check = @next
-            n = rk.next
-            check.match?(n)
-          else
-            rk.next.nil?
-          end
-        end
-      end
-
-      @checker : Segment?
+      @segments : Slice(Segment)
 
       def initialize(@key : Array(String))
-        @checker = @key.reverse_each.reduce(nil) do |prev, v|
-          case v
-          when "#" then HashSegment.new(prev)
-          when "*" then StarSegment.new(prev)
-          else          StringSegment.new(v.to_slice, prev)
+        @segments = Slice(Segment).new(@key.size) do |i|
+          case v = @key[i]
+          when "#" then Segment.new(SegmentType::Hash, Bytes.empty)
+          when "*" then Segment.new(SegmentType::Star, Bytes.empty)
+          else          Segment.new(SegmentType::Word, v.to_slice)
           end
         end
       end
 
-      def matches?(rk) : Bool
+      def matches?(rk : RkIterator?) : Bool
         return false unless rk
-        if checker = @checker
-          checker.match?(rk)
-        else
-          false
+        segments = @segments
+        size = segments.size
+        word = rk
+        pos = 0
+        # Fast path up to the first #, no backtracking state needed
+        while pos < size
+          segment = segments.unsafe_fetch(pos)
+          case segment.type
+          in .hash?
+            break
+          in .star?
+            w = word || return false
+            word = w.next
+          in .word?
+            w = word || return false
+            return false unless w.value == segment.word
+            word = w.next
+          end
+          pos += 1
+        end
+        return word.nil? if pos == size
+        match_from_hash(pos, word)
+      end
+
+      # Only the most recent # is retried on a mismatch: an earlier # consuming
+      # more words can't help, since the later one can absorb the same words.
+      # This keeps matching O(words * segments) however many # there are.
+      private def match_from_hash(pos : Int32, word : RkIterator?) : Bool
+        segments = @segments
+        size = segments.size
+        hash_pos = -1
+        hash_word : RkIterator? = nil
+        loop do
+          if pos < size
+            segment = segments.unsafe_fetch(pos)
+            case segment.type
+            in .hash?
+              return true if pos == size - 1
+              hash_pos = pos
+              hash_word = word
+              pos += 1
+              next
+            in .star?
+              if w = word
+                word = w.next
+                pos += 1
+                next
+              end
+            in .word?
+              if (w = word) && w.value == segment.word
+                word = w.next
+                pos += 1
+                next
+              end
+            end
+          elsif word.nil?
+            return true
+          end
+          hw = hash_word
+          return false unless hw
+          hash_word = word = hw.next
+          pos = hash_pos + 1
         end
       end
 
