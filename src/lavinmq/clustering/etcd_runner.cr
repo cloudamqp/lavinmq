@@ -12,14 +12,16 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
 
   @releasing_lease = Atomic(Bool).new(false)
 
-  def self.new(config : Config)
+  def self.new(config : Config, client_listeners : ClientListeners)
     etcd = Etcd.new(config.clustering_etcd_endpoints)
-    new(config, etcd, EtcdCoordinator.new(config, etcd))
+    new(config, etcd, EtcdCoordinator.new(config, etcd), client_listeners)
   end
 
-  def initialize(config : Config, @etcd : Etcd, @coordinator : EtcdCoordinator)
-    super(config, Runner.clustering_id(config))
+  def initialize(config : Config, @etcd : Etcd, @coordinator : EtcdCoordinator, client_listeners : ClientListeners)
+    super(config, Runner.clustering_id(config), client_listeners)
     @elected_leader = BoolChannel.new(false)
+    # Closed by #stop
+    @stopped = Channel(Nil).new
     # Once elected, see #run, or stopped, the follower monitor makes no
     # replication client
     @follow_lock = Mutex.new
@@ -39,10 +41,11 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
       lease_released.wait
       return
     end
-    @coordinator.campaign(@advertised_uri, @id) # blocks until becoming leader, captures the fencing token
+    win_election(lease_released) || return
     @elected_leader.set(true)
     ensure_in_isr!
     @follow_lock.synchronize { @repli_client.swap(nil) }.try &.close
+    leader_changed # connections wait for this node to serve
     # A stop before this point, e.g. while the replication client closed, must
     # not make this node leader: it would set the ISR to only itself and exit
     if @stopping.get
@@ -99,6 +102,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
       @stopping.set(true)
       @repli_client.swap(nil)
     end
+    @stopped.close
     client.try &.close
     @releasing_lease.set(true)
     release_lease
@@ -110,6 +114,30 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     Log.warn(exception: ex) { "Failed to release lease while stopping, it will expire on its own" }
   end
 
+  # Campaigns in the leader election until this node wins it, which
+  # captures the fencing token. False if #stop comes first, once the lease
+  # watcher has seen it release the lease. The campaign is a long poll that
+  # releasing the lease doesn't end, as etcd waits for the current leader's
+  # key, not ours, so it runs in a fiber of its own, left behind once
+  # stopped. The process exits after #run returns.
+  private def win_election(lease_released : WaitGroup) : Bool
+    result = Channel(Exception?).new(1)
+    spawn(name: "Leader campaign") do
+      @coordinator.campaign(@advertised_uri, @id)
+      result.send nil
+    rescue ex
+      result.send ex
+    end
+    select
+    when ex = result.receive
+      raise ex if ex
+      true
+    when @stopped.receive?
+      lease_released.wait
+      false
+    end
+  end
+
   # Listens for leader change events
   private def follow_leader_changes
     @etcd.elect_listen("#{@config.clustering_etcd_prefix}/leader") do |uri|
@@ -119,6 +147,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
         else
           repli_client.close
           @repli_client.compare_and_set(repli_client, nil)
+          leader_changed
         end
       end
       if uri.nil? # no leader yet
@@ -147,7 +176,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
       end
       r = @follow_lock.synchronize do
         next if @elected_leader.value || @stopping.get # e.g. while waiting for the secret
-        Clustering::Client.new(@config, @id, secret).tap { |c| @repli_client.set(c) }
+        Clustering::Client.new(@config, @id, secret, ->leader_changed).tap { |c| @repli_client.set(c) }
       end
       return unless r
       spawn r.follow(uri), name: "Clustering client #{uri}"

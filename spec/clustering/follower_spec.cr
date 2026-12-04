@@ -16,7 +16,8 @@ private def negotiate(follower, client_socket, header) : Nil
   client_socket.write_bytes password.bytesize.to_u8, IO::ByteFormat::LittleEndian
   client_socket.write password.to_slice
   client_socket.write_bytes 1, IO::ByteFormat::LittleEndian # id
-  follower.negotiate!(password)
+  follower.authenticate!(password)
+  follower.accept!
   client_socket.read_byte.should eq 0u8
 end
 
@@ -25,7 +26,7 @@ module FollowerSpec
   # clustering server spec can reuse them.
 
   describe LavinMQ::Clustering::Follower do
-    describe "#negotiate!" do
+    describe "#authenticate!" do
       it "should raise InvalidStartHeaderError on invalid start header" do
         with_datadir do |data_dir|
           follower_socket, client_socket = FakeSocket.pair
@@ -36,7 +37,7 @@ module FollowerSpec
           client_socket.write invalid_start
 
           expect_raises(LavinMQ::Clustering::InvalidStartHeaderError) do
-            follower.negotiate!("foo")
+            follower.authenticate!("foo")
           end
         ensure
           follower_socket.try &.close
@@ -56,7 +57,7 @@ module FollowerSpec
           client_socket.write password.to_slice
 
           expect_raises(LavinMQ::Clustering::AuthenticationError) do
-            follower.negotiate!("bar")
+            follower.authenticate!("bar")
           end
 
           response = client_socket.read_bytes UInt8, IO::ByteFormat::LittleEndian
@@ -67,7 +68,7 @@ module FollowerSpec
         end
       end
 
-      it "should send 0 on succesful negotiation" do
+      it "sends 0 only once accepted" do
         with_datadir do |data_dir|
           follower_socket, client_socket = FakeSocket.pair
           file_index = FakeFileIndex.new(data_dir)
@@ -79,8 +80,13 @@ module FollowerSpec
           client_socket.write password.to_slice
           client_socket.write_bytes 1, IO::ByteFormat::LittleEndian # id
 
-          follower.negotiate!("foo")
+          follower.authenticate!("foo")
+          # The leader trusts the follower's address first, see Server
+          client_socket.read_timeout = 50.milliseconds
+          expect_raises(IO::TimeoutError) { client_socket.read_byte }
+          client_socket.read_timeout = nil
 
+          follower.accept!
           response = client_socket.read_byte
           response.should eq 0u8
         ensure
@@ -844,7 +850,7 @@ module FollowerSpec
         follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, FakeFileIndex.new(data_dir))
         client_socket.write Bytes['R'.ord, 'E'.ord, 'P'.ord, 'L'.ord, 'I'.ord, 3, 0, 0]
         expect_raises(LavinMQ::Clustering::InvalidStartHeaderError) do
-          follower.negotiate!("foo")
+          follower.authenticate!("foo")
         end
         header = Bytes.new(8)
         client_socket.read_fully(header)

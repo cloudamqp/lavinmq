@@ -4,14 +4,15 @@ require "./client"
 require "./coordinator"
 require "./server"
 require "../runner"
+require "../client_listeners"
 
 # Elects the leader and makes the other nodes follow it. Subclasses do the
 # leader election and ISR storage, e.g. with an etcd cluster (EtcdRunner).
 abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   Log = LavinMQ::Log.for "clustering.runner"
 
-  def self.create(config : Config) : Runner
-    EtcdRunner.new(config)
+  def self.create(config : Config, client_listeners : ClientListeners) : Runner
+    EtcdRunner.new(config, client_listeners)
   end
 
   getter id : Int32
@@ -22,8 +23,9 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   @stopping = Atomic(Bool).new(false)
 
   # *id*: this node's unique id, for tracking the ISR, e.g. the one in
-  # .clustering_id, see .clustering_id
-  def initialize(@config : Config, @id : Int32)
+  # .clustering_id, see .clustering_id. *client_listeners* are told the
+  # leader to forward client connections to, see #leader_changed.
+  def initialize(@config : Config, @id : Int32, @client_listeners : ClientListeners)
     @advertised_uri = Runner.advertised_uri(@config)
     Log.info { "ID: #{@id.to_s(36)}" }
   end
@@ -121,15 +123,23 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   rescue ex : Error
     Log.fatal { ex.message }
     exit 36 # 36 for CF (Cluster Follower)
-  rescue ex : Socket::BindError
-    Log.fatal { ex.message }
-    exit 36 # 36 for CF (Cluster Follower)
   rescue ex
     Log.fatal(exception: ex) { "Unhandled exception while following leader" }
     exit 36 # 36 for CF (Cluster Follower)
   end
 
   private abstract def follow_leader_changes
+
+  # Serializes #leader_changed's calls, so the last one tells the latest
+  # leader, whatever order they ran in
+  @leader_lock = Mutex.new
+
+  # After a change of the replication client, or of its leader host
+  private def leader_changed : Nil
+    @leader_lock.synchronize do
+      @client_listeners.leader = @repli_client.get.try &.leader
+    end
+  end
 
   # The replication client's while following
   def write_metrics(writer) : Nil

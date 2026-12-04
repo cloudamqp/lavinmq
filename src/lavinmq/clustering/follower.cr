@@ -60,10 +60,23 @@ module LavinMQ
         @lz4 = Compress::LZ4::Writer.new(@socket, Compress::LZ4::CompressOptions.new(auto_flush: false, block_mode_linked: true))
       end
 
-      def negotiate!(password) : Nil
+      # Reads the follower's start header and checks its password, raises
+      # AuthenticationError if it's wrong. The follower is told it's
+      # authenticated by #accept!.
+      def authenticate!(password) : Nil
         @socket.read_timeout = 5.seconds # prevent idling non-authed sockets
         validate_header!
-        authenticate!(password)
+        len = @socket.read_bytes UInt8, IO::ByteFormat::LittleEndian
+        client_password = @socket.read_string(len)
+        unless Crypto::Subtle.constant_time_compare(password, client_password)
+          @socket.write_byte 1u8
+          raise AuthenticationError.new
+        end
+      end
+
+      # Tells an authenticated follower so, and reads its id
+      def accept! : Nil
+        @socket.write_byte 0u8
         @id = @socket.read_bytes Int32, IO::ByteFormat::LittleEndian
         Config.instance.apply_tcp_keepalive(@socket)
         @socket.read_timeout = nil # assumed authed followers are well behaving
@@ -202,17 +215,6 @@ module LavinMQ
         else
           @socket.write(StartV2)
           raise InvalidStartHeaderError.new(slice)
-        end
-      end
-
-      private def authenticate!(password) : Nil
-        len = @socket.read_bytes UInt8, IO::ByteFormat::LittleEndian
-        client_password = @socket.read_string(len)
-        if Crypto::Subtle.constant_time_compare(password, client_password)
-          @socket.write_byte 0u8
-        else
-          @socket.write_byte 1u8
-          raise AuthenticationError.new
         end
       end
 
