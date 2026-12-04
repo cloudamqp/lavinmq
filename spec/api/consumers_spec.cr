@@ -18,6 +18,37 @@ describe LavinMQ::HTTP::ConsumersController do
       end
     end
 
+    it "should filter consumers by consumer tag" do
+      with_http_server do |http, s|
+        with_channel(s) do |ch|
+          q = ch.queue("")
+          q.subscribe(tag: "alpha") { }
+          q.subscribe(tag: "beta") { }
+          response = http.get("/api/consumers?page=1&page_size=10&name=alp")
+          response.status_code.should eq 200
+          body = JSON.parse(response.body)
+          body["filtered_count"].should eq 1
+          body["items"].as_a.map(&.["consumer_tag"]).should eq ["alpha"]
+        end
+      end
+    end
+
+    it "should filter stream consumers by consumer tag" do
+      with_http_server do |http, s|
+        with_channel(s) do |ch|
+          ch.prefetch 1
+          q = ch.queue("stream", args: AMQP::Client::Arguments.new({"x-queue-type": "stream"}))
+          q.subscribe(no_ack: false, tag: "alpha") { }
+          q.subscribe(no_ack: false, tag: "beta") { }
+          response = http.get("/api/consumers?page=1&page_size=10&name=alp")
+          response.status_code.should eq 200
+          body = JSON.parse(response.body)
+          body["filtered_count"].should eq 1
+          body["items"].as_a.map(&.["consumer_tag"]).should eq ["alpha"]
+        end
+      end
+    end
+
     it "should return empty array if no consumers" do
       with_http_server do |http, _|
         response = http.get("/api/consumers")
