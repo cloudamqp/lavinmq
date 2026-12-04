@@ -15,6 +15,14 @@
 # * A collection stops the world only to mark, with parallel markers. Sweeping
 #   copies the mark bitmaps to the allocation bitmaps, after the world is
 #   restarted.
+# * Generational: what a full collection kept is old. A minor collection
+#   takes the old objects for live, and marks from the roots and from the old
+#   objects in the pages written since the full collection, which the kernel
+#   tracks (userfaultfd write protection, Linux 6.7). So it only visits what's
+#   newer or changed, and frees the new objects it doesn't reach. Nothing gets
+#   old but in a full collection: an object that's in use for a moment, when
+#   a minor collection happens to run, is freed by the next. Without the
+#   kernel's help all collections are full.
 #
 # Nothing in here may allocate from the GC, raise, or use lazily initialized
 # class variables or constants (those are guarded by `__crystal_once`, which
@@ -36,8 +44,9 @@ lib LibLavinGC
     stack_hi : UInt64
     fiber_lo : UInt64 # the stack of the fiber the thread runs, set while marking
     fiber_hi : UInt64
-    sp : UInt64     # where the thread was suspended
-    cache : UInt32* # block + 1 the thread allocates from, per kind and size class
+    sp : UInt64         # where the thread was suspended
+    cache : UInt32*     # block + 1 the thread allocates from, per kind and size class
+    registers : UInt64* # of the thread when it started a collection
     next : ThreadRec*
   end
 
@@ -66,6 +75,54 @@ lib LibLavinGC
     count : UInt64
   end
 
+  # userfaultfd and PAGEMAP_SCAN, to learn which pages were written
+  UFFDIO_API              = 0xC018AA3F_u64
+  UFFDIO_REGISTER         = 0xC020AA00_u64
+  UFFD_USER_MODE_ONLY     =              1
+  UFFD_FEATURE_WP_UNPOP   = 1_u64 << 13
+  UFFD_FEATURE_WP_ASYNC   = 1_u64 << 15
+  UFFDIO_REGISTER_MODE_WP =          2_u64
+  PAGEMAP_SCAN            = 0xC0606610_u64
+  PAGE_IS_WPALLOWED       =          1_u64
+  PAGE_IS_WRITTEN         =          2_u64
+  PM_SCAN_WP_MATCHING     =          1_u64
+  O_CLOEXEC               =      0o2000000
+  O_NONBLOCK              =         0o4000
+
+  struct UffdioApi
+    api : UInt64
+    features : UInt64
+    ioctls : UInt64
+  end
+
+  struct UffdioRegister
+    start : UInt64
+    len : UInt64
+    mode : UInt64
+    ioctls : UInt64
+  end
+
+  struct PageRegion
+    start : UInt64
+    stop : UInt64
+    categories : UInt64
+  end
+
+  struct PmScanArg
+    size : UInt64
+    flags : UInt64
+    start : UInt64
+    stop : UInt64
+    walk_end : UInt64
+    vec : UInt64
+    vec_len : UInt64
+    max_pages : UInt64
+    category_inverted : UInt64
+    category_mask : UInt64
+    category_anyof_mask : UInt64
+    return_mask : UInt64
+  end
+
   fun mremap(addr : Void*, old_len : LibC::SizeT, new_len : LibC::SizeT, flags : LibC::Int) : Void*
   fun pthread_atfork(prepare : ->, parent : ->, child : ->) : LibC::Int
   fun prctl(option : LibC::Int, ...) : LibC::Int
@@ -86,7 +143,18 @@ module LavinGC
   NONE        = 0xFFFFFFFF_u32
   # Ranges are scanned in pieces of this many bytes, so markers can share big ones
   SCAN_CHUNK = 65536_u64
-  NBINS      =        64
+  # What a collection scans before it wakes the other markers
+  SOLO_BYTES = 2_u64 << 20
+  NBINS      = 64
+  # Written page ranges the kernel reports per call
+  NREGIONS = 4096_u64
+  {% if flag?(:x86_64) %}
+    SYS_USERFAULTFD = 323
+    SYS_IOCTL       =  16
+  {% else %}
+    SYS_USERFAULTFD = 282
+    SYS_IOCTL       =  29
+  {% end %}
 
   K_FREE  = 0_u8
   K_SMALL = 1_u8
@@ -116,6 +184,7 @@ module LavinGC
   @@span = uninitialized UInt32*   # K_LARGE and free runs: blocks; K_CONT: blocks back to the first
   @@next = uninitialized UInt32*   # links free runs and partial blocks
   @@marks = uninitialized UInt64*  # 4 words per block; large: bit 0 of the first
+  @@olds = uninitialized UInt64*   # the marks of the last full collection
   @@allocs = uninitialized UInt64* # 4 words per block; large: object bytes in the first
 
   # Size class tables
@@ -165,6 +234,8 @@ module LavinGC
   @@finalizers = uninitialized LibLavinGC::Table
   @@links = uninitialized LibLavinGC::Table
   @@ready = uninitialized LibLavinGC::Marker # {object, finalizer}
+  # {mark word, bit} of what a collection kept for finalizers only
+  @@kept = uninitialized LibLavinGC::Marker
 
   # Accounting, in bytes
   @@since_gc = uninitialized Atomic(UInt64)
@@ -184,6 +255,23 @@ module LavinGC
   @@stress = uninitialized UInt64
   @@stress_count = uninitialized Atomic(UInt64)
   @@on_pause = uninitialized Void*
+
+  # Generations
+  @@generational = uninitialized Bool # the kernel tracks written pages
+  @@uffd = uninitialized Int32
+  @@pagemap = uninitialized Int32
+  @@regions = uninitialized LibLavinGC::PageRegion*
+  @@full = uninitialized Bool           # the collection in progress
+  @@old_live = uninitialized UInt64     # bytes the last full collection kept
+  @@dirty_blocks = uninitialized UInt64 # blocks with old objects rescanned by the collection
+  @@verify = uninitialized Bool
+  {% if flag?(:gc_stress) %}
+    # For LAVINMQ_GC_VERIFY: a copy of the old memory, which blocks have one,
+    # and which blocks the kernel reported as written
+    @@shadow = uninitialized UInt8*
+    @@shadowed = uninitialized UInt8*
+    @@reported = uninitialized UInt8*
+  {% end %}
 
   # Setup
 
@@ -210,6 +298,7 @@ module LavinGC
     @@span = table(4).as(UInt32*)
     @@next = table(4).as(UInt32*)
     @@marks = table(32).as(UInt64*)
+    @@olds = table(32).as(UInt64*)
     @@allocs = table(32).as(UInt64*)
 
     init_classes
@@ -233,6 +322,8 @@ module LavinGC
     @@nmarkers = markers.to_i32
     @@markers = small_table(markers * sizeof(LibLavinGC::Marker)).as(LibLavinGC::Marker*)
 
+    init_generations(reserve)
+
     LibC.dl_iterate_phdr(->(info, _size, _data) {
       LavinGC.add_segments(info)
       0
@@ -240,6 +331,49 @@ module LavinGC
     install_signal_handlers
     register_thread
     LibLavinGC.pthread_atfork(-> { LavinGC.lock }, -> { LavinGC.unlock }, -> { LavinGC.after_fork })
+  end
+
+  # Asks the kernel to track writes to the heap. That takes Linux 6.7, and
+  # userfaultfd not being disabled (by seccomp, as in some containers).
+  private def self.init_generations(reserve : UInt64) : Nil
+    @@uffd = @@pagemap = -1
+    @@verify = !LibC.getenv("LAVINMQ_GC_VERIFY").null?
+    return if env_int("LAVINMQ_GC_GENERATIONAL", 1_u64) == 0
+    flags = LibLavinGC::O_CLOEXEC | LibLavinGC::O_NONBLOCK | LibLavinGC::UFFD_USER_MODE_ONLY
+    uffd = LibC.syscall(SYS_USERFAULTFD, flags).to_i32
+    return if uffd < 0
+    api = LibLavinGC::UffdioApi.new
+    api.api = 0xAA_u64
+    api.features = LibLavinGC::UFFD_FEATURE_WP_UNPOP | LibLavinGC::UFFD_FEATURE_WP_ASYNC
+    register = LibLavinGC::UffdioRegister.new
+    register.start = @@heap_start
+    register.len = reserve
+    register.mode = LibLavinGC::UFFDIO_REGISTER_MODE_WP
+    pagemap = -1
+    if LibC.syscall(SYS_IOCTL, uffd, LibLavinGC::UFFDIO_API, pointerof(api)) == 0 &&
+       LibC.syscall(SYS_IOCTL, uffd, LibLavinGC::UFFDIO_REGISTER, pointerof(register)) == 0
+      pagemap = LibC.open("/proc/self/pagemap", LibC::O_RDONLY | LibLavinGC::O_CLOEXEC)
+    end
+    if pagemap < 0
+      LibC.close(uffd)
+      return
+    end
+    @@uffd = uffd
+    @@pagemap = pagemap
+    @@regions = small_table(NREGIONS * sizeof(LibLavinGC::PageRegion)).as(LibLavinGC::PageRegion*)
+    @@generational = true
+    {% if flag?(:gc_stress) %}
+      if @@verify
+        @@shadow = map(reserve, LibC::PROT_READ | LibC::PROT_WRITE).as(UInt8*)
+        @@shadowed = map(@@max_blocks, LibC::PROT_READ | LibC::PROT_WRITE).as(UInt8*)
+        @@reported = map(@@max_blocks, LibC::PROT_READ | LibC::PROT_WRITE).as(UInt8*)
+        fatal("can't reserve address space to verify") if @@shadow.null? || @@shadowed.null? || @@reported.null?
+      end
+    {% end %}
+  end
+
+  def self.generational? : Bool
+    @@generational
   end
 
   private def self.map(bytes : UInt64, prot : Int32) : Void*
@@ -416,6 +550,8 @@ module LavinGC
       @@clss[block] = cls.to_u8
       @@flags[block] = atomic ? F_DIRTY | F_ATOMIC : F_DIRTY
       (@@allocs + block.to_u64 * 4).clear(4)
+      (@@marks + block.to_u64 * 4).clear(4)
+      (@@olds + block.to_u64 * 4).clear(4)
     end
     @@owned[block] = 1_u8
     rec.value.cache[idx] = block &+ 1
@@ -450,6 +586,7 @@ module LavinGC
     @@kinds[block] = K_LARGE
     @@span[block] = count.to_u32
     @@marks[block * 4] = 0_u64
+    @@olds[block * 4] = 0_u64
     @@allocs[block * 4] = bytes
     flag = atomic ? F_DIRTY | F_ATOMIC : F_DIRTY
     dirty = false
@@ -475,7 +612,7 @@ module LavinGC
   private def self.alloc_blocks(count : UInt64) : UInt32
     block = take_free(count)
     if block == NONE && @@frontier &+ count > @@max_blocks && @@since_gc.get(:relaxed) > 0
-      collect
+      collect(full: true)
       block = take_free(count)
     end
     if block == NONE
@@ -548,6 +685,7 @@ module LavinGC
     protect(@@span.as(Void*), 4_u64, target)
     protect(@@next.as(Void*), 4_u64, target)
     protect(@@marks.as(Void*), 32_u64, target)
+    protect(@@olds.as(Void*), 32_u64, target)
     protect(@@allocs.as(Void*), 32_u64, target)
     @@committed = target
   end
@@ -619,6 +757,8 @@ module LavinGC
     return unless @@kinds[block] == K_LARGE && pointer.address == start
     lock
     count = @@span[block].to_u64
+    @@marks[block * 4] = 0_u64
+    @@olds[block * 4] = 0_u64
     count.times { |i| @@kinds[block + i] = K_FREE }
     @@free_blocks &+= count
     @@freed_since_gc &+= count << BLOCK_SHIFT
@@ -632,9 +772,11 @@ module LavinGC
   def self.register_thread : LibLavinGC::ThreadRec*
     rec = LibLavinGC.calloc(1, sizeof(LibLavinGC::ThreadRec)).as(LibLavinGC::ThreadRec*)
     cache = LibLavinGC.calloc(NCLASSES * 2, 4).as(UInt32*)
-    fatal("out of memory") if rec.null? || cache.null?
+    registers = LibLavinGC.calloc(12, 8).as(UInt64*)
+    fatal("out of memory") if rec.null? || cache.null? || registers.null?
     rec.value.pthread = LibC.pthread_self
     rec.value.cache = cache
+    rec.value.registers = registers
     if LibC.pthread_getattr_np(rec.value.pthread, out attr) != 0
       fatal("pthread_getattr_np failed")
     end
@@ -675,6 +817,7 @@ module LavinGC
     @@current = Pointer(LibLavinGC::ThreadRec).null
     unlock
     LibC.free(cache.as(Void*))
+    LibC.free(rec.value.registers.as(Void*))
     LibC.free(rec.as(Void*))
   end
 
@@ -733,6 +876,8 @@ module LavinGC
     end
     @@threads = rec
     @@nmarkers = 1
+    # The kernel doesn't track the child's writes
+    @@generational = false
     LibC.pthread_mutex_init(pointerof(@@lock), nil)
   end
 
@@ -822,7 +967,7 @@ module LavinGC
       return if @@stress == 0 || @@disabled != 0
       return unless @@stress_count.add(1_u64, :relaxed) % @@stress == @@stress &- 1
       lock
-      collect
+      collect(full: @@stress_count.get(:relaxed) // @@stress % 8 == 0)
       unlock
       run_finalizers
     end
@@ -830,25 +975,43 @@ module LavinGC
 
   def self.collect_now : Nil
     lock
-    collect
+    collect(full: true)
     unlock
     run_finalizers
   end
 
-  # With the lock held
-  private def self.collect : Nil
+  # With the lock held. A minor collection, unless a full one is asked for or
+  # due: when the new objects in use are half of what may be allocated
+  # between two collections. A minor collection visits them all, and the old
+  # ones they replaced are only freed by a full one.
+  private def self.collect(full : Bool = false) : Nil
     started = Crystal::System::Time.ticks
+    full ||= !@@generational || @@gc_no == 0
+    full ||= @@live &- @@old_live >= Math.max(4_u64 << 20, @@old_live // 200 &* @@growth_percent) if @@live > @@old_live
+    @@full = full
+    @@dirty_blocks = 0_u64
+    # What this thread's callers have in registers and on the stack is scanned
+    # from here: the collector's own frames below hold no references
+    me = @@current
+    save_registers(me.value.registers)
+    me.value.sp = stack_pointer
     # No thread is switching fibers past this, so each runs on the stack of its current fiber
     @@rwlock.write_lock
     stop_world
     stopped = Crystal::System::Time.ticks
     mark
+    full = @@full
     marked = Crystal::System::Time.ticks
     start_world
     @@rwlock.write_unlock
     pause = Crystal::System::Time.ticks &- started
     sweep
+    unmark_kept
     @@gc_no &+= 1
+    if full
+      @@olds.copy_from(@@marks, @@frontier &* 4)
+      @@old_live = @@live
+    end
     @@before_gc = @@total
     @@since_gc.set(0_u64, :relaxed)
     @@freed_since_gc = 0_u64
@@ -857,9 +1020,9 @@ module LavinGC
       Proc(UInt64, Nil).new(@@on_pause, Pointer(Void).null).call(pause)
     end
     if @@log
-      Crystal::System.print_error "GC #%llu: paused %llu us (stop %llu, mark %llu), sweep %llu us, live %llu KiB, heap %llu KiB\n",
-        @@gc_no, pause // 1000, (stopped &- started) // 1000, (marked &- stopped) // 1000,
-        (Crystal::System::Time.ticks &- started &- pause) // 1000, @@live >> 10, @@frontier << 2
+      Crystal::System.print_error "GC #%llu %s: paused %llu us (stop %llu, mark %llu), sweep %llu us, live %llu KiB, heap %llu KiB, rescanned %llu KiB\n",
+        @@gc_no, full ? "full" : "minor", pause // 1000, (stopped &- started) // 1000, (marked &- stopped) // 1000,
+        (Crystal::System::Time.ticks &- started &- pause) // 1000, @@live >> 10, @@frontier << 2, @@dirty_blocks << 2
     end
   end
 
@@ -871,6 +1034,29 @@ module LavinGC
 
   private def self.mark : Nil
     marker = @@markers
+    # On failure to learn what was written, everything is marked afresh
+    unless @@full
+      @@marks.copy_from(@@olds, @@frontier &* 4)
+      @@full = true unless push_written(marker)
+    end
+    if @@full
+      marker.value.top = 0_u64
+      @@marks.clear(@@frontier &* 4)
+      reset_written
+    end
+    {% if flag?(:gc_stress) %}
+      if @@verify && @@generational
+        @@full ? copy_shadow : verify
+      end
+    {% end %}
+    push_roots(marker)
+    mark_parallel
+    clear_links
+    mark_finalizable(marker)
+    drop_dead_links
+  end
+
+  private def self.push_roots(marker : LibLavinGC::Marker*) : Nil
     @@nroots.times { |i| push(marker, @@root_lo[i], @@root_hi[i] &- @@root_lo[i]) }
     start = @@starting
     until start.null?
@@ -882,11 +1068,116 @@ module LavinGC
     Fiber.unsafe_each do |fiber|
       fiber.push_gc_roots unless fiber.running?
     end
-    mark_parallel
-    clear_links
-    mark_finalizable(marker)
-    drop_dead_links
   end
+
+  # The heap's pages written since the last call with *reset*, which makes
+  # the kernel track them anew. False if it fails to.
+  private def self.each_written(reset : Bool, & : UInt64, UInt64 ->) : Bool
+    arg = LibLavinGC::PmScanArg.new
+    arg.size = sizeof(LibLavinGC::PmScanArg).to_u64
+    arg.flags = reset ? LibLavinGC::PM_SCAN_WP_MATCHING : 0_u64
+    arg.start = @@heap_start
+    # Not past what's in use: untouched pages count as written
+    arg.stop = @@heap_start &+ (((@@frontier << BLOCK_SHIFT) &+ @@os_page &- 1) & ~(@@os_page &- 1))
+    arg.vec = @@regions.address
+    arg.vec_len = NREGIONS
+    arg.category_mask = LibLavinGC::PAGE_IS_WPALLOWED | LibLavinGC::PAGE_IS_WRITTEN
+    arg.return_mask = LibLavinGC::PAGE_IS_WRITTEN
+    while arg.start < arg.stop
+      count = LibC.syscall(SYS_IOCTL, @@pagemap, LibLavinGC::PAGEMAP_SCAN, pointerof(arg))
+      return false if count < 0
+      count.times do |i|
+        yield @@regions[i].start, @@regions[i].stop
+      end
+      break if arg.walk_end == 0 || arg.walk_end >= arg.stop
+      arg.start = arg.walk_end
+    end
+    true
+  end
+
+  private def self.reset_written : Nil
+    return unless @@generational
+    @@generational = false unless each_written(true) { }
+  end
+
+  # Queues the old objects in the pages written since the full collection for
+  # scanning: they may refer to new ones by now. Those in other pages only
+  # refer to old objects.
+  private def self.push_written(marker : LibLavinGC::Marker*) : Bool
+    frontier = @@frontier
+    {% if flag?(:gc_stress) %}
+      @@reported.clear(frontier) if @@verify
+    {% end %}
+    ok = each_written(false) do |start, stop|
+      block = (start &- @@heap_start) >> BLOCK_SHIFT
+      last = Math.min((stop &- @@heap_start) >> BLOCK_SHIFT, frontier)
+      while block < last
+        {% if flag?(:gc_stress) %}
+          @@reported[block] = 1_u8 if @@verify
+        {% end %}
+        push_old(marker, block)
+        block &+= 1
+      end
+    end
+    @@generational = false unless ok
+    ok
+  end
+
+  @[AlwaysInline]
+  private def self.push_old(marker : LibLavinGC::Marker*, block : UInt64) : Nil
+    return unless @@flags[block] & F_ATOMIC == 0
+    kind = @@kinds[block]
+    if kind == K_SMALL
+      size = @@class_size[@@clss[block]].to_u64
+      base = @@heap_start &+ (block << BLOCK_SHIFT)
+      any = false
+      4.times do |w|
+        bits = @@marks[block &* 4 &+ w]
+        any = true if bits != 0
+        # Runs of marked slots
+        while bits != 0
+          first = bits.trailing_zeros_count.to_u64
+          run = (~(bits >> first)).trailing_zeros_count.to_u64
+          push(marker, base &+ (w.to_u64 &* 64 &+ first) &* size, run &* size)
+          break if first &+ run >= 64
+          bits &= UInt64::MAX << (first &+ run)
+        end
+      end
+      @@dirty_blocks &+= 1 if any
+    elsif kind != K_FREE
+      head = kind == K_CONT ? block &- @@span[block] : block
+      return unless @@marks[head &* 4] & 1 != 0
+      offset = (block &- head) << BLOCK_SHIFT
+      bytes = @@allocs[head &* 4]
+      return unless offset < bytes
+      push(marker, @@heap_start &+ (block << BLOCK_SHIFT), Math.min(BLOCK_SIZE, bytes &- offset))
+      @@dirty_blocks &+= 1
+    end
+  end
+
+  {% if flag?(:gc_stress) %}
+    # In a full collection, right after the kernel was told to track writes anew
+    private def self.copy_shadow : Nil
+      @@frontier.times do |block|
+        keep = @@kinds[block] != K_FREE && @@flags[block] & F_ATOMIC == 0
+        @@shadowed[block] = keep ? 1_u8 : 0_u8
+        (@@shadow + (block << BLOCK_SHIFT)).copy_from(Pointer(UInt8).new(@@heap_start &+ (block << BLOCK_SHIFT)), BLOCK_SIZE) if keep
+      end
+    end
+
+    # Checks what minor collections rely on: memory that isn't reported as
+    # written is as it was in the last full collection
+    private def self.verify : Nil
+      @@frontier.times do |block|
+        next unless @@shadowed[block] == 1 && @@reported[block] == 0
+        memory = Pointer(UInt8).new(@@heap_start &+ (block << BLOCK_SHIFT))
+        next if memory.memcmp(@@shadow + (block << BLOCK_SHIFT), BLOCK_SIZE) == 0
+        Crystal::System.print_error "GC: block %llu (kind %d, class %d, flags %d) was written, the kernel didn't report it\n",
+          block, @@kinds[block].to_i32, @@clss[block].to_i32, @@flags[block].to_i32
+        LibLavinGC.abort
+      end
+    end
+  {% end %}
 
   # Called by `Fiber#push_gc_roots`, for each fiber that isn't running
   def self.push_stack(top : Void*, bottom : Void*) : Nil
@@ -908,11 +1199,9 @@ module LavinGC
       end
     end
 
-    # The registers this thread hasn't saved on its stack yet
-    registers = uninitialized UInt64[12]
-    save_registers(registers.to_unsafe)
+    # This thread's registers, and its stack above the collector's own frames
     me = @@current
-    me.value.sp = stack_pointer
+    push(marker, me.value.registers.address, 96_u64)
 
     rec = @@threads
     until rec.null?
@@ -982,7 +1271,7 @@ module LavinGC
 
   # Marks the object *word* points into, if any, and queues it for scanning
   @[AlwaysInline]
-  private def self.mark_candidate(marker : LibLavinGC::Marker*, word : UInt64) : Nil
+  private def self.mark_candidate(marker : LibLavinGC::Marker*, word : UInt64, kept = false) : Nil # ameba:disable Metrics/CyclomaticComplexity
     offset = word &- @@heap_start
     return unless offset < (@@frontier << BLOCK_SHIFT)
     block = offset >> BLOCK_SHIFT
@@ -995,12 +1284,14 @@ module LavinGC
       bit = 1_u64 << (slot & 63)
       return unless @@allocs[index] & bit != 0
       return unless set_mark(index, bit)
+      push(pointerof(@@kept), index, bit) if kept
       return unless @@flags[block] & F_ATOMIC == 0
       size = @@class_size[cls].to_u64
       push(marker, @@heap_start &+ (block << BLOCK_SHIFT) &+ slot &* size, size)
     elsif kind != K_FREE
       block &-= @@span[block] if kind == K_CONT
       return unless set_mark(block &* 4, 1_u64)
+      push(pointerof(@@kept), block &* 4, 1_u64) if kept
       return unless @@flags[block] & F_ATOMIC == 0
       push(marker, @@heap_start &+ (block << BLOCK_SHIFT), @@allocs[block &* 4])
     end
@@ -1027,20 +1318,21 @@ module LavinGC
   end
 
   @[AlwaysInline]
-  private def self.scan(marker : LibLavinGC::Marker*, address : UInt64, bytes : UInt64) : Nil
+  private def self.scan(marker : LibLavinGC::Marker*, address : UInt64, bytes : UInt64, kept = false) : Nil
     pointer = Pointer(UInt64).new(address)
     stop = pointer + (bytes >> 3)
     heap_start = @@heap_start
     heap_bytes = @@frontier << BLOCK_SHIFT
     while pointer < stop
       word = pointer.value
-      mark_candidate(marker, word) if word &- heap_start < heap_bytes
+      mark_candidate(marker, word, kept) if word &- heap_start < heap_bytes
       pointer += 1
     end
   end
 
   # Scans the ranges on the marker's stack, and what they lead to
-  private def self.drain(marker : LibLavinGC::Marker*) : Nil
+  @[AlwaysInline]
+  private def self.drain(marker : LibLavinGC::Marker*, kept = false) : Nil
     while (top = marker.value.top) > 0
       top &-= 1
       marker.value.top = top
@@ -1050,8 +1342,27 @@ module LavinGC
         push(marker, address &+ SCAN_CHUNK, bytes &- SCAN_CHUNK)
         bytes = SCAN_CHUNK
       end
-      scan(marker, address, bytes)
+      scan(marker, address, bytes, kept)
     end
+  end
+
+  # Scans up to about *budget* bytes, true if nothing is left
+  private def self.drain_some(marker : LibLavinGC::Marker*, budget : UInt64) : Bool
+    scanned = 0_u64
+    while (top = marker.value.top) > 0
+      return false if scanned >= budget
+      top &-= 1
+      marker.value.top = top
+      address = marker.value.base[top &* 2]
+      bytes = marker.value.base[top &* 2 &+ 1]
+      if bytes > SCAN_CHUNK
+        push(marker, address &+ SCAN_CHUNK, bytes &- SCAN_CHUNK)
+        bytes = SCAN_CHUNK
+      end
+      scan(marker, address, bytes)
+      scanned &+= bytes
+    end
+    true
   end
 
   private def self.pool_lock : Nil
@@ -1069,6 +1380,9 @@ module LavinGC
       drain(@@markers)
       return
     end
+    # A little work is done sooner alone than by waking the others, which
+    # takes long when the CPUs are busy
+    return if drain_some(@@markers, SOLO_BYTES)
     start_helpers unless @@helpers_started
     pool_lock
     @@mark_done = false
@@ -1273,7 +1587,8 @@ module LavinGC
   # Finds the objects to finalize: those not reached, also not from another
   # object with a finalizer, so that the one referring to the other is
   # finalized first. They are kept, with all they refer to, until their
-  # finalizer ran.
+  # finalizer ran: for this collection, `unmark_kept` makes them new again
+  # after the sweep, so the next collection frees them, a minor one too.
   private def self.mark_finalizable(marker : LibLavinGC::Marker*) : Nil
     table = pointerof(@@finalizers)
     return if table.value.count == 0
@@ -1286,9 +1601,9 @@ module LavinGC
       pointer = Pointer(UInt64).new(start)
       (size >> 3).times do |i|
         word = pointer[i]
-        mark_candidate(marker, word) unless word &- start < size
+        mark_candidate(marker, word, true) unless word &- start < size
       end
-      drain(marker)
+      drain(marker, true)
     end
     ready = pointerof(@@ready)
     table.value.cap.times do |slot|
@@ -1296,9 +1611,21 @@ module LavinGC
       next if marked?(object)
       push(ready, object, table.value.vals[slot])
       table_delete(table, slot)
-      mark_candidate(marker, object)
+      mark_candidate(marker, object, true)
     end
-    drain(marker)
+    drain(marker, true)
+  end
+
+  # Before a full collection's marks are taken for the old objects. Nothing
+  # old refers to these, but through a page that's written from now on: until
+  # this collection nothing reachable did.
+  private def self.unmark_kept : Nil
+    kept = pointerof(@@kept)
+    kept.value.top.times do |i|
+      index = kept.value.base[i &* 2]
+      @@marks[index] = @@marks[index] & ~kept.value.base[i &* 2 &+ 1]
+    end
+    kept.value.top = 0_u64
   end
 
   # Runs the finalizers of the objects found dead, on the thread that
@@ -1374,11 +1701,9 @@ module LavinGC
             @@partial[idx] = block.to_u32
           end
         end
-        marks.clear(4)
         live &+= used &* size
         block &+= 1
       else
-        @@marks[block * 4] = 0_u64
         live &+= @@span[block].to_u64 << BLOCK_SHIFT
         block &+= @@span[block]
       end
