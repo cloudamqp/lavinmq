@@ -267,7 +267,7 @@ The username field can include a vhost using the format `vhost:username`. If no 
 
 ### Client ID Validation
 
-By default any client_id is accepted. Since the client_id is chosen freely by the client, it cannot be trusted for identity purposes on its own. The `client_id_validation` setting ties it to the authenticated username:
+By default any client_id of at most 250 bytes is accepted. Since the client_id is chosen freely by the client, it cannot be trusted for identity purposes on its own. The `client_id_validation` setting ties it to the authenticated username:
 
 - `username`: the client_id must be equal to the username
 
@@ -285,3 +285,4 @@ Note that connecting with a client_id already in use takes over that session, so
   - A PUBLISH to a longer topic closes the connection, with a warning in the broker log. Such a publish can never succeed, and MQTT 3.1.1 has no way to reject a single PUBLISH, so the disconnect is the only signal the client can get.
   - A CONNECT with a will topic longer than 255 bytes is refused: the connection is closed, with a warning in the broker log.
   - A SUBSCRIBE with a longer topic filter gets return code `0x80` (failure) for that filter.
+- Client IDs can be at most 250 bytes, while MQTT allows 65535. A session is a queue named `mqtt.<client_id>`, and queue names can be at most 255 bytes. A CONNECT with a client ID of 251 to 255 bytes is refused with return code 2 (identifier rejected). A CONNECT with a client ID longer than 255 bytes is refused: the connection is closed without a CONNACK, with a warning in the broker log.
