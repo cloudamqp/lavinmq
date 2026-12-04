@@ -283,18 +283,24 @@ module LavinMQ
         @client
       end
 
-      def client=(client : MQTT::Client?)
-        @client_lock.synchronize { attach(client) }
+      # A no-op for the attached client, whose in-flight messages must not be resent
+      def attach(client : MQTT::Client) : Nil
+        @client_lock.synchronize { self.client = client unless @client.same?(client) }
       end
 
-      # Detaches *client*, unless another connection has replaced it
-      def detach(client : MQTT::Client) : Nil
+      # Returns false if another client has taken the session over
+      def detach(client : MQTT::Client) : Bool
         @client_lock.synchronize do
-          attach(nil) if @client.same?(client)
+          if @client.same?(client)
+            self.client = nil
+            true
+          else
+            @client.nil?
+          end
         end
       end
 
-      private def attach(client : MQTT::Client?)
+      private def client=(client : MQTT::Client?)
         return if closed?
         @last_get_time = RoughTime.instant
 
