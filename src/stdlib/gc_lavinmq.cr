@@ -49,10 +49,12 @@ lib LibLavinGC
   end
 
   # A stack of {address, bytes} ranges to scan
+  # Padded so that the markers' stack tops aren't in the same cache line
   struct Marker
     base : UInt64*
     top : UInt64
     cap : UInt64
+    pad : UInt64[13]
   end
 
   # Open addressing hash table, of nonzero addresses
@@ -64,7 +66,7 @@ lib LibLavinGC
     count : UInt64
   end
 
-  fun mremap(old : Void*, old_size : LibC::SizeT, new_size : LibC::SizeT, flags : LibC::Int, ...) : Void*
+  fun mremap(addr : Void*, old_len : LibC::SizeT, new_len : LibC::SizeT, flags : LibC::Int) : Void*
   fun pthread_atfork(prepare : ->, parent : ->, child : ->) : LibC::Int
   fun prctl(option : LibC::Int, ...) : LibC::Int
   fun calloc(n : LibC::SizeT, size : LibC::SizeT) : Void*
@@ -151,7 +153,7 @@ module LavinGC
   @@pool = uninitialized LibLavinGC::Marker
   @@pool_lock = uninitialized Atomic(Int32)
   @@pool_count = uninitialized Atomic(UInt64)
-  @@idle = uninitialized Int32
+  @@idle = uninitialized Atomic(Int32)
   @@mark_done = uninitialized Bool
   @@in_loop = uninitialized Atomic(Int32)
   @@mark_gen = uninitialized Int32
@@ -1070,7 +1072,7 @@ module LavinGC
     start_helpers unless @@helpers_started
     pool_lock
     @@mark_done = false
-    @@idle = 0
+    @@idle.set(0, :relaxed)
     pool_unlock
     LibC.pthread_mutex_lock(pointerof(@@mark_mutex))
     @@mark_gen &+= 1
@@ -1082,13 +1084,13 @@ module LavinGC
     end
   end
 
-  # Markers scan their own stack, give half away when others ran out, and
-  # take from the pool when theirs is empty. Marking is done when all are idle
+  # Markers scan their own stack, give half away when another has none and
+  # the pool is empty, and take from the pool when theirs is empty. Marking is done when all are idle
   # and the pool is empty.
   private def self.mark_loop(marker : LibLavinGC::Marker*) : Nil
     loop do
       while (top = marker.value.top) > 0
-        if top > 64 && @@pool_count.get(:relaxed) == 0
+        if top > 1 && @@idle.get(:relaxed) != 0 && @@pool_count.get(:relaxed) == 0
           share(marker)
           top = marker.value.top
         end
@@ -1108,16 +1110,16 @@ module LavinGC
         pool_unlock
         return
       end
-      @@idle += 1
+      @@idle.add(1, :relaxed)
       spins = 0
       loop do
         if @@pool.top > 0
           take(marker)
-          @@idle -= 1
+          @@idle.sub(1, :relaxed)
           pool_unlock
           break
         end
-        @@mark_done = true if @@idle == @@nmarkers
+        @@mark_done = true if @@idle.get(:relaxed) == @@nmarkers
         done = @@mark_done
         pool_unlock
         return if done

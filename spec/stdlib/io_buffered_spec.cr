@@ -594,29 +594,37 @@ class RecordingIO < IO
   end
 end
 
-lib LibGC
-  fun get_warn_proc = GC_get_warn_proc : WarnProc
-end
+{% unless flag?(:gc_lavinmq) %}
+  lib LibGC
+    fun get_warn_proc = GC_get_warn_proc : WarnProc
+  end
+{% end %}
 
 module FinalizationCycles
   class_getter tracked = Array(UInt64).new
   @@count = 0
 
-  def self.count(&) : Int32
-    @@count = 0
-    previous = LibGC.get_warn_proc
-    LibGC.set_warn_proc ->(_msg : LibC::Char*, arg : LibGC::Word) do
-      @@count += 1 if @@tracked.includes?(arg.to_u64)
+  {% if flag?(:gc_lavinmq) %}
+    def self.count(&) : Int32
+      pending!("counts libgc finalization cycle warnings")
     end
-    yield
-    3.times do
-      GC.collect
-      Fiber.yield
+  {% else %}
+    def self.count(&) : Int32
+      @@count = 0
+      previous = LibGC.get_warn_proc
+      LibGC.set_warn_proc ->(_msg : LibC::Char*, arg : LibGC::Word) do
+        @@count += 1 if @@tracked.includes?(arg.to_u64)
+      end
+      yield
+      3.times do
+        GC.collect
+        Fiber.yield
+      end
+      @@count
+    ensure
+      LibGC.set_warn_proc previous if previous
     end
-    @@count
-  ensure
-    LibGC.set_warn_proc previous if previous
-  end
+  {% end %}
 end
 
 # TCP_CORK on Linux, TCP_NOPUSH on FreeBSD and macOS

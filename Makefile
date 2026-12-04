@@ -10,6 +10,12 @@ CRYSTAL_FLAGS := --release
 override CRYSTAL_FLAGS += --stats --link-flags="$(LDFLAGS)"
 # By default libgc is built from cloudamqp/bdwgc, `make LIBGC=` links the system libgc instead
 LIBGC ?= ext/libgc.a
+# Experimental: `make GC=lavinmq` builds with the collector in src/stdlib/gc_lavinmq.cr, without libgc
+ifeq ($(GC),lavinmq)
+override LIBGC :=
+override CRYSTAL_FLAGS += -Dgc_none -Dgc_lavinmq
+SPEC_FLAGS := -Dgc_none -Dgc_lavinmq
+endif
 ifneq ($(LIBGC),)
 export CRYSTAL_LIBRARY_PATH := $(abspath $(dir $(LIBGC))):$(shell crystal env CRYSTAL_LIBRARY_PATH)
 override CRYSTAL_FLAGS += -Dpatched_libgc

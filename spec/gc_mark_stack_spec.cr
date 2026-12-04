@@ -1,3 +1,4 @@
+{% skip_file if flag?(:gc_lavinmq) %}
 require "spec"
 require "../src/stdlib/gc"
 

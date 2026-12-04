@@ -1,5 +1,5 @@
 module LavinMQ
-  # Records Boehm GC stop-the-world pauses in a histogram.
+  # Records GC stop-the-world pauses in a histogram.
   #
   # The collection event callback runs inside the collector with the
   # allocation lock held, so it must not allocate, log or touch fibers.
@@ -19,28 +19,36 @@ module LavinMQ
     @@sum_ns = Atomic(UInt64).new(0_u64)
     # Read and written only inside the callback, which the GC lock serializes
     @@stop_started_at : Time::Instant? = nil
-    # Written before set_on_collection_event, whose GC lock publishes it to the callback
-    @@previous : LibGC::OnCollectionEventProc? = nil
+    {% unless flag?(:gc_lavinmq) %}
+      # Written before set_on_collection_event, whose GC lock publishes it to the callback
+      @@previous : LibGC::OnCollectionEventProc? = nil
+    {% end %}
     # Only touched by install, which runs once at startup
     @@installed = false
 
     def self.install : Nil
       return if @@installed
       @@installed = true
-      previous = LibGC.get_on_collection_event
-      @@previous = previous unless previous.pointer.null?
-      LibGC.set_on_collection_event(->(event : LibGC::EventType) {
-        case event
-        when .pre_stop_world?
-          @@stop_started_at = Time.instant
-        when .post_start_world?
-          if started_at = @@stop_started_at
-            record (Time.instant - started_at).total_nanoseconds.to_u64
-            @@stop_started_at = nil
+      {% if flag?(:gc_lavinmq) %}
+        # A constant is initialized on first use, which must not be in the collector
+        BUCKETS.size
+        LavinGC.on_pause = ->(nanoseconds : UInt64) { GCPauseRecorder.record(nanoseconds) }
+      {% else %}
+        previous = LibGC.get_on_collection_event
+        @@previous = previous unless previous.pointer.null?
+        LibGC.set_on_collection_event(->(event : LibGC::EventType) {
+          case event
+          when .pre_stop_world?
+            @@stop_started_at = Time.instant
+          when .post_start_world?
+            if started_at = @@stop_started_at
+              record (Time.instant - started_at).total_nanoseconds.to_u64
+              @@stop_started_at = nil
+            end
           end
-        end
-        @@previous.try &.call(event)
-      })
+          @@previous.try &.call(event)
+        })
+      {% end %}
     end
 
     def self.record(nanoseconds : UInt64) : Nil
