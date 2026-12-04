@@ -28,9 +28,6 @@ module LavinMQ::Clustering
       leader
     end
 
-    class StaleLeadership < Coordinator::StaleLeadership
-    end
-
     # Raises StaleLeadership once the election this node won is gone, e.g.
     # its lease expired
     def update_isr(synced_node_ids : Set(Int32)) : Nil

@@ -56,17 +56,6 @@ private class StoppingRunner < LavinMQ::StandaloneRunner
   end
 end
 
-# Not the leader anymore, as the coordinator reports it
-private class StaleCoordinator < LavinMQ::Clustering::Coordinator
-  def update_isr(synced_node_ids : Set(Int32)) : Nil
-    raise LavinMQ::Clustering::Coordinator::StaleLeadership.new("Not the leader (spec)")
-  end
-
-  def password : String
-    "spec"
-  end
-end
-
 # Serves with a replicator that has lost leadership, as when it's lost
 # while the broker loads
 private class StaleLeaderRunner < LavinMQ::StandaloneRunner

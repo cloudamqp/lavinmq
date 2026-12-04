@@ -8,17 +8,6 @@ private def last_sync(s : LavinMQ::Server) : LavinMQ::Persister::SyncRecord
   s.persister.last_sync.should_not be_nil
 end
 
-# The ISR can't be changed anymore, as on a node that lost its leadership
-private class LostLeadershipCoordinator < LavinMQ::Clustering::Coordinator
-  def update_isr(synced_node_ids : Set(Int32)) : Nil
-    raise LavinMQ::Clustering::Coordinator::StaleLeadership.new("Not the leader (spec)")
-  end
-
-  def password : String
-    "persister-spec"
-  end
-end
-
 private class RecordingConfirmTarget
   include LavinMQ::Persister::ConfirmTarget
   getter acks = Array(UInt64).new
@@ -43,7 +32,7 @@ describe LavinMQ::Persister do
       config = LavinMQ::Config.instance.dup
       config.data_dir = data_dir
       # A new replicator's ISR is dirty, so waiting for the followers writes it
-      replicator = LavinMQ::Clustering::Server.new(config, LostLeadershipCoordinator.new, 0)
+      replicator = LavinMQ::Clustering::Server.new(config, StaleCoordinator.new, 0)
       persister = LavinMQ::Persister.new(data_dir, replicator)
       target = RecordingConfirmTarget.new
       persister.enqueue_ack(target, 1_u64)
@@ -707,7 +696,7 @@ describe LavinMQ::Persister, "segments the stores have emptied" do
     with_datadir do |data_dir|
       config = LavinMQ::Config.instance.dup
       config.data_dir = data_dir
-      replicator = LavinMQ::Clustering::Server.new(config, LostLeadershipCoordinator.new, 0)
+      replicator = LavinMQ::Clustering::Server.new(config, StaleCoordinator.new, 0)
       persister = LavinMQ::Persister.new(data_dir, replicator)
       dir = File.join(data_dir, "q")
       Dir.mkdir(dir)
