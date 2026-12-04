@@ -19,6 +19,12 @@ module LavinMQ
       private abstract def register_routes
 
       private def page(context, items : Array(SortableJSON))
+        Controller.write_page(context, SortableJSON::ArrayList.new(items).as(SortableJSON::List), Log)
+      end
+
+      # Not generic over item types and called on Controller, so it's compiled once.
+      # Works on indexes into *items* and never modifies it.
+      protected def self.write_page(context, items : SortableJSON::List, log : ::Log)
         params = context.request.query_params
         page_size = extract_page_size(context)
         search_term = extract_search_term(params)
@@ -26,20 +32,19 @@ module LavinMQ
         total_count = items.size
         # Details are built per item written out, or sorted on; one array of all of them is a multi-MB
         # pointerful allocation the GC can fail to place with many fibers alive
-        if search_term || states
-          items = items.select do |i|
-            (search_term.nil? || i.search_match?(search_term)) &&
-              (states.nil? || i.state_match?(states))
-          end
-        end
-        items = sort(items, context)
+        index = if search_term || states
+                  items.matching(search_term, states)
+                else
+                  Array.new(items.size) { |i| i }
+                end
+        index = sort(items, index, context, log)
         columns = params["columns"]?.try(&.split(','))
         JSON.build(context.response.output) do |json|
           if page = params["page"]?.try(&.to_i)
             json.object do
               item_count, filtered_count = json.field("items") do
                 start = (page - 1) * page_size
-                array_iterator_to_json(json, items, columns, start, page_size)
+                array_iterator_to_json(json, items, index, columns, start, page_size, log)
               end
               json.field("filtered_count", filtered_count)
               json.field("item_count", item_count)
@@ -49,94 +54,64 @@ module LavinMQ
               json.field("total_count", total_count)
             end
           else
-            written, total = array_iterator_to_json(json, items, columns, 0, MAX_PAGE_SIZE)
+            written, total = array_iterator_to_json(json, items, index, columns, 0, MAX_PAGE_SIZE, log)
             if total > MAX_PAGE_SIZE
-              Log.warn { "Result set truncated: #{written}/#{total}" }
+              log.warn { "Result set truncated: #{written}/#{total}" }
             end
           end
         end
         context
       end
 
-      private def sort(all_items, context)
-        if sort_by = context.request.query_params.fetch("sort", nil).try &.split(".")
-          begin
-            sort_by_key!(all_items, sort_by, context)
-          rescue KeyError | TypeCastError
-            bad_request(context, "Sort key #{sort_by.join(".")} is not valid")
-          end
-          if context.request.query_params["sort_reverse"]?.try { |s| !(s =~ /^false$/i) }
-            all_items.reverse!
-          end
+      private def self.sort(items, index, context, log) : Array(Int32)
+        params = context.request.query_params
+        return index unless sort_by = params["sort"]?.try &.split(".")
+        begin
+          index = sort_by_key(items, index, sort_by, context, log)
+        rescue KeyError | TypeCastError
+          bad_request(context, "Sort key #{sort_by.join(".")} is not valid")
         end
-        all_items
+        if params["sort_reverse"]?.try { |s| !(s =~ /^false$/i) }
+          index.reverse!
+        end
+        index
       end
 
-      private def sort_by_key!(sorted_items, sort_by, context)
-        # Find first non-nil value to determine the sort type
-        sample_value = sorted_items.each do |item|
-          v = sort_key(item, sort_by)
-          break v unless v.nil?
-        end
-        case sample_value
+      private alias NumberKey = Int64 | UInt64 | Float64
+
+      private def self.sort_by_key(items, index, sort_by, context, log) : Array(Int32)
+        values = index.map { |i| items.sort_value(i, sort_by, log) }
+        # The first non-nil value determines the sort type
+        case sample = values.find { |v| !v.nil? }
         when Number
-          sorted_items.sort_by! { |i| sort_key(i, sort_by).as?(Number) || 0 }
+          sort_by_keys(index, values.map { |v| v.as?(Number) || 0_i64 })
         when String
-          sorted_items.sort_by! { |i| (sort_key(i, sort_by).as?(String) || "").downcase }
+          sort_by_keys(index, values.map { |v| (v.as?(String) || "").downcase })
         when Bool
-          sorted_items.sort_by! { |i| sort_key(i, sort_by).as?(Bool) ? 1 : 0 }
+          sort_by_keys(index, values.map { |v| (v == true ? 1_i64 : 0_i64).as(NumberKey) })
         when QueueState
-          sorted_items.sort_by! { |i| sort_key(i, sort_by).as?(QueueState) || QueueState::Closed }
+          sort_by_keys(index, values.map { |v| (v.as?(QueueState) || QueueState::Closed).value.to_i64.as(NumberKey) })
         when Nil
-          nil # all values are nil, nothing to sort
+          index # all values are nil, nothing to sort
         else
-          bad_request(context, "Can't sort on type #{sample_value.class}")
+          bad_request(context, "Can't sort on type #{sample.type}")
         end
       end
 
-      private def sort_key(item : SortableJSON, keys : Array(String))
-        if tuple = details(item)
-          dig(tuple, keys)
-        end
-      end
-
-      # An item that can't be described any more (e.g. deleted meanwhile) is left out
-      private def details(item : SortableJSON)
-        item.details_tuple
-      rescue ex
-        Log.warn(exception: ex) { "Could not list all items" }
-        nil
-      end
-
-      private def dig(tuple : NamedTuple, keys : Array(String))
-        if keys.size > 1
-          nt = tuple[keys.first].as?(NamedTuple) || raise KeyError.new("'#{keys.first}' is not a nested tuple")
-          dig(nt, keys[1..])
-        else
-          tuple[keys.first]?
-        end
+      # Stable sort of *index* by *keys*, which are in *index* order
+      private def self.sort_by_keys(index, keys) : Array(Int32)
+        (0...index.size).to_a.sort_by! { |p| keys[p] }.map { |p| index[p] }
       end
 
       # Writes the page from *start* and returns {written, total}; an item that can't be
       # described is neither written nor counted, the next one takes its slot
-      private def array_iterator_to_json(json, items, columns : Array(String)?, start : Int, page_size : Int) : Tuple(Int32, Int32)
+      private def self.array_iterator_to_json(json, items, index, columns, start, page_size, log) : Tuple(Int32, Int32)
         written = 0
         total = 0
         json.array do
-          items.each do |o|
+          index.each do |i|
             if total >= start && written < page_size
-              tuple = details(o) || next
-              if columns
-                json.object do
-                  columns.each do |col|
-                    json.field col, tuple[col]
-                  rescue KeyError
-                    next
-                  end
-                end
-              else
-                tuple.to_json(json)
-              end
+              next unless items.details_to_json(i, json, columns, log)
               written += 1
             end
             total += 1
@@ -145,7 +120,7 @@ module LavinMQ
         {written, total}
       end
 
-      private def extract_page_size(context) : Int32
+      private def self.extract_page_size(context) : Int32
         page_size = context.request.query_params["page_size"]?.try(&.to_i) || 100
         if page_size > MAX_PAGE_SIZE
           halt(context, 413, {error: "payload_too_large", reason: "Max allowed page_size #{MAX_PAGE_SIZE}"})
@@ -153,7 +128,7 @@ module LavinMQ
         page_size
       end
 
-      private def extract_search_term(params)
+      private def self.extract_search_term(params)
         if term = params["name"]?
           if params["use_regex"]? == "true"
             Regex.new(term)
@@ -163,7 +138,7 @@ module LavinMQ
         end
       end
 
-      private def extract_state_filter(context) : Array(QueueState)?
+      private def self.extract_state_filter(context) : Array(QueueState)?
         return unless param = context.request.query_params["state"]?
         param.split(',').map do |s|
           QueueState.parse?(s) || bad_request(context, "Invalid queue state '#{s}'")
@@ -206,6 +181,10 @@ module LavinMQ
       end
 
       private def bad_request(context, message)
+        Controller.bad_request(context, message)
+      end
+
+      protected def self.bad_request(context, message)
         halt(context, 400, {error: "bad_request", reason: message})
       end
 
@@ -235,6 +214,10 @@ module LavinMQ
       end
 
       private def halt(context, status_code, body = nil)
+        Controller.halt(context, status_code, body)
+      end
+
+      protected def self.halt(context, status_code, body = nil)
         context.response.status_code = status_code
         body.try &.to_json(context.response.output)
         raise HaltRequest.new(body.try { |b| b[:reason] })
