@@ -97,6 +97,30 @@ describe "GC" do
     end
   end
 
+  # A generational collector must notice that an old object was changed
+  it "keeps new objects referenced only from old ones" do
+    old = Array.new(20_000) { |i| [i] }
+    replaced_in = Array.new(20_000, -1)
+    table = Hash(Int32, Array(Int32)).new
+    1000.times { |i| table[i] = [i] }
+    GCSpec.collect
+    10.times do |round|
+      old.each_index do |i|
+        next unless i % 7 == round % 7
+        old[i] = [i, round]
+        replaced_in[i] = round
+      end
+      1000.times { |i| table[i + 1000 * (round + 1)] = [i, round] if i % 3 == 0 }
+      # Garbage, for collections that the allocation itself starts
+      200_000.times { |i| [i, i, i, i] }
+      old.each_with_index do |obj, i|
+        obj.should eq(replaced_in[i] < 0 ? [i] : [i, replaced_in[i]])
+      end
+    end
+    table.size.should eq 1000 + 10 * 334
+    table.each { |key, value| value[0].should eq key % 1000 }
+  end
+
   it "reuses the memory of collected objects" do
     GCSpec.collect
     before = GC.stats.heap_size

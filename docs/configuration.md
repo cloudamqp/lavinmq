@@ -201,8 +201,10 @@ Set the environment variable `GC_DISABLE_GROW_MARK_STACK=1` to switch growth off
 `make GC=lavinmq` builds LavinMQ without libgc, with a collector written in Crystal for LavinMQ (`src/stdlib/gc_lavinmq.cr`). It runs on Linux on x86-64 and arm64 only, and isn't in the packages or Docker images. Like libgc it's a conservative, non-moving mark and sweep collector that stops all threads while it marks, with parallel marker threads. The startup log shows it:
 
 ```
-GC: lavinmq, markers: 4
+GC: lavinmq, markers: 4, generational: on
 ```
+
+It's generational where the kernel can tell it which memory was written (Linux 6.7 or later, with userfaultfd allowed, which the default seccomp profiles of some container runtimes don't): most collections are then minor ones, that only look at the objects made or changed since the last full collection, and pause for a fraction of the time. Otherwise every collection is a full one.
 
 The GC metrics, `lavinmqctl gc_collect` and the GC pause histogram work as with libgc. It reads these environment variables at startup:
 
@@ -210,9 +212,10 @@ The GC metrics, `lavinmqctl gc_collect` and the GC pause histogram work as with 
 | --- | --- | --- |
 | `GC_MARKERS` | CPU cores, at most 16 | Threads that mark during a collection |
 | `LAVINMQ_GC_GROWTH` | `50` | A collection starts when this percentage of what the last one kept has been allocated since, and at least 4 MiB. A higher value collects less often and uses more memory. |
-| `LAVINMQ_GC_LOG` | unset | Set to print a line to stderr for each collection, with its pause, split in stopping the threads and marking, the sweep time, and the live and heap sizes |
+| `LAVINMQ_GC_GENERATIONAL` | `1` | Set to `0` for full collections only |
+| `LAVINMQ_GC_LOG` | unset | Set to print a line to stderr for each collection, whether it was minor or full, with its pause, split in stopping the threads and marking, the sweep time, the live and heap sizes, and how much old memory a minor collection scanned again |
 
-For debugging the collector, a build with `-Dgc_stress` reads `LAVINMQ_GC_STRESS=N`, collects on every Nth allocation and overwrites freed objects.
+For debugging the collector, a build with `-Dgc_stress` reads `LAVINMQ_GC_STRESS=N`, collects on every Nth allocation and overwrites freed objects. With `LAVINMQ_GC_VERIFY=1` it also keeps a copy of the old objects, and aborts if memory changed that the kernel did not report as written.
 
 ## Deprecated Options
 

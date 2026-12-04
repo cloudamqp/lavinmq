@@ -131,7 +131,7 @@ module LavinMQ
       {% end %}
       Log.info { "Parallelism: #{Fiber::ExecutionContext.default.capacity}" }
       {% if flag?(:gc_lavinmq) %}
-        Log.info { "GC: lavinmq, markers: #{GC.prof_stats.markers_m1 + 1}" }
+        Log.info { "GC: lavinmq, markers: #{GC.prof_stats.markers_m1 + 1}, generational: #{LavinGC.generational? ? "on" : "off"}" }
       {% end %}
       {% if flag?(:patched_libgc) %}
         Log.info { "libgc #{GC::LIBGC_VERSION}, mark stack growth: #{LibGC.get_grow_mark_stack == 1 ? "on" : "off"}" }
