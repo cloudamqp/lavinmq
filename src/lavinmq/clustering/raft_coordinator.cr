@@ -17,7 +17,7 @@ module LavinMQ::Clustering
     # Blocks until a majority has the new ISR. Raises when leadership is lost
     # first, the new leader decides the ISR from then on.
     def update_isr(synced_node_ids : Set(Int32)) : Nil
-      raise StaleLeadership.new unless @node.propose_isr(synced_node_ids)
+      @node.propose_isr(synced_node_ids) || raise StaleLeadership.new
     end
 
     # The committed ISR, nil before a leader has committed one
