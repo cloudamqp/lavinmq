@@ -93,7 +93,8 @@ module LavinMQ
         @log = Logger.new(Log, metadata)
       end
 
-      def run : Nil
+      # Yields once before the first read, under the read loop's error handling
+      def run(&) : Nil
         @log.info { "Connection established for user=#{@user.name}" }
         case user = @user
         when Auth::OAuthUser
@@ -101,20 +102,21 @@ module LavinMQ
             close("token expired")
           end
         end
-        read_loop
+        read_loop { yield }
       end
 
       def client_name
         "mqtt-client-#{@client_id}"
       end
 
-      private def read_loop
+      private def read_loop(&)
         received_bytes = 0_u32
         socket = @io.io
         if socket.responds_to?(:"read_timeout=")
           # 50% grace period according to [MQTT-3.1.2-24]
           socket.read_timeout = @keepalive.zero? ? nil : (@keepalive * 1.5).seconds
         end
+        yield
         loop do
           @log.trace { "waiting for packet" }
           packet = read_and_handle_packet
@@ -301,13 +303,17 @@ module LavinMQ
         vhost.event_tick(EventType::ClientAck)
       end
 
+      # Also required to own a session, which only subscriptions need
+      def can_subscribe? : Bool
+        return true unless Config.instance.mqtt_permission_check_enabled?
+        user.can_read?(vhost.name, EXCHANGE) && user.can_write?(vhost.name, "#{SESSION_PREFIX}#{@client_id}")
+      end
+
       def recieve_subscribe(packet : Protocol::Subscribe)
-        if Config.instance.mqtt_permission_check_enabled?
-          unless user.can_read?(@broker.vhost.name, EXCHANGE) && user.can_write?(@broker.vhost.name, "mqtt.#{client_id}")
-            Log.debug { "Access refused: user '#{user.name}' does not have permissions" }
-            disconnect
-            return
-          end
+        unless can_subscribe?
+          Log.debug { "Access refused: user '#{user.name}' does not have permissions" }
+          disconnect
+          return
         end
         # Topic permissions are enforced at delivery, not at SUBSCRIBE, so a client
         # may subscribe to a filter it cannot read. Mosquitto also filters at
