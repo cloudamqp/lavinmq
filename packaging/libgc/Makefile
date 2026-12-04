@@ -21,4 +21,4 @@ fetch: gc-$(VERSION).tar.gz
 
 .PHONY: clean
 clean:
-	$(RM) -r bdwgc gc-*.tar.gz
+	$(RM) -r bdwgc
