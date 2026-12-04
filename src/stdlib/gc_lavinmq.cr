@@ -1,0 +1,1608 @@
+{% skip_file unless flag?(:gc_lavinmq) %}
+{% raise "-Dgc_lavinmq also needs -Dgc_none, to leave out libgc" unless flag?(:gc_none) %}
+{% raise "-Dgc_lavinmq supports Linux on x86_64 and aarch64 only" unless flag?(:linux) && (flag?(:x86_64) || flag?(:aarch64)) %}
+
+# A garbage collector for LavinMQ, replacing libgc (build with `make GC=lavinmq`).
+#
+# Non-moving, conservative mark and sweep:
+#
+# * The heap is one reserved address range of 4 KiB blocks. A block holds
+#   small objects of one size class, or is part of a large object. All
+#   metadata (mark and allocation bitmaps included) lives in side tables, so
+#   the collector never writes to object memory and never reads pointer-free
+#   memory.
+# * Threads allocate small objects without locking, from blocks they own.
+# * A collection stops the world only to mark, with parallel markers. Sweeping
+#   copies the mark bitmaps to the allocation bitmaps, after the world is
+#   restarted.
+#
+# Nothing in here may allocate from the GC, raise, or use lazily initialized
+# class variables or constants (those are guarded by `__crystal_once`, which
+# may lock): state lives in `uninitialized` class vars, which the loader
+# zeroes, and is set up by `init`. While the world is stopped nothing may call
+# libc's malloc either, a stopped thread may hold its lock.
+lib LibLavinGC
+  MAP_NORESERVE  = 0x4000
+  MREMAP_MAYMOVE =      1
+  PR_SET_NAME    =     15
+  SC_PHYS_PAGES  =     85
+  PT_LOAD        =      1
+  PF_W           =      2
+  SIG_BLOCK      =      0
+
+  struct ThreadRec
+    pthread : LibC::PthreadT
+    stack_lo : UInt64 # the thread's own stack, fibers have theirs
+    stack_hi : UInt64
+    fiber_lo : UInt64 # the stack of the fiber the thread runs, set while marking
+    fiber_hi : UInt64
+    sp : UInt64     # where the thread was suspended
+    cache : UInt32* # block + 1 the thread allocates from, per kind and size class
+    next : ThreadRec*
+  end
+
+  # A new thread's entry point and argument, a root until the thread runs
+  struct ThreadStart
+    start : Void*
+    arg : Void*
+    next : ThreadStart*
+  end
+
+  # A stack of {address, bytes} ranges to scan
+  struct Marker
+    base : UInt64*
+    top : UInt64
+    cap : UInt64
+  end
+
+  # Open addressing hash table, of nonzero addresses
+  struct Table
+    keys : UInt64*
+    vals : UInt64*
+    cap : UInt64
+    used : UInt64 # entries and tombstones
+    count : UInt64
+  end
+
+  fun mremap(old : Void*, old_size : LibC::SizeT, new_size : LibC::SizeT, flags : LibC::Int, ...) : Void*
+  fun pthread_atfork(prepare : ->, parent : ->, child : ->) : LibC::Int
+  fun prctl(option : LibC::Int, ...) : LibC::Int
+  fun calloc(n : LibC::SizeT, size : LibC::SizeT) : Void*
+  fun sched_yield : LibC::Int
+  fun abort : NoReturn
+end
+
+# :nodoc:
+module LavinGC
+  BLOCK_SHIFT =       12
+  BLOCK_SIZE  = 4096_u64
+  # Bigger objects get whole blocks
+  MAX_SMALL = 2048_u64
+  NCLASSES  =       30
+  # Blocks committed at a time, 16 MiB
+  COMMIT_STEP =       4096_u64
+  NONE        = 0xFFFFFFFF_u32
+  # Ranges are scanned in pieces of this many bytes, so markers can share big ones
+  SCAN_CHUNK = 65536_u64
+  NBINS      =        64
+
+  K_FREE  = 0_u8
+  K_SMALL = 1_u8
+  K_LARGE = 2_u8 # first block of a large object
+  K_CONT  = 3_u8 # the rest of it
+
+  F_ATOMIC = 1_u8 # holds no pointers, never scanned
+  F_DIRTY  = 2_u8 # memory may be resident and nonzero
+  F_AGED   = 4_u8 # was free at the previous collection too
+
+  TOMB = 1_u64
+
+  # Literals: other constants are initialized lazily, with a lock and an allocation
+  SIG_SUSPEND = 30 # SIGPWR
+  SIG_RESUME  = 24 # SIGXCPU
+
+  # Heap and block tables
+  @@heap_start = uninitialized UInt64
+  @@max_blocks = uninitialized UInt64
+  @@frontier = uninitialized UInt64  # blocks ever handed out, none are used above
+  @@committed = uninitialized UInt64 # blocks with accessible memory and tables
+  @@os_page = uninitialized UInt64
+  @@kinds = uninitialized UInt8*
+  @@flags = uninitialized UInt8*
+  @@clss = uninitialized UInt8*
+  @@owned = uninitialized UInt8*   # a thread allocates from the block, sweep leaves it alone
+  @@span = uninitialized UInt32*   # K_LARGE and free runs: blocks; K_CONT: blocks back to the first
+  @@next = uninitialized UInt32*   # links free runs and partial blocks
+  @@marks = uninitialized UInt64*  # 4 words per block; large: bit 0 of the first
+  @@allocs = uninitialized UInt64* # 4 words per block; large: object bytes in the first
+
+  # Size class tables
+  @@class_size = uninitialized UInt32*
+  @@class_nobj = uninitialized UInt32*
+  @@class_words = uninitialized UInt32*
+  @@class_mask = uninitialized UInt64* # NCLASSES * 4, valid slots per bitmap word
+  @@size_class = uninitialized UInt8*  # by (bytes + 15) / 16
+  @@slot_table = uninitialized UInt8*  # NCLASSES * 256, by offset / 16; >= nobj in the unused tail
+
+  # Free runs by length: [1, NBINS) exact, the last all longer ones
+  @@bins = uninitialized UInt32*
+  @@bin_tails = uninitialized UInt32*
+  # Blocks with free slots, by kind and class
+  @@partial = uninitialized UInt32*
+
+  @@lock = uninitialized LibC::PthreadMutexT
+  @@rwlock = uninitialized Crystal::RWLock
+  @@threads = uninitialized LibLavinGC::ThreadRec*
+  @@starting = uninitialized LibLavinGC::ThreadStart*
+  @[ThreadLocal]
+  @@current = uninitialized LibLavinGC::ThreadRec*
+  @@ack = uninitialized LibC::SemT
+  @@suspend_gen = uninitialized Int32
+  @@resume_gen = uninitialized Atomic(Int32)
+
+  # Static data: writable segments of the program and its libraries
+  @@nroots = uninitialized Int32
+  @@root_lo = uninitialized UInt64[256]
+  @@root_hi = uninitialized UInt64[256]
+
+  # Marking
+  @@nmarkers = uninitialized Int32
+  @@markers = uninitialized LibLavinGC::Marker*
+  @@pool = uninitialized LibLavinGC::Marker
+  @@pool_lock = uninitialized Atomic(Int32)
+  @@pool_count = uninitialized Atomic(UInt64)
+  @@idle = uninitialized Int32
+  @@mark_done = uninitialized Bool
+  @@in_loop = uninitialized Atomic(Int32)
+  @@mark_gen = uninitialized Int32
+  @@mark_mutex = uninitialized LibC::PthreadMutexT
+  @@mark_cond = uninitialized LibC::PthreadCondT
+  @@helpers_started = uninitialized Bool
+
+  # Finalizers by object, weak links by the address of the link
+  @@finalizers = uninitialized LibLavinGC::Table
+  @@links = uninitialized LibLavinGC::Table
+  @@ready = uninitialized LibLavinGC::Marker # {object, finalizer}
+
+  # Accounting, in bytes
+  @@since_gc = uninitialized Atomic(UInt64)
+  @@threshold = uninitialized UInt64
+  @@live = uninitialized UInt64
+  @@total = uninitialized UInt64
+  @@before_gc = uninitialized UInt64
+  @@reclaimed = uninitialized UInt64
+  @@reclaimed_before = uninitialized UInt64
+  @@freed_since_gc = uninitialized UInt64
+  @@free_blocks = uninitialized UInt64
+  @@clean_blocks = uninitialized UInt64
+  @@gc_no = uninitialized UInt64
+  @@disabled = uninitialized Int32
+  @@growth_percent = uninitialized UInt64
+  @@log = uninitialized Bool
+  @@stress = uninitialized UInt64
+  @@stress_count = uninitialized Atomic(UInt64)
+  @@on_pause = uninitialized Void*
+
+  # Setup
+
+  def self.init : Nil
+    @@os_page = LibC.sysconf(LibC::SC_PAGESIZE).to_u64
+    phys = LibC.sysconf(LibLavinGC::SC_PHYS_PAGES).to_u64 &* @@os_page
+    reserve = 4_u64 << 30
+    while reserve < phys &* 2 && reserve < (1_u64 << 40)
+      reserve <<= 1
+    end
+    heap = map(reserve, LibC::PROT_NONE)
+    while heap.null? && reserve > (256_u64 << 20)
+      reserve >>= 1
+      heap = map(reserve, LibC::PROT_NONE)
+    end
+    fatal("can't reserve address space for the heap") if heap.null?
+    @@heap_start = heap.address
+    @@max_blocks = reserve >> BLOCK_SHIFT
+
+    @@kinds = table(1).as(UInt8*)
+    @@flags = table(1).as(UInt8*)
+    @@clss = table(1).as(UInt8*)
+    @@owned = table(1).as(UInt8*)
+    @@span = table(4).as(UInt32*)
+    @@next = table(4).as(UInt32*)
+    @@marks = table(32).as(UInt64*)
+    @@allocs = table(32).as(UInt64*)
+
+    init_classes
+    @@bins = small_table(NBINS * 4).as(UInt32*)
+    @@bin_tails = small_table(NBINS * 4).as(UInt32*)
+    @@partial = small_table(NCLASSES * 2 * 4).as(UInt32*)
+    NBINS.times { |i| @@bins[i] = NONE }
+    (NCLASSES * 2).times { |i| @@partial[i] = NONE }
+
+    LibC.pthread_mutex_init(pointerof(@@lock), nil)
+    LibC.pthread_mutex_init(pointerof(@@mark_mutex), nil)
+    LibC.pthread_cond_init(pointerof(@@mark_cond), nil)
+    LibC.sem_init(pointerof(@@ack), 0, 0)
+
+    @@growth_percent = env_int("LAVINMQ_GC_GROWTH", 50_u64)
+    @@threshold = 4_u64 << 20
+    @@log = !LibC.getenv("LAVINMQ_GC_LOG").null?
+    @@stress = env_int("LAVINMQ_GC_STRESS", 0_u64)
+    cpus = LibC.sysconf(LibC::SC_NPROCESSORS_ONLN).to_u64
+    markers = env_int("GC_MARKERS", cpus).clamp(1_u64, 16_u64)
+    @@nmarkers = markers.to_i32
+    @@markers = small_table(markers * sizeof(LibLavinGC::Marker)).as(LibLavinGC::Marker*)
+
+    LibC.dl_iterate_phdr(->(info, _size, _data) {
+      LavinGC.add_segments(info)
+      0
+    }, nil)
+    install_signal_handlers
+    register_thread
+    LibLavinGC.pthread_atfork(-> { LavinGC.lock }, -> { LavinGC.unlock }, -> { LavinGC.after_fork })
+  end
+
+  private def self.map(bytes : UInt64, prot : Int32) : Void*
+    ptr = LibC.mmap(nil, bytes, prot, LibC::MAP_PRIVATE | LibC::MAP_ANONYMOUS | LibLavinGC::MAP_NORESERVE, -1, 0)
+    ptr.address == UInt64::MAX ? Pointer(Void).null : ptr # MAP_FAILED
+  end
+
+  # A reserved table of *bytes* per block, committed as the heap grows
+  private def self.table(bytes : UInt64) : Void*
+    ptr = map(@@max_blocks &* bytes, LibC::PROT_NONE)
+    fatal("can't reserve address space for the heap tables") if ptr.null?
+    ptr
+  end
+
+  private def self.small_table(bytes) : Void*
+    ptr = map(bytes.to_u64, LibC::PROT_READ | LibC::PROT_WRITE)
+    fatal("can't allocate a table") if ptr.null?
+    ptr
+  end
+
+  private def self.env_int(name : String, default : UInt64) : UInt64
+    str = LibC.getenv(name)
+    return default if str.null?
+    value = 0_u64
+    i = 0
+    while (c = str[i]) >= '0'.ord && c <= '9'.ord
+      value = value &* 10 &+ (c - '0'.ord)
+      i += 1
+    end
+    i == 0 ? default : value
+  end
+
+  # Every multiple of 16 up to 256 bytes, then the sizes that fit 15 down to 2
+  # objects in a block
+  private def self.init_classes : Nil
+    @@class_size = small_table(NCLASSES * 4).as(UInt32*)
+    @@class_nobj = small_table(NCLASSES * 4).as(UInt32*)
+    @@class_words = small_table(NCLASSES * 4).as(UInt32*)
+    @@class_mask = small_table(NCLASSES * 4 * 8).as(UInt64*)
+    @@size_class = small_table(129).as(UInt8*)
+    @@slot_table = small_table(NCLASSES * 256).as(UInt8*)
+    NCLASSES.times do |cls|
+      size = cls < 16 ? (cls + 1) * 16 : (4096 // (31 - cls)) & ~15
+      nobj = 4096 // size
+      @@class_size[cls] = size.to_u32
+      @@class_nobj[cls] = nobj.to_u32
+      @@class_words[cls] = ((nobj + 63) // 64).to_u32
+      4.times do |w|
+        bits = (nobj - w * 64).clamp(0, 64)
+        @@class_mask[cls * 4 + w] = bits == 64 ? UInt64::MAX : (1_u64 << bits) &- 1
+      end
+      256.times do |granule|
+        slot = granule * 16 // size
+        @@slot_table[cls * 256 + granule] = slot < nobj ? slot.to_u8 : 255_u8
+      end
+    end
+    cls = 0
+    129.times do |i|
+      while @@class_size[cls] < i * 16
+        cls += 1
+      end
+      @@size_class[i] = cls.to_u8
+    end
+  end
+
+  protected def self.add_segments(info : LibC::DlPhdrInfo*) : Nil
+    info.value.phnum.times do |i|
+      phdr = info.value.phdr + i
+      next unless phdr.value.type == LibLavinGC::PT_LOAD && phdr.value.flags & LibLavinGC::PF_W != 0
+      lo = (info.value.addr &+ phdr.value.vaddr &+ 7) & ~7_u64
+      hi = (info.value.addr &+ phdr.value.vaddr &+ phdr.value.memsz) & ~7_u64
+      next if hi <= lo
+      fatal("too many data segments") if @@nroots == 256
+      @@root_lo[@@nroots] = lo
+      @@root_hi[@@nroots] = hi
+      @@nroots += 1
+    end
+  end
+
+  def self.fatal(message : String) : NoReturn
+    Crystal::System.print_error "GC: %s\n", message
+    LibLavinGC.abort
+  end
+
+  def self.lock : Nil
+    LibC.pthread_mutex_lock(pointerof(@@lock))
+  end
+
+  def self.unlock : Nil
+    LibC.pthread_mutex_unlock(pointerof(@@lock))
+  end
+
+  def self.read_lock : Nil
+    @@rwlock.read_lock
+  end
+
+  def self.read_unlock : Nil
+    @@rwlock.read_unlock
+  end
+
+  def self.write_lock : Nil
+    @@rwlock.write_lock
+  end
+
+  def self.write_unlock : Nil
+    @@rwlock.write_unlock
+  end
+
+  # Allocation
+
+  @[AlwaysInline]
+  def self.malloc(size : UInt64, atomic : Bool) : Void*
+    {% if flag?(:gc_stress) %}
+      stress
+    {% end %}
+    # One byte more, so that a pointer just past the object still points into it
+    need = size &+ 1
+    if need <= MAX_SMALL
+      malloc_small(@@size_class[(need &+ 15) >> 4].to_i32, atomic)
+    else
+      malloc_large(need, atomic)
+    end
+  end
+
+  private def self.malloc_small(cls : Int32, atomic : Bool) : Void*
+    idx = atomic ? cls + NCLASSES : cls
+    size = @@class_size[cls].to_u64
+    words = @@class_words[cls]
+    masks = @@class_mask + cls * 4
+    loop do
+      rec = @@current
+      rec = register_thread if rec.null?
+      cache = rec.value.cache
+      block = cache[idx]
+      if block != 0
+        block &-= 1
+        allocs = @@allocs + block.to_u64 * 4
+        word = 0_u32
+        while word < words
+          free = ~allocs[word] & masks[word]
+          if free != 0
+            bit = free.trailing_zeros_count
+            ptr = Pointer(UInt8).new(@@heap_start &+ (block.to_u64 << BLOCK_SHIFT) &+ (word.to_u64 * 64 &+ bit) &* size)
+            allocs[word] |= 1_u64 << bit
+            ptr.clear(size) unless atomic
+            return ptr.as(Void*)
+          end
+          word &+= 1
+        end
+      end
+      refill(rec, cls, atomic)
+    end
+  end
+
+  # Gives the thread a block of the class with free slots
+  @[NoInline]
+  private def self.refill(rec : LibLavinGC::ThreadRec*, cls : Int32, atomic : Bool) : Nil
+    idx = atomic ? cls + NCLASSES : cls
+    lock
+    # The thread's block is full. It's given up with the lock held: a sweep
+    # must not see it change hands, it would free what was allocated since
+    # the mark.
+    if (full = rec.value.cache[idx]) != 0
+      @@owned[full &- 1] = 0_u8
+      rec.value.cache[idx] = 0_u32
+    end
+    collect_if_due
+    block = @@partial[idx]
+    if block != NONE
+      @@partial[idx] = @@next[block]
+    else
+      block = alloc_blocks(1_u64)
+      @@kinds[block] = K_SMALL
+      @@clss[block] = cls.to_u8
+      @@flags[block] = atomic ? F_DIRTY | F_ATOMIC : F_DIRTY
+      (@@allocs + block.to_u64 * 4).clear(4)
+    end
+    @@owned[block] = 1_u8
+    rec.value.cache[idx] = block &+ 1
+    free = 0_u64
+    4.times do |w|
+      free &+= (~@@allocs[block.to_u64 * 4 + w] & @@class_mask[cls * 4 + w]).popcount
+    end
+    count_allocated(free &* @@class_size[cls])
+    unlock
+    run_finalizers
+  end
+
+  @[NoInline]
+  private def self.malloc_large(bytes : UInt64, atomic : Bool) : Void*
+    lock
+    collect_if_due
+    ptr = malloc_large_locked(bytes, atomic)
+    unlock
+    run_finalizers
+    ptr
+  end
+
+  # Returns the object while the lock is still held, so a collection right
+  # after can't miss the only reference to it
+  @[NoInline]
+  private def self.malloc_large_locked(bytes : UInt64, atomic : Bool) : Void*
+    bytes = (bytes &+ 7) & ~7_u64
+    count = (bytes &+ BLOCK_SIZE &- 1) >> BLOCK_SHIFT
+    fatal("allocation too large") if count >= NONE
+    block = alloc_blocks(count).to_u64
+    ptr = Pointer(UInt8).new(@@heap_start &+ (block << BLOCK_SHIFT))
+    @@kinds[block] = K_LARGE
+    @@span[block] = count.to_u32
+    @@marks[block * 4] = 0_u64
+    @@allocs[block * 4] = bytes
+    flag = atomic ? F_DIRTY | F_ATOMIC : F_DIRTY
+    dirty = false
+    count.times do |i|
+      dirty = true if @@flags[block + i] & F_DIRTY != 0
+      @@flags[block + i] = flag
+      if i > 0
+        @@kinds[block + i] = K_CONT
+        @@span[block + i] = i.to_u32
+      end
+    end
+    ptr.clear(bytes) if dirty && !atomic
+    count_allocated(count << BLOCK_SHIFT)
+    ptr.as(Void*)
+  end
+
+  private def self.count_allocated(bytes : UInt64) : Nil
+    @@since_gc.add(bytes, :relaxed)
+    @@total &+= bytes
+  end
+
+  # Returns *count* contiguous free blocks. With the lock held.
+  private def self.alloc_blocks(count : UInt64) : UInt32
+    block = take_free(count)
+    if block == NONE && @@frontier &+ count > @@max_blocks && @@since_gc.get(:relaxed) > 0
+      collect
+      block = take_free(count)
+    end
+    if block == NONE
+      GC.oom(count << BLOCK_SHIFT) if @@frontier &+ count > @@max_blocks
+      commit(@@frontier &+ count)
+      block = @@frontier.to_u32
+      @@frontier &+= count
+    else
+      @@free_blocks &-= count
+    end
+    block
+  end
+
+  private def self.take_free(count : UInt64) : UInt32
+    bin = Math.min(count, NBINS.to_u64 - 1)
+    while bin < NBINS - 1
+      block = @@bins[bin]
+      if block != NONE
+        @@bins[bin] = @@next[block]
+        split(block, bin, count)
+        return block
+      end
+      bin &+= 1
+    end
+    # First fit among the long runs, which the sweep left in address order
+    prev = NONE
+    block = @@bins[NBINS - 1]
+    while block != NONE
+      if @@span[block] >= count
+        if prev == NONE
+          @@bins[NBINS - 1] = @@next[block]
+        else
+          @@next[prev] = @@next[block]
+        end
+        split(block, @@span[block].to_u64, count)
+        return block
+      end
+      prev = block
+      block = @@next[block]
+    end
+    NONE
+  end
+
+  private def self.split(block : UInt32, length : UInt64, count : UInt64) : Nil
+    add_free(block &+ count.to_u32, length &- count) if length > count
+  end
+
+  # Makes a run of free blocks available. They're counted as free already.
+  private def self.add_free(block : UInt32, length : UInt64, append = false) : Nil
+    bin = Math.min(length, NBINS.to_u64 - 1)
+    @@span[block] = length.to_u32
+    if append && @@bins[bin] != NONE
+      @@next[block] = NONE
+      @@next[@@bin_tails[bin]] = block
+    else
+      @@next[block] = @@bins[bin]
+      @@bins[bin] = block
+    end
+    @@bin_tails[bin] = block if append || @@next[block] == NONE
+  end
+
+  private def self.commit(blocks : UInt64) : Nil
+    return if blocks <= @@committed
+    target = Math.min((blocks &+ COMMIT_STEP &- 1) // COMMIT_STEP &* COMMIT_STEP, @@max_blocks)
+    protect(Pointer(Void).new(@@heap_start), BLOCK_SIZE, target)
+    protect(@@kinds.as(Void*), 1_u64, target)
+    protect(@@flags.as(Void*), 1_u64, target)
+    protect(@@clss.as(Void*), 1_u64, target)
+    protect(@@owned.as(Void*), 1_u64, target)
+    protect(@@span.as(Void*), 4_u64, target)
+    protect(@@next.as(Void*), 4_u64, target)
+    protect(@@marks.as(Void*), 32_u64, target)
+    protect(@@allocs.as(Void*), 32_u64, target)
+    @@committed = target
+  end
+
+  private def self.protect(table : Void*, bytes : UInt64, target : UInt64) : Nil
+    lo = (@@committed &* bytes) & ~(@@os_page &- 1)
+    hi = (target &* bytes &+ @@os_page &- 1) & ~(@@os_page &- 1)
+    if LibC.mprotect(table + lo, hi &- lo, LibC::PROT_READ | LibC::PROT_WRITE) != 0
+      GC.oom((target &- @@committed) << BLOCK_SHIFT)
+    end
+  end
+
+  # The object *address* points into: its first block, start and size
+  private def self.find(address : UInt64) : {UInt64, UInt64, UInt64}?
+    offset = address &- @@heap_start
+    return unless offset < (@@frontier << BLOCK_SHIFT)
+    block = offset >> BLOCK_SHIFT
+    case @@kinds[block]
+    when K_SMALL
+      cls = @@clss[block]
+      slot = @@slot_table[cls.to_u64 * 256 + ((offset & 4095) >> 4)].to_u64
+      return unless slot < @@class_nobj[cls]
+      return unless @@allocs[block * 4 + (slot >> 6)] & (1_u64 << (slot & 63)) != 0
+      size = @@class_size[cls].to_u64
+      {block, @@heap_start &+ (block << BLOCK_SHIFT) &+ slot &* size, size}
+    when K_LARGE
+      {block, @@heap_start &+ (block << BLOCK_SHIFT), @@allocs[block * 4]}
+    when K_CONT
+      block &-= @@span[block]
+      {block, @@heap_start &+ (block << BLOCK_SHIFT), @@allocs[block * 4]}
+    end
+  end
+
+  def self.heap_ptr?(pointer : Void*) : Bool
+    !find(pointer.address).nil?
+  end
+
+  def self.realloc(pointer : Void*, size : UInt64) : Void*
+    return malloc(size, false) if pointer.null?
+    found = find(pointer.address)
+    fatal("realloc of a pointer that isn't an object") unless found
+    block, start, capacity = found
+    atomic = @@flags[block] & F_ATOMIC != 0
+    large = @@kinds[block] == K_LARGE
+    used = start &+ capacity &- pointer.address
+    if large
+      room = start &+ (@@span[block].to_u64 << BLOCK_SHIFT) &- pointer.address
+      if size < room
+        # Scans what's in use only, and keeps what's beyond it zeroed
+        (pointer.as(UInt8*) + size).clear(used &- size) if size < used && !atomic
+        @@allocs[block * 4] = (pointer.address &- start &+ size &+ 8) & ~7_u64
+        return pointer
+      end
+    elsif size < used
+      (pointer.as(UInt8*) + size).clear(used &- size) unless atomic
+      return pointer
+    end
+    fresh = malloc(size, atomic)
+    pointer.as(UInt8*).copy_to(fresh.as(UInt8*), Math.min(used, size))
+    free(pointer) if large && pointer.address == start
+    fresh
+  end
+
+  # Frees a large object now. Small ones are left to the next collection.
+  def self.free(pointer : Void*) : Nil
+    found = find(pointer.address)
+    return unless found
+    block, start, _ = found
+    return unless @@kinds[block] == K_LARGE && pointer.address == start
+    lock
+    count = @@span[block].to_u64
+    count.times { |i| @@kinds[block + i] = K_FREE }
+    @@free_blocks &+= count
+    @@freed_since_gc &+= count << BLOCK_SHIFT
+    add_free(block.to_u32, count)
+    unlock
+  end
+
+  # Threads
+
+  # Makes the current thread known to the collector
+  def self.register_thread : LibLavinGC::ThreadRec*
+    rec = LibLavinGC.calloc(1, sizeof(LibLavinGC::ThreadRec)).as(LibLavinGC::ThreadRec*)
+    cache = LibLavinGC.calloc(NCLASSES * 2, 4).as(UInt32*)
+    fatal("out of memory") if rec.null? || cache.null?
+    rec.value.pthread = LibC.pthread_self
+    rec.value.cache = cache
+    if LibC.pthread_getattr_np(rec.value.pthread, out attr) != 0
+      fatal("pthread_getattr_np failed")
+    end
+    address = Pointer(Void).null
+    LibC.pthread_attr_getstack(pointerof(attr), pointerof(address), out stack_size)
+    LibC.pthread_attr_destroy(pointerof(attr))
+    rec.value.stack_lo = address.address
+    rec.value.stack_hi = address.address &+ stack_size
+    @@current = rec
+    lock
+    rec.value.next = @@threads
+    @@threads = rec
+    unlock
+    rec
+  end
+
+  private def self.unregister_thread : Nil
+    rec = @@current
+    return if rec.null?
+    lock
+    if @@threads == rec
+      @@threads = rec.value.next
+    else
+      prev = @@threads
+      until prev.null? || prev.value.next == rec
+        prev = prev.value.next
+      end
+      prev.value.next = rec.value.next unless prev.null?
+    end
+    cache = rec.value.cache
+    (NCLASSES * 2).times do |idx|
+      next if (block = cache[idx]) == 0
+      block &-= 1
+      @@owned[block] = 0_u8
+      @@next[block] = @@partial[idx]
+      @@partial[idx] = block
+    end
+    @@current = Pointer(LibLavinGC::ThreadRec).null
+    unlock
+    LibC.free(cache.as(Void*))
+    LibC.free(rec.as(Void*))
+  end
+
+  def self.current_rec : LibLavinGC::ThreadRec*
+    rec = @@current
+    rec.null? ? register_thread : rec
+  end
+
+  def self.pthread_create(thread : LibC::PthreadT*, attr : LibC::PthreadAttrT*, start : Void* -> Void*, arg : Void*) : LibC::Int
+    info = LibLavinGC.calloc(1, sizeof(LibLavinGC::ThreadStart)).as(LibLavinGC::ThreadStart*)
+    fatal("out of memory") if info.null?
+    info.value.start = start.pointer
+    info.value.arg = arg
+    lock
+    info.value.next = @@starting
+    @@starting = info
+    unlock
+    ret = LibC.pthread_create(thread, attr, ->(data : Void*) { LavinGC.thread_main(data) }, info.as(Void*))
+    forget_start(info) unless ret == 0
+    ret
+  end
+
+  private def self.forget_start(info : LibLavinGC::ThreadStart*) : Nil
+    lock
+    if @@starting == info
+      @@starting = info.value.next
+    else
+      prev = @@starting
+      until prev.value.next == info
+        prev = prev.value.next
+      end
+      prev.value.next = info.value.next
+    end
+    unlock
+    LibC.free(info.as(Void*))
+  end
+
+  protected def self.thread_main(data : Void*) : Void*
+    info = data.as(LibLavinGC::ThreadStart*)
+    register_thread
+    start = Proc(Void*, Void*).new(info.value.start, Pointer(Void).null)
+    arg = info.value.arg
+    # From here on the thread's stack keeps *arg* alive
+    forget_start(info)
+    ret = start.call(arg)
+    unregister_thread
+    ret
+  end
+
+  # Only the forking thread lives on in the child
+  protected def self.after_fork : Nil
+    rec = @@current
+    unless rec.null?
+      rec.value.pthread = LibC.pthread_self
+      rec.value.next = Pointer(LibLavinGC::ThreadRec).null
+    end
+    @@threads = rec
+    @@nmarkers = 1
+    LibC.pthread_mutex_init(pointerof(@@lock), nil)
+  end
+
+  private def self.install_signal_handlers : Nil
+    action = LibC::Sigaction.new
+    action.sa_flags = LibC::SA_SIGINFO | LibC::SA_RESTART
+    action.sa_sigaction = LibC::SigactionHandlerT.new { |_, _, _| LavinGC.suspended }
+    # The resume signal is held back until the handler waits for it
+    LibC.sigemptyset(pointerof(action.@sa_mask))
+    LibC.sigaddset(pointerof(action.@sa_mask), SIG_RESUME)
+    LibC.sigaction(SIG_SUSPEND, pointerof(action), nil)
+
+    action = LibC::Sigaction.new
+    action.sa_flags = LibC::SA_RESTART
+    action.sa_sigaction = LibC::SigactionHandlerT.new { |_, _, _| }
+    LibC.sigemptyset(pointerof(action.@sa_mask))
+    LibC.sigaction(SIG_RESUME, pointerof(action), nil)
+  end
+
+  # Runs in the suspend signal handler. The kernel pushed the thread's
+  # registers on its stack before, so scanning from here up finds them.
+  @[NoInline]
+  protected def self.suspended : Nil
+    errno = Errno.value
+    rec = @@current
+    gen = @@suspend_gen
+    rec.value.sp = stack_pointer
+    LibC.sem_post(pointerof(@@ack))
+    mask = uninitialized LibC::SigsetT
+    LibC.sigfillset(pointerof(mask))
+    LibC.sigdelset(pointerof(mask), SIG_RESUME)
+    until @@resume_gen.get(:acquire) == gen
+      LibC.sigsuspend(pointerof(mask))
+    end
+    Errno.value = errno
+  end
+
+  @[NoInline]
+  def self.stack_pointer : UInt64
+    sp = 0_u64
+    {% if flag?(:x86_64) %}
+      asm("movq %rsp, $0" : "=r"(sp))
+    {% else %}
+      asm("mov $0, sp" : "=r"(sp))
+    {% end %}
+    sp
+  end
+
+  # With the lock held
+  def self.stop_world : Nil
+    me = @@current
+    @@suspend_gen &+= 1
+    count = 0
+    rec = @@threads
+    until rec.null?
+      unless rec == me
+        fatal("can't signal a thread") if LibC.pthread_kill(rec.value.pthread, SIG_SUSPEND) != 0
+        count += 1
+      end
+      rec = rec.value.next
+    end
+    count.times do
+      while LibC.sem_wait(pointerof(@@ack)) != 0
+      end
+    end
+  end
+
+  def self.start_world : Nil
+    me = @@current
+    @@resume_gen.set(@@suspend_gen, :release)
+    rec = @@threads
+    until rec.null?
+      LibC.pthread_kill(rec.value.pthread, SIG_RESUME) unless rec == me
+      rec = rec.value.next
+    end
+  end
+
+  # Collection
+
+  private def self.collect_if_due : Nil
+    collect if @@disabled == 0 && @@since_gc.get(:relaxed) >= @@threshold
+  end
+
+  {% if flag?(:gc_stress) %}
+    # Collects every LAVINMQ_GC_STRESS allocations, to shake out missed roots
+    private def self.stress : Nil
+      return if @@stress == 0 || @@disabled != 0
+      return unless @@stress_count.add(1_u64, :relaxed) % @@stress == @@stress &- 1
+      lock
+      collect
+      unlock
+      run_finalizers
+    end
+  {% end %}
+
+  def self.collect_now : Nil
+    lock
+    collect
+    unlock
+    run_finalizers
+  end
+
+  # With the lock held
+  private def self.collect : Nil
+    started = Crystal::System::Time.ticks
+    # No thread is switching fibers past this, so each runs on the stack of its current fiber
+    @@rwlock.write_lock
+    stop_world
+    stopped = Crystal::System::Time.ticks
+    mark
+    marked = Crystal::System::Time.ticks
+    start_world
+    @@rwlock.write_unlock
+    pause = Crystal::System::Time.ticks &- started
+    sweep
+    @@gc_no &+= 1
+    @@before_gc = @@total
+    @@since_gc.set(0_u64, :relaxed)
+    @@freed_since_gc = 0_u64
+    @@threshold = Math.max(4_u64 << 20, @@live // 100 &* @@growth_percent)
+    unless @@on_pause.null?
+      Proc(UInt64, Nil).new(@@on_pause, Pointer(Void).null).call(pause)
+    end
+    if @@log
+      Crystal::System.print_error "GC #%llu: paused %llu us (stop %llu, mark %llu), sweep %llu us, live %llu KiB, heap %llu KiB\n",
+        @@gc_no, pause // 1000, (stopped &- started) // 1000, (marked &- stopped) // 1000,
+        (Crystal::System::Time.ticks &- started &- pause) // 1000, @@live >> 10, @@frontier << 2
+    end
+  end
+
+  def self.on_pause=(callback : UInt64 -> Nil) : Nil
+    @@on_pause = callback.pointer
+  end
+
+  # Marking. The world is stopped.
+
+  private def self.mark : Nil
+    marker = @@markers
+    @@nroots.times { |i| push(marker, @@root_lo[i], @@root_hi[i] &- @@root_lo[i]) }
+    start = @@starting
+    until start.null?
+      mark_candidate(marker, start.value.arg.address)
+      start = start.value.next
+    end
+    @@ready.top.times { |i| mark_candidate(marker, @@ready.base[i * 2]) }
+    push_thread_stacks(marker)
+    Fiber.unsafe_each do |fiber|
+      fiber.push_gc_roots unless fiber.running?
+    end
+    mark_parallel
+    clear_links
+    mark_finalizable(marker)
+    drop_dead_links
+  end
+
+  # Called by `Fiber#push_gc_roots`, for each fiber that isn't running
+  def self.push_stack(top : Void*, bottom : Void*) : Nil
+    lo = (top.address &+ 7) & ~7_u64
+    push(@@markers, lo, bottom.address &- lo) if bottom.address > lo
+  end
+
+  private def self.push_thread_stacks(marker : LibLavinGC::Marker*) : Nil
+    rec = @@threads
+    until rec.null?
+      rec.value.fiber_lo = rec.value.fiber_hi = 0_u64
+      rec = rec.value.next
+    end
+    Thread.unsafe_each do |thread|
+      rec = thread.gc_thread_handler.as(LibLavinGC::ThreadRec*)
+      if !rec.null? && (fiber = thread.current_fiber?)
+        rec.value.fiber_lo = fiber.@stack.pointer.address
+        rec.value.fiber_hi = fiber.@stack.bottom.address
+      end
+    end
+
+    # The registers this thread hasn't saved on its stack yet
+    registers = uninitialized UInt64[12]
+    save_registers(registers.to_unsafe)
+    me = @@current
+    me.value.sp = stack_pointer
+
+    rec = @@threads
+    until rec.null?
+      sp = rec.value.sp & ~7_u64
+      if sp >= rec.value.stack_lo && sp < rec.value.stack_hi
+        push(marker, sp, rec.value.stack_hi &- sp)
+      elsif sp >= rec.value.fiber_lo && sp < rec.value.fiber_hi
+        push(marker, sp, rec.value.fiber_hi &- sp)
+      else
+        # The thread list was being changed, look the stack up
+        hi = 0_u64
+        Fiber.unsafe_each do |fiber|
+          stack = fiber.@stack
+          hi = stack.bottom.address if sp >= stack.pointer.address && sp < stack.bottom.address
+        end
+        fatal("a thread runs on an unknown stack") if hi == 0
+        push(marker, sp, hi &- sp)
+      end
+      rec = rec.value.next
+    end
+  end
+
+  @[AlwaysInline]
+  private def self.save_registers(buffer : UInt64*) : Nil
+    {% if flag?(:x86_64) %}
+      asm("movq %rbx, 0($0)
+           movq %rbp, 8($0)
+           movq %r12, 16($0)
+           movq %r13, 24($0)
+           movq %r14, 32($0)
+           movq %r15, 40($0)" :: "r"(buffer) : "memory")
+    {% else %}
+      asm("stp x19, x20, [$0, #0]
+           stp x21, x22, [$0, #16]
+           stp x23, x24, [$0, #32]
+           stp x25, x26, [$0, #48]
+           stp x27, x28, [$0, #64]
+           stp x29, x30, [$0, #80]" :: "r"(buffer) : "memory")
+    {% end %}
+  end
+
+  @[AlwaysInline]
+  private def self.push(marker : LibLavinGC::Marker*, address : UInt64, bytes : UInt64) : Nil
+    top = marker.value.top
+    grow(marker) if top == marker.value.cap
+    base = marker.value.base
+    base[top &* 2] = address
+    base[top &* 2 &+ 1] = bytes
+    marker.value.top = top &+ 1
+  end
+
+  # With mmap: malloc isn't safe while the world is stopped
+  @[NoInline]
+  private def self.grow(marker : LibLavinGC::Marker*) : Nil
+    cap = marker.value.cap
+    fresh = cap == 0 ? 4096_u64 : cap &* 2
+    base =
+      if cap == 0
+        LibC.mmap(nil, fresh &* 16, LibC::PROT_READ | LibC::PROT_WRITE, LibC::MAP_PRIVATE | LibC::MAP_ANONYMOUS, -1, 0)
+      else
+        LibLavinGC.mremap(marker.value.base.as(Void*), cap &* 16, fresh &* 16, LibLavinGC::MREMAP_MAYMOVE)
+      end
+    fatal("out of memory for the mark stack") if base.address == UInt64::MAX # MAP_FAILED
+    marker.value.base = base.as(UInt64*)
+    marker.value.cap = fresh
+  end
+
+  # Marks the object *word* points into, if any, and queues it for scanning
+  @[AlwaysInline]
+  private def self.mark_candidate(marker : LibLavinGC::Marker*, word : UInt64) : Nil
+    offset = word &- @@heap_start
+    return unless offset < (@@frontier << BLOCK_SHIFT)
+    block = offset >> BLOCK_SHIFT
+    kind = @@kinds[block]
+    if kind == K_SMALL
+      cls = @@clss[block].to_u64
+      slot = @@slot_table[cls &* 256 &+ ((offset & 4095) >> 4)].to_u64
+      return unless slot < @@class_nobj[cls]
+      index = block &* 4 &+ (slot >> 6)
+      bit = 1_u64 << (slot & 63)
+      return unless @@allocs[index] & bit != 0
+      return unless set_mark(index, bit)
+      return unless @@flags[block] & F_ATOMIC == 0
+      size = @@class_size[cls].to_u64
+      push(marker, @@heap_start &+ (block << BLOCK_SHIFT) &+ slot &* size, size)
+    elsif kind != K_FREE
+      block &-= @@span[block] if kind == K_CONT
+      return unless set_mark(block &* 4, 1_u64)
+      return unless @@flags[block] & F_ATOMIC == 0
+      push(marker, @@heap_start &+ (block << BLOCK_SHIFT), @@allocs[block &* 4])
+    end
+  end
+
+  # True if the bit wasn't set yet
+  @[AlwaysInline]
+  private def self.set_mark(index : UInt64, bit : UInt64) : Bool
+    marks = @@marks + index
+    return false if marks.value & bit != 0
+    Atomic::Ops.atomicrmw(:or, marks, bit, :sequentially_consistent, false) & bit == 0
+  end
+
+  private def self.marked?(address : UInt64) : Bool
+    found = find(address)
+    return true unless found
+    block, start, size = found
+    if @@kinds[block] == K_SMALL
+      slot = (start &- @@heap_start &- (block << BLOCK_SHIFT)) // size
+      @@marks[block * 4 + (slot >> 6)] & (1_u64 << (slot & 63)) != 0
+    else
+      @@marks[block * 4] & 1 != 0
+    end
+  end
+
+  @[AlwaysInline]
+  private def self.scan(marker : LibLavinGC::Marker*, address : UInt64, bytes : UInt64) : Nil
+    pointer = Pointer(UInt64).new(address)
+    stop = pointer + (bytes >> 3)
+    heap_start = @@heap_start
+    heap_bytes = @@frontier << BLOCK_SHIFT
+    while pointer < stop
+      word = pointer.value
+      mark_candidate(marker, word) if word &- heap_start < heap_bytes
+      pointer += 1
+    end
+  end
+
+  # Scans the ranges on the marker's stack, and what they lead to
+  private def self.drain(marker : LibLavinGC::Marker*) : Nil
+    while (top = marker.value.top) > 0
+      top &-= 1
+      marker.value.top = top
+      address = marker.value.base[top &* 2]
+      bytes = marker.value.base[top &* 2 &+ 1]
+      if bytes > SCAN_CHUNK
+        push(marker, address &+ SCAN_CHUNK, bytes &- SCAN_CHUNK)
+        bytes = SCAN_CHUNK
+      end
+      scan(marker, address, bytes)
+    end
+  end
+
+  private def self.pool_lock : Nil
+    until @@pool_lock.swap(1, :acquire) == 0
+      Intrinsics.pause
+    end
+  end
+
+  private def self.pool_unlock : Nil
+    @@pool_lock.set(0, :release)
+  end
+
+  private def self.mark_parallel : Nil
+    if @@nmarkers == 1
+      drain(@@markers)
+      return
+    end
+    start_helpers unless @@helpers_started
+    pool_lock
+    @@mark_done = false
+    @@idle = 0
+    pool_unlock
+    LibC.pthread_mutex_lock(pointerof(@@mark_mutex))
+    @@mark_gen &+= 1
+    LibC.pthread_cond_broadcast(pointerof(@@mark_cond))
+    LibC.pthread_mutex_unlock(pointerof(@@mark_mutex))
+    mark_loop(@@markers)
+    until @@in_loop.get(:acquire) == 0
+      Intrinsics.pause
+    end
+  end
+
+  # Markers scan their own stack, give half away when others ran out, and
+  # take from the pool when theirs is empty. Marking is done when all are idle
+  # and the pool is empty.
+  private def self.mark_loop(marker : LibLavinGC::Marker*) : Nil
+    loop do
+      while (top = marker.value.top) > 0
+        if top > 64 && @@pool_count.get(:relaxed) == 0
+          share(marker)
+          top = marker.value.top
+        end
+        top &-= 1
+        marker.value.top = top
+        address = marker.value.base[top &* 2]
+        bytes = marker.value.base[top &* 2 &+ 1]
+        if bytes > SCAN_CHUNK
+          push(marker, address &+ SCAN_CHUNK, bytes &- SCAN_CHUNK)
+          bytes = SCAN_CHUNK
+        end
+        scan(marker, address, bytes)
+      end
+
+      pool_lock
+      if @@mark_done
+        pool_unlock
+        return
+      end
+      @@idle += 1
+      spins = 0
+      loop do
+        if @@pool.top > 0
+          take(marker)
+          @@idle -= 1
+          pool_unlock
+          break
+        end
+        @@mark_done = true if @@idle == @@nmarkers
+        done = @@mark_done
+        pool_unlock
+        return if done
+        spins += 1
+        spins < 100 ? Intrinsics.pause : LibLavinGC.sched_yield
+        pool_lock
+      end
+    end
+  end
+
+  # Moves the older half of the marker's stack to the pool
+  private def self.share(marker : LibLavinGC::Marker*) : Nil
+    pool = pointerof(@@pool)
+    top = marker.value.top
+    count = top // 2
+    pool_lock
+    while pool.value.cap &- pool.value.top < count
+      grow(pool)
+    end
+    marker.value.base.copy_to(pool.value.base + pool.value.top * 2, count * 2)
+    pool.value.top = pool.value.top &+ count
+    @@pool_count.set(pool.value.top, :relaxed)
+    pool_unlock
+    (marker.value.base + count * 2).move_to(marker.value.base, (top &- count) * 2)
+    marker.value.top = top &- count
+  end
+
+  # With the pool locked
+  private def self.take(marker : LibLavinGC::Marker*) : Nil
+    pool = pointerof(@@pool)
+    count = Math.min(pool.value.top, Math.max(1_u64, pool.value.top // @@nmarkers.to_u64))
+    while marker.value.cap < count
+      grow(marker)
+    end
+    pool.value.top = pool.value.top &- count
+    (pool.value.base + pool.value.top * 2).copy_to(marker.value.base, count * 2)
+    marker.value.top = count
+    @@pool_count.set(pool.value.top, :relaxed)
+  end
+
+  private def self.start_helpers : Nil
+    @@helpers_started = true
+    (1...@@nmarkers).each do |i|
+      ret = LibC.pthread_create(out thread, nil, ->(data : Void*) { LavinGC.helper_main(data) }, Pointer(Void).new(i.to_u64))
+      fatal("can't start a marker thread") unless ret == 0
+      LibC.pthread_detach(thread)
+    end
+  end
+
+  # Marker threads aren't registered: they're never stopped, and never allocate
+  protected def self.helper_main(data : Void*) : Void*
+    mask = uninitialized LibC::SigsetT
+    LibC.sigfillset(pointerof(mask))
+    LibC.pthread_sigmask(LibLavinGC::SIG_BLOCK, pointerof(mask), nil)
+    LibLavinGC.prctl(LibLavinGC::PR_SET_NAME, "GC-marker".to_unsafe)
+    marker = @@markers + data.address
+    gen = 0
+    loop do
+      LibC.pthread_mutex_lock(pointerof(@@mark_mutex))
+      while @@mark_gen == gen
+        LibC.pthread_cond_wait(pointerof(@@mark_cond), pointerof(@@mark_mutex))
+      end
+      gen = @@mark_gen
+      LibC.pthread_mutex_unlock(pointerof(@@mark_mutex))
+      @@in_loop.add(1, :acquire)
+      mark_loop(marker)
+      @@in_loop.sub(1, :release)
+    end
+  end
+
+  # Finalizers and weak links
+
+  private def self.table_slot(table : LibLavinGC::Table*, key : UInt64) : UInt64
+    mask = table.value.cap &- 1
+    slot = ((key >> 4) &* 0x9E3779B97F4A7C15_u64 >> 20) & mask
+    tomb = UInt64::MAX
+    loop do
+      found = table.value.keys[slot]
+      return slot if found == key
+      return tomb == UInt64::MAX ? slot : tomb if found == 0
+      tomb = slot if found == TOMB && tomb == UInt64::MAX
+      slot = (slot &+ 1) & mask
+    end
+  end
+
+  # With the lock held
+  private def self.table_set(table : LibLavinGC::Table*, key : UInt64, value : UInt64) : Nil
+    if (table.value.used &+ 1) &* 2 > table.value.cap
+      old = table.value
+      cap = Math.max(1024_u64, old.count &* 4)
+      cap = cap.next_power_of_two
+      table.value.keys = small_table(cap &* 8).as(UInt64*)
+      table.value.vals = small_table(cap &* 8).as(UInt64*)
+      table.value.cap = cap
+      table.value.used = table.value.count = 0_u64
+      old.cap.times do |i|
+        table_set(table, old.keys[i], old.vals[i]) if old.keys[i] > TOMB
+      end
+      unless old.cap == 0
+        LibC.munmap(old.keys.as(Void*), old.cap &* 8)
+        LibC.munmap(old.vals.as(Void*), old.cap &* 8)
+      end
+    end
+    slot = table_slot(table, key)
+    found = table.value.keys[slot]
+    table.value.used = table.value.used &+ 1 if found == 0
+    table.value.count = table.value.count &+ 1 if found <= TOMB
+    table.value.keys[slot] = key
+    table.value.vals[slot] = value
+  end
+
+  private def self.table_delete(table : LibLavinGC::Table*, slot : UInt64) : Nil
+    table.value.keys[slot] = TOMB
+    table.value.count = table.value.count &- 1
+  end
+
+  def self.add_finalizer(object : Void*, finalizer : Void*) : Nil
+    lock
+    table_set(pointerof(@@finalizers), object.address, finalizer.address)
+    unlock
+  end
+
+  def self.add_link(link : Void**) : Nil
+    found = find(link.value.address)
+    return unless found
+    lock
+    table_set(pointerof(@@links), link.address, found[1])
+    unlock
+  end
+
+  # Clears the weak links to objects that weren't reached
+  private def self.clear_links : Nil
+    table = pointerof(@@links)
+    table.value.cap.times do |slot|
+      next unless (link = table.value.keys[slot]) > TOMB
+      next if marked?(table.value.vals[slot])
+      Pointer(UInt64).new(link).value = 0_u64
+      table_delete(table, slot)
+    end
+  end
+
+  # Forgets the weak links that are in objects that weren't reached
+  private def self.drop_dead_links : Nil
+    table = pointerof(@@links)
+    table.value.cap.times do |slot|
+      next unless (link = table.value.keys[slot]) > TOMB
+      table_delete(table, slot) unless marked?(link)
+    end
+  end
+
+  # Finds the objects to finalize: those not reached, also not from another
+  # object with a finalizer, so that the one referring to the other is
+  # finalized first. They are kept, with all they refer to, until their
+  # finalizer ran.
+  private def self.mark_finalizable(marker : LibLavinGC::Marker*) : Nil
+    table = pointerof(@@finalizers)
+    return if table.value.count == 0
+    table.value.cap.times do |slot|
+      next unless (object = table.value.keys[slot]) > TOMB
+      next if marked?(object)
+      next unless found = find(object)
+      _, start, size = found
+      # What it refers to, but not itself
+      pointer = Pointer(UInt64).new(start)
+      (size >> 3).times do |i|
+        word = pointer[i]
+        mark_candidate(marker, word) unless word &- start < size
+      end
+      drain(marker)
+    end
+    ready = pointerof(@@ready)
+    table.value.cap.times do |slot|
+      next unless (object = table.value.keys[slot]) > TOMB
+      next if marked?(object)
+      push(ready, object, table.value.vals[slot])
+      table_delete(table, slot)
+      mark_candidate(marker, object)
+    end
+    drain(marker)
+  end
+
+  # Runs the finalizers of the objects found dead, on the thread that
+  # collected, like libgc does
+  def self.run_finalizers : Nil
+    return if @@ready.top == 0
+    loop do
+      lock
+      top = @@ready.top
+      if top == 0
+        unlock
+        return
+      end
+      @@ready.top = top &- 1
+      object = Pointer(Void).new(@@ready.base[(top &- 1) * 2])
+      finalizer = Pointer(Void).new(@@ready.base[(top &- 1) * 2 + 1])
+      unlock
+      begin
+        Proc(Void*, Nil).new(finalizer, Pointer(Void).null).call(object)
+      rescue
+      end
+    end
+  end
+
+  # Sweeping. With the lock held, while threads allocate from the blocks they own.
+
+  private def self.sweep : Nil
+    NBINS.times { |i| @@bins[i] = NONE }
+    (NCLASSES * 2).times { |i| @@partial[i] = NONE }
+    live = 0_u64
+    free_blocks = 0_u64
+    clean_blocks = 0_u64
+    frontier = @@frontier
+    block = 0_u64
+    while block < frontier
+      if dead?(block)
+        first = block
+        release_from = NONE.to_u64
+        while block < frontier && dead?(block)
+          flags = @@flags[block]
+          if flags & (F_DIRTY | F_AGED) == F_DIRTY | F_AGED
+            release_from = block if release_from == NONE
+          else
+            release(release_from, block) if release_from != NONE
+            release_from = NONE.to_u64
+            @@flags[block] = flags | F_AGED if flags & F_DIRTY != 0
+          end
+          clean_blocks &+= 1 if @@flags[block] & F_DIRTY == 0
+          block &+= 1
+        end
+        release(release_from, block) if release_from != NONE
+        free_blocks &+= block &- first
+        add_free(first.to_u32, block &- first, append: true)
+      elsif @@kinds[block] == K_SMALL
+        cls = @@clss[block]
+        size = @@class_size[cls].to_u64
+        marks = @@marks + block * 4
+        allocs = @@allocs + block * 4
+        used = 0_u64
+        if @@owned[block] != 0
+          4.times { |w| used &+= marks[w].popcount }
+        else
+          {% if flag?(:gc_stress) %}
+            poison(block, size)
+          {% end %}
+          4.times do |w|
+            allocs[w] = marks[w]
+            used &+= marks[w].popcount
+          end
+          if used < @@class_nobj[cls]
+            idx = @@flags[block] & F_ATOMIC != 0 ? cls.to_i32 + NCLASSES : cls.to_i32
+            @@next[block] = @@partial[idx]
+            @@partial[idx] = block.to_u32
+          end
+        end
+        marks.clear(4)
+        live &+= used &* size
+        block &+= 1
+      else
+        @@marks[block * 4] = 0_u64
+        live &+= @@span[block].to_u64 << BLOCK_SHIFT
+        block &+= @@span[block]
+      end
+    end
+    @@reclaimed_before &+= @@reclaimed
+    reclaimed = @@live &+ @@since_gc.get(:relaxed) &- @@freed_since_gc
+    @@reclaimed = reclaimed > live ? reclaimed &- live : 0_u64
+    @@live = live
+    @@free_blocks = free_blocks
+    @@clean_blocks = clean_blocks
+  end
+
+  # True if the block is free, or holds nothing that was marked: it's freed then
+  @[AlwaysInline]
+  private def self.dead?(block : UInt64) : Bool
+    case @@kinds[block]
+    when K_FREE
+      true
+    when K_SMALL
+      return false if @@owned[block] != 0
+      marks = @@marks + block * 4
+      return false if (marks[0] | marks[1] | marks[2] | marks[3]) != 0
+      @@kinds[block] = K_FREE
+      true
+    when K_LARGE
+      return false if @@marks[block * 4] != 0
+      @@span[block].times { |i| @@kinds[block + i] = K_FREE }
+      true
+    else
+      false
+    end
+  end
+
+  # Returns the memory of blocks that stayed free for a whole cycle to the OS
+  private def self.release(first : UInt64, stop : UInt64) : Nil
+    lo = ((first << BLOCK_SHIFT) &+ @@os_page &- 1) & ~(@@os_page &- 1)
+    hi = (stop << BLOCK_SHIFT) & ~(@@os_page &- 1)
+    return unless hi > lo
+    LibC.madvise(Pointer(Void).new(@@heap_start &+ lo), hi &- lo, LibC::MADV_DONTNEED)
+    (lo >> BLOCK_SHIFT).upto((hi >> BLOCK_SHIFT) &- 1) { |block| @@flags[block] = 0_u8 }
+  end
+
+  {% if flag?(:gc_stress) %}
+    # Overwrites the objects about to be freed, so that using one fails fast
+    private def self.poison(block : UInt64, size : UInt64) : Nil
+      4.times do |w|
+        dead = @@allocs[block * 4 + w] & ~@@marks[block * 4 + w]
+        while dead != 0
+          slot = w.to_u64 * 64 + dead.trailing_zeros_count
+          Intrinsics.memset(Pointer(Void).new(@@heap_start &+ (block << BLOCK_SHIFT) &+ slot &* size), 0xDD_u8, size, false)
+          dead &= dead &- 1
+        end
+      end
+    end
+  {% end %}
+
+  # Statistics
+
+  def self.enable : Nil
+    lock
+    @@disabled -= 1 if @@disabled > 0
+    unlock
+  end
+
+  def self.disable : Nil
+    lock
+    @@disabled += 1
+    unlock
+  end
+
+  def self.stats : GC::Stats
+    lock
+    stats = GC::Stats.new(
+      heap_size: @@frontier << BLOCK_SHIFT,
+      free_bytes: @@free_blocks << BLOCK_SHIFT,
+      unmapped_bytes: @@clean_blocks << BLOCK_SHIFT,
+      bytes_since_gc: @@since_gc.get(:relaxed),
+      total_bytes: @@total)
+    unlock
+    stats
+  end
+
+  def self.prof_stats : GC::ProfStats
+    lock
+    stats = GC::ProfStats.new(
+      heap_size: @@frontier << BLOCK_SHIFT,
+      free_bytes: @@free_blocks << BLOCK_SHIFT,
+      unmapped_bytes: @@clean_blocks << BLOCK_SHIFT,
+      bytes_since_gc: @@since_gc.get(:relaxed),
+      bytes_before_gc: @@before_gc,
+      non_gc_bytes: 0_u64,
+      gc_no: @@gc_no,
+      markers_m1: (@@nmarkers - 1).to_u64,
+      bytes_reclaimed_since_gc: @@reclaimed,
+      reclaimed_bytes_before_gc: @@reclaimed_before,
+      expl_freed_bytes_since_gc: @@freed_since_gc,
+      obtained_from_os_bytes: @@committed << BLOCK_SHIFT)
+    unlock
+    stats
+  end
+end
+
+module GC
+  # :nodoc:
+  def self.init : Nil
+    LavinGC.init
+  end
+
+  # :nodoc:
+  def self.malloc(size : LibC::SizeT) : Void*
+    LavinGC.malloc(size.to_u64, false)
+  end
+
+  # :nodoc:
+  def self.malloc_atomic(size : LibC::SizeT) : Void*
+    LavinGC.malloc(size.to_u64, true)
+  end
+
+  # :nodoc:
+  def self.realloc(pointer : Void*, size : LibC::SizeT) : Void*
+    LavinGC.realloc(pointer, size.to_u64)
+  end
+
+  # :nodoc:
+  def self.free(pointer : Void*) : Nil
+    LavinGC.free(pointer)
+  end
+
+  def self.collect : Nil
+    LavinGC.collect_now
+  end
+
+  def self.enable : Nil
+    LavinGC.enable
+  end
+
+  def self.disable : Nil
+    LavinGC.disable
+  end
+
+  # :nodoc:
+  def self.is_heap_ptr(pointer : Void*) : Bool
+    LavinGC.heap_ptr?(pointer)
+  end
+
+  # :nodoc:
+  def self.add_finalizer(object : Reference) : Nil
+    add_finalizer_impl(object)
+  end
+
+  # :nodoc:
+  def self.add_finalizer(object)
+  end
+
+  private def self.add_finalizer_impl(object : T) forall T
+    LavinGC.add_finalizer(object.as(Void*), ->(obj : Void*) { obj.as(T).finalize; nil }.pointer)
+  end
+
+  # :nodoc:
+  def self.register_disappearing_link(pointer : Void**)
+    LavinGC.add_link(pointer)
+  end
+
+  def self.stats : GC::Stats
+    LavinGC.stats
+  end
+
+  def self.prof_stats
+    LavinGC.prof_stats
+  end
+
+  # :nodoc:
+  def self.pthread_create(thread : LibC::PthreadT*, attr : LibC::PthreadAttrT*, start : Void* -> Void*, arg : Void*)
+    LavinGC.pthread_create(thread, attr, start, arg)
+  end
+
+  # :nodoc:
+  def self.current_thread_stack_bottom : {Void*, Void*}
+    rec = LavinGC.current_rec
+    {rec.as(Void*), Pointer(Void).new(rec.value.stack_hi)}
+  end
+
+  # :nodoc:
+  def self.lock_read
+    LavinGC.read_lock
+  end
+
+  # :nodoc:
+  def self.unlock_read
+    LavinGC.read_unlock
+  end
+
+  # :nodoc:
+  def self.lock_write
+    LavinGC.write_lock
+  end
+
+  # :nodoc:
+  def self.unlock_write
+    LavinGC.write_unlock
+  end
+
+  # :nodoc:
+  def self.push_stack(stack_top, stack_bottom) : Nil
+    LavinGC.push_stack(stack_top, stack_bottom)
+  end
+
+  # :nodoc:
+  def self.stop_world : Nil
+    LavinGC.lock
+    LavinGC.stop_world
+  end
+
+  # :nodoc:
+  def self.start_world : Nil
+    LavinGC.start_world
+    LavinGC.unlock
+  end
+
+  # :nodoc:
+  def self.sig_suspend : Signal
+    Signal.new(LavinGC::SIG_SUSPEND)
+  end
+
+  # :nodoc:
+  def self.sig_resume : Signal
+    Signal.new(LavinGC::SIG_RESUME)
+  end
+end
