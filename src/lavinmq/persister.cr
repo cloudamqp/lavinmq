@@ -329,17 +329,13 @@ module LavinMQ
       end
       return unless batch
       replicator = @replicator
-      if replicator.try &.fenced?
-        # Never confirmed, the waiters raise. Unflagged so a later write
-        # registers the files again, as below
-        batch.files.each &.clear_needs_msync!
-        discard(batch)
-        return
-      end
-
       # Clear the flags before syncing: a write after this re-registers the
       # file for the next drain, instead of being missed by this one
       batch.files.each &.clear_needs_msync!
+      if replicator.try &.fenced?
+        discard(batch) # never confirmed, the waiters raise
+        return
+      end
       dirs = Set(String).new
       batch.files.each { |f| dirs << File.dirname(f.path) if f.take_created! }
       syncfs = batch.syncfs? || !batch.waiters.empty? ||

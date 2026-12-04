@@ -59,10 +59,6 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # Disconnects the followers and stores the checksums, after the broker's
   # last writes
   def close : Nil
-    close_replicator
-  end
-
-  private def close_replicator : Nil
     @replicator.swap(nil).try &.close
   end
 
@@ -148,7 +144,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
                         true
                       end
       # Else stored by #close, after the shutdown closed the broker
-      close_replicator if broker_closed
+      close if broker_closed
     rescue ex
       Log.fatal(exception: ex) { "Failed to stop serving, exiting" }
       exit 3

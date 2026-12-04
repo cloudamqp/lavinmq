@@ -132,10 +132,7 @@ module LavinMQ
       # expires meanwhile, and the broker may still be closing
       @stopped.receive? if @role_lock.synchronize { @closed }
       # What a startup that #stop raced with opened, see #start
-      @role_lock.synchronize do
-        close_listeners
-        @server.try &.close rescue nil
-      end
+      @role_lock.synchronize { stop_serving }
       @client_listeners.close
       @control_socket.close
       @runner.close
@@ -157,12 +154,9 @@ module LavinMQ
         return false if @closed
         # Scrapes would get the closed broker's metrics until it's done
         @metrics_server.try &.broker = nil
-        close_listeners
-        if server = @server
-          # Keeps the replicator's checksums, which the replication client
-          # reuses when it starts following
-          server.close rescue nil
-        end
+        # The broker keeps the replicator's checksums, which the replication
+        # client reuses when it starts following
+        stop_serving
         hand_over.try &.call
         @http_server = nil
         @amqp_server = nil
@@ -172,12 +166,14 @@ module LavinMQ
       end
     end
 
-    private def close_listeners : Nil
+    # Closes the listeners, then the broker
+    private def stop_serving : Nil
       @control_socket.api = nil
       @client_listeners.serve(nil)
       @http_server.try &.close rescue nil
       @amqp_server.try &.close rescue nil
       @mqtt_server.try &.close rescue nil
+      @server.try &.close rescue nil
     end
 
     def stop
@@ -191,10 +187,9 @@ module LavinMQ
       @runner.shutdown do
         @role_lock.synchronize do
           # A startup that's running closes what it opens once it's done, see #start
-          close_listeners unless @starting
+          stop_serving unless @starting
           @client_listeners.close
           @control_socket.close
-          @server.try(&.close) rescue nil unless @starting
           @metrics_server.try &.close rescue nil
         end
       end
