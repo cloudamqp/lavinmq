@@ -65,9 +65,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
         return
       end
       leading.set(true)
-      execute_shell_command(@config.clustering_on_leader_elected, "leader_elected")
-      replicator = new_replicator
-      lead(replicator, lost) { yield replicator }
+      lead(lost) { |replicator| yield replicator }
       execute_shell_command(@config.clustering_on_leader_lost, "leader_lost")
       return if @stopping.get
       Log.warn { "Lost leadership, continuing as a follower" }
@@ -100,14 +98,16 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   # Also stops serving when the coordinator says this node isn't the leader
   # anymore while the lease lives, e.g. if its election key was deleted:
   # nothing can be confirmed then. The lease is revoked after, see #run.
-  private def lead(replicator : Server, lost : Channel(Nil), &) : Nil
+  private def lead(lost : Channel(Nil), & : Server -> _) : Nil
     started = Channel(Nil).new
     spawn(watchdog(started, "Lost leadership while starting to serve, and the startup didn't stop, exiting",
       armed: lost), name: "Startup watchdog")
+    execute_shell_command(@config.clustering_on_leader_elected, "leader_elected")
+    replicator = new_replicator
     # Bound before the broker starts, accepting once it has
     listener = bind_listener
     begin
-      yield
+      yield replicator
       if (socket = listener) && !@stopping.get
         spawn(name: "Clustering listener") { replicator.listen(socket) }
         listener = nil # the listener fiber owns the socket
@@ -140,7 +140,11 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   rescue ex : Etcd::Lease::Expired
     return if @stepping_down.get
     released = @releasing_lease.get # by #stop
-    return lost.close if leading.value && (released || !@stopping.get)
+    if leading.value && (released || !@stopping.get)
+      # Nothing more is confirmed, also while the broker starts or demotes
+      @replicator.get.try &.fence unless released
+      return lost.close
+    end
     return if released
     # Lost while the broker drains: it still writes, so it must not go on
     execute_shell_command(@config.clustering_on_leader_lost, "leader_lost") if leading.value
