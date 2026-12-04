@@ -391,17 +391,7 @@ module LavinMQ
           Log.warn { "Refusing follower id=#{follower.id.to_s(36)}, it is not a member of the cluster" }
           return
         end
-        joined = @lock.synchronize do
-          next false if fenced? # it would sync from files that aren't ours
-          if stale_follower = @followers.find { |f| f.id == follower.id }
-            Log.error { "Disconnecting stale follower with id #{follower.id.to_s(36)}" }
-            @followers.delete(stale_follower)
-            stale_follower.close
-          end
-          @followers << follower # Starts in Syncing state
-          true
-        end
-        return unless joined
+        return unless add_follower(follower)
         sync_and_serve(follower)
       rescue AuthenticationError
         Log.warn { "Follower negotiation error" }
@@ -416,6 +406,19 @@ module LavinMQ
       ensure
         remove_follower_address(address) if authenticated && address
         follower.try &.close
+      end
+
+      private def add_follower(follower : Follower) : Bool
+        @lock.synchronize do
+          return false if fenced? # it would sync from files that aren't ours
+          if stale_follower = @followers.find { |f| f.id == follower.id }
+            Log.error { "Disconnecting stale follower with id #{follower.id.to_s(36)}" }
+            @followers.delete(stale_follower)
+            stale_follower.close
+          end
+          @followers << follower # Starts in Syncing state
+          true
+        end
       end
 
       def follower_address?(address : String) : Bool
