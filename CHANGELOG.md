@@ -5,21 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.12.0-rc.1] - 2026-11-24
+## [2.12.0] - 2026-12-01
 
-This release candidate is about memory. A broker with many idle queues and connections uses far less of it, and stops for shorter garbage collections.
+This release is about memory. A broker with many idle queues and connections uses far less of it, and stops for shorter garbage collections.
 
-Stats history is kept only for objects whose values change. At 100k idle queues that saves about 1.4 GB. Idle queues also release the segment they write to, which could add up to gigabytes more. Garbage collection pauses drop from ~240 ms to ~55 ms with 20k queues and 2,000 connections.
+Stats history is kept only for objects whose values change. At 100k idle queues the broker uses about 70% less memory. Idle queues also release the segment they write to, which could add up to gigabytes more. Garbage collection pauses on large brokers are also about 4x shorter.
 
-Clusters fail over more reliably. Two ways a cluster could be left without a leader are fixed. Followers forward connections to the ports the leader advertises, and pass on a load balancer's PROXY header.
+Clusters fail over more reliably. Two ways a cluster could be left without a leader are fixed. Followers forward connections to the ports the leader advertises, and pass on a load balancer's PROXY header. Pausing a queue, stream, MQTT session or shovel is replicated, so the pause survives a failover.
 
 A queue, stream or MQTT session is paused when its message store fails, instead of closed. Resume it to try again. Queue restart is removed, since nothing is closed any more.
 
 MQTT sessions can be paused and resumed like queues. Deliveries are batched into one socket write per burst, which cuts the server CPU per QoS 0 delivery to a sixth. A session that ran out of packet IDs no longer hangs the server.
 
-Automatic retries can be tuned by policy, HTTP stream reads accept a timestamp as offset, and the queue and stream pages chart queued messages.
+Automatic retries can be tuned by policy, HTTP stream reads accept a timestamp as offset, and the queue page has a refreshed layout and charts queued messages.
 
-Two things to check before you upgrade. An invalid boolean config value now stops the broker from starting; it was read as `false` before. A data directory from LavinMQ before 1.0 is refused; upgrade it with 2.11 first.
+Four things to check before you upgrade:
+
+- An invalid boolean config value now stops the broker from starting; it was read as `false` before.
+- A data directory from LavinMQ before 1.0 is refused; upgrade it with 2.11 first.
+- A stream paused on 2.11 starts paused on 2.12, even if 2.11 ran it again after a restart. 2.11 left a `paused` file in the stream's directory. Look for streams that have one, or resume them after the upgrade.
+- In a cluster, every node now exits (code 3) when its etcd lease expires, `etcd_lease_ttl` (10 s by default) after the last successful keepalive. Followers also exit, so an etcd outage that long restarts every node at once. On 2.11, only the leader exited.
+
+Known issue: a data directory that lost its `schema_version` file in a crash is refused as created by LavinMQ < 1.0, and the error says to upgrade it with 2.11. Don't downgrade: [#2870](https://github.com/cloudamqp/lavinmq/pull/2870) fixes it in the next patch [#2763](https://github.com/cloudamqp/lavinmq/issues/2763)
 
 ### Added
 
@@ -30,17 +37,23 @@ Two things to check before you upgrade. An invalid boolean config value now stop
 - The queue and stream pages chart queued messages above the rates, from the new `messages_ready_details.log` and `messages_unacknowledged_details.log` on `GET /api/queues/{vhost}/{name}` [#2581](https://github.com/cloudamqp/lavinmq/pull/2581)
 - Prometheus metrics for MQTT: `mqtt_connections`, the number of open MQTT connections, and `global_mqtt_messages_published_total`, published MQTT messages per QoS level [#2507](https://github.com/cloudamqp/lavinmq/pull/2507)
 
+### Added
+
+- `lavinmqctl add_user`, `change_password` and `hash_password` read the password from stdin when it isn't given as an argument, so it no longer has to be exposed in the process list or in sudo's log. In a terminal they prompt for it without echoing
+
 ### Changed
 
-- A queue, stream or MQTT session is no longer closed when its message store fails. After a temporary store error it's paused, resume it to try again. If its message data can't be read it's in the new `failed` state: delete it, or fail over to a node with a good copy. Publishes to a failed queue are nacked, and a purge or resume is refused. `paused_reason` in the HTTP API, and the queue and stream pages, say why a queue is paused [#2781](https://github.com/cloudamqp/lavinmq/pull/2781)
+- A queue, stream or MQTT session is no longer closed when its message store fails. After a temporary store error it's paused, resume it to try again. If its message data can't be read it's in the new `failed` state: delete it, or fail over to a node with a good copy. Publishes to a failed queue are nacked, and a purge or resume is refused. `paused_reason` in the HTTP API, and the queue and stream pages, say why a queue is paused, and the queue list marks failed queues [#2781](https://github.com/cloudamqp/lavinmq/pull/2781) [#2869](https://github.com/cloudamqp/lavinmq/pull/2869)
 - An unrecognised value for a boolean setting now stops LavinMQ from starting, or fails a config reload, with an error naming the setting and the accepted values (`1`/`true`/`yes`/`on`/`y` and `0`/`false`/`no`/`off`/`n`, in any case). This includes an empty value, e.g. `LAVINMQ_SYNC=` or `log_exchange =`, and a value followed by an inline comment, e.g. `sync = false # note`. All of these were silently read as `false`. This covers the config file, including `[sni:]` sections, environment variables and command line flags [#2338](https://github.com/cloudamqp/lavinmq/pull/2338)
 - A `SIGHUP` config reload now applies changes to `auth_backends`, enabling or disabling OAuth (and local) authentication, and to the `[oauth]` `issuer` and `jwks_cache_ttl`, fetching keys from the new issuer, including for token refreshes on existing connections. An unsupported `auth_backends` value is now rejected when the config is parsed [#2451](https://github.com/cloudamqp/lavinmq/pull/2451)
-- Less memory and CPU for stats history: a stat keeps a history buffer only while its value changes, so idle queues, exchanges, channels and connections cost almost nothing. At 100k idle queues that saves about 1.4 GB. The `*_log` history of a new object, such as a queue or a connection, now starts one `stats_interval` later, because its first sample covers only part of an interval. Vhost and server totals still count every message, including from objects removed before their history starts [#2618](https://github.com/cloudamqp/lavinmq/pull/2618)
+- In a cluster, pausing or resuming a queue, MQTT session or shovel returns once the followers have the change, which takes about 3 s when a follower doesn't respond [#2861](https://github.com/cloudamqp/lavinmq/pull/2861)
+- Less memory and CPU for stats history: a stat keeps a history buffer only while its value changes, so idle queues, exchanges, channels and connections cost almost nothing. A broker uses about 70% less memory at 100k idle queues, exchanges or channels. The `*_log` history of a new object, such as a queue or a connection, now starts one `stats_interval` later, because its first sample covers only part of an interval. Vhost and server totals still count every message, including from objects removed before their history starts [#2618](https://github.com/cloudamqp/lavinmq/pull/2618)
 - Idle queues release the segment they write to from memory: when a consumer's deliver loop has been idle for `deliver_loop_idle_timeout` on the empty queue, or when the last consumer leaves. The written part of that segment otherwise stayed mapped until the segment filled up, up to `segment_size` per queue, which with many idle queues added up to gigabytes of resident memory [#2702](https://github.com/cloudamqp/lavinmq/pull/2702)
 - Requeuing many messages from a stream at once, e.g. a `basic.nack` of 65,535 unacknowledged messages, no longer stalls the stream consumer for 32 s; they are redelivered in milliseconds [#2699](https://github.com/cloudamqp/lavinmq/pull/2699)
-- `/api/overview` reads its message history from totals the stats loop records per vhost instead of summing every queue's log on each request, so the history also keeps the messages of since deleted queues. At 100k queues it is served in 4 ms instead of 62 ms [#2617](https://github.com/cloudamqp/lavinmq/pull/2617)
+- `/api/overview` reads its message history from totals the stats loop records per vhost instead of summing every queue's log on each request, so the history also keeps the messages of since deleted queues. At 100k queues it is about 15x faster [#2617](https://github.com/cloudamqp/lavinmq/pull/2617)
 - `deliver_get` is derived from `deliver`, `deliver_no_ack`, `get` and `get_no_ack` at each stats tick instead of counted on its own: one atomic add less per delivery, the same values [#2622](https://github.com/cloudamqp/lavinmq/pull/2622)
 - The "Add" forms on the Exchanges, Users, Virtual hosts, Policies, Operator policies, Shovels and Federation pages, and "Add binding" on the queue and stream pages, open in a dialog [#2479](https://github.com/cloudamqp/lavinmq/pull/2479)
+- The queue page has a refreshed layout: new card headers, a combined Queue actions card, argument pills, and chart legends beside the graph on wide screens [#2787](https://github.com/cloudamqp/lavinmq/pull/2787)
 - Charts say "Collecting data" until they have enough samples to draw a line, instead of staying blank after a server start or for a new queue, connection or channel [#2791](https://github.com/cloudamqp/lavinmq/pull/2791)
 - Pre-release deb packages are now versioned with a tilde, such as `2.12.0~rc.1-1`, so they sort below the final release. Before, `2.11.0-rc.4-1` sorted above `2.11.0-1`, so apt didn't upgrade a 2.11.0 release candidate to 2.11.0 [#2740](https://github.com/cloudamqp/lavinmq/pull/2740)
 - `make deps` downloads the libgc source too, and no longer renders the views, so a package build can then run offline [#2765](https://github.com/cloudamqp/lavinmq/pull/2765)
@@ -56,12 +69,13 @@ Two things to check before you upgrade. An invalid boolean config value now stop
 - A clustered node could keep running, and hang at the next failover, after a single `etcdserver: no leader` answer stopped its etcd lease keepalives. Keepalives are now retried, and a node exits once no keepalive has succeeded within the lease TTL [#2749](https://github.com/cloudamqp/lavinmq/pull/2749)
 - Since 2.11.0, a clustered node that was stopped in the second after it won the leader election became leader anyway and then exited, and the cluster had no leader until that node was started again [#2726](https://github.com/cloudamqp/lavinmq/pull/2726)
 - A message delivered to a no-ack consumer of a connection that the client was closing could be lost. The consumers are now cancelled before the close is confirmed [#2545](https://github.com/cloudamqp/lavinmq/pull/2545)
+- A stream with an empty segment left by an unclean stop failed when a consumer read across it [#2860](https://github.com/cloudamqp/lavinmq/pull/2860)
 - A stream consumer could stop receiving messages after the stream failed to create a segment [#2830](https://github.com/cloudamqp/lavinmq/pull/2830)
 - An MQTT session could send packet ID 0, which MQTT 3.1.1 forbids, and hung the server when every packet ID but one was in flight. A QoS 1 PUBLISH, SUBSCRIBE or UNSUBSCRIBE with packet ID 0 now closes the connection instead of being acknowledged and acted on [#2556](https://github.com/cloudamqp/lavinmq/pull/2556)
 - An MQTT subscriber that acknowledged a QoS 1 message while it was still being sent, such as a large message to a fast client, was disconnected and had its will published. An MQTT publish was not acknowledged, and its retry was delivered again to subscribers that already had it, when a subscriber's session closed while the message was being routed to it [#2557](https://github.com/cloudamqp/lavinmq/pull/2557)
 - After more than 10 failed reconnects in a row, a shovel with a `reconnect-delay` of a minute or more waited only the seconds part (0 to 59) of the delay, so not at all for whole minutes. When that part was 2 to 59 seconds, the shovel stopped reconnecting for good. With the default 5 seconds, this happened after about 53 minutes. A delay of 0 or 1 second never grew. The wait now grows to at most 5 minutes, and is never shorter than `reconnect-delay` [#2606](https://github.com/cloudamqp/lavinmq/pull/2606)
 - With `tcp_proxy_protocol` enabled, connections from a load balancer that sends PROXY headers (e.g. HAProxy's `send-proxy`) failed when they reached a follower, and on AMQPS and MQTTS also when they reached the leader. A follower now forwards a trusted load balancer's header, and a v2 header keeps its TLVs. The leader reads the header in front of the TLS handshake too, and no longer ignores the header from a follower that isn't listed in `proxy_protocol_trusted_sources`. v2 headers with the LOCAL command or with TLVs other than SSL are now accepted instead of closing the connection [#2758](https://github.com/cloudamqp/lavinmq/pull/2758)
-- Pausing a queue or a shovel wasn't replicated to followers, so a paused durable queue or shovel started running again after a failover. The paused state is now replicated. A queue or shovel that was paused before the upgrade stays paused, and is replicated, when the node that was leader starts first on the new version, as in an in-place upgrade. After a rolling upgrade it has to be paused again [#2742](https://github.com/cloudamqp/lavinmq/pull/2742)
+- Pausing a queue or a shovel wasn't replicated to followers, so a paused durable queue or shovel started running again after a failover. The paused state is now replicated, and a pause or resume through the API returns once the followers have it. A queue or shovel that was paused before the upgrade stays paused, and is replicated, when the node that was leader starts first on the new version, as in an in-place upgrade. After a rolling upgrade it has to be paused again [#2742](https://github.com/cloudamqp/lavinmq/pull/2742) [#2861](https://github.com/cloudamqp/lavinmq/pull/2861)
 - A paused stream was running again after a restart of the broker [#2781](https://github.com/cloudamqp/lavinmq/pull/2781)
 - A queue closed, deleted, paused or failed from several threads at once could run its teardown twice, end up paused or closed after being deleted, or accept a consumer after it was closed [#2781](https://github.com/cloudamqp/lavinmq/pull/2781)
 - A broker shutdown or vhost delete right after a federation policy or upstream was removed could leave the link's queue and exchange behind on the upstream broker, where the queue kept collecting messages. A federation link that was still connecting was also cut off instead of closed. Both are now waited for, up to 5 seconds [#2575](https://github.com/cloudamqp/lavinmq/pull/2575)
@@ -70,9 +84,9 @@ Two things to check before you upgrade. An invalid boolean config value now stop
 - A stream consumer whose segment was dropped by retention got wrong `x-stream-offset` headers and stored offsets [#2386](https://github.com/cloudamqp/lavinmq/pull/2386)
 - A stream consumer starting at `first` or `last` on an empty stream busy-looped until a message was published [#2386](https://github.com/cloudamqp/lavinmq/pull/2386)
 - A `SIGHUP` config reload resets a setting removed from the config file to its default, instead of keeping its previous value. Command line arguments and environment variables also keep taking precedence over the config file after a reload, as they do at startup [#2458](https://github.com/cloudamqp/lavinmq/pull/2458)
-- With thousands of connections and queues, every garbage collection rescanned the whole heap, because libgc 8.2.12 never grows its mark stack while marking in parallel. LavinMQ now links libgc from [cloudamqp/bdwgc](https://github.com/cloudamqp/bdwgc), which grows it and lets the parallel markers share the parked fiber stacks; with 20k queues and 2,000 connections, pauses drop from ~240 ms to ~55 ms. Set `GC_DISABLE_GROW_MARK_STACK=1` to switch it off [#2689](https://github.com/cloudamqp/lavinmq/pull/2689)
+- With thousands of connections and queues, every garbage collection rescanned the whole heap, because libgc 8.2.12 never grows its mark stack while marking in parallel. LavinMQ now links libgc from [cloudamqp/bdwgc](https://github.com/cloudamqp/bdwgc), which grows it and lets the parallel markers share the parked fiber stacks. On large brokers, pauses are about 4x shorter. Set `GC_DISABLE_GROW_MARK_STACK=1` to switch it off [#2689](https://github.com/cloudamqp/lavinmq/pull/2689)
 - Systemd memory pressure events no longer trigger a garbage collection. Under sustained pressure the collections could run back to back, each stopping the world for seconds on a large heap, while returning little memory: the GC already collects as the heap grows, and freed memory goes back to the OS only a couple of collections later [#2625](https://github.com/cloudamqp/lavinmq/pull/2625)
-- MQTT deliveries are batched into one socket write per burst instead of one per message, cutting server CPU per QoS 0 delivery from 9.3 us to 1.5 us (110k to 710k msg/s) [#2570](https://github.com/cloudamqp/lavinmq/pull/2570)
+- MQTT deliveries are batched into one socket write per burst instead of one per message, so a QoS 0 delivery costs about 6x less server CPU [#2570](https://github.com/cloudamqp/lavinmq/pull/2570)
 - MQTT SUBSCRIBE, UNSUBSCRIBE and the deletion of a session, which every clean session's disconnect does, no longer walk every subscription in the vhost, so their cost no longer grows with the number of subscriptions [#2558](https://github.com/cloudamqp/lavinmq/pull/2558)
 - An MQTT client that reconnected with a clean session while its previous session was still being deleted could have its SUBSCRIBE refused [#2558](https://github.com/cloudamqp/lavinmq/pull/2558)
 - HTTP API calls over kept-alive connections no longer stall 40 ms (200 ms on Windows) waiting for a delayed ACK, because responses up to 32 KB are now sent in one write with Content-Length instead of chunked [#2548](https://github.com/cloudamqp/lavinmq/pull/2548)
@@ -87,6 +101,14 @@ Two things to check before you upgrade. An invalid boolean config value now stop
 - The vhost page in the management UI froze the browser for several seconds when thousands of users had permissions on the vhost [#2788](https://github.com/cloudamqp/lavinmq/pull/2788)
 - The login page showed no logo when the theme picked in the management UI differed from the OS light or dark setting. Broken since 2.9.0 [#2782](https://github.com/cloudamqp/lavinmq/pull/2782)
 - `lavinmqperf amqp throughput` with `-y 0` published only to queues that were never declared, so every message was dropped; publishers now declare (and bind, when using a non-default exchange) the queues they actually route to [#2580](https://github.com/cloudamqp/lavinmq/pull/2580)
+
+## [2.12.0-rc.2] - 2026-11-30
+
+See <https://github.com/cloudamqp/lavinmq/releases/tag/v2.12.0-rc.2> for changes in this pre-release
+
+## [2.12.0-rc.1] - 2026-11-24
+
+See <https://github.com/cloudamqp/lavinmq/releases/tag/v2.12.0-rc.1> for changes in this pre-release
 
 ## [2.10.7] - 2026-11-24
 
