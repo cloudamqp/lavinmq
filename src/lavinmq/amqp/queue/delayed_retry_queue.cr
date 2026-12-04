@@ -29,9 +29,13 @@ module LavinMQ::AMQP
     # A retry queue never closes on its own, only with its primary queue, so
     # a reject never closes or deletes it, which would take the definitions
     # lock while the rejecting channel holds its own lock.
-    # The loop is restarted by the next delay.
+    # The loop is restarted by the next delay, unless a message can't be read.
     private def expire_loop_failed(ex : MessageStore::Error) : Nil
-      @log.error(ex) { "Release of delayed messages stopped due to error, restarted by the next delay" }
+      if @msg_store_lock.synchronize { delayed_msg_store.unreadable? }
+        @log.error(ex) { "Release of delayed messages stopped, a message can't be read. Rejected messages are requeued instantly, without backoff" }
+      else
+        @log.error(ex) { "Release of delayed messages stopped due to error, restarted by the next delay" }
+      end
     end
 
     private def purge_failed(ex : MessageStore::Error) : Nil
@@ -41,6 +45,10 @@ module LavinMQ::AMQP
     def delay(msg : Message) : Bool
       return false if @closed
       @msg_store_lock.synchronize do
+        # A message the store can't read stays unreadable, and a message
+        # written after it is dropped with it, or can't be read either, when
+        # the store loads again, so the message is requeued instantly instead
+        return false if delayed_msg_store.unreadable?
         @msg_store.push(msg)
       end
       @publish_count.add(1, :relaxed)
