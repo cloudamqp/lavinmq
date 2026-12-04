@@ -143,8 +143,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     start_node
     loop do
       break unless await_promotion
-      replicator = new_replicator
-      transfer = lead(replicator) { yield replicator }
+      transfer = lead { |replicator| yield replicator }
       break if @stopping.get
       step_down_as_leader(transfer)
     end
@@ -209,7 +208,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
 
   # Serves as the leader until leadership is lost, a transfer is requested,
   # or the node stops. Returns the requested transfer, if that's why.
-  private def lead(replicator : Server, &) : Transfer?
+  private def lead(& : Server -> _) : Transfer?
     term = @node.term
     ensure_in_isr!
     stop_following
@@ -223,10 +222,12 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     started = Channel(Nil).new
     spawn(watchdog(started, "Lost leadership while starting to serve, and the startup didn't stop, exiting",
       armed: @node.serving.when_false), name: "Startup watchdog")
+    # Once the replication client stored the checksums it restores
+    replicator = new_replicator
     # Bound before the broker starts, accepting once it has
     listener = bind_listener
     begin
-      yield
+      yield replicator
       if (socket = listener) && !@stopping.get
         spawn(name: "Clustering listener") { replicator.listen(socket) }
         listener = nil # the listener fiber owns the socket

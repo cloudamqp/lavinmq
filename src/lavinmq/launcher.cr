@@ -132,7 +132,7 @@ module LavinMQ
       # expires meanwhile, and the broker may still be closing
       @stopped.receive? if @role_lock.synchronize { @closed }
       # What a startup that #stop raced with opened, see #start
-      @role_lock.synchronize { stop_serving }
+      @role_lock.synchronize { stop_serving rescue nil }
       @client_listeners.close
       @control_socket.close
       @runner.close
@@ -167,14 +167,15 @@ module LavinMQ
       end
     end
 
-    # Closes the listeners, then the broker
+    # Closes the listeners, then the broker. Raises if the broker didn't close,
+    # it may still write to the data directory, which a demotion hands over.
     private def stop_serving : Nil
       @control_socket.api = nil
       @client_listeners.serve(nil)
       @http_server.try &.close rescue nil
       @amqp_server.try &.close rescue nil
       @mqtt_server.try &.close rescue nil
-      @server.try &.close rescue nil
+      @server.try &.close
     end
 
     def stop
@@ -188,7 +189,7 @@ module LavinMQ
       @runner.shutdown do
         @role_lock.synchronize do
           # A startup that's running closes what it opens once it's done, see #start
-          stop_serving unless @starting
+          (stop_serving unless @starting) rescue nil
           @client_listeners.close
           @control_socket.close
           @metrics_server.try &.close rescue nil
