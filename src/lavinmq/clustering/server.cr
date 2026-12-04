@@ -386,7 +386,7 @@ module LavinMQ
           Log.warn { "Refusing follower id=#{follower.id.to_s(36)}, it is not a member of the cluster" }
           return
         end
-        return unless add_follower(follower)
+        add_follower(follower) || return
         sync_and_serve(follower)
       rescue AuthenticationError
         Log.warn { "Follower negotiation error" }
