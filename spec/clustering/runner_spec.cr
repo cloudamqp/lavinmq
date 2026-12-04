@@ -87,7 +87,8 @@ end
 describe LavinMQ::Clustering::Runner do
   it "uses the etcd backend by default" do
     with_datadir do |data_dir|
-      LavinMQ::Clustering::Runner.create(clustering_config(data_dir)).should be_a LavinMQ::Clustering::EtcdRunner
+      config = clustering_config(data_dir)
+      LavinMQ::Clustering::Runner.create(config, LavinMQ::ClientListeners.new(config)).should be_a LavinMQ::Clustering::EtcdRunner
     end
   end
 
@@ -95,7 +96,7 @@ describe LavinMQ::Clustering::Runner do
     with_datadir do |data_dir|
       config = clustering_config(data_dir)
       config.clustering_backend = LavinMQ::ClusteringBackend::Raft
-      LavinMQ::Clustering::Runner.create(config).should be_a LavinMQ::Clustering::RaftRunner
+      LavinMQ::Clustering::Runner.create(config, LavinMQ::ClientListeners.new(config)).should be_a LavinMQ::Clustering::RaftRunner
     end
   end
 

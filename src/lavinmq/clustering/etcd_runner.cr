@@ -143,11 +143,9 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     end
   rescue ex : Etcd::Lease::Expired
     return if @stepping_down.get
-    if @releasing_lease.get # released by #stop
-      lost.close if leading.value
-      return
-    end
-    return lost.close if leading.value && !@stopping.get
+    released = @releasing_lease.get # by #stop
+    return lost.close if leading.value && (released || !@stopping.get)
+    return if released
     # Lost while the broker drains: it still writes, so it must not go on
     execute_shell_command(@config.clustering_on_leader_lost, "leader_lost") if leading.value
     Log.fatal { "Lease expired: #{ex.cause.try(&.message) || ex.message}" }

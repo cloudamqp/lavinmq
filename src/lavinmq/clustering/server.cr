@@ -6,6 +6,7 @@ require "./checksums"
 require "./coordinator"
 require "../config"
 require "../accept_loop"
+require "../bool_channel"
 require "../message"
 require "../mfile"
 require "crypto/subtle"
@@ -30,9 +31,7 @@ module LavinMQ
       Log = LavinMQ::Log.for "clustering.server"
 
       @lock = Mutex.new(:unchecked)
-      @fenced = Atomic(Bool).new(false)
-      # Closed once fenced, see #when_fenced
-      @fenced_signal = Channel(Nil).new
+      @fenced = BoolChannel.new(false)
       @broker_closing = Atomic(Bool).new(false)
       @sync_lock = Mutex.new(:unchecked)
       @followers = Array(Follower).new(4)
@@ -570,18 +569,17 @@ module LavinMQ
       end
 
       def fenced? : Bool
-        @fenced.get
+        @fenced.value
       end
 
-      # Closed once fenced, e.g. when the coordinator said this node isn't the
-      # leader anymore
+      # Receives once fenced, e.g. when the coordinator said this node isn't
+      # the leader anymore
       def when_fenced : Channel(Nil)
-        @fenced_signal
+        @fenced.when_true
       end
 
       private def mark_fenced : Nil
         @fenced.set(true)
-        @fenced_signal.close
       end
 
       def broker_closing : Nil

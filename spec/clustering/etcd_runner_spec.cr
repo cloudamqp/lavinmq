@@ -79,8 +79,6 @@ private class SecretlessEtcd < ScriptedEtcd
   end
 end
 
-# No follower monitor: a replication client set with #following_for_spec is
-# left to #run, as when this node is elected before the monitor sees it
 # Revoking a lease hangs, as while etcd is unavailable, until *gate* is closed
 private class HangingRevokeEtcd < LavinMQ::Etcd
   getter gate = Channel(Nil).new
@@ -91,6 +89,8 @@ private class HangingRevokeEtcd < LavinMQ::Etcd
   end
 end
 
+# No follower monitor: a replication client set with #following_for_spec is
+# left to #run, as when this node is elected before the monitor sees it
 private class UnmonitoredRunner < LavinMQ::Clustering::EtcdRunner
   def following_for_spec(client : LavinMQ::Clustering::Client) : Nil
     @repli_client.set(client)
@@ -290,8 +290,9 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     config1.clustering_etcd_endpoints = "localhost:12379"
     config1.clustering_advertised_uri = "tcp://localhost:5681"
     config1.clustering_port = 5681
-    config1.amqp_port = 5671
-    config1.http_port = 15671
+    # A follower's proxies forward to the leader's ports, on this host the
+    # follower's own when they're the same, until out of file descriptors
+    config1.amqp_port = config1.mqtt_port = config1.http_port = 0
     runner1 = LavinMQ::Clustering::EtcdRunner.new(config1, no_listeners)
 
     config2 = LavinMQ::Config.new
@@ -299,8 +300,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     config2.clustering_etcd_endpoints = "localhost:12379"
     config2.clustering_advertised_uri = "tcp://localhost:5682"
     config2.clustering_port = 5682
-    config2.amqp_port = 5672
-    config2.http_port = 15672
+    config2.amqp_port = config2.mqtt_port = config2.http_port = 0
     runner2 = LavinMQ::Clustering::EtcdRunner.new(config2, no_listeners)
 
     listen = Channel(String?).new
@@ -324,17 +324,17 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     sleep 0.1.seconds
     leader = listen.receive
     case leader
-    when /1$/
+    when .try &.starts_with?(config1.clustering_advertised_uri.to_s)
       runner1.shutdown { }
       runner1.close
-      listen.receive.should match /2$/
+      listen.receive.to_s.should start_with config2.clustering_advertised_uri.to_s
       sleep 0.1.seconds
       runner2.shutdown { }
       runner2.close
-    when /2$/
+    when .try &.starts_with?(config2.clustering_advertised_uri.to_s)
       runner2.shutdown { }
       runner2.close
-      listen.receive.should match /1$/
+      listen.receive.to_s.should start_with config1.clustering_advertised_uri.to_s
       sleep 0.1.seconds
       runner1.shutdown { }
       runner1.close
@@ -352,6 +352,9 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     config1.data_dir = "/tmp/isr-stepdown1"
     config1.clustering_etcd_endpoints = "localhost:12379"
     config1.clustering_advertised_uri = "tcp://localhost:5683"
+    # A follower's proxies would bind the default ports, and forward to the
+    # leader's, the same ones on this host, until out of file descriptors
+    config1.amqp_port = config1.mqtt_port = config1.http_port = 0
     FileUtils.rm_rf config1.data_dir
     runner1 = LavinMQ::Clustering::EtcdRunner.new(config1, no_listeners)
 
@@ -359,6 +362,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     config2.data_dir = "/tmp/isr-stepdown2"
     config2.clustering_etcd_endpoints = "localhost:12379"
     config2.clustering_advertised_uri = "tcp://localhost:5684"
+    config2.amqp_port = config2.mqtt_port = config2.http_port = 0
     FileUtils.rm_rf config2.data_dir
     runner2 = LavinMQ::Clustering::EtcdRunner.new(config2, no_listeners)
 
@@ -411,11 +415,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
 
   it "stops serving when its lease expires, and leads again without exiting" do
     with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      config.clustering_etcd_endpoints = "localhost:12379"
-      config.clustering_advertised_uri = "tcp://localhost:5686"
-      config.clustering_etcd_lease_ttl = 3 # keepalive every second
+      config = lease_spec_config(data_dir, 5686, ttl: 3) # keepalive every second
       runner = LavinMQ::Clustering::EtcdRunner.new(config, no_listeners)
       demoted = Channel(Proc(Nil)?).new(1)
       fenced_at_demote = nil
@@ -476,10 +476,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
   # e.g. after its election key was deleted, so it hands over
   it "stops serving when its replication is fenced while its lease lives" do
     with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      config.clustering_etcd_endpoints = "localhost:12379"
-      config.clustering_advertised_uri = "tcp://localhost:5698"
+      config = lease_spec_config(data_dir, 5698)
       etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
       coordinator = StaleOnDemandCoordinator.new(config, etcd)
       runner = UnmonitoredRunner.new(config, etcd, coordinator, no_listeners)
@@ -509,17 +506,11 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     end
   end
 
-  # Revoking the lost lease retries while etcd is unavailable, which is when
-  # leases are lost, and a node that isn't the leader must not keep serving
-
   # A shutdown under way closes the broker, after which #close stores the
   # checksums: the broker still writes files until then
   it "keeps its replication server open when a shutdown under way closes the broker" do
     with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      config.clustering_etcd_endpoints = "localhost:12379"
-      config.clustering_advertised_uri = "tcp://localhost:5698"
+      config = lease_spec_config(data_dir, 5698)
       # Holds it between terms, as revoking the lost lease hangs
       etcd = HangingRevokeEtcd.new(config.clustering_etcd_endpoints)
       coordinator = StaleOnDemandCoordinator.new(config, etcd)
@@ -559,11 +550,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
   # leases are lost, and a node that isn't the leader must not keep serving
   it "stops serving when its lease expires, also while the lease can't be revoked" do
     with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      config.clustering_etcd_endpoints = "localhost:12379"
-      config.clustering_advertised_uri = "tcp://localhost:5696"
-      config.clustering_etcd_lease_ttl = 3 # keepalive every second
+      config = lease_spec_config(data_dir, 5696, ttl: 3) # keepalive every second
       etcd = HangingRevokeEtcd.new("localhost:12379")
       runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_listeners)
       demoted = Channel(Nil).new(1)
