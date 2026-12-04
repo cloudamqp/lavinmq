@@ -223,7 +223,9 @@ module LavinMQ::Clustering::Raft
     # Everyone but ourselves that the latest membership lists, voters and learners
     @peers = Array(Int32).new
     @voters = Set(Int32).new
-    @transfer_target : Tuple(Int32, Time::Instant)? = nil
+    # A leadership transfer under way, to *peer*, given up at *deadline*
+    private record PendingTransfer, peer : Int32, deadline : Time::Instant
+    @transfer_target : PendingTransfer? = nil
     # Nodes this leader removed that haven't acked the removal yet. Without
     # that they'd never find out and keep waiting for a leader.
     @departing = Hash(Int32, Departing).new
@@ -544,7 +546,7 @@ module LavinMQ::Clustering::Raft
 
     def tick(now : Time::Instant) : Nil
       @now = now
-      if (t = @transfer_target) && now >= t[1]
+      if (t = @transfer_target) && now >= t.deadline
         @transfer_target = nil
       end
       expire_departing(now) unless @departing.empty?
@@ -590,7 +592,7 @@ module LavinMQ::Clustering::Raft
           deadline = {deadline, leaderless_start + @election_timeout * MOVED_TRUST_AFTER}.min
         end
       end
-      @transfer_target.try { |t| deadline = {deadline, t[1]}.min }
+      @transfer_target.try { |t| deadline = {deadline, t.deadline}.min }
       @departing.each_value { |d| deadline = {deadline, d.deadline}.min }
       deadline
     end
@@ -608,7 +610,7 @@ module LavinMQ::Clustering::Raft
           send peer, TimeoutNow.new(@id, @term)
           TransferResult::Sent
         else
-          @transfer_target = {peer, @now + @election_timeout}
+          @transfer_target = PendingTransfer.new(peer, @now + @election_timeout)
           send_append(peer)
           TransferResult::Pending
         end
@@ -696,7 +698,7 @@ module LavinMQ::Clustering::Raft
     private def handle_request_vote(msg : RequestVote, now : Time::Instant) : Nil
       up_to_date = log_up_to_date?(msg.last_log_index, msg.last_log_term)
       candidate_in_isr = in_isr?(latest_isr, msg.from)
-      eligible = up_to_date && candidate_in_isr && @voters.includes?(msg.from) && at_home?(msg.from) &&
+      eligible = up_to_date && candidate_in_isr && counted?(msg.from) &&
                  may_vote_for_log?(msg.from, msg.last_log_index)
       sticky = !msg.transfer && leader_recent?(now)
       if msg.pre_vote
@@ -738,7 +740,7 @@ module LavinMQ::Clustering::Raft
           return
         end
         return unless @pre_voting && msg.granted && msg.term == @term + 1
-        return unless @voters.includes?(msg.from) && at_home?(msg.from)
+        return unless counted?(msg.from)
         @pre_votes << msg.from
         start_election(now, transfer: false) if @pre_votes.size >= quorum
         return
@@ -748,7 +750,7 @@ module LavinMQ::Clustering::Raft
         return
       end
       return unless @role.candidate? && msg.term == @term && msg.granted
-      return unless @voters.includes?(msg.from) && at_home?(msg.from)
+      return unless counted?(msg.from)
       @votes << msg.from
       become_leader(now) if @votes.size >= quorum
     end
@@ -859,7 +861,7 @@ module LavinMQ::Clustering::Raft
           @departing.delete(msg.from)
           refresh_membership
         end
-        if (t = @transfer_target) && t[0] == msg.from && msg.match_index == last_index
+        if (t = @transfer_target) && t.peer == msg.from && msg.match_index == last_index
           @transfer_target = nil
           send msg.from, TimeoutNow.new(@id, @term)
         end

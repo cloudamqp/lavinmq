@@ -148,6 +148,7 @@ module LavinMQ
       # leader keeps refusing the connection. Set by runners that have
       # a membership.
       property member_check : Proc(Bool)? = nil
+      property? downgrade_allowed = true
 
       private def connected_leader=(leader : Leader?) : Nil
         @connected_leader.set(leader)
@@ -886,9 +887,9 @@ module LavinMQ
           else              raise Error.new("Unsupported replication protocol: #{String.new(header).inspect}")
           end
         raise Error.new("Unsupported replication protocol: #{String.new(header).inspect}") if version >= @protocol_version
-        # Raft clusters have no older nodes, so an older "leader" would be
-        # someone trying to get the password in clear text
-        if @config.clustering_backend.raft?
+        # False in a cluster without older nodes, where an older "leader"
+        # would be someone trying to get the password in clear text
+        unless downgrade_allowed?
           Log.error { "Leader only supports replication protocol version #{version}, refusing to send it the password" }
           raise IO::Error.new("Replication protocol version mismatch")
         end

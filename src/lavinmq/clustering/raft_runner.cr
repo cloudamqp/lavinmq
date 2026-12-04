@@ -11,8 +11,6 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   getter coordinator : RaftCoordinator
   getter node : Raft::Node
 
-  # Accepted leadership transfer: who (clustering id and raft address), and
-  # in which term
   include ClusterAdmin
 
   @step_down_requested = Channel(Transfer).new(1)
@@ -216,26 +214,9 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     # trusted to have what it's about to confirm. They rejoin the ISR as they
     # finish syncing.
     @coordinator.update_isr(Set{@id})
-    execute_shell_command(@config.clustering_on_leader_elected, "leader_elected")
     # Replicated writes fail once leadership is lost, which ends a startup
     # that waits for them, but exit if it hangs on something else
-    started = Channel(Nil).new
-    spawn(watchdog(started, "Lost leadership while starting to serve, and the startup didn't stop, exiting",
-      armed: @node.serving.when_false), name: "Startup watchdog")
-    # Once the replication client stored the checksums it restores
-    replicator = new_replicator
-    # Bound before the broker starts, accepting once it has
-    listener = bind_listener
-    begin
-      yield replicator
-      if (socket = listener) && !@stopping.get
-        spawn(name: "Clustering listener") { replicator.listen(socket) }
-        listener = nil # the listener fiber owns the socket
-      end
-    ensure
-      started.close
-      listener.try &.close
-    end
+    start_serving(@node.serving.when_false) { |replicator| yield replicator }
     # Leadership lost and won again while starting isn't seen below, as the
     # node serves again, but the replicator of the lost term stays fenced
     if (now = @node.term) != term
@@ -268,18 +249,10 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   end
 
   private def step_down_as_leader(transfer : Transfer?) : Nil
-    if transfer
-      Log.warn { "Stepping down, handing over leadership to #{transfer.address}" }
-    else
-      Log.warn { "Lost leadership, continuing as a follower" }
-    end
+    Log.warn { transfer ? "Stepping down, handing over leadership to #{transfer.address}" : "Lost leadership, continuing as a follower" }
     execute_shell_command(@config.clustering_on_leader_lost, "leader_lost")
-    if transfer
-      demote(->hand_over_leadership)
-      Log.warn { "Leadership wasn't handed over to #{transfer.address}, serving again" } if leader?
-    else
-      demote(nil)
-    end
+    demote(transfer ? ->hand_over_leadership : nil)
+    Log.warn { "Leadership wasn't handed over to #{transfer.address}, serving again" } if transfer && leader?
     # A transfer requested as leadership was lost is void, it mustn't be done
     # in a later term or block the next one
     @step_down_requested.try_receive?
@@ -322,7 +295,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   # back to following whoever leads next.
   private def follow_leader_changes
     loop do
-      if follow(leadership).elected?
+      if follow(leadership)
         select
         when serving.when_true.receive
           Log.debug { "Elected leader, don't replicate from self" }
@@ -346,36 +319,29 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     @node.serving
   end
 
-  # What #follow found the leadership to be
-  private enum Followed
-    # Another node leads, and this one replicates from it
-    Leader
-    NoLeader
-    # This node leads, so there's nobody to follow
-    Elected
-  end
-
-  private def follow(leadership : Raft::Node::Leadership) : Followed
+  # True if this node leads, so there's nobody to follow
+  private def follow(leadership : Raft::Node::Leadership) : Bool
     uri = leadership.uri
     if repli_client = @repli_client.get # is currently following a leader
-      return Followed::Leader if repli_client.follows? uri
+      return false if repli_client.follows? uri
       stop_following
     end
     if uri.nil?
       Log.warn { "No leader available" }
-      return Followed::NoLeader
+      return false
     end
     if same_node?(uri, @advertised_uri)
-      return Followed::Elected if leadership.leader
+      return true if leadership.leader
       raise Error.new("Another node in the cluster is advertising the same URI")
     end
     Log.info { "Leader: #{uri}" }
     r = Clustering::Client.new(@config, @id, @coordinator.password, ->leader_changed)
     r.member_check = -> { @node.self_member? }
+    r.downgrade_allowed = false # raft clusters have no older nodes
     @repli_client.set(r)
     spawn r.follow(uri), name: "Clustering client #{uri}"
     SystemD.notify_ready
-    Followed::Leader
+    false
   end
 
   private def stop_following : Nil

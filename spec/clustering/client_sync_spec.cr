@@ -1409,9 +1409,10 @@ module ClientSyncSpec
       end
 
       {LavinMQ::Clustering::Start, LavinMQ::Clustering::StartV2}.each do |older|
-        it "doesn't fall back to protocol version #{older[5]} with the raft backend" do
+        it "doesn't fall back to protocol version #{older[5]} when that's not allowed" do
           with_datadir do |data_dir|
-            client = make_client(data_dir, backend: LavinMQ::ClusteringBackend::Raft)
+            client = make_client(data_dir)
+            client.downgrade_allowed = false
             client_socket, leader_io = UNIXSocket.pair
             leader_io.write older
             expect_raises(IO::Error, /version mismatch/) do

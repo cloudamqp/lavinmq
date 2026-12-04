@@ -9,6 +9,8 @@ module LavinMQ::Clustering
       end
     end
 
+    getter password : String
+
     def initialize(@node : Raft::Node, @password : String)
     end
 
@@ -21,10 +23,6 @@ module LavinMQ::Clustering
     # The committed ISR, nil before a leader has committed one
     def isr : Set(Int32)?
       @node.committed_isr.try &.dup
-    end
-
-    def password : String
-      @password
     end
 
     def member?(node_id : Int32) : Bool

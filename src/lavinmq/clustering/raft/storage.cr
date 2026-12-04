@@ -25,7 +25,7 @@ module LavinMQ::Clustering::Raft
       bytes = File.open(@path, &.getb_to_end)
       raise CorruptError.new("#{@path} is truncated") if bytes.size < 4
       body = bytes[0, bytes.size - 4]
-      stored_crc = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[bytes.size - 4, 4])
+      stored_crc = Format.decode(UInt32, bytes[bytes.size - 4, 4])
       raise CorruptError.new("#{@path} checksum mismatch") unless Digest::CRC32.checksum(body) == stored_crc
       decode(IO::Memory.new(body, writable: false))
     rescue File::NotFoundError

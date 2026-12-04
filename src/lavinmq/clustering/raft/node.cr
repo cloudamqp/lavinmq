@@ -15,11 +15,16 @@ module LavinMQ::Clustering::Raft
     committed_isr : Set(Int32)?, leader_heard_ago : Time::Span? = nil do
     # The member a clustering id (base 36, as shown) or a raft address refers to
     def resolve(ref : String) : Int32?
-      members = membership.try(&.addresses) || {@id => @address}
+      members = addresses
       if id = ref.to_i?(36)
         return id if members.has_key?(id)
       end
       members.key_for?(ref)
+    end
+
+    # The members by clustering id, only this node before it has a membership
+    def addresses : Hash(Int32, String)
+      membership.try(&.addresses) || {@id => @address}
     end
 
     def address_of(id : Int32) : String?
@@ -49,7 +54,6 @@ module LavinMQ::Clustering::Raft
         end
         json.field "members" do
           json.array do
-            addresses = membership.try(&.addresses) || {id => address}
             addresses.to_a.sort_by!(&.[1]).each do |member, addr|
               me = member == id
               json.object do

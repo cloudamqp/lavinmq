@@ -252,11 +252,14 @@ const connectionChurnChart = Chart.render('connectionChurnChart', '/s')
 const channelChurnChart = Chart.render('channelChurnChart', '/s')
 const queueChurnChart = Chart.render('queueChurnChart', '/s')
 
-const followersDataSource = new (class extends DataSource {
+// Filled by update(), from data fetched for the page
+class StaticDataSource extends DataSource {
   constructor () { super({ autoReload: false, useQueryState: false }) }
   update (items) { this.items = items }
   reload () { }
-})()
+}
+
+const followersDataSource = new StaticDataSource()
 const followersTableOpts = {
   dataSource: followersDataSource,
   keyColumns: ['id'],
@@ -277,11 +280,7 @@ let followersById = {}
 // Cluster members, only with the raft clustering backend. The cluster API
 // answers 400/404 otherwise, so use fetch directly instead of HTTP.request
 // to not alert about that.
-const clusterDataSource = new (class extends DataSource {
-  constructor () { super({ autoReload: false, useQueryState: false }) }
-  update (items) { this.items = items }
-  reload () { }
-})()
+const clusterDataSource = new StaticDataSource()
 const clusterTableOpts = {
   dataSource: clusterDataSource,
   keyColumns: ['node_id'],
@@ -341,15 +340,18 @@ function updateFollowersVisibility () {
 // Stops polling when there's no raft cluster, or for a non-administrator
 let clusterPolling = true
 
+function showCluster (visible) {
+  document.getElementById('cluster-section').hidden = !visible
+  updateFollowersVisibility()
+}
+
 function updateCluster (signal) {
   if (!clusterPolling) return
   return window.fetch('api/cluster', { signal }).then((response) => {
-    const section = document.getElementById('cluster-section')
     if (!response.ok) {
       // No raft cluster, or not an administrator, which won't change
       if ([400, 403, 404].includes(response.status)) {
-        section.hidden = true
-        updateFollowersVisibility()
+        showCluster(false)
         clusterPolling = false
       }
       // Otherwise (409 not the leader, 503 no answer) it is transient, e.g.
@@ -358,12 +360,10 @@ function updateCluster (signal) {
     }
     return response.json().then((cluster) => {
       if (!Array.isArray(cluster.members)) {
-        section.hidden = true
-        updateFollowersVisibility()
+        showCluster(false)
         return
       }
-      section.hidden = false
-      updateFollowersVisibility()
+      showCluster(true)
       document.getElementById('cluster-summary').textContent =
         `Leader ${cluster.leader}, term ${cluster.term}. In-sync replicas: ${(cluster.isr || []).join(', ')}`
       clusterDataSource.update(cluster.members)
