@@ -141,6 +141,16 @@ private class ExitRecordingRunner < LavinMQ::Clustering::EtcdRunner
   end
 end
 
+# Hangs while making its replication server, like Server.new waiting for etcd
+private class HangingReplicatorRunner < ExitRecordingRunner
+  getter making = Channel(Nil).new(1)
+
+  private def new_replicator : LavinMQ::Clustering::Server
+    @making.send nil
+    Channel(LavinMQ::Clustering::Server).new.receive # never sent
+  end
+end
+
 private def lease_spec_config(data_dir : String, port : Int32, ttl = 10) : LavinMQ::Config
   config = LavinMQ::Config.new
   config.data_dir = data_dir
@@ -857,6 +867,56 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
           LavinMQ::Etcd.new("localhost:12379").lease_revoke(runner.id)
           exit_code(runner, within: 5.seconds).should eq 3
         ensure
+          runner.shutdown { } rescue nil
+          runner.close
+        end
+      end
+    end
+
+    it "exits when its lease expires while it makes its replication server" do
+      with_datadir do |data_dir|
+        runner = HangingReplicatorRunner.new(lease_spec_config(data_dir, 5691, ttl: 3), no_listeners)
+        runner.demotion_timeout = 1.second
+        spawn(name: "hanging replicator runner") { runner.run { } }
+        begin
+          select
+          when runner.making.receive
+          when timeout(5.seconds)
+            fail "runner was not elected leader"
+          end
+          LavinMQ::Etcd.new("localhost:12379").lease_revoke(runner.id)
+          exit_code(runner, within: 5.seconds).should eq 3
+        ensure
+          runner.shutdown { } rescue nil
+          runner.close
+        end
+      end
+    end
+
+    it "fences its replication as soon as its lease expires during its startup" do
+      with_datadir do |data_dir|
+        runner = ExitRecordingRunner.new(lease_spec_config(data_dir, 5692, ttl: 3), no_listeners)
+        runner.on_demote { true }
+        started = Channel(LavinMQ::Clustering::Server).new(1)
+        proceed = Channel(Nil).new
+        spawn(name: "fenced startup runner") do
+          runner.run do |replicator|
+            started.send replicator.as(LavinMQ::Clustering::Server)
+            proceed.receive?
+          end
+        end
+        begin
+          replicator = select
+          when r = started.receive
+            r
+          when timeout(5.seconds)
+            fail "runner was not elected leader"
+          end
+          LavinMQ::Etcd.new("localhost:12379").lease_revoke(runner.id)
+          wait_for { replicator.fenced? }
+          expect_raises(LavinMQ::Clustering::Coordinator::StaleLeadership) { replicator.wait_for_followers }
+        ensure
+          proceed.close
           runner.shutdown { } rescue nil
           runner.close
         end

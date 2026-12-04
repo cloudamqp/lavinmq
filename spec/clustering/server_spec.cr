@@ -34,7 +34,7 @@ describe LavinMQ::Clustering::Server, tags: "etcd" do
 
   # A leader that loses leadership right after it started to serve can close
   # its replicator before the listener fiber runs
-  it "doesn't listen once closed, nor overwrite the checksums it didn't restore" do
+  it "doesn't listen once closed, and keeps the checksums nothing changed" do
     with_datadir do |data_dir|
       config = LavinMQ::Config.new
       config.data_dir = data_dir
@@ -441,6 +441,67 @@ describe LavinMQ::Clustering::Server do
       server.close
       server.listen(listener)
       listener.closed?.should be_true
+    end
+  end
+
+  # The next replication client would trust it for a file the broker changed
+  it "drops the stored checksum of a file changed before it listened" do
+    with_datadir do |data_dir|
+      config = LavinMQ::Config.new
+      config.data_dir = data_dir
+      checksums = File.join(data_dir, "checksums.sha1")
+      File.write(checksums, "#{Digest::SHA1.digest("a").hexstring} 1 *a\n")
+      server = LavinMQ::Clustering::Server.new(config, NullCoordinator.new, 0)
+      File.write(File.join(data_dir, "a"), "b")
+      server.replace_file(File.join(data_dir, "a"))
+      server.close
+      File.read(checksums).should_not contain "*a"
+    end
+  end
+
+  it "doesn't add a follower that finishes its handshake once fenced" do
+    with_datadir do |data_dir|
+      config = LavinMQ::Config.new
+      config.data_dir = data_dir
+      server = LavinMQ::Clustering::Server.new(config, NullCoordinator.new, 0)
+      listener = TCPServer.new("127.0.0.1", 0)
+      port = listener.local_address.port
+      spawn(name: "fenced replicator listener") { server.listen(listener) }
+      io = TCPSocket.new("localhost", port)
+      io.read_timeout = 5.seconds
+      io.write LavinMQ::Clustering::Start
+      io.write_bytes server.password.bytesize.to_u8, IO::ByteFormat::LittleEndian
+      io.write server.password.to_slice
+      io.flush
+      io.read_byte.should eq 0 # accepted, waits for the id
+      server.fence
+      io.write_bytes 1, IO::ByteFormat::LittleEndian
+      io.flush
+      io.read_byte.should be_nil # disconnected instead of synced
+      server.@followers.should be_empty
+    ensure
+      io.try &.close
+      server.try &.close
+    end
+  end
+
+  it "times out waiting for acks while the followers are locked" do
+    with_datadir do |data_dir|
+      config = LavinMQ::Config.new
+      config.data_dir = data_dir
+      server = LavinMQ::Clustering::Server.new(config, NullCoordinator.new, 0)
+      locked = Channel(Nil).new
+      release = Channel(Nil).new
+      spawn(name: "followers lock holder") do
+        server.@lock.synchronize do
+          locked.send nil
+          release.receive?
+        end
+      end
+      locked.receive
+      spawn(name: "followers lock release") { sleep 2.seconds; release.close }
+      elapsed = Time.measure { server.wait_for_acks(50.milliseconds).should be_false }
+      elapsed.should be < 1.second
     end
   end
 end

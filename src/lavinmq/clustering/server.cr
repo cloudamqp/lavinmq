@@ -54,7 +54,10 @@ module LavinMQ
         @config = config
         @data_dir = @config.data_dir
         @password = password
-        @file_index = Sync::Shared.new({Hash(String, MFile?).new, Checksums.new(@data_dir)}, :unchecked)
+        # Before the broker starts writing, which invalidates them, and after
+        # the replication client stored them
+        checksums = Checksums.new(@data_dir).tap &.restore
+        @file_index = Sync::Shared.new({Hash(String, MFile?).new, checksums}, :unchecked)
       end
 
       def clear
@@ -331,19 +334,11 @@ module LavinMQ
 
       # Guarded by @lock
       @listeners = Array(TCPServer).new(1)
-      # Whether the checksums were restored, which #close stores, guarded by
-      # @file_index
-      @restored = false
 
       # Does nothing but close *server* once this server is closed, which can
       # happen before it runs, see #close
       def listen(server : TCPServer)
         server.listen
-        @file_index.lock do |_files, checksums|
-          next if fenced?
-          checksums.restore
-          @restored = true
-        end
         listening = @lock.synchronize do
           next false if fenced?
           @listeners << server
@@ -375,14 +370,17 @@ module LavinMQ
           Log.error { "Disconnecting follower with the clustering id of the leader" }
           return
         end
-        @lock.synchronize do
+        joined = @lock.synchronize do
+          next false if fenced? # it would sync from files that aren't ours
           if stale_follower = @followers.find { |f| f.id == follower.id }
             Log.error { "Disconnecting stale follower with id #{follower.id.to_s(36)}" }
             @followers.delete(stale_follower)
             stale_follower.close
           end
           @followers << follower # Starts in Syncing state
+          true
         end
+        return unless joined
         sync_and_serve(follower)
       rescue AuthenticationError
         Log.warn { "Follower negotiation error" }
@@ -580,9 +578,8 @@ module LavinMQ
       def wait_for_acks(timeout : Time::Span) : Bool
         return false if fenced?
         acked = Channel(Nil).new(1)
-        waiting = followers
         spawn(name: "Wait for follower acks") do
-          waiting.each &.wait_for_confirm # until acked or disconnected
+          followers.each &.wait_for_confirm # until acked or disconnected
           acked.send nil
         end
         select
@@ -607,8 +604,7 @@ module LavinMQ
 
       def close
         fence
-        # Unrestored they're empty, the replication client's would be lost
-        @file_index.lock { |_files, checksums| checksums.store if @restored }
+        @file_index.lock { |_files, checksums| checksums.store }
       end
 
       # Dispatch a replicated change to all synced followers, then commit a
