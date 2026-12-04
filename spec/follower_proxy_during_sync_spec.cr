@@ -55,12 +55,10 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
             follower_client.follow("localhost", leader_tcp_server.local_address.port)
           end
 
-          sleep 0.5.seconds # Give time for sync to start but not complete
+          # Wait for the (slowed down) sync to start
+          wait_for { slow_replicator.syncing_followers.size > 0 }
 
           server_port = amqp_port(leader_s)
-
-          # Ensure we have a syncing follower
-          slow_replicator.syncing_followers.size.should be > 0
 
           client_socket = TCPSocket.new("localhost", server_port)
 
@@ -71,10 +69,8 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
             client_socket.write("AMQP\u0000\u0000\t\u0001".to_slice)
             client_socket.flush
 
-            sleep 0.1.seconds
-
             buffer = Bytes.new(128)
-            client_socket.read_timeout = 0.5.seconds
+            client_socket.read_timeout = 5.seconds
             bytes_read = client_socket.read(buffer)
 
             # Verify we got a proper AMQP Connection.Start response
@@ -109,7 +105,7 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
         client_socket.flush
 
         buffer = Bytes.new(8)
-        client_socket.read_timeout = 0.5.seconds
+        client_socket.read_timeout = 5.seconds
         client_socket.read(buffer)
 
         buffer.should eq LavinMQ::AMQP::PROTOCOL_START_0_9_1.to_slice
@@ -144,7 +140,7 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
 
           buffer = Bytes.new(128)
           begin
-            client_socket.read_timeout = 0.5.seconds
+            client_socket.read_timeout = 5.seconds
             bytes_read = client_socket.read(buffer)
 
             # Verify we got a proper AMQP Connection.Start response

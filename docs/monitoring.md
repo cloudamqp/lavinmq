@@ -55,6 +55,7 @@ Aggregate broker, queue, runtime, and clustering metrics.
 
 | Metric | Type | Description |
 |--------|------|-------------|
+| `global_messages_published_total` | counter | Total messages published by clients (all protocols) |
 | `global_messages_delivered_total` | counter | Total messages delivered to consumers |
 | `global_messages_redelivered_total` | counter | Total messages redelivered to consumers |
 | `global_messages_acknowledged_total` | counter | Total messages acknowledged by consumers |

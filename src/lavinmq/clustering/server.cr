@@ -53,7 +53,10 @@ module LavinMQ
       # Registered with the coordinator while this server is open
       @member_removed : Int32 ->
 
-      def initialize(config : Config, @coordinator : Coordinator, @id : Int32)
+      # ack_timeout and isr_retry_interval are only lowered by specs
+      def initialize(config : Config, @coordinator : Coordinator, @id : Int32,
+                     @ack_timeout : Time::Span = Follower::ACK_TIMEOUT,
+                     @isr_retry_interval : Time::Span = 0.5.seconds)
         @config = config
         @data_dir = @config.data_dir
         @password = password
@@ -456,7 +459,7 @@ module LavinMQ
           end
         end
         # Wait for follower to disconnect or be closed
-        follower.ack_loop
+        follower.ack_loop(@ack_timeout)
       ensure
         # Covers everything after registration, including a full_sync that
         # raised or an update_isr that failed right after mark_synced! — a
@@ -543,7 +546,7 @@ module LavinMQ
           raise ex
         rescue ex
           Log.warn(exception: ex) { "Failed to update ISR, retrying" }
-          sleep 0.5.seconds
+          sleep @isr_retry_interval
         end
       end
 
