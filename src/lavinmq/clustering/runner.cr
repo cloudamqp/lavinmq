@@ -21,6 +21,13 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # Set by #stopping and #stop from the shutdown fiber, read by #run's and
   # the HTTP API's fibers
   @stopping = Atomic(Bool).new(false)
+  # Stops serving as the leader, see #on_demote
+  @demote : (Proc(Nil)? -> Bool)? = nil
+
+  # How long stopping to serve, or a startup that lost leadership, may take
+  # before the process exits instead, so a node that isn't the leader anymore
+  # never keeps serving
+  property demotion_timeout : Time::Span = 60.seconds
 
   # *id*: this node's unique id, for tracking the ISR, e.g. the one in
   # .clustering_id, see .clustering_id. *client_listeners* are told the
@@ -91,6 +98,61 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     @stopping.set(true)
   end
 
+  # Registers how the Launcher stops serving when this node stops being the
+  # leader, without exiting: this node then follows the new leader. When
+  # leadership is handed over the block gets the handover to call once
+  # clients are disconnected, while the followers are still connected (the
+  # target has to stay in the ISR). When it was lost, it gets nil. It
+  # returns whether it closed the broker: a shutdown under way closes it
+  # instead, see #close.
+  def on_demote(&block : Proc(Nil)? -> Bool) : Nil
+    @demote = block
+  end
+
+  # Exits unless *done* is closed within the demotion timeout, counted from
+  # when *armed* fires, or right away without it: a node that isn't the
+  # leader anymore must never keep serving.
+  private def watchdog(done : Channel(Nil), message : String, armed : Channel? = nil) : Nil
+    if armed
+      select
+      when done.receive?
+        return
+      when armed.receive?
+      end
+    end
+    select
+    when done.receive?
+    when timeout(@demotion_timeout)
+      Log.fatal { message }
+      exit 3
+    end
+  end
+
+  # Stops serving, see #on_demote. Exits if that fails or hangs.
+  private def demote(hand_over : Proc(Nil)?) : Nil
+    done = Channel(Nil).new
+    spawn(watchdog(done, "Stopping to serve took longer than #{@demotion_timeout.total_seconds.to_i}s, exiting"),
+      name: "Demotion watchdog")
+    begin
+      # Nothing more is confirmed. Closed once the broker is, it writes files
+      # until then.
+      @replicator.get.try &.fence unless hand_over
+      broker_closed = if demote = @demote
+                        demote.call(hand_over)
+                      else
+                        hand_over.try &.call
+                        true
+                      end
+      # Else stored by #close, after the shutdown closed the broker
+      close if broker_closed
+    rescue ex
+      Log.fatal(exception: ex) { "Failed to stop serving, exiting" }
+      exit 3
+    ensure
+      done.close
+    end
+  end
+
   # Two nodes advertising the same replication address are the same node, even
   # if they advertise different client ports
   private def same_node?(a : String, b : String) : Bool
@@ -117,9 +179,10 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     nil
   end
 
-  # Replicate from the leader until this node becomes the leader itself.
-  private def follow_leader
-    follow_leader_changes
+  # Runs a follower monitor, which replicates from the leader until this node
+  # becomes the leader itself
+  private def follow_leader(&)
+    yield
   rescue ex : Error
     Log.fatal { ex.message }
     exit 36 # 36 for CF (Cluster Follower)
@@ -127,8 +190,6 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     Log.fatal(exception: ex) { "Unhandled exception while following leader" }
     exit 36 # 36 for CF (Cluster Follower)
   end
-
-  private abstract def follow_leader_changes
 
   # Serializes #leader_changed's calls, so the last one tells the latest
   # leader, whatever order they ran in
