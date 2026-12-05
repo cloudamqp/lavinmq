@@ -223,7 +223,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
           raise Error.new("Another node in the cluster is advertising the same URI")
         end
       end
-      return unless follow(uri, elected)
+      follow(uri, elected) || return
     end
   end
 
