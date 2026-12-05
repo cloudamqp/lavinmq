@@ -218,10 +218,8 @@ module LavinMQ
       @clustering_backend || (@clustering_seeds.strip.empty? ? ClusteringBackend::Etcd : ClusteringBackend::Raft)
     end
 
-    # The URI followers replicate from. Defaults to this host's name, which
-    # is also where followers forward clients to. With the raft backend, to
-    # the address bound to unless that's all interfaces, as its host is this
-    # node's raft address too.
+    # The URI followers replicate from, and forward clients to. Defaults to
+    # the address bound to, or this host's name when bound to all interfaces.
     def clustering_advertised_uri_or_default : String
       @clustering_advertised_uri || "tcp://#{bracket_ipv6(default_clustering_host)}:#{@clustering_port}"
     end
@@ -234,7 +232,6 @@ module LavinMQ
     end
 
     private def default_clustering_host : String
-      return System.hostname unless clustering_backend.raft?
       case bind = @clustering_bind
       when "::", "0.0.0.0", "" then System.hostname
       else                          bind
