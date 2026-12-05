@@ -5,7 +5,7 @@ require "../../../src/lavinmq/clustering/raft/transport"
 private alias Raft = LavinMQ::Clustering::Raft
 
 private def raft_storage(dir : String, id : Int32) : Raft::Storage
-  Raft::Storage.new(dir).tap &.load_or_create { id }
+  Raft::Storage.new(dir).tap &.load_or_create(id)
 end
 
 private class TCPRaftCluster

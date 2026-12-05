@@ -40,7 +40,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   def initialize(config : Config, client_listeners : ClientListeners)
     FileSystem.mkdir_p config.data_dir
     storage = Raft::Storage.new(config.data_dir)
-    state = storage.load_or_create { self.class.new_raft_id }
+    state = storage.load_or_create
     has_data = Clustering.broker_data?(config.data_dir)
     # Its raft state has its id from the first start, but no log until the
     # cluster has a first leader
@@ -53,18 +53,6 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
       has_data: has_data, prior_in_sync: prior_in_sync, execution_context: raft_context)
     # The replication server of a term this node leads disconnects it
     @node.on_member_removed { |id| @replicator.get.try &.drop_follower(id) }
-  end
-
-  # The clustering id is kept in the raft state, see Raft::HardState. Without
-  # a state the node is a new one, also when it was a member before: it can't
-  # tell which terms it voted in, so it mustn't vote again with that id.
-  protected def self.new_raft_id : Int32
-    id = rand(Int32::MAX)
-    Log.info do
-      "No raft state, starting as a new node with clustering id #{id.to_s(36)}. If this node was a member " \
-      "before, remove its old id from the cluster and add it again, see docs/clustering.md"
-    end
-    id
   end
 
   # Whether this node was in the ISR of the etcd backend, read when it starts

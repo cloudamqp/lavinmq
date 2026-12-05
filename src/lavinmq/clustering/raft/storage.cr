@@ -1,11 +1,14 @@
 require "digest/crc32"
 require "./core"
+require "../../logger"
 
 module LavinMQ::Clustering::Raft
   # Persists a HardState. The state is a handful of bytes (ISR entries are
   # compacted on commit), so every save rewrites the whole file: write a temp
   # file, fsync it, rename over the old one and fsync the directory.
   class Storage
+    Log = LavinMQ::Log.for "clustering.raft"
+
     MAGIC   = "LMQRAFT"
     VERSION = 6u8
     Format  = IO::ByteFormat::LittleEndian
@@ -32,10 +35,22 @@ module LavinMQ::Clustering::Raft
       nil
     end
 
-    # The saved state, or a new one with the id the block gives, saved before
-    # anyone learns the id, so it's never another id after a restart
-    def load_or_create(& : -> Int32) : HardState
-      load || HardState.new(0, nil, 0, 0, nil, Array(Entry).new, nil, yield).tap { |state| save(state) }
+    # The saved state, or a new one with a new id, or *id* if given, saved
+    # before anyone learns the id, so it's never another id after a restart
+    def load_or_create(id : Int32? = nil) : HardState
+      load || HardState.new(0, nil, 0, 0, nil, Array(Entry).new, nil, id || new_id).tap { |state| save(state) }
+    end
+
+    # The clustering id is kept in the state, see HardState. Without a state
+    # the node is a new one, also when it was a member before: it can't tell
+    # which terms it voted in, so it mustn't vote again with that id.
+    private def new_id : Int32
+      id = rand(Int32::MAX)
+      Log.info do
+        "No raft state, starting as a new node with clustering id #{id.to_s(36)}. If this node was a member " \
+        "before, remove its old id from the cluster and add it again, see docs/clustering.md"
+      end
+      id
     end
 
     def save(state : HardState) : Nil
