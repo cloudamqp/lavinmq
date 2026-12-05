@@ -385,7 +385,7 @@ module LavinMQ::Clustering::Raft
           when timeout(wait)
           end
         end
-        break unless handle_queued
+        handle_queued || break
         @core.tick(Time.instant)
         flush
       end

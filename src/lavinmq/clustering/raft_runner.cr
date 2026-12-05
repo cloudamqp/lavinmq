@@ -137,7 +137,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   def run(& : Replicator? -> _)
     start_node
     loop do
-      break unless await_promotion
+      await_promotion || break
       transfer = lead { |replicator| yield replicator }
       break if @stopping.get
       step_down_as_leader(transfer)
