@@ -176,6 +176,7 @@ module LavinMQ::Clustering::Raft
     @seeds : Set(String)
     @logged_seeds = false
     @election_timeout : Time::Span
+    @id : Int32
     @logged_trust_moved = false
     @logged_bootstrap_wait : BootstrapWait? = nil
     # Metrics, only touched by the event loop
@@ -187,15 +188,15 @@ module LavinMQ::Clustering::Raft
     @save_count = 0_u64
     @save_sum = 0.0
 
-    # `state` is what `storage` holds, for a caller that has loaded it already
-    def initialize(@id : Int32, @address : String, seeds : Enumerable(String), uri : String,
-                   storage : Storage, election_timeout : Time::Span, heartbeat_interval : Time::Span,
+    # The id is the one in `storage`, see Storage#load_or_create
+    def initialize(@address : String, seeds : Enumerable(String), uri : String,
+                   @storage : Storage, @election_timeout : Time::Span, heartbeat_interval : Time::Span,
                    has_data = false, prior_in_sync = false,
                    @execution_context : Fiber::ExecutionContext = Fiber::ExecutionContext.current)
-      @storage = storage
-      @election_timeout = election_timeout
+      state = storage.load || raise ArgumentError.new("No raft state in #{storage.path}")
+      @id = state.node_id
       @core = Core.new(@id, @address, seeds, uri, election_timeout, heartbeat_interval,
-        Time.instant, storage.load, has_data: has_data, prior_in_sync: prior_in_sync)
+        Time.instant, state, has_data: has_data, prior_in_sync: prior_in_sync)
       @seeds = seeds.to_set << @address
       @term = @core.term
       @committed_isr = @core.committed_isr

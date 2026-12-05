@@ -47,7 +47,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     no_log = state.snapshot_index == 0 && state.entries.empty?
     prior_in_sync = has_data && no_log && self.class.prior_in_sync?(config)
     super(config, state.node_id, client_listeners)
-    @node = Raft::Node.new(@id, @config.clustering_raft_address, @config.clustering_seed_addresses,
+    @node = Raft::Node.new(@config.clustering_raft_address, @config.clustering_seed_addresses,
       @advertised_uri, storage,
       @config.clustering_election_timeout.milliseconds, @config.clustering_heartbeat_interval.milliseconds,
       has_data: has_data, prior_in_sync: prior_in_sync, execution_context: raft_context)

@@ -4,6 +4,10 @@ require "../../../src/lavinmq/clustering/raft/transport"
 
 private alias Raft = LavinMQ::Clustering::Raft
 
+private def raft_storage(dir : String, id : Int32) : Raft::Storage
+  Raft::Storage.new(dir).tap &.load_or_create { id }
+end
+
 private class TCPRaftCluster
   getter nodes = Hash(String, Raft::Node).new
   getter dirs = Array(String).new
@@ -27,7 +31,7 @@ private class TCPRaftCluster
   def start(addr : String, index = @addrs.index!(addr), id = index + 1, dir = dirs[index],
             peers = @addrs) : Raft::Node
     server = @servers[addr]? || (@servers[addr] = TCPServer.new("127.0.0.1", addr.split(':').last.to_i))
-    node = @nodes[addr] = Raft::Node.new(id, addr, peers, "tcp://#{addr}", Raft::Storage.new(dir),
+    node = @nodes[addr] = Raft::Node.new(addr, peers, "tcp://#{addr}", raft_storage(dir, id),
       100.milliseconds, @heartbeat)
     transport = @transports[addr] = Raft::TCPTransport.new(@password, id, addr, peers.reject(addr),
       ->node.deliver(Raft::TransportEvent))
@@ -239,7 +243,7 @@ describe Raft::Node do
     Dir.mkdir_p dir
     transport = StallingTransport.new({"b" => 2, "c" => 3})
     transport.ack = false
-    node = Raft::Node.new(1, "a", ["a", "b", "c"], "tcp://a", Raft::Storage.new(dir),
+    node = Raft::Node.new("a", ["a", "b", "c"], "tcp://a", raft_storage(dir, 1),
       100.milliseconds, 20.milliseconds)
     transport.node = node
     node.run(transport)
@@ -255,7 +259,7 @@ describe Raft::Node do
     dir = File.tempname("raft-node-spec")
     Dir.mkdir_p dir
     transport = StallingTransport.new({"b" => 2, "c" => 3})
-    node = Raft::Node.new(1, "a", ["a", "b", "c"], "tcp://a", Raft::Storage.new(dir),
+    node = Raft::Node.new("a", ["a", "b", "c"], "tcp://a", raft_storage(dir, 1),
       100.milliseconds, 20.milliseconds)
     transport.node = node
     node.run(transport)
@@ -276,7 +280,7 @@ describe Raft::Node do
       dir = File.tempname("raft-node-spec")
       Dir.mkdir_p dir
       # Not run, like an event loop stuck in an fsync while events queue up
-      node = Raft::Node.new(1, "127.0.0.1:1", ["127.0.0.1:1"], "tcp://127.0.0.1:1", Raft::Storage.new(dir),
+      node = Raft::Node.new("127.0.0.1:1", ["127.0.0.1:1"], "tcp://127.0.0.1:1", raft_storage(dir, 1),
         100.milliseconds, 20.milliseconds)
       queued.times { node.deliver Raft::Disconnected.new(2, "127.0.0.1:2") }
       gave_up = Channel(Bool).new(2)
@@ -369,7 +373,7 @@ describe Raft::Node do
   it "closes without having been run" do
     dir = File.tempname("raft-node-spec")
     Dir.mkdir_p dir
-    node = Raft::Node.new(1, "127.0.0.1:1", ["127.0.0.1:1"], "tcp://127.0.0.1:1", Raft::Storage.new(dir),
+    node = Raft::Node.new("127.0.0.1:1", ["127.0.0.1:1"], "tcp://127.0.0.1:1", raft_storage(dir, 1),
       100.milliseconds, 20.milliseconds)
     done = Channel(Nil).new
     spawn { node.close; done.close }
@@ -386,7 +390,7 @@ describe Raft::Node do
     dir = File.tempname("raft-node-spec")
     Dir.mkdir_p dir
     transport = StallingTransport.new({"b" => 2, "c" => 3})
-    node = Raft::Node.new(1, "a", ["a", "b", "c"], "tcp://a", Raft::Storage.new(dir),
+    node = Raft::Node.new("a", ["a", "b", "c"], "tcp://a", raft_storage(dir, 1),
       100.milliseconds, 20.milliseconds)
     transport.node = node
     node.run(transport)
@@ -413,7 +417,7 @@ describe Raft::Node do
     servers = Array.new(2) { TCPServer.new("127.0.0.1", 0) }
     addrs = servers.map { |s| "127.0.0.1:#{s.local_address.port}" }
     nodes = addrs.map_with_index do |addr, i|
-      node = Raft::Node.new(i + 1, addr, addrs, "tcp://#{addr}", Raft::Storage.new(File.join(dir, i.to_s).tap { |d| Dir.mkdir_p d }),
+      node = Raft::Node.new(addr, addrs, "tcp://#{addr}", raft_storage(File.join(dir, i.to_s).tap { |d| Dir.mkdir_p d }, i + 1),
         100.milliseconds, 20.milliseconds)
       transport = Raft::TCPTransport.new("password#{i}", i + 1, addr, addrs.reject(addr), ->node.deliver(Raft::TransportEvent))
       spawn transport.listen(servers[i])
@@ -488,7 +492,7 @@ describe Raft::Node do
     seeds = ["localhost:#{server.local_address.port}"]
     dir = File.tempname("raft-node-spec")
     Dir.mkdir_p dir
-    node = Raft::Node.new(1, addr, seeds, "tcp://#{addr}", Raft::Storage.new(dir),
+    node = Raft::Node.new(addr, seeds, "tcp://#{addr}", raft_storage(dir, 1),
       100.milliseconds, 20.milliseconds)
     transport = Raft::TCPTransport.new("secret", 1, addr, seeds, ->node.deliver(Raft::TransportEvent))
     spawn transport.listen(server)
