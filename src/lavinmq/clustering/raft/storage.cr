@@ -32,6 +32,12 @@ module LavinMQ::Clustering::Raft
       nil
     end
 
+    # The saved state, or a new one with the id the block gives, saved before
+    # anyone learns the id, so it's never another id after a restart
+    def load_or_create(& : -> Int32) : HardState
+      load || HardState.new(0, nil, 0, 0, nil, Array(Entry).new, nil, yield).tap { |state| save(state) }
+    end
+
     def save(state : HardState) : Nil
       io = IO::Memory.new
       encode(io, state)

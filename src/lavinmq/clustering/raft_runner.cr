@@ -40,12 +40,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   def initialize(config : Config, client_listeners : ClientListeners)
     FileSystem.mkdir_p config.data_dir
     storage = Raft::Storage.new(config.data_dir)
-    # Saved before anyone learns the id, so it's never another id after a restart
-    state = storage.load || begin
-      fresh_state = Raft::HardState.new(0, nil, 0, 0, nil, Array(Raft::Entry).new, nil, self.class.new_raft_id)
-      storage.save(fresh_state)
-      fresh_state
-    end
+    state = storage.load_or_create { self.class.new_raft_id }
     has_data = Clustering.broker_data?(config.data_dir)
     # Its raft state has its id from the first start, but no log until the
     # cluster has a first leader
@@ -55,7 +50,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     @node = Raft::Node.new(@id, @config.clustering_raft_address, @config.clustering_seed_addresses,
       @advertised_uri, storage,
       @config.clustering_election_timeout.milliseconds, @config.clustering_heartbeat_interval.milliseconds,
-      has_data: has_data, prior_in_sync: prior_in_sync, state: state, execution_context: raft_context)
+      has_data: has_data, prior_in_sync: prior_in_sync, execution_context: raft_context)
     @coordinator = RaftCoordinator.new(@node, @config.clustering_secret)
     # The replication server of a term this node leads disconnects it
     @node.on_member_removed { |id| @replicator.get.try &.drop_follower(id) }
