@@ -1,6 +1,8 @@
 require "../../src/lavinmq/clustering/coordinator"
 
-class NullCoordinator < LavinMQ::Clustering::Coordinator
+class NullCoordinator
+  include LavinMQ::Clustering::Coordinator
+
   def update_isr(synced_node_ids : Set(Int32)) : Nil
   end
 
@@ -10,7 +12,9 @@ class NullCoordinator < LavinMQ::Clustering::Coordinator
 end
 
 # Rejects every ISR write, as when this node isn't the leader anymore
-class StaleCoordinator < LavinMQ::Clustering::Coordinator
+class StaleCoordinator
+  include LavinMQ::Clustering::Coordinator
+
   def update_isr(synced_node_ids : Set(Int32)) : Nil
     raise LavinMQ::Clustering::Coordinator::StaleLeadership.new("Not the leader (spec)")
   end

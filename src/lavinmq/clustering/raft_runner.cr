@@ -1,6 +1,6 @@
 require "./runner"
 require "./cluster_admin"
-require "./raft_coordinator"
+require "./coordinator"
 require "./raft/node"
 require "./raft/transport"
 require "../etcd"
@@ -8,10 +8,10 @@ require "../../stdlib/channel"
 
 # Leader election and ISR storage by the nodes themselves, with Raft.
 class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
-  getter coordinator : RaftCoordinator
   getter node : Raft::Node
 
   include ClusterAdmin
+  include Coordinator
 
   @step_down_requested = Channel(Transfer).new(1)
   @transfer_target : Int32? = nil
@@ -51,7 +51,6 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
       @advertised_uri, storage,
       @config.clustering_election_timeout.milliseconds, @config.clustering_heartbeat_interval.milliseconds,
       has_data: has_data, prior_in_sync: prior_in_sync, execution_context: raft_context)
-    @coordinator = RaftCoordinator.new(@node, @config.clustering_secret)
     # The replication server of a term this node leads disconnects it
     @node.on_member_removed { |id| @replicator.get.try &.drop_follower(id) }
   end
@@ -210,7 +209,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     # No follower is replicating from this node yet, so none of them can be
     # trusted to have what it's about to confirm. They rejoin the ISR as they
     # finish syncing.
-    @coordinator.update_isr(Set{@id})
+    update_isr(Set{@id})
     # Replicated writes fail once leadership is lost, which ends a startup
     # that waits for them, but exit if it hangs on something else
     start_serving(@node.serving.when_false) { |replicator| yield replicator }
@@ -275,6 +274,24 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     end
   end
 
+  def coordinator : Coordinator
+    self
+  end
+
+  # Blocks until a majority has the new ISR. Raises when leadership is lost
+  # first, the new leader decides the ISR from then on.
+  def update_isr(synced_node_ids : Set(Int32)) : Nil
+    @node.propose_isr(synced_node_ids) || raise StaleLeadership.new("Not the leader, ISR not updated")
+  end
+
+  def password : String
+    @config.clustering_secret
+  end
+
+  def member?(node_id : Int32) : Bool
+    @node.member?(node_id)
+  end
+
   private def start_node : Nil
     @node.run(TCPServer.new(@config.clustering_bind, @config.clustering_raft_port), @config.clustering_secret)
   rescue ex : Socket::BindError
@@ -326,7 +343,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
       raise Error.new("Another node in the cluster is advertising the same URI")
     end
     Log.info { "Leader: #{uri}" }
-    r = Clustering::Client.new(@config, @id, @coordinator.password, ->leader_changed)
+    r = Clustering::Client.new(@config, @id, password, ->leader_changed)
     r.member_check = -> { @node.self_member? }
     r.downgrade_allowed = false # raft clusters have no older nodes
     @repli_client.set(r)
