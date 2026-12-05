@@ -84,12 +84,10 @@ module LavinMQ::Clustering::Raft
     @server : TCPServer? = nil
     @closed = Atomic(Bool).new(false)
 
-    # Its fibers, outbound and inbound connections alike, run in
-    # *execution_context*, see RaftRunner.
-    def initialize(@password : String, @id : Int32, @address : String, peers : Enumerable(String),
-                   @handler : TransportEvent ->, @connect_timeout = 1.second, @write_timeout = 2.seconds,
-                   @execution_context : Fiber::ExecutionContext = Fiber::ExecutionContext.current)
-      update_peers(peers)
+    # Its fibers run in the execution context of the fiber that starts them:
+    # outbound connections in that of #update_peers, inbound in #listen's
+    def initialize(@password : String, @id : Int32, @address : String,
+                   @handler : TransportEvent ->, @connect_timeout = 1.second, @write_timeout = 2.seconds)
     end
 
     # Starts outbound connections to new addresses and closes those to
@@ -123,11 +121,11 @@ module LavinMQ::Clustering::Raft
     # arguments. A block capturing the loop variable directly would see it
     # reassigned by the next iteration before the fiber starts.
     private def spawn_outbound(peer : String, ch : Channel(Message)) : Nil
-      @execution_context.spawn(name: "raft outbound #{peer}") { outbound_loop(peer, ch) }
+      spawn(name: "raft outbound #{peer}") { outbound_loop(peer, ch) }
     end
 
     private def spawn_inbound(socket : TCPSocket) : Nil
-      @execution_context.spawn(name: "raft inbound #{socket.remote_address}") { inbound(socket) }
+      spawn(name: "raft inbound #{socket.remote_address}") { inbound(socket) }
     end
 
     def send(to : String, msg : Message) : Nil
@@ -234,7 +232,7 @@ module LavinMQ::Clustering::Raft
     private def watch_for_close(socket : TCPSocket) : Channel(Nil)
       closed = Channel(Nil).new
       socket.read_timeout = nil
-      @execution_context.spawn(name: "raft outbound close watch") do
+      spawn(name: "raft outbound close watch") do
         socket.read_byte
       rescue IO::Error | Socket::Error
       ensure

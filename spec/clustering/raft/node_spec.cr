@@ -12,7 +12,6 @@ private class TCPRaftCluster
   getter nodes = Hash(String, Raft::Node).new
   getter dirs = Array(String).new
   @servers = Hash(String, TCPServer).new
-  @transports = Hash(String, Raft::TCPTransport).new
   @addrs : Array(String)
 
   def initialize(size : Int32, @password = "secret", @heartbeat : Time::Span = 20.milliseconds)
@@ -33,10 +32,7 @@ private class TCPRaftCluster
     server = @servers[addr]? || (@servers[addr] = TCPServer.new("127.0.0.1", addr.split(':').last.to_i))
     node = @nodes[addr] = Raft::Node.new(addr, peers, "tcp://#{addr}", raft_storage(dir, id),
       100.milliseconds, @heartbeat)
-    transport = @transports[addr] = Raft::TCPTransport.new(@password, id, addr, peers.reject(addr),
-      ->node.deliver(Raft::TransportEvent))
-    spawn transport.listen(server)
-    node.run(transport)
+    node.run(server, @password)
     node
   end
 
@@ -419,9 +415,7 @@ describe Raft::Node do
     nodes = addrs.map_with_index do |addr, i|
       node = Raft::Node.new(addr, addrs, "tcp://#{addr}", raft_storage(File.join(dir, i.to_s).tap { |d| Dir.mkdir_p d }, i + 1),
         100.milliseconds, 20.milliseconds)
-      transport = Raft::TCPTransport.new("password#{i}", i + 1, addr, addrs.reject(addr), ->node.deliver(Raft::TransportEvent))
-      spawn transport.listen(servers[i])
-      node.run(transport)
+      node.run(servers[i], "password#{i}")
       node
     end
     sleep 500.milliseconds
@@ -494,9 +488,7 @@ describe Raft::Node do
     Dir.mkdir_p dir
     node = Raft::Node.new(addr, seeds, "tcp://#{addr}", raft_storage(dir, 1),
       100.milliseconds, 20.milliseconds)
-    transport = Raft::TCPTransport.new("secret", 1, addr, seeds, ->node.deliver(Raft::TransportEvent))
-    spawn transport.listen(server)
-    node.run(transport)
+    node.run(server, "secret")
     wait_for(5.seconds) { node.serving.value }
     node.membership.should eq Raft::Membership.new(Set{1}, Set(Int32).new, {1 => addr})
   ensure
@@ -541,9 +533,9 @@ describe Raft::TCPTransport do
     server = FailingOnceServer.new("127.0.0.1", 0)
     addr = "127.0.0.1:#{server.local_address.port}"
     events = Channel(Raft::TransportEvent).new(16)
-    transport = Raft::TCPTransport.new("secret", 1, addr, Array(String).new, ->(e : Raft::TransportEvent) { events.send e })
+    transport = Raft::TCPTransport.new("secret", 1, addr, ->(e : Raft::TransportEvent) { events.send e })
     spawn transport.listen(server)
-    client = Raft::TCPTransport.new("secret", 2, "client:1", [addr], ->(_e : Raft::TransportEvent) { })
+    client = Raft::TCPTransport.new("secret", 2, "client:1", ->(_e : Raft::TransportEvent) { }).tap &.update_peers([addr])
     select
     when event = events.receive
       event.should eq Raft::Connected.new(2, "client:1")
@@ -559,13 +551,13 @@ describe Raft::TCPTransport do
     server = TCPServer.new("127.0.0.1", 0)
     addr = "127.0.0.1:#{server.local_address.port}"
     events = Channel(Raft::TransportEvent).new(16)
-    transport = Raft::TCPTransport.new("secret", 1, addr, Array(String).new, ->(e : Raft::TransportEvent) { events.send e })
+    transport = Raft::TCPTransport.new("secret", 1, addr, ->(e : Raft::TransportEvent) { events.send e })
     spawn transport.listen(server)
-    first = Raft::TCPTransport.new("secret", 2, "first:1", [addr], ->(_e : Raft::TransportEvent) { })
+    first = Raft::TCPTransport.new("secret", 2, "first:1", ->(_e : Raft::TransportEvent) { }).tap &.update_peers([addr])
     events.receive.should eq Raft::Connected.new(2, "first:1")
-    copy = Raft::TCPTransport.new("secret", 2, "copy:1", Array(String).new, ->(_e : Raft::TransportEvent) { })
+    copy = Raft::TCPTransport.new("secret", 2, "copy:1", ->(_e : Raft::TransportEvent) { })
     copy.probe(addr).should be_nil
-    myself = Raft::TCPTransport.new("secret", 1, "other:1", Array(String).new, ->(_e : Raft::TransportEvent) { })
+    myself = Raft::TCPTransport.new("secret", 1, "other:1", ->(_e : Raft::TransportEvent) { })
     myself.probe(addr).should be_nil
     first.close
     events.receive.should eq Raft::Disconnected.new(2, "first:1")
@@ -594,13 +586,13 @@ describe Raft::TCPTransport do
       end
       events.send e
     end
-    transport = Raft::TCPTransport.new("secret", 1, addr, Array(String).new, handler)
+    transport = Raft::TCPTransport.new("secret", 1, addr, handler)
     spawn transport.listen(server)
-    first = Raft::TCPTransport.new("secret", 2, "peer:1", [addr], ->(_e : Raft::TransportEvent) { })
+    first = Raft::TCPTransport.new("secret", 2, "peer:1", ->(_e : Raft::TransportEvent) { }).tap &.update_peers([addr])
     events.receive.should eq Raft::Connected.new(2, "peer:1")
     first.close
     reporting.receive
-    second = Raft::TCPTransport.new("secret", 2, "peer:1", [addr], ->(_e : Raft::TransportEvent) { })
+    second = Raft::TCPTransport.new("secret", 2, "peer:1", ->(_e : Raft::TransportEvent) { }).tap &.update_peers([addr])
     sleep 200.milliseconds # the reconnect's handshake is done meanwhile
     stalled.send nil
     events.receive.should eq Raft::Disconnected.new(2, "peer:1")
@@ -616,7 +608,7 @@ describe Raft::TCPTransport do
     addr = "127.0.0.1:#{server.local_address.port}"
     alias_addr = "localhost:#{server.local_address.port}"
     events = Channel(Raft::TransportEvent).new(16)
-    transport = Raft::TCPTransport.new("secret", 1, addr, [alias_addr], ->(e : Raft::TransportEvent) { events.send e })
+    transport = Raft::TCPTransport.new("secret", 1, addr, ->(e : Raft::TransportEvent) { events.send e }).tap &.update_peers([alias_addr])
     spawn transport.listen(server)
     events.receive.should eq Raft::Identified.new(alias_addr, 1)
     transport.probe(alias_addr).should eq 1
@@ -628,9 +620,9 @@ describe Raft::TCPTransport do
     server = TCPServer.new("127.0.0.1", 0)
     addr = "127.0.0.1:#{server.local_address.port}"
     events = Channel(Raft::TransportEvent).new(16)
-    peer = Raft::TCPTransport.new("secret", 1, addr, Array(String).new, ->(e : Raft::TransportEvent) { events.send e })
+    peer = Raft::TCPTransport.new("secret", 1, addr, ->(e : Raft::TransportEvent) { events.send e })
     spawn peer.listen(server)
-    client = Raft::TCPTransport.new("secret", 2, "client:1", [addr], ->(_e : Raft::TransportEvent) { })
+    client = Raft::TCPTransport.new("secret", 2, "client:1", ->(_e : Raft::TransportEvent) { }).tap &.update_peers([addr])
     events.receive.should eq Raft::Connected.new(2, "client:1")
     # Larger than the initial read buffer, with addresses that differ per size
     big = ->(n : Int32) do
@@ -670,7 +662,7 @@ describe Raft::TCPTransport do
         socket.flush
       end
     end
-    client = Raft::TCPTransport.new("secret", 2, "client:1", Array(String).new, ->(_e : Raft::TransportEvent) { })
+    client = Raft::TCPTransport.new("secret", 2, "client:1", ->(_e : Raft::TransportEvent) { })
     client.probe(addr).should be_nil
   ensure
     client.try &.close
@@ -683,7 +675,7 @@ describe Raft::TCPTransport do
     server = TCPServer.new("127.0.0.1", 0)
     addr = "127.0.0.1:#{server.local_address.port}"
     events = Channel(Raft::TransportEvent).new(16)
-    peer = Raft::TCPTransport.new("secret", 1, addr, Array(String).new, ->(e : Raft::TransportEvent) { events.send e })
+    peer = Raft::TCPTransport.new("secret", 1, addr, ->(e : Raft::TransportEvent) { events.send e })
     spawn peer.listen(server)
     socket = TCPSocket.new("127.0.0.1", server.local_address.port)
     nonce = Bytes.new(Raft::TCPTransport::NONCE_SIZE)
@@ -726,13 +718,13 @@ describe Raft::TCPTransport do
     addr = "127.0.0.1:#{port}"
     events = Channel(Raft::TransportEvent).new(16)
     handler = ->(e : Raft::TransportEvent) { events.send e }
-    peer = Raft::TCPTransport.new("secret", 1, addr, Array(String).new, handler)
+    peer = Raft::TCPTransport.new("secret", 1, addr, handler)
     spawn peer.listen(server)
-    client = Raft::TCPTransport.new("secret", 2, "client:1", [addr], ->(_e : Raft::TransportEvent) { })
+    client = Raft::TCPTransport.new("secret", 2, "client:1", ->(_e : Raft::TransportEvent) { }).tap &.update_peers([addr])
     events.receive.should eq Raft::Connected.new(2, "client:1")
     peer.close
     events.receive.should eq Raft::Disconnected.new(2, "client:1")
-    restarted = Raft::TCPTransport.new("secret", 1, addr, Array(String).new, handler)
+    restarted = Raft::TCPTransport.new("secret", 1, addr, handler)
     spawn restarted.listen(TCPServer.new("127.0.0.1", port, reuse_port: true))
     select
     when event = events.receive

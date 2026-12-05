@@ -204,6 +204,13 @@ module LavinMQ::Clustering::Raft
       @committed_membership = @core.committed_membership
     end
 
+    # Serves raft on *server*, and connects to the peers, with a TCPTransport
+    def run(server : TCPServer, password : String) : Nil
+      transport = TCPTransport.new(password, @id, @address, ->deliver(TransportEvent))
+      @execution_context.spawn(name: "Raft listener") { transport.listen(server) }
+      run(transport)
+    end
+
     def run(transport : Transport) : Nil
       @transport = transport
       @execution_context.spawn(name: "raft node") { event_loop }

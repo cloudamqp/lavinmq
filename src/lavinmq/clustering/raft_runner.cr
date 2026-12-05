@@ -276,13 +276,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   end
 
   private def start_node : Nil
-    server = TCPServer.new(@config.clustering_bind, @config.clustering_raft_port)
-    address = @config.clustering_raft_address
-    peers = @config.clustering_seed_addresses.reject(address)
-    transport = Raft::TCPTransport.new(@config.clustering_secret, @id, address, peers,
-      ->@node.deliver(Raft::TransportEvent), execution_context: raft_context)
-    raft_context.spawn(name: "Raft listener") { transport.listen(server) }
-    @node.run(transport)
+    @node.run(TCPServer.new(@config.clustering_bind, @config.clustering_raft_port), @config.clustering_secret)
   rescue ex : Socket::BindError
     abort "Error: #{ex.message}"
   end
