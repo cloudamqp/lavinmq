@@ -3,7 +3,7 @@ module LavinMQ::Clustering
   # replication secret.
   #
   # All methods are safe to call from any thread.
-  abstract class Coordinator
+  module Coordinator
     # This node isn't the leader anymore, so it can't change the ISR. That's
     # final: the new leader decides the ISR from then on, so nothing waiting
     # for an ISR change may be acknowledged.
@@ -15,5 +15,11 @@ module LavinMQ::Clustering
 
     # Read the cluster's shared replication secret, generating one if missing.
     abstract def password : String
+
+    # Whether the node with this clustering id belongs to the cluster. Only
+    # members may replicate from the leader and be in the ISR.
+    def member?(node_id : Int32) : Bool
+      true
+    end
   end
 end

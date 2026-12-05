@@ -16,6 +16,10 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   @releasing_lease = Atomic(Bool).new(false)
 
   def self.new(config : Config, client_listeners : ClientListeners)
+    Log.warn do
+      "The etcd clustering backend is deprecated and will be removed in LavinMQ 3.0. Migrate the cluster " \
+      "to the raft backend, see \"Migrating from etcd to raft\" in docs/clustering.md"
+    end
     etcd = Etcd.new(config.clustering_etcd_endpoints)
     new(config, etcd, EtcdCoordinator.new(config, etcd), client_listeners)
   end
@@ -99,23 +103,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   # anymore while the lease lives, e.g. if its election key was deleted:
   # nothing can be confirmed then. The lease is revoked after, see #run.
   private def lead(lost : Channel(Nil), & : Server -> _) : Nil
-    started = Channel(Nil).new
-    spawn(watchdog(started, "Lost leadership while starting to serve, and the startup didn't stop, exiting",
-      armed: lost), name: "Startup watchdog")
-    execute_shell_command(@config.clustering_on_leader_elected, "leader_elected")
-    replicator = new_replicator
-    # Bound before the broker starts, accepting once it has
-    listener = bind_listener
-    begin
-      yield replicator
-      if (socket = listener) && !@stopping.get
-        spawn(name: "Clustering listener") { replicator.listen(socket) }
-        listener = nil # the listener fiber owns the socket
-      end
-    ensure
-      started.close
-      listener.try &.close
-    end
+    replicator = start_serving(lost) { |r| yield r }
     select
     when lost.receive?
     when replicator.when_fenced.receive?

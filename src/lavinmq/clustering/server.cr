@@ -63,6 +63,15 @@ module LavinMQ
         @file_index = Sync::Shared.new({Hash(String, MFile?).new, checksums}, :unchecked)
       end
 
+      # Disconnects a follower that was removed from the cluster. It stays out
+      # of the ISR and is refused when it reconnects.
+      def drop_follower(id : Int32) : Nil
+        follower = @lock.synchronize { @followers.find { |f| f.id == id } }
+        return unless follower
+        Log.warn { "Disconnecting follower id=#{id.to_s(36)}, it was removed from the cluster" }
+        follower.close
+      end
+
       def clear
         @file_index.lock do |files, checksums|
           files.clear
@@ -373,17 +382,11 @@ module LavinMQ
           Log.error { "Disconnecting follower with the clustering id of the leader" }
           return
         end
-        joined = @lock.synchronize do
-          next false if fenced? # it would sync from files that aren't ours
-          if stale_follower = @followers.find { |f| f.id == follower.id }
-            Log.error { "Disconnecting stale follower with id #{follower.id.to_s(36)}" }
-            @followers.delete(stale_follower)
-            stale_follower.close
-          end
-          @followers << follower # Starts in Syncing state
-          true
+        unless @coordinator.member?(follower.id)
+          Log.warn { "Refusing follower id=#{follower.id.to_s(36)}, it is not a member of the cluster" }
+          return
         end
-        return unless joined
+        add_follower(follower) || return
         sync_and_serve(follower)
       rescue AuthenticationError
         Log.warn { "Follower negotiation error" }
@@ -398,6 +401,19 @@ module LavinMQ
       ensure
         remove_follower_address(address) if authenticated && address
         follower.try &.close
+      end
+
+      private def add_follower(follower : Follower) : Bool
+        @lock.synchronize do
+          return false if fenced? # it would sync from files that aren't ours
+          if stale_follower = @followers.find { |f| f.id == follower.id }
+            Log.error { "Disconnecting stale follower with id #{follower.id.to_s(36)}" }
+            @followers.delete(stale_follower)
+            stale_follower.close
+          end
+          @followers << follower # Starts in Syncing state
+          true
+        end
       end
 
       def follower_address?(address : String) : Bool
@@ -481,7 +497,7 @@ module LavinMQ
           # A dead follower may linger in @followers until its handler fiber
           # runs its cleanup; it must not re-enter the ISR meanwhile (flush_isr
           # races that cleanup when a confirm is pending).
-          ids.add(f.id) if f.synced? && !f.dead?
+          ids.add(f.id) if f.synced? && !f.dead? && @coordinator.member?(f.id)
         end
         ids.add(@id)
         # Closed, its followers were disconnected: they mustn't leave the ISR

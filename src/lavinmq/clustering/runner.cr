@@ -6,13 +6,17 @@ require "./server"
 require "../runner"
 require "../client_listeners"
 
-# Elects the leader and makes the other nodes follow it. Subclasses do the
-# leader election and ISR storage, e.g. with an etcd cluster (EtcdRunner).
+# Elects the leader and makes the other nodes follow it. The leader election
+# and ISR storage are done by an etcd cluster (EtcdRunner) or by the nodes
+# themselves with Raft (RaftRunner), chosen by `[clustering] backend`.
 abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   Log = LavinMQ::Log.for "clustering.runner"
 
   def self.create(config : Config, client_listeners : ClientListeners) : Runner
-    EtcdRunner.new(config, client_listeners)
+    case config.clustering_backend
+    in .etcd? then EtcdRunner.new(config, client_listeners)
+    in .raft? then RaftRunner.new(config, client_listeners)
+    end
   end
 
   getter id : Int32
@@ -29,9 +33,10 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # never keeps serving
   property demotion_timeout : Time::Span = 60.seconds
 
-  # *id*: this node's unique id, for tracking the ISR, e.g. the one in
-  # .clustering_id, see .clustering_id. *client_listeners* are told the
-  # leader to forward client connections to, see #leader_changed.
+  # *id*: this node's unique id, for tracking the ISR. The etcd backend keeps
+  # it in .clustering_id, see .clustering_id, the raft backend in its raft
+  # state, see RaftRunner. *client_listeners* are told the leader to forward
+  # client connections to, see #leader_changed.
   def initialize(@config : Config, @id : Int32, @client_listeners : ClientListeners)
     @advertised_uri = Runner.advertised_uri(@config)
     Log.info { "ID: #{@id.to_s(36)}" }
@@ -47,6 +52,31 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # the broker. See #close.
   private def new_replicator : Server
     Server.new(@config, coordinator, @id).tap { |r| @replicator.set(r) }
+  end
+
+  # Makes this term's replication server and yields it to the broker's
+  # startup, then accepts followers. Exits if *armed* fires and the startup
+  # doesn't stop.
+  private def start_serving(armed : Channel, & : Server -> _) : Server
+    started = Channel(Nil).new
+    spawn(watchdog(started, "Lost leadership while starting to serve, and the startup didn't stop, exiting",
+      armed: armed), name: "Startup watchdog")
+    execute_shell_command(@config.clustering_on_leader_elected, "leader_elected")
+    # Once the replication client stored the checksums it restores
+    replicator = new_replicator
+    # Bound before the broker starts, accepting once it has
+    listener = bind_listener
+    begin
+      yield replicator
+      if (socket = listener) && !@stopping.get
+        spawn(name: "Clustering listener") { replicator.listen(socket) }
+        listener = nil # the listener fiber owns the socket
+      end
+    ensure
+      started.close
+      listener.try &.close
+    end
+    replicator
   end
 
   private def bind_listener : TCPServer?
@@ -68,8 +98,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # in the configured advertised_uri's query win, for when the leader is reached
   # through other ports than it binds (NAT, container port mappings).
   def self.advertised_uri(config : Config) : String
-    uri = URI.parse(config.clustering_advertised_uri ||
-                    "tcp://#{System.hostname}:#{config.clustering_port}")
+    uri = URI.parse(config.clustering_advertised_uri_or_default)
     params = uri.query_params
     tls = config.tls_configured?
     {
@@ -228,3 +257,4 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
 end
 
 require "./etcd_runner"
+require "./raft_runner"

@@ -2,7 +2,7 @@ require "./clustering/replicator"
 
 module LavinMQ
   # Decides when this node serves clients: StandaloneRunner right away, a
-  # clustering runner (Clustering::Runner) once it leads. The
+  # clustering runner (Clustering::Runner) whenever it leads. The
   # Launcher only uses it through this, the defaults are for a node without
   # clustering.
   abstract class Runner
@@ -39,6 +39,17 @@ module LavinMQ
     # exits, so what the runner holds for it can go, e.g. replication: its
     # checksums are stored after the broker's last writes
     def close : Nil
+    end
+
+    # The cluster's membership and leadership, for the HTTP API, nil when
+    # the runner has none to manage
+    def cluster_admin : Clustering::ClusterAdmin?
+    end
+
+    # This node's view of the cluster, which the lavinmqctl socket answers
+    # GET /api/cluster with while this node doesn't serve, see
+    # HTTP::ControlSocket. Nil to answer as a follower.
+    def cluster_status : String?
     end
 
     # Writes the runner's own metrics to every Prometheus scrape, whatever the
