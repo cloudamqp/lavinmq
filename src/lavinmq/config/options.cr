@@ -456,11 +456,6 @@ module LavinMQ
       @[EnvOpt("LAVINMQ_CLUSTERING_RAFT_PORT")]
       property clustering_raft_port = DEFAULT_CLUSTERING_RAFT_PORT
 
-      @[CliOpt("", "--clustering-raft-advertised-address=ADDRESS", "The host:port other nodes reach this node's raft port at, raft backend only (default: the advertised URI's host with raft_port)", section: "clustering")]
-      @[IniOpt(ini_name: raft_advertised_address, section: "clustering", reloadable: false)]
-      @[EnvOpt("LAVINMQ_CLUSTERING_RAFT_ADVERTISED_ADDRESS")]
-      property clustering_raft_advertised_address : String? = nil
-
       @[CliOpt("", "--clustering-election-timeout=MS", "Leader election timeout in milliseconds, raft backend only (default: 1500)", section: "clustering")]
       @[IniOpt(ini_name: election_timeout, section: "clustering", reloadable: false)]
       @[EnvOpt("LAVINMQ_CLUSTERING_ELECTION_TIMEOUT")]

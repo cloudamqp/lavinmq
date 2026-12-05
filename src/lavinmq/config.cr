@@ -226,13 +226,11 @@ module LavinMQ
       @clustering_advertised_uri || "tcp://#{bracket_ipv6(default_clustering_host)}:#{@clustering_port}"
     end
 
-    # This node's raft address as it appears in the peer list. Defaults to the
-    # host of the advertised URI with the raft port.
+    # This node's raft address as it appears in the peer list: the host of
+    # the advertised URI with the raft port.
     def clustering_raft_address : String
-      @clustering_raft_advertised_address || begin
-        host = URI.parse(clustering_advertised_uri_or_default).hostname.presence || default_clustering_host
-        "#{bracket_ipv6(host)}:#{@clustering_raft_port}"
-      end
+      host = URI.parse(clustering_advertised_uri_or_default).hostname.presence || default_clustering_host
+      "#{bracket_ipv6(host)}:#{@clustering_raft_port}"
     end
 
     private def default_clustering_host : String

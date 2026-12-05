@@ -138,7 +138,6 @@ private class RunnerCluster
     config.clustering = true
     config.clustering_bind = "127.0.0.1"
     config.clustering_raft_port = port
-    config.clustering_raft_advertised_address = "127.0.0.1:#{port}"
     config.clustering_seeds = seeds
     config.clustering_secret = @password
     config.clustering_election_timeout = @election_timeout
@@ -170,7 +169,7 @@ private class RunnerCluster
   end
 
   def address(runner : LavinMQ::Clustering::RaftRunner) : String
-    @configs[@runners.index!(runner)].clustering_raft_advertised_address.should_not(be_nil)
+    @configs[@runners.index!(runner)].clustering_raft_address
   end
 
   # Starts a new runner with the config of a stopped one, like a
@@ -262,7 +261,6 @@ private def raft_config(data_dir : String) : LavinMQ::Config
   config.data_dir = data_dir
   config.clustering = true
   config.clustering_bind = "127.0.0.1"
-  config.clustering_raft_advertised_address = "127.0.0.1:5680"
   config.clustering_seeds = "127.0.0.1:5680"
   config.clustering_secret = "raft-runner-spec"
   config.clustering_advertised_uri = "tcp://127.0.0.1:5679"
@@ -784,7 +782,6 @@ describe LavinMQ::Clustering::RaftRunner do
       port = cluster.reserve_port
       config = cluster.configs[cluster.runners.index!(b)]
       config.clustering_raft_port = port
-      config.clustering_raft_advertised_address = "127.0.0.1:#{port}"
       cluster.restart(b)
       wait_for(10.seconds) do
         m = a.node.membership

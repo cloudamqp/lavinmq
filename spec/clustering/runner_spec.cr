@@ -10,7 +10,6 @@ private def clustering_config(data_dir : String) : LavinMQ::Config
   config.clustering_port = free_port
   config.clustering_advertised_uri = "tcp://127.0.0.1:#{config.clustering_port}"
   config.clustering_raft_port = free_port
-  config.clustering_raft_advertised_address = "127.0.0.1:#{config.clustering_raft_port}"
   config.clustering_secret = "runner-spec"
   config
 end
@@ -32,7 +31,7 @@ private def raft_launcher_configs(dirs : Enumerable(String)) : Array(LavinMQ::Co
     config.metrics_http_port = free_port
     config
   end.to_a
-  seeds = configs.join(',', &.clustering_raft_advertised_address)
+  seeds = configs.join(',', &.clustering_raft_address)
   configs.each &.clustering_seeds = seeds
   File.write(File.join(configs[0].data_dir, "spec-broker-data"), "") # the first leader, see Raft::Core#bootstrap_choice
   configs
@@ -156,7 +155,7 @@ describe LavinMQ::Clustering::Runner do
           config.data_dir_lock = true
           config
         end
-        seeds = configs.join(',', &.clustering_raft_advertised_address)
+        seeds = configs.join(',', &.clustering_raft_address)
         configs.each &.clustering_seeds = seeds
         File.write(File.join(configs[0].data_dir, "spec-broker-data"), "") # the first leader, see Raft::Core#bootstrap_choice
         launchers = configs.map { |c| LavinMQ::Launcher.new(c) }
