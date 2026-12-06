@@ -1,4 +1,5 @@
 require "digest/crc32"
+require "digest/io_digest"
 require "./core"
 require "../../logger"
 
@@ -10,7 +11,7 @@ module LavinMQ::Clustering::Raft
     Log = LavinMQ::Log.for "clustering.raft"
 
     MAGIC   = "LMQRAFT"
-    VERSION = 6u8
+    VERSION = 7u8
     Format  = IO::ByteFormat::LittleEndian
     # Uncommitted entries are few, this only guards against a corrupt count.
     MAX_ENTRIES = 1 << 20
@@ -24,15 +25,22 @@ module LavinMQ::Clustering::Raft
       @path = File.join(dir, ".raft_state")
     end
 
+    # Decodes while it reads, so a corrupt file is read no further than the
+    # limits of the format allow, then verifies the checksum
     def load : HardState?
-      bytes = File.open(@path, &.getb_to_end)
-      raise CorruptError.new("#{@path} is truncated") if bytes.size < 4
-      body = bytes[0, bytes.size - 4]
-      stored_crc = Format.decode(UInt32, bytes[bytes.size - 4, 4])
-      raise CorruptError.new("#{@path} checksum mismatch") unless Digest::CRC32.checksum(body) == stored_crc
-      decode(IO::Memory.new(body, writable: false))
+      File.open(@path) do |f|
+        io = IO::Digest.new(f, Digest::CRC32.new)
+        state = decode(io)
+        crc = Bytes.new(4)
+        f.read_fully(crc)
+        raise CorruptError.new("#{@path} checksum mismatch") unless crc == io.final
+        raise CorruptError.new("#{@path} has bytes after the state") if f.read_byte
+        state
+      end
     rescue File::NotFoundError
       nil
+    rescue ex : IO::Error
+      raise CorruptError.new("#{@path} is corrupt: #{ex.message}")
     end
 
     # The saved state, or a new one with a new id, or *id* if given, saved
@@ -54,12 +62,11 @@ module LavinMQ::Clustering::Raft
     end
 
     def save(state : HardState) : Nil
-      io = IO::Memory.new
-      encode(io, state)
-      io.write_bytes Digest::CRC32.checksum(io.to_slice), Format
       tmp = "#{@path}.tmp"
       File.open(tmp, "w") do |f|
-        f.write io.to_slice
+        io = IO::Digest.new(f, Digest::CRC32.new, IO::Digest::DigestMode::Write)
+        encode(io, state)
+        f.write io.final
         f.fsync
       end
       File.rename(tmp, @path)
@@ -79,7 +86,7 @@ module LavinMQ::Clustering::Raft
       Codec.write_entries(io, state.entries)
     end
 
-    private def decode(io : IO::Memory) : HardState
+    private def decode(io : IO) : HardState
       raise CorruptError.new("#{@path} has an invalid header") unless io.read_string(MAGIC.bytesize) == MAGIC
       version = io.read_byte
       raise CorruptError.new("#{@path} has unsupported version #{version}") unless version == VERSION
@@ -91,11 +98,8 @@ module LavinMQ::Clustering::Raft
       snapshot_isr = Codec.read_isr(io)
       snapshot_membership = Codec.read_membership(io)
       entries = Codec.read_entries(io, MAX_ENTRIES)
-      raise CorruptError.new("#{@path} has #{io.size - io.pos} bytes after the state") unless io.pos == io.size
       HardState.new(term, voted_for, snapshot_index, snapshot_term, snapshot_isr, entries, snapshot_membership,
         node_id)
-    rescue ex : IO::Error
-      raise CorruptError.new("#{@path} is corrupt: #{ex.message}")
     end
 
     private def write_id(io, id : Int32?) : Nil

@@ -746,7 +746,7 @@ end
 private def write_raft_state(storage : Raft::Storage, body : Bytes) : Nil
   File.open(storage.path, "w") do |f|
     f.write body
-    f.write_bytes Digest::CRC32.checksum(body), IO::ByteFormat::LittleEndian
+    f.write_bytes Digest::CRC32.checksum(body), IO::ByteFormat::BigEndian
   end
 end
 
@@ -759,6 +759,10 @@ describe Raft::Storage do
         nil, node_id: 42)
       storage.save(state)
       storage.load.should eq state
+      # The checksum is the body's CRC32, big endian
+      body = raft_state_body(storage)
+      crc = File.read(storage.path).to_slice[body.size, 4]
+      IO::ByteFormat::BigEndian.decode(UInt32, crc).should eq Digest::CRC32.checksum(body)
     end
   end
 
@@ -799,10 +803,9 @@ describe Raft::Storage do
       IO::ByteFormat::LittleEndian.encode(-1, invalid_count[invalid_count.size - 4, 4])
       write_raft_state(storage, invalid_count)
       expect_raises(Raft::Storage::CorruptError, /Invalid entry count/) { storage.load }
-      trailing = Bytes.new(body.size + 1)
-      body.copy_to(trailing)
-      write_raft_state(storage, trailing)
-      expect_raises(Raft::Storage::CorruptError, /1 bytes after the state/) { storage.load }
+      write_raft_state(storage, body)
+      File.open(storage.path, "a", &.write_byte(0u8))
+      expect_raises(Raft::Storage::CorruptError, /bytes after the state/) { storage.load }
     end
   end
 
