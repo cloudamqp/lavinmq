@@ -746,7 +746,7 @@ end
 private def write_raft_state(storage : Raft::Storage, body : Bytes) : Nil
   File.open(storage.path, "w") do |f|
     f.write body
-    f.write_bytes Digest::CRC32.checksum(body), IO::ByteFormat::BigEndian
+    f.write_bytes Digest::CRC32.checksum(body), IO::ByteFormat::LittleEndian
   end
 end
 
@@ -759,10 +759,10 @@ describe Raft::Storage do
         nil, node_id: 42)
       storage.save(state)
       storage.load.should eq state
-      # The checksum is the body's CRC32, big endian
+      # The checksum is the body's CRC32, little endian
       body = raft_state_body(storage)
       crc = File.read(storage.path).to_slice[body.size, 4]
-      IO::ByteFormat::BigEndian.decode(UInt32, crc).should eq Digest::CRC32.checksum(body)
+      IO::ByteFormat::LittleEndian.decode(UInt32, crc).should eq Digest::CRC32.checksum(body)
     end
   end
 

@@ -11,7 +11,7 @@ module LavinMQ::Clustering::Raft
     Log = LavinMQ::Log.for "clustering.raft"
 
     MAGIC   = "LMQRAFT"
-    VERSION = 7u8
+    VERSION = 6u8
     Format  = IO::ByteFormat::LittleEndian
     # Uncommitted entries are few, this only guards against a corrupt count.
     MAX_ENTRIES = 1 << 20
@@ -31,9 +31,8 @@ module LavinMQ::Clustering::Raft
       File.open(@path) do |f|
         io = IO::Digest.new(f, Digest::CRC32.new)
         state = decode(io)
-        crc = Bytes.new(4)
-        f.read_fully(crc)
-        raise CorruptError.new("#{@path} checksum mismatch") unless crc == io.final
+        crc = f.read_bytes(UInt32, Format)
+        raise CorruptError.new("#{@path} checksum mismatch") unless crc == crc32(io)
         raise CorruptError.new("#{@path} has bytes after the state") if f.read_byte
         state
       end
@@ -66,7 +65,7 @@ module LavinMQ::Clustering::Raft
       File.open(tmp, "w") do |f|
         io = IO::Digest.new(f, Digest::CRC32.new, IO::Digest::DigestMode::Write)
         encode(io, state)
-        f.write io.final
+        f.write_bytes crc32(io), Format
         f.fsync
       end
       File.rename(tmp, @path)
@@ -84,6 +83,11 @@ module LavinMQ::Clustering::Raft
       Codec.write_isr(io, state.snapshot_isr)
       Codec.write_membership(io, state.snapshot_membership)
       Codec.write_entries(io, state.entries)
+    end
+
+    # Digest#final is big endian
+    private def crc32(io : IO::Digest) : UInt32
+      IO::ByteFormat::BigEndian.decode(UInt32, io.final)
     end
 
     private def decode(io : IO) : HardState
