@@ -1,0 +1,11 @@
+--- via node 2 (v2.11.3)
+amqp tcp 127.0.0.2 5672            FAIL probe-amqp-tcp-09b41f ConnectionResetError: [Errno 104] Connection reset by peer | not seen on leader
+amqp tls 127.0.0.2 5671            Traceback (most recent call last): | not seen on leader
+amqp unix /tmp/bt/amqp2.sock       FAIL probe-amqp-unix-19ca52 ConnectionResetError: [Errno 104] Connection reset by peer | not seen on leader
+amqp unix /tmp/bt/amqp2.sock --proxy 203.0.113.7 FAIL probe-amqp-unix-c02c97 ConnectionResetError: [Errno 104] Connection reset by peer | not seen on leader
+mqtt tcp 127.0.0.2 1883            FAIL probe-mqtt-tcp-2dd9ca ConnectionResetError: [Errno 104] Connection reset by peer | not seen on leader
+mqtt tls 127.0.0.2 8883            Traceback (most recent call last): | not seen on leader
+mqtt unix /tmp/bt/mqtt2.sock --proxy 203.0.113.8 FAIL probe-mqtt-unix-41c640 ConnectionResetError: [Errno 104] Connection reset by peer | not seen on leader
+http http://127.0.0.2:15672        000
+http https://127.0.0.2:15671       000
+http unix                          000

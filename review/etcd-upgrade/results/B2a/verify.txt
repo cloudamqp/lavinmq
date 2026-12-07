@@ -1,0 +1,3 @@
+confirmed=192450 received_unique=192450 LOST=0 duplicated_ids=147 received_unconfirmed=0
+pub reconnects: 4, con reconnects: 4
+leader changes: 2 distinct-leader periods

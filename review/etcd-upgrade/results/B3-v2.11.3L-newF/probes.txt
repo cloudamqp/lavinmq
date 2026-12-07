@@ -1,0 +1,22 @@
+--- via node 2 (new)
+amqp tcp 127.0.0.2 5672            OK probe-amqp-tcp-1b5d4d | leader sees peer=127.0.0.1:35784 ssl=False proto=AMQP 0-9-1
+amqp tls 127.0.0.2 5671            OK probe-amqp-tls-6a1785 | leader sees peer=127.0.0.1:42096 ssl=True proto=AMQP 0-9-1
+amqp unix /tmp/bt/amqp2.sock       OK probe-amqp-unix-2c4646 | leader sees peer=127.0.0.1:35958 ssl=False proto=AMQP 0-9-1
+amqp unix /tmp/bt/amqp2.sock --proxy 203.0.113.7 OK probe-amqp-unix-3abfed | leader sees peer=203.0.113.7:40000 ssl=False proto=AMQP 0-9-1
+mqtt tcp 127.0.0.2 1883            OK probe-mqtt-tcp-2241b5 | leader sees peer=127.0.0.1:60376 ssl=False proto=MQTT 3.1.1
+mqtt tls 127.0.0.2 8883            OK probe-mqtt-tls-c4f922 | leader sees peer=127.0.0.1:47940 ssl=True proto=MQTT 3.1.1
+mqtt unix /tmp/bt/mqtt2.sock --proxy 203.0.113.8 OK probe-mqtt-unix-ab115d | leader sees peer=203.0.113.8:40000 ssl=False proto=MQTT 3.1.1
+http http://127.0.0.2:15672        200
+http https://127.0.0.2:15671       200
+http unix                          200
+--- via node 1 (v2.11.3)
+amqp tcp 127.0.0.1 5672            OK probe-amqp-tcp-9bbde9 | leader sees peer=127.0.0.1:49986 ssl=False proto=AMQP 0-9-1
+amqp tls 127.0.0.1 5671            OK probe-amqp-tls-3cd118 | leader sees peer=127.0.0.1:40960 ssl=True proto=AMQP 0-9-1
+amqp unix /tmp/bt/amqp1.sock       OK probe-amqp-unix-563100 | leader sees peer=127.0.0.1:0 ssl=False proto=AMQP 0-9-1
+amqp unix /tmp/bt/amqp1.sock --proxy 203.0.113.7 OK probe-amqp-unix-ffaa39 | leader sees peer=203.0.113.7:40000 ssl=False proto=AMQP 0-9-1
+mqtt tcp 127.0.0.1 1883            OK probe-mqtt-tcp-e39fdd | leader sees peer=127.0.0.1:58202 ssl=False proto=MQTT 3.1.1
+mqtt tls 127.0.0.1 8883            OK probe-mqtt-tls-5fbfa9 | leader sees peer=127.0.0.1:56010 ssl=True proto=MQTT 3.1.1
+mqtt unix /tmp/bt/mqtt1.sock --proxy 203.0.113.8 OK probe-mqtt-unix-c66ecf | leader sees peer=203.0.113.8:40000 ssl=False proto=MQTT 3.1.1
+http http://127.0.0.1:15672        200
+http https://127.0.0.1:15671       200
+http unix                          200

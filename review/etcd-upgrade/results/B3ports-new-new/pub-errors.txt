@@ -1,0 +1,1 @@
+15:50:55.740 pub error amqp://t:t@127.0.0.1: AMQP::Client::Error::NetworkError Error connecting to '127.0.0.1:5672': Connection refused (127.0.0.1:5672)

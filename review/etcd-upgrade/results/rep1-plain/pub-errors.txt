@@ -1,0 +1,3 @@
+16:04:00.235 pub error amqp://t:t@127.0.0.1: AMQP::Client::Connection::ClosedException CONNECTION_FORCED - Broker shutdown (320)
+16:04:00.435 pub error amqp://t:t@127.0.0.2: AMQP::Client::Error Invalid frame type 65
+16:04:36.837 pub error amqp://t:t@127.0.0.3: AMQP::Client::Connection::ClosedException CONNECTION_FORCED - Broker shutdown (320)

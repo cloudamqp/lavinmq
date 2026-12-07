@@ -1,0 +1,11 @@
+--- via node 2 (new)
+amqp tcp 127.0.0.2 5672            OK probe-amqp-tcp-8e255e | leader sees peer=127.0.0.1:51558 ssl=False proto=AMQP 0-9-1
+amqp tls 127.0.0.2 5671            OK probe-amqp-tls-0c91ed | leader sees peer=127.0.0.1:39326 ssl=True proto=AMQP 0-9-1
+amqp unix /tmp/bt/amqp2.sock       OK probe-amqp-unix-40a47f | leader sees peer=127.0.0.1:35224 ssl=False proto=AMQP 0-9-1
+amqp unix /tmp/bt/amqp2.sock --proxy 203.0.113.7 OK probe-amqp-unix-33b3d0 | leader sees peer=203.0.113.7:40000 ssl=False proto=AMQP 0-9-1
+mqtt tcp 127.0.0.2 1883            OK probe-mqtt-tcp-cb8e91 | leader sees peer=127.0.0.1:41022 ssl=False proto=MQTT 3.1.1
+mqtt tls 127.0.0.2 8883            OK probe-mqtt-tls-2b9dfa | leader sees peer=127.0.0.1:42238 ssl=True proto=MQTT 3.1.1
+mqtt unix /tmp/bt/mqtt2.sock --proxy 203.0.113.8 OK probe-mqtt-unix-083a06 | leader sees peer=203.0.113.8:40000 ssl=False proto=MQTT 3.1.1
+http http://127.0.0.2:15672        200
+http https://127.0.0.2:15671       200
+http unix                          200

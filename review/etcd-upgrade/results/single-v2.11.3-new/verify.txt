@@ -1,0 +1,2 @@
+confirmed=350750 received_unique=350750 LOST=0 duplicated_ids=49 received_unconfirmed=0
+  confirm gap 1.6s ending 15:55:26

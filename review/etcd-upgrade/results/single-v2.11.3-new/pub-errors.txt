@@ -1,0 +1,8 @@
+15:55:24.497 pub error amqp://t:t@127.0.0.1: AMQP::Client::Connection::ClosedException CONNECTION_FORCED - Broker shutdown (320)
+15:55:24.697 pub error amqp://t:t@127.0.0.1: AMQP::Client::Error::NetworkError Error connecting to '127.0.0.1:5672': Connection refused (127.0.0.1:5672)
+15:55:24.897 pub error amqp://t:t@127.0.0.1: AMQP::Client::Error::NetworkError Error connecting to '127.0.0.1:5672': Connection refused (127.0.0.1:5672)
+15:55:25.098 pub error amqp://t:t@127.0.0.1: AMQP::Client::Error::NetworkError Error connecting to '127.0.0.1:5672': Connection refused (127.0.0.1:5672)
+15:55:25.298 pub error amqp://t:t@127.0.0.1: AMQP::Client::Error::NetworkError Error connecting to '127.0.0.1:5672': Connection refused (127.0.0.1:5672)
+15:55:25.498 pub error amqp://t:t@127.0.0.1: AMQP::Client::Error::NetworkError Error connecting to '127.0.0.1:5672': Connection refused (127.0.0.1:5672)
+15:55:25.699 pub error amqp://t:t@127.0.0.1: AMQP::Client::Error::NetworkError Error connecting to '127.0.0.1:5672': Connection refused (127.0.0.1:5672)
+15:55:25.899 pub error amqp://t:t@127.0.0.1: AMQP::Client::Error::NetworkError Error connecting to '127.0.0.1:5672': Connection refused (127.0.0.1:5672)

@@ -1,0 +1,8 @@
+15:58:11.595 pub error amqp://t:t@127.0.0.1: Channel::ClosedError Channel is closed
+15:58:11.795 pub error amqp://t:t@127.0.0.1: AMQP::Client::Error::NetworkError Error connecting to '127.0.0.1:5672': Connection refused (127.0.0.1:5672)
+15:58:11.996 pub error amqp://t:t@127.0.0.1: AMQP::Client::Error::NetworkError Error connecting to '127.0.0.1:5672': Connection refused (127.0.0.1:5672)
+15:58:12.196 pub error amqp://t:t@127.0.0.1: AMQP::Client::Error::NetworkError Error connecting to '127.0.0.1:5672': Connection refused (127.0.0.1:5672)
+15:58:12.396 pub error amqp://t:t@127.0.0.1: AMQP::Client::Error::NetworkError Error connecting to '127.0.0.1:5672': Connection refused (127.0.0.1:5672)
+15:58:12.597 pub error amqp://t:t@127.0.0.1: AMQP::Client::Error::NetworkError Error connecting to '127.0.0.1:5672': Connection refused (127.0.0.1:5672)
+15:58:12.797 pub error amqp://t:t@127.0.0.1: AMQP::Client::Error::NetworkError Error connecting to '127.0.0.1:5672': Connection refused (127.0.0.1:5672)
+15:58:12.997 pub error amqp://t:t@127.0.0.1: AMQP::Client::Error::NetworkError Error connecting to '127.0.0.1:5672': Connection refused (127.0.0.1:5672)

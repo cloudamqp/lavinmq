@@ -1,0 +1,3 @@
+confirmed=9950 received_unique=9950 LOST=0 duplicated_ids=0 received_unconfirmed=0
+/tmp/bt/runs/B3ports-new-new/pub.err:1
+/tmp/bt/runs/B3ports-new-new/con.err:1

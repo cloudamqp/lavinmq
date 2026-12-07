@@ -1,0 +1,5 @@
+confirmed=198950 received_unique=198950 LOST=0 duplicated_ids=98 received_unconfirmed=0
+  confirm gap 0.4s ending 16:04:00
+  confirm gap 0.3s ending 16:04:37
+pub reconnects: 3, con reconnects: 3
+leader changes: 3 distinct-leader periods

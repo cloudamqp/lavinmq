@@ -1,0 +1,9 @@
+16:07:58.053 pub error amqp://t:t@127.0.0.1: AMQP::Client::Connection::ClosedException CONNECTION_FORCED - Broker shutdown (320)
+16:07:58.253 pub error amqp://t:t@127.0.0.2: AMQP::Client::Connection::ClosedException Connection closed by server host=127.0.0.2 user=t vhost=/
+16:07:58.454 pub error amqp://t:t@127.0.0.3: AMQP::Client::Error::NetworkError Error connecting to '127.0.0.3:5672': Connection refused (127.0.0.3:5672)
+16:07:58.654 pub error amqp://t:t@127.0.0.1: AMQP::Client::Error::NetworkError Error connecting to '127.0.0.1:5672': Connection refused (127.0.0.1:5672)
+16:07:58.854 pub error amqp://t:t@127.0.0.2: AMQP::Client::Error::NetworkError read (#<TCPSocket:0x7efd820ca8c0>): Connection reset by peer (127.0.0.2:5672)
+16:07:59.054 pub error amqp://t:t@127.0.0.3: AMQP::Client::Error::NetworkError Error connecting to '127.0.0.3:5672': Connection refused (127.0.0.3:5672)
+16:07:59.255 pub error amqp://t:t@127.0.0.1: AMQP::Client::Error::NetworkError Error connecting to '127.0.0.1:5672': Connection refused (127.0.0.1:5672)
+16:07:59.455 pub error amqp://t:t@127.0.0.2: AMQP::Client::Error Invalid frame type 65
+16:08:33.964 pub error amqp://t:t@127.0.0.3: AMQP::Client::Connection::ClosedException CONNECTION_FORCED - Broker shutdown (320)
