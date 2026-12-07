@@ -1,0 +1,30 @@
+diff --git a/src/lavinmq/clustering/raft/core.cr b/src/lavinmq/clustering/raft/core.cr
+index bd93b63..9c96d79 100644
+--- a/src/lavinmq/clustering/raft/core.cr
++++ b/src/lavinmq/clustering/raft/core.cr
+@@ -714,7 +714,13 @@ module LavinMQ::Clustering::Raft
+     private def handle_request_vote(msg : RequestVote, now : Time::Instant) : Nil
+       up_to_date = log_up_to_date?(msg.last_log_index, msg.last_log_term)
+       candidate_in_isr = in_isr?(latest_isr, msg.from)
+-      eligible = up_to_date && candidate_in_isr && counted?(msg.from) &&
++      # A candidate only campaigns while its own latest ISR lists it (see
++      # #may_campaign?). When its log is strictly newer than ours, that ISR
++      # is newer than ours too, and holds every committed ISR we might lack,
++      # so judge by it: ours may be stale, refusing would deadlock the
++      # election when we can't campaign either.
++      newer = log_newer?(msg.last_log_index, msg.last_log_term)
++      eligible = up_to_date && (candidate_in_isr || newer) && counted?(msg.from) &&
+                  may_vote_for_log?(msg.from, msg.last_log_index)
+       sticky = !msg.transfer && leader_recent?(now)
+       if msg.pre_vote
+@@ -1118,6 +1124,10 @@ module LavinMQ::Clustering::Raft
+       bootstrap_choice == candidate
+     end
+ 
++    private def log_newer?(index : Int64, term : Int64) : Bool
++      term > last_term || (term == last_term && index > last_index)
++    end
++
+     private def log_up_to_date?(index : Int64, term : Int64) : Bool
+       term > last_term || (term == last_term && index >= last_index)
+     end

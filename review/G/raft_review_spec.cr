@@ -202,3 +202,26 @@ describe "Raft core review: self-bootstrap after state loss (D4)" do
     fresh.bootstrap_wait.should eq Raft::BootstrapWait::SeedsUnidentified
   end
 end
+
+# Workstream F's election deadlock: ISR {1,2,3} is committed on 1 (dead
+# leader) and 2, while 3 missed it (its raft log stopped at ISR {1}). With 1
+# gone, 3 refuses 2 because 2 isn't in 3's stale ISR, and doesn't send it a
+# CatchUp either; 3 can't campaign itself (not in its own ISR).
+private def isr_state(id : Int32, index : Int64, isr : Set(Int32)) : Raft::HardState
+  m = Raft::Membership.new(Set{1, 2, 3}, Set(Int32).new, {1 => "n1", 2 => "n2", 3 => "n3"})
+  Raft::HardState.new(4i64, nil, index, 4i64, isr, Array(Raft::Entry).new, m, id)
+end
+
+describe "Raft core review: stale voter ISR deadlock (workstream F)" do
+  it "elects 2, whose log is newer and lists it in the ISR, when the leader is gone" do
+    now = Time.instant
+    net = Net.new(now)
+    net.add("2", core(2, "n2", now, 2, isr_state(2, 12i64, Set{1, 2, 3})))
+    net.add("3", core(3, "n3", now, 3, isr_state(3, 10i64, Set{1})))
+    net.link("2", "3")
+    net.advance(ET * 20)
+    leaders = net.leaders.map(&.[0])
+    puts "\n  leaders after #{ET * 20}: #{leaders}, terms #{net.cores.transform_values(&.term)}"
+    leaders.should eq ["2"]
+  end
+end
