@@ -57,9 +57,15 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # #broker_started
   @listener = Atomic(TCPServer?).new(nil)
 
-  # Yields the term's replication server to the broker's startup, see #run
-  private def start_serving(& : Server -> _) : Server
+  # Yields the term's replication server to the broker's startup, see #run.
+  # Fenced from the start if leadership was lost (*lost* fired) before it
+  # was stored, as nothing fenced it then.
+  private def start_serving(lost : Channel, & : Server -> _) : Server
     replicator = new_replicator
+    select
+    when lost.receive? then replicator.fence
+    else
+    end
     @listener.set(bind_listener)
     begin
       yield replicator
