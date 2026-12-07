@@ -94,7 +94,7 @@ With `src-delete-after: queue-length` the shovel takes the queue's message count
 | Mode | Source is settled | When the outcome is reported |
 |------|-------------------|------------------------------|
 | `on-confirm` (default) | After the destination confirms receipt | AMQP: on the asynchronous publisher-confirm callback (`Confirmed` or `Retry`). HTTP: after the response, classified by status. |
-| `on-publish` | After publishing, before any confirm | AMQP: `Confirmed` right after `basic.publish`. HTTP: identical to `on-confirm`, the response status is classified. |
+| `on-publish` | After publishing, before any confirm (may lose messages in flight when the destination fails; use `on-confirm` to avoid that) | AMQP: `Confirmed` right after `basic.publish`. HTTP: identical to `on-confirm`, the response status is classified. |
 | `no-ack` | Never (fastest, may lose messages) | Nothing is reported. The source consumes with `no-ack`, so there is nothing to settle. |
 
 ## Delivery Outcomes
@@ -150,6 +150,8 @@ Shovels automatically reconnect on failure with a default base delay of 5 second
 A consumer cancelled by the source broker, for example because the source queue was deleted or its node went away, counts as a failure: the reason is reported in `error` and the shovel reconnects, declaring the source queue again if it is missing.
 
 A `404` from either broker is retried like any other error. A queue whose node is down answers `404` until the node is back, and a missing exchange can be declared later.
+
+A destination exchange is checked when the shovel starts. While it is missing the shovel retries without consuming. An exchange deleted under a running shovel can still cost an `on-publish` or `no-ack` shovel the messages in flight.
 
 A reconnect is a fresh start: both the source and the destination are stopped before the delay, and a [multi-destination](#multi-destination) shovel draws a destination at random again when it restarts.
 

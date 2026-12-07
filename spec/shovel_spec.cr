@@ -846,6 +846,30 @@ describe LavinMQ::Shovel do
       end
     end
 
+    it "should not consume while the destination exchange is missing" do
+      with_amqp_server do |s|
+        vhost = s.vhosts.create("x")
+        source = LavinMQ::Shovel::AMQPSource.new("spec", [URI.parse(s.amqp_server.url)], "dx_q1", direct_user: s.users.direct_user)
+        dest = LavinMQ::Shovel::AMQPDestination.new("spec", URI.parse(s.amqp_server.url), nil, "dx_x", "dx",
+          ack_mode: LavinMQ::Shovel::AckMode::OnPublish, direct_user: s.users.direct_user)
+        shovel = LavinMQ::Shovel::Runner.new(source, dest, "dx_shovel", vhost, reconnect_delay: 100.milliseconds)
+        with_channel(s) do |ch|
+          q1 = ch.queue("dx_q1")
+          q2 = ch.queue("dx_q2")
+          q1.publish_confirm "shovel me"
+          spawn shovel.run
+          error = wait_for { shovel.details_tuple[:error] }
+          error.should start_with "404"
+          sleep 300.milliseconds
+          q1.message_count.should eq 1
+          q2.bind(ch.exchange("dx_x", "direct").name, "dx")
+          should_eventually(eq 1) { q2.message_count }
+        ensure
+          shovel.terminate
+        end
+      end
+    end
+
     it "should shovel forever" do
       with_amqp_server do |s|
         vhost = s.vhosts.create("x")
