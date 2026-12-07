@@ -418,6 +418,31 @@ describe "Retry Queue" do
       end
     end
 
+    it "should requeue rejected messages instantly once a delayed message can't be read" do
+      with_amqp_server do |s|
+        vhost = s.vhosts["/"]
+        with_channel(s) do |ch|
+          q = ch.queue("retry-unreadable", args: AMQP::Client::Arguments.new({"x-delayed-retry-min" => 1000}))
+          retry_q = vhost.queue("amq.retry-retry-unreadable")
+          q.publish_confirm "a"
+          wait_for { q.get(no_ack: false) }.reject(requeue: true)
+          wait_for { retry_q.message_count == 1 }
+          # An invalid bit in the property flags of the delayed message
+          segment = File.join(retry_q.@data_dir, "msgs.0000000001")
+          File.open(segment, "r+") do |f|
+            f.pos = 4 + 8 + 1 + 1 + "retry-unreadable".bytesize
+            f.write_bytes 1_u16
+          end
+          wait_for { !retry_q.message_expire_fiber_active? }
+
+          q.publish_confirm "b"
+          wait_for { q.get(no_ack: false) }.reject(requeue: true)
+          wait_for { vhost.queue("retry-unreadable").message_count == 1 }
+          retry_q.message_count.should eq 1
+        end
+      end
+    end
+
     # A segment of 4 schema bytes and one record whose property flags are
     # invalid, so it can't be decoded
     corrupt_segment = -> do
