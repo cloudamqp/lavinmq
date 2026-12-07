@@ -1,0 +1,13 @@
+== f4_full_iso
+published_attempted=299700 confirmed=299103 nack_or_unconfirmed_on_close=597 late_confirms_on_abandoned_conn=0 outages=8 max_down=3.67 avg_down=1.758 still_down=false
+confirmed=299103 consumed=299300 lost=0 dup_ids=0 dup_extra=0 unconfirmed_but_delivered=197
+downtimes(s): 0.026 0.032 0.807 2.202 2.202 2.202 2.927 3.67 
+confirm gaps >0.5s: 2.10 3.45 3.65 3.71 4.46 4.96 
+metrics before:
+n1 changes=22 term=248
+n2 changes=22 term=248
+n3 changes=21 term=248
+metrics after:
+n1 changes=28 term=254
+n2 changes=28 term=254
+n3 changes=27 term=254

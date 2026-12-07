@@ -92,16 +92,33 @@ class Pub
     @confirmed.flush
   end
 
+  # A method, so each fiber gets its own done channel (a block would capture the loop variable)
+  def spawn_worker(uri, gen, deadline, done)
+    spawn { worker(uri, gen, deadline); done.send nil }
+  end
+
   def run(duration, uris, stall)
     deadline = Time.instant + duration.seconds
     ui = 0
+    prog = File.open(@confirmed.path.sub(".confirmed", ".progress"), "w")
+    spawn do
+      last = -1_i64
+      while Time.instant < deadline + 2.seconds
+        if @total_confirmed != last
+          prog.puts "#{now_s.round(3)} #{@total_confirmed}"
+          prog.flush
+          last = @total_confirmed
+        end
+        sleep 0.05.seconds
+      end
+    end
     while Time.instant < deadline
       uri = uris[ui % uris.size]
       ui += 1
       gen = (@gen += 1)
       done = Channel(Nil).new(1)
       @last_progress = Time.instant
-      spawn { worker(uri, gen, deadline); done.send nil }
+      spawn_worker(uri, gen, deadline, done)
       loop do
         select
         when done.receive

@@ -1,0 +1,13 @@
+== f3_rolling
+published_attempted=823116 confirmed=822322 nack_or_unconfirmed_on_close=378 late_confirms_on_abandoned_conn=0 outages=24 max_down=0.205 avg_down=0.128 still_down=false
+confirmed=822322 consumed=822601 lost=0 dup_ids=0 dup_extra=0 unconfirmed_but_delivered=279
+downtimes(s): 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.102 0.102 0.103 0.103 0.103 0.103 0.103 0.104 0.104 0.108 0.124 0.202 0.202 0.202 0.202 0.203 0.205 
+confirm gaps >0.5s: 
+metrics before:
+n1 changes=96 term=209
+n2 changes=97 term=209
+n3 changes=98 term=209
+metrics after:
+n1 changes=2 term=228
+n2 changes=2 term=228
+n3 changes=1 term=228

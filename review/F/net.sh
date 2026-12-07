@@ -5,6 +5,7 @@
 # the given ports, in both directions, whoever initiated them.
 #   net.sh init                      install mark rules
 #   net.sh cut A B PORTS             symmetric partition A<->B on PORTS (e.g. 5680 or 5679,5680)
+#   net.sh uncut A B PORTS           remove that cut
 #   net.sh oneway A B PORTS          drop only packets sent by A on connections with B
 #   net.sh delay A B PORT MS         DNAT A's connections to B:PORT through a delay proxy (MS each way)
 #   net.sh heal                      remove all drop/delay rules
@@ -20,6 +21,8 @@ init)
   iptables -A LMQF -j LMQFD ;;
 cut) m=$(( $(bit $2) | $(bit $3) ))
   iptables -A LMQFD -p tcp -m multiport --ports $4 -m connmark --mark $m/$m -j DROP ;;
+uncut) m=$(( $(bit $2) | $(bit $3) ))
+  iptables -D LMQFD -p tcp -m multiport --ports $4 -m connmark --mark $m/$m -j DROP ;;
 oneway) m=$(( $(bit $2) | $(bit $3) ))
   iptables -A LMQFD -p tcp -m multiport --ports $4 -m owner --uid-owner 100$2 -m connmark --mark $m/$m -j DROP ;;
 delay) A=$2 B=$3 P=$4 MS=$5; LP=$((10000 + P + 100 * B + 1000 * A))

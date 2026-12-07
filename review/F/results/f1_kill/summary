@@ -1,0 +1,12 @@
+== f1_kill
+published_attempted=577900 confirmed=571905 nack_or_unconfirmed_on_close=795 outages=60 max_down=2.915 avg_down=2.046 still_down=false
+confirmed=571905 consumed=572305 lost=0 dup_ids=0 dup_extra=0 unconfirmed_but_delivered=400
+downtimes(s): 1.406 1.433 1.44 1.606 1.606 1.607 1.607 1.607 1.608 1.608 1.609 1.611 1.707 1.707 1.711 1.712 1.907 1.907 1.908 1.909 1.909 1.915 1.93 1.941 1.946 2.007 2.008 2.008 2.009 2.009 2.01 2.01 2.01 2.011 2.013 2.034 2.034 2.051 2.209 2.21 2.21 2.211 2.212 2.235 2.309 2.31 2.311 2.311 2.315 2.35 2.507 2.51 2.51 2.513 2.61 2.611 2.612 2.815 2.912 2.915 
+metrics before:
+n1 changes=3 term=4
+n2 changes=2 term=4
+n3 changes=1 term=4
+metrics after:
+n1 changes=7 term=64
+n2 changes=2 term=64
+n3 changes=1 term=64

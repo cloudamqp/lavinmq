@@ -1,0 +1,13 @@
+== f4_oneway_in
+published_attempted=299800 confirmed=299200 nack_or_unconfirmed_on_close=600 late_confirms_on_abandoned_conn=0 outages=6 max_down=3.086 avg_down=2.37 still_down=false
+confirmed=299200 consumed=299800 lost=0 dup_ids=0 dup_extra=0 unconfirmed_but_delivered=600
+downtimes(s): 1.579 2.202 2.204 2.212 2.94 3.086 
+confirm gaps >0.5s: 3.10 3.51 3.61 3.66 4.35 4.46 
+metrics before:
+n1 changes=34 term=260
+n2 changes=34 term=260
+n3 changes=33 term=260
+metrics after:
+n1 changes=40 term=266
+n2 changes=40 term=266
+n3 changes=39 term=266

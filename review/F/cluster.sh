@@ -42,7 +42,12 @@ start() {
   mkdir -p $ROOT/n$n/data
   cfg $n > $ROOT/n$n/lavinmq.ini
   chown -R 100$n:100$n $ROOT/n$n
-  setsid setpriv --reuid=100$n --regid=100$n --clear-groups \
+  local pre=
+  if [ -n "$SLOWFSYNC" ]; then  # see slowfsync.c; delay ms in /tmp/lmqf-tools/fsync_n$n
+    touch /tmp/lmqf-tools/fsync_n$n; chmod 644 /tmp/lmqf-tools/fsync_n$n
+    pre="env LD_PRELOAD=/tmp/lmqf-tools/slowfsync.so SLOWFSYNC_CTL=/tmp/lmqf-tools/fsync_n$n SLOWFSYNC_DIR=$ROOT/n$n/data"
+  fi
+  setsid $pre setpriv --reuid=100$n --regid=100$n --clear-groups \
     $BIN/lavinmq -c $ROOT/n$n/lavinmq.ini >> $ROOT/n$n/log 2>&1 < /dev/null &
   echo $! > $ROOT/n$n/pid
 }
@@ -51,7 +56,18 @@ alive() { kill -0 $(pid $1) 2>/dev/null; }
 metric() { curl -s -m 2 http://127.0.0.$1:15692/metrics | awk -v m="$2" '$1==m {print $2}'; }
 # Role from local metrics: L (leader), F, or - (down)
 role() { local v; v=$(metric $1 lavinmq_raft_is_leader); [ "$v" = 1 ] && echo L || { [ -n "$v" ] && echo F || echo -; }; }
-leader() { for n in $(seq 1 $NODES); do [ "$(role $n)" = L ] && { echo $n; return; }; done; }
+ETCDCTL="etcdctl --endpoints=127.0.0.1:2379,127.0.0.2:2379,127.0.0.3:2379 --command-timeout=1s"
+leader() {
+  if [ "$BACKEND" = etcd ]; then
+    $ETCDCTL get lavinmq/leader --prefix --sort-by=CREATE --order=ASCEND --limit=1 --print-value-only 2>/dev/null \
+      | sed -n 's#tcp://127.0.0.\([0-9]\):.*#\1#p'
+    return
+  fi
+  for n in $(seq 1 $NODES); do [ "$(role $n)" = L ] && { echo $n; return; }; done; }
+isr_size() {
+  if [ "$BACKEND" = etcd ]; then
+    $ETCDCTL get lavinmq/isr --print-value-only 2>/dev/null | tr ',' '\n' | grep -c .
+  else metric $1 lavinmq_raft_isr_size; fi; }
 # Leader as seen through the HTTP API (works for etcd too)
 api_leader() { curl -s -m 2 -u guest:guest http://127.0.0.${1:-1}:15672/api/cluster 2>/dev/null; }
 case "$1" in
@@ -66,6 +82,7 @@ case "$1" in
   metric) metric $2 $3 ;;
   role) role $2 ;;
   leader) leader ;;
+  isr) isr_size $2 ;;
   stopall) for n in $(seq 1 $NODES); do kill -9 $(pid $n) 2>/dev/null; done ;;
   ctl) n=$2; shift 2; $BIN/lavinmqctl --control-unix-path=$ROOT/n$n/ctl.sock "$@" ;;
   *) echo "unknown"; exit 1 ;;

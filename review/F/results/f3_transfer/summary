@@ -1,0 +1,13 @@
+== f3_transfer
+published_attempted=531448 confirmed=531202 nack_or_unconfirmed_on_close=198 late_confirms_on_abandoned_conn=0 outages=50 max_down=0.122 avg_down=0.103 still_down=false
+confirmed=531202 consumed=531301 lost=0 dup_ids=0 dup_extra=0 unconfirmed_but_delivered=99
+downtimes(s): 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.102 0.102 0.102 0.102 0.102 0.102 0.102 0.102 0.102 0.102 0.102 0.102 0.102 0.102 0.102 0.102 0.103 0.104 0.105 0.106 0.113 0.119 0.119 0.122 
+confirm gaps >0.5s: 
+metrics before:
+n1 changes=46 term=159
+n2 changes=47 term=159
+n3 changes=48 term=159
+metrics after:
+n1 changes=96 term=209
+n2 changes=97 term=209
+n3 changes=98 term=209

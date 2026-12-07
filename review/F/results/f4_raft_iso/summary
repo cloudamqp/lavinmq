@@ -1,0 +1,13 @@
+== f4_raft_iso
+published_attempted=496310 confirmed=496300 nack_or_unconfirmed_on_close=0 late_confirms_on_abandoned_conn=0 outages=15 max_down=4.795 avg_down=1.348 still_down=false
+confirmed=496300 consumed=496300 lost=0 dup_ids=0 dup_extra=0 unconfirmed_but_delivered=0
+downtimes(s): 0.001 0.012 0.02 0.026 0.035 0.275 0.301 0.776 2.202 2.202 2.202 2.204 2.304 2.862 4.795 
+confirm gaps >0.5s: 0.80 2.20 2.25 2.25 2.25 2.30 2.91 4.81 
+metrics before:
+n1 changes=12 term=238
+n2 changes=12 term=238
+n3 changes=11 term=238
+metrics after:
+n1 changes=22 term=248
+n2 changes=22 term=248
+n3 changes=21 term=248

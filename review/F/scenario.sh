@@ -24,5 +24,6 @@ $BIN/dtool consume $O/consumed amqp://t:t@127.0.0.$L > $O/consume.out 2>&1
   grep '^published_attempted' $O/pub.out
   $D/diff.sh $O/pub $O/consumed
   echo "downtimes(s): $(grep -o 'downtime=[0-9.]*' $O/pub.events | cut -d= -f2 | sort -n | tr '\n' ' ')"
+  [ -f $O/pub.progress ] && echo "confirm gaps >0.5s: $($D/gaps.sh $O/pub.progress 0.5)"
   echo "metrics before:"; cat $O/metrics.before; echo "metrics after:"; cat $O/metrics.after
 } | tee $O/summary

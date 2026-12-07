@@ -1,0 +1,12 @@
+== f2_stop
+published_attempted=684400 confirmed=679901 nack_or_unconfirmed_on_close=4499 outages=45 max_down=3.288 avg_down=0.604 still_down=false
+confirmed=679901 consumed=680600 lost=0 dup_ids=0 dup_extra=0 unconfirmed_but_delivered=699
+downtimes(s): 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.102 0.102 0.102 0.102 0.102 0.102 0.102 0.102 0.102 0.102 0.102 0.102 0.102 0.102 0.104 0.105 0.105 0.112 0.112 0.258 0.302 0.54 0.873 1.029 1.062 1.089 1.289 1.63 1.736 2.325 2.462 3.041 3.181 3.288 
+metrics before:
+n1 changes=1 term=114
+n2 changes=2 term=114
+n3 changes=3 term=114
+metrics after:
+n1 changes=46 term=159
+n2 changes=47 term=159
+n3 changes=48 term=159

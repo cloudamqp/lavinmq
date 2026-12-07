@@ -1,0 +1,8 @@
+== f1_mixed tx
+published_attempted=6708720 confirmed=6707720 nack_or_unconfirmed_on_close=0 outages=50 max_down=3.129 avg_down=2.122 still_down=false
+confirmed=6707720 consumed=6708560 lost=0 dup_ids=0 dup_extra=0 unconfirmed_but_delivered=840
+tx downtimes: 1.436 1.441 1.559 1.607 1.607 1.609 1.611 1.634 1.709 1.71 1.711 1.712 1.718 1.724 1.907 1.913 1.918 1.951 2.007 2.01 2.01 2.011 2.012 2.013 2.013 2.015 2.016 2.072 2.21 2.214 2.214 2.215 2.224 2.31 2.312 2.509 2.51 2.51 2.511 2.511 2.512 2.522 2.613 2.613 2.627 2.633 2.814 2.831 2.912 3.129 
+== f1_mixed mqtt
+published_attempted=86780 confirmed=85750 outages=50 max_down=3.168 avg_down=2.154
+confirmed=85750 consumed=85850 lost=0 dup_ids=0 dup_extra=0 unconfirmed_but_delivered=100
+mqtt downtimes: 1.481 1.482 1.548 1.646 1.649 1.649 1.649 1.653 1.68 1.749 1.749 1.753 1.756 1.76 1.804 1.949 1.95 1.95 2.045 2.049 2.049 2.051 2.051 2.052 2.055 2.057 2.071 2.085 2.245 2.248 2.25 2.254 2.255 2.349 2.35 2.548 2.549 2.55 2.55 2.55 2.551 2.556 2.649 2.654 2.656 2.664 2.85 2.855 2.952 3.168 

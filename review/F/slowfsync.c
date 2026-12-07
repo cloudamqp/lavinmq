@@ -1,6 +1,6 @@
 // LD_PRELOAD shim: delays fsync()/fdatasync() of files whose path contains
 // SLOWFSYNC_MATCH (default ".raft_state") or of directories (the raft state dir
-// fsync), by SLOWFSYNC_MS milliseconds read from the file SLOWFSYNC_CTL (so the
+// fsync, only the directory SLOWFSYNC_DIR), by SLOWFSYNC_MS milliseconds read from the file SLOWFSYNC_CTL (so the
 // delay can be changed at runtime; missing/empty file = no delay).
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -32,7 +32,8 @@ static void maybe_delay(int fd) {
   if (!m) m = ".raft_state";
   struct stat st;
   int isdir = fstat(fd, &st) == 0 && S_ISDIR(st.st_mode);
-  if (strstr(target, m) || (isdir && getenv("SLOWFSYNC_DIRS"))) {
+  const char *dm = getenv("SLOWFSYNC_DIR");
+  if (strstr(target, m) || (isdir && dm && strcmp(target, dm) == 0)) {
     int ms = delay_ms();
     if (ms > 0) {
       struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
