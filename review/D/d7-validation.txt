@@ -1,0 +1,24 @@
+[EXITED] no password :: Error: clustering requires a password shared by all nodes, set password or password_file in [clustering] 
+[EXITED] election_timeout=0 :: Error: clustering election_timeout and heartbeat_interval must be positive 
+[EXITED] heartbeat > half election :: Error: clustering heartbeat_interval must be at most half the election_timeout 
+[RUNNING] election_timeout=10 heartbeat=5 :: 
+[RUNNING] election_timeout=600000 :: 
+[EXITED] election_timeout=-5 :: Error: clustering election_timeout and heartbeat_interval must be positive 
+[EXITED] election_timeout=abc :: Error: Failed to handle value for 'election_timeout' in [clustering]: Invalid Int32: "abc" 
+[RUNNING] password_file 0644 :: WARNING: clustering password_file /tmp/claude-0/s/123672860393/scratchpad/d/pwfile is accessible by group or others (mode 644), chmod 600 it 
+[EXITED] password_file missing :: Error: Cannot read clustering password_file: Unable to get file info: '/tmp/claude-0/s/123672860393/scratchpad/d/nope': No such file or directory 
+[EXITED] password_file empty :: WARNING: clustering password_file /tmp/claude-0/s/123672860393/scratchpad/d/emptypw is accessible by group or others (mode 644), chmod 600 it Error: clustering requires a password shared by all nodes, set password or password_file in [clustering] 
+[EXITED] password_file empty + password set :: WARNING: clustering password_file /tmp/claude-0/s/123672860393/scratchpad/d/emptypw is accessible by group or others (mode 644), chmod 600 it Error: clustering requires a password shared by all nodes, set password or password_file in [clustering] 
+[EXITED] password 256 bytes :: Error: clustering password can be at most 255 bytes 
+[EXITED] seed garbage host:port :: Error: clustering seed 'foo:bar' must be host:port 
+[EXITED] seed port 99999 :: Error: clustering seed '127.0.0.9:99999' must be host:port 
+[EXITED] seed with scheme :: Error: clustering seed 'tcp://127.0.0.9:5680' looks like an IPv6 address, put it in brackets, e.g. [::1] or [::1]:5680 
+[EXITED] loopback bind + remote seed :: Error: clustering bind is 127.0.0.9, so other nodes such as seed 10.1.2.3:5680 can't reach this node, set bind in [clustering] to 0.0.0.0, :: or an address they can reach 
+[EXITED] loopback bind + hostname seed :: Error: clustering bind is 127.0.0.9, so other nodes such as seed node2.example.com:5680 can't reach this node, set bind in [clustering] to 0.0.0.0, :: or an address they can reach 
+[EXITED] IPv6 seed unbracketed ::1 :: Error: clustering seed '::1' looks like an IPv6 address, put it in brackets, e.g. [::1] or [::1]:5680 
+[RUNNING] IPv6 seed [::1] :: 
+[EXITED] backend=raft without seeds :: Error: clustering seeds is required with the raft backend: the raft addresses of the nodes to form or join a cluster with (127.0.0.9:5680 alone for a single node cluster) 
+[EXITED] backend=bogus :: Error: clustering backend must be etcd or raft, got 'zookeeper' 
+[EXITED] seeds set but backend=etcd (no etcd) :: 2026-12-07T15:24:07.983422Z FATAL lmq.etcd No etcd endpoint responded 
+[RUNNING] raft_port=0 :: 
+[RUNNING] raft_port=5679 (same as repl port) :: 

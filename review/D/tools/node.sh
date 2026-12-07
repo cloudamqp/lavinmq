@@ -5,25 +5,26 @@ D=${D:-/tmp/claude-0/s/123672860393/scratchpad/d}
 B=/home/user/lavinmq/bin
 cmd=$1; n=$2; shift 2
 dir=$D/n$n; mkdir -p $dir/data
+IP=${IP:-127.0.0.$n}
 case $cmd in
 start)
   cat > $dir/lavinmq.ini <<INI
 [main]
 data_dir = $dir/data
 control_unix_path = $dir/ctl.sock
-metrics_http_bind = 127.0.0.$n
+metrics_http_bind = $IP
 log_level = info
 [amqp]
-bind = 127.0.0.$n
+bind = $IP
 [mqtt]
-bind = 127.0.0.$n
+bind = $IP
 [mgmt]
-bind = 127.0.0.$n
+bind = $IP
 [clustering]
 enabled = true
-bind = 127.0.0.$n
+bind = $IP
 port = 5679
-advertised_uri = tcp://127.0.0.$n:5679
+advertised_uri = tcp://$IP:5679
 INI
   for l in "$@"; do echo "$l" >> $dir/lavinmq.ini; done
   echo "=== start $(date -u +%T.%3N) $*" >> $dir/log

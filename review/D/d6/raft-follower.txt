@@ -1,0 +1,30 @@
+## startup log (clustering/backend lines)
+## /api/overview (cluster-ish keys)
+{'lavinmq_version': '2.12.0', 'product_name': 'LavinMQ', 'node': 'vm', 'uptime': 195}
+## /api/nodes keys
+['applications', 'channel_closed', 'channel_closed_details', 'channel_created', 'channel_created_details', 'connection_closed', 'connection_closed_details', 'connection_created', 'connection_created_details', 'cpu_sys_details', 'cpu_sys_time', 'cpu_user_details', 'cpu_user_time', 'db_dir', 'disk_free', 'disk_free_details', 'disk_total', 'disk_total_details', 'fd_total', 'fd_used', 'followers', 'io_read_count', 'io_read_details', 'io_write_count', 'io_write_details', 'mem_limit', 'mem_used', 'mem_used_details', 'messages_ready', 'messages_unacknowledged', 'name', 'os_pid', 'partitions', 'proc_used', 'processors', 'queue_declared', 'queue_declared_details', 'queue_deleted', 'queue_deleted_details', 'run_queue', 'running', 'sockets_used', 'uptime']
+{'name': 'vm', 'followers': [{'remote_address': '127.0.0.1:45142', 'sent_bytes': 5444566, 'acked_bytes': 5444566, 'lag_in_bytes': 0, 'compression_ratio': 21.696901377032987, 'uncompressed_bytes': 5446942, 'compressed_bytes': 251047, 'id': 'p23e9u'}, {'remote_address': '127.0.0.1:45150', 'sent_bytes': 5444566, 'acked_bytes': 5444566, 'lag_in_bytes': 0, 'compression_ratio': 13.494879111994408, 'uncompressed_bytes': 6776575, 'compressed_bytes': 502159, 'id': 'ljlox2'}]}
+## /api/cluster
+{"leader":"127.0.0.12:5680","term":13,"isr":["p23e9u","ljlox2","nlumrf"],"members":[{"address":"127.0.0.11:5680","node_id":"ljlox2","role":"voter","in_isr":true,"match_index":71,"caught_up":true,"leader":false},{"address":"127.0.0.12:5680","node_id":"nlumrf","role":"voter","in_isr":true,"match_index
+
+## lavinmqctl cluster_status (control socket)
+Leader: 127.0.0.12:5680 (term 13, last heard from 0.1s ago)
+This node: 127.0.0.11:5680 (follower), its own view; only the leader knows how far members have caught up
+In-sync replicas: p23e9u, ljlox2, nlumrf
+address	node_id	role	in_isr	match_index	caught_up	leader
+## metrics
+lavinmq_cluster_received_bytes_total 5444566
+lavinmq_raft_has_leader 1
+lavinmq_raft_is_leader 0
+lavinmq_raft_leader_changes_seen_total 1
+lavinmq_raft_term 13
+lavinmq_raft_leader_last_contact_seconds 0.103073333
+lavinmq_raft_proposals_pending 0
+lavinmq_raft_isr_size 3
+lavinmq_raft_peer_connected{peer="p23e9u"} 1
+lavinmq_raft_peer_connected{peer="nlumrf"} 1
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.001"} 3
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.002"} 7
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.004"} 9
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.008"} 9
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.016"} 9

@@ -1,0 +1,23 @@
+## startup log (clustering/backend lines)
+_endpoints = 127.0.0.1:2379
+  INFO lmq.clustering.runner Generated new clustering ID
+  INFO lmq.clustering.runner ID: kirwkf
+  INFO lmq.clustering.etcd_coordinator Generated new clustering secret
+  INFO lmq.clustering.checksums Restored 0 checksums from disk
+  INFO lmq.clustering.server In-sync replicas: [1240858527]
+  INFO lmq.clustering.server Listening on 127.0.0.21:5679
+## /api/overview (cluster-ish keys)
+{'lavinmq_version': '2.12.0', 'product_name': 'LavinMQ', 'node': 'vm', 'uptime': 11}
+## /api/nodes keys
+['applications', 'channel_closed', 'channel_closed_details', 'channel_created', 'channel_created_details', 'connection_closed', 'connection_closed_details', 'connection_created', 'connection_created_details', 'cpu_sys_details', 'cpu_sys_time', 'cpu_user_details', 'cpu_user_time', 'db_dir', 'disk_free', 'disk_free_details', 'disk_total', 'disk_total_details', 'fd_total', 'fd_used', 'followers', 'io_read_count', 'io_read_details', 'io_write_count', 'io_write_details', 'mem_limit', 'mem_used', 'mem_used_details', 'messages_ready', 'messages_unacknowledged', 'name', 'os_pid', 'partitions', 'proc_used', 'processors', 'queue_declared', 'queue_declared_details', 'queue_deleted', 'queue_deleted_details', 'run_queue', 'running', 'sockets_used', 'uptime']
+{'name': 'vm', 'followers': []}
+## /api/cluster
+{"error":"bad_request","reason":"Requires the raft clustering backend"} HTTP 400
+
+## lavinmqctl cluster_status (control socket)
+this_node: vm
+version: 2.12.0
+followers: []
+## metrics
+lavinmq_identity_info{lavinmq_version="2.12.0", lavinmq_cluster="vm"} 1
+lavinmq_total_connected_followers 0
