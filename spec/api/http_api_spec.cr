@@ -415,6 +415,57 @@ describe LavinMQ::HTTP::Server do
       end
     end
 
+    it "should sort numeric columns" do
+      with_http_server do |http, s|
+        with_channel(s) do |ch|
+          {"q-three" => 3, "q-one" => 1, "q-two" => 2, "q-ten" => 10}.each do |name, count|
+            q = ch.queue(name)
+            count.times { q.publish_confirm "m" }
+          end
+          response = http.get("/api/queues/%2F?page=1&sort=messages")
+          response.status_code.should eq 200
+          items = JSON.parse(response.body).as_h["items"].as_a
+          items.map(&.["name"].as_s).should eq ["q-one", "q-two", "q-three", "q-ten"]
+
+          response = http.get("/api/queues/%2F?page=1&sort=messages&sort_reverse=true")
+          items = JSON.parse(response.body).as_h["items"].as_a
+          items.map(&.["name"].as_s).should eq ["q-ten", "q-three", "q-two", "q-one"]
+        end
+      end
+    end
+
+    it "should sort on queue state" do
+      with_http_server do |http, s|
+        vhost = s.vhosts["/"]
+        vhost.declare_queue("a-paused", durable: false, auto_delete: false)
+        vhost.declare_queue("b-running", durable: false, auto_delete: false)
+        vhost.queue("a-paused").pause!
+        response = http.get("/api/queues/%2F?page=1&sort=state")
+        response.status_code.should eq 200
+        items = JSON.parse(response.body).as_h["items"].as_a
+        items.map(&.["name"].as_s).should eq ["b-running", "a-paused"]
+      end
+    end
+
+    it "should keep the order of items with equal sort keys" do
+      with_http_server do |http, s|
+        vhost = s.vhosts["/"]
+        names = ["c-queue", "a-queue", "b-queue"]
+        names.each { |n| vhost.declare_queue(n, durable: false, auto_delete: false) }
+        unsorted = JSON.parse(http.get("/api/queues/%2F?page=1").body)["items"].as_a.map(&.["name"].as_s)
+        response = http.get("/api/queues/%2F?page=1&sort=messages")
+        items = JSON.parse(response.body).as_h["items"].as_a
+        items.map(&.["name"].as_s).should eq unsorted
+      end
+    end
+
+    it "should refuse a sort key that goes into a value that isn't nested" do
+      with_http_server do |http, _|
+        response = http.get("/api/vhosts?page=1&sort=name.foo")
+        response.status_code.should eq 400
+      end
+    end
+
     it "should sort results by nested keys" do
       # Keeps the stats loop from zeroing the rates set below
       LavinMQ::Config.instance.stats_interval = 60_000
