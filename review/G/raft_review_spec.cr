@@ -159,3 +159,46 @@ describe "Raft core review (workstream G)" do
     diverged.should be_true
   end
 end
+
+# D4 (from workstream D): a member whose seeds are only itself (single node
+# grown into a cluster) loses its data dir and .raft_state, restarts as a
+# new id at its old address and bootstraps a one-node cluster at once. The
+# old cluster's leader later sends AppendEntries addressed to the old id to
+# that address, and the new node adopts them: what it confirmed is gone.
+describe "Raft core review: self-bootstrap after state loss (D4)" do
+  it "a restarted seeds=self node with no state leads alone, then is absorbed by the old cluster" do
+    now = Time.instant
+    fresh = Raft::Core.new(99, "n1", ["n1"], "tcp://n1:5679", ET, HB, now, nil, Random.new(1))
+    # Nobody else is consulted: quorum is 1 (core.cr:476) and it may
+    # campaign with an empty log because seeds are empty (core.cr:915)
+    fresh.quorum.should eq 1
+    fresh.tick(now + ET * 3)
+    fresh.role.leader?.should be_true
+    fresh.term.should eq 1
+    fresh.latest_membership.should_not be_nil
+    fresh.latest_membership.not_nil!.voters.should eq Set{99}
+    fresh.commit_index.should eq 1 # its own cluster, serving: confirms would go out from here
+    fresh.take_outbox
+    # The old cluster (ids 1, 2, 3, node 1 was at n1) comes back at a
+    # higher term; its leader 2 still sends to "node 1" at n1. Messages have
+    # no destination id, so the fresh node (id 99) takes them as its own.
+    old = Raft::Membership.new(Set{1, 2, 3}, Set(Int32).new, {1 => "n1", 2 => "n2", 3 => "n3"})
+    fresh.step(Raft::InstallSnapshot.new(2, 7i64, "tcp://n2:5679", 40i64, 7i64, Set{2, 3}, old), now + ET * 4)
+    fresh.role.follower?.should be_true
+    fresh.leader.should eq 2
+    fresh.term.should eq 7
+    # Its own one-node cluster's log and membership are gone, replaced by a
+    # membership it's not even part of
+    fresh.commit_index.should eq 40
+    fresh.committed_membership.should eq old
+    fresh.committed_membership.not_nil!.includes?(99).should be_false
+  end
+
+  it "with seeds = all members it waits instead of bootstrapping" do
+    now = Time.instant
+    fresh = Raft::Core.new(99, "n1", ["n1", "n2", "n3"], "tcp://n1:5679", ET, HB, now, nil, Random.new(1))
+    fresh.tick(now + ET * 10)
+    fresh.role.leader?.should be_false
+    fresh.bootstrap_wait.should eq Raft::BootstrapWait::SeedsUnidentified
+  end
+end
