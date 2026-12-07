@@ -411,9 +411,10 @@ module LavinMQ
     # and swap it in only if parsing and validation fully succeed. A setting
     # removed from the config file therefore goes back to its default, and
     # environment variables and command line arguments still take precedence
-    # over the file. Values set in code after #parse are not kept. On failure
-    # the running config is untouched and it raises, so the SIGHUP handler can
-    # log and keep serving.
+    # over the file. Values set in code after #parse are not kept, and
+    # startup-only settings keep their running value. On failure the running
+    # config is untouched and it raises, so the SIGHUP handler can log and keep
+    # serving.
     def reload
       new_config = Config.new(@io)
       new_config.parse_for_reload(@config_file, @argv)
@@ -464,12 +465,19 @@ module LavinMQ
       raise Error.new("Cannot open log_file '#{@log_file}': #{ex.message}")
     end
 
-    # Copy every instance variable from the parsed config in one non-yielding
-    # loop, so no fiber sees a half-applied state. @@instance is a class
+    # Copy the settings from the parsed config. Settings marked
+    # `reloadable: false` keep their running value. @@instance is a class
     # variable and is untouched, keeping `Config.instance` references valid.
     protected def apply(other : self)
       {% for ivar in @type.instance_vars %}
-        @{{ ivar.id }} = other.@{{ ivar.id }}
+        {% ann = ivar.annotation(IniOpt) %}
+        {% if ann && ann[:reloadable] == false %}
+          unless @{{ ivar.id }} == other.@{{ ivar.id }}
+            Log.warn { "A restart is required to change '{{ (ann[:ini_name] || ivar.name).id }}' in section [{{ ann[:section].id }}]" }
+          end
+        {% else %}
+          @{{ ivar.id }} = other.@{{ ivar.id }}
+        {% end %}
       {% end %}
     end
 

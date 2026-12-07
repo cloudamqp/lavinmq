@@ -415,6 +415,11 @@ module LavinMQ
       private def global_metrics(writer)
         deleted_stats = @server.vhosts.deleted_stats
         message_stats = @server.vhosts.map { |_, v| v.message_details[:message_stats] }
+        writer.write({name:  "global_messages_published_total",
+                      value: deleted_stats.publish +
+                             message_stats.sum { |ms| ms[:publish] },
+                      type: "counter",
+                      help: "Total number of messages published by clients"})
         writer.write({name:  "global_messages_delivered_total",
                       value: deleted_stats.deliver_get +
                              message_stats.sum { |ms| ms[:deliver_get] },
