@@ -96,6 +96,10 @@ private class UnmonitoredRunner < LavinMQ::Clustering::EtcdRunner
     @repli_client.set(client)
   end
 
+  def start_serving_public(lost : Channel(Nil), & : LavinMQ::Clustering::Server -> _)
+    start_serving(lost) { |r| yield r }
+  end
+
   private def follow_leader_changes(elected)
   end
 end
@@ -740,6 +744,24 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         runner.shutdown { }
         runner.close
       end
+    end
+  end
+
+  # The lease watcher found no replicator to fence, so it must not confirm
+  it "fences a replicator made after leadership was lost" do
+    with_datadir do |data_dir|
+      config = LavinMQ::Config.new
+      config.data_dir = data_dir
+      config.clustering_etcd_endpoints = "localhost:12379"
+      config.clustering_advertised_uri = "tcp://localhost:5689"
+      etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
+      runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_listeners)
+      lost = Channel(Nil).new
+      lost.close
+      fenced = false
+      replicator = runner.start_serving_public(lost) { |r| fenced = r.fenced? }
+      fenced.should be_true
+      replicator.close
     end
   end
 

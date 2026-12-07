@@ -100,7 +100,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
       armed: lost), name: "Startup watchdog")
     execute_shell_command(@config.clustering_on_leader_elected, "leader_elected")
     replicator = begin
-      start_serving { |r| yield r }
+      start_serving(lost) { |r| yield r }
     ensure
       started.close
     end
@@ -129,9 +129,11 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     return if @stepping_down.get
     released = @releasing_lease.get # by #stop
     if leading.value && (released || !@stopping.get)
+      # Closed first, as a replicator stored after the fence below checks it
+      lost.close
       # Nothing more is confirmed, also while the broker starts or demotes
       @replicator.get.try &.fence unless released
-      return lost.close
+      return
     end
     return if released
     # Lost while the broker drains: it still writes, so it must not go on
