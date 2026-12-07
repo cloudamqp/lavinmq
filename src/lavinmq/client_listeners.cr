@@ -146,8 +146,7 @@ module LavinMQ
       forwarded.each { |io| io.close rescue nil }
     end
 
-    # The leader to forward to while not serving, nil when there's none, see
-    # Clustering::Runner#leader_changed
+    # The leader to forward to while not serving, nil when there's none
     def leader=(leader : Clustering::Client::Leader?) : Nil
       @lock.synchronize { @leader = leader }
       update_accepting
