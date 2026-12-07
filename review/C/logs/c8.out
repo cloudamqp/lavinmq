@@ -1,0 +1,99 @@
+[15:50:52] healthy (leader n3)
+   api n1: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 5), ('2', 'v', 1, 1, 5), ('3', 'v', 1, 1, 5)] 
+   api n2: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 5), ('2', 'v', 1, 1, 5), ('3', 'v', 1, 1, 5)] 
+   api n3: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 5), ('2', 'v', 1, 1, 5), ('3', 'v', 1, 1, 5)] 
+   ctl-uri n1: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 5), ('2', 'v', 1, 1, 5), ('3', 'v', 1, 1, 5)] 
+   ctl-local n1: NOT-IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 0, None), ('2', 'v', 1, 0, None), ('3', 'v', 1, 0, None)] local
+   ctl-local n2: NOT-IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 0, None), ('2', 'v', 1, 0, None), ('3', 'v', 1, 0, None)] local
+   ctl-local n3: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 5), ('2', 'v', 1, 1, 5), ('3', 'v', 1, 1, 5)] 
+   unix-http n2: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 5), ('2', 'v', 1, 1, 5), ('3', 'v', 1, 1, 5)] 
+[15:50:56] follower n1 stopped, idle cluster (no writes)
+   api n1: unparseable: 
+   api n2: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 5), ('2', 'v', 1, 1, 5), ('3', 'v', 1, 1, 5)] 
+   api n3: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 5), ('2', 'v', 1, 1, 5), ('3', 'v', 1, 1, 5)] 
+   ctl-uri n1: unparseable: 
+   ctl-local n1: unparseable: 
+   ctl-local n2: NOT-IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 0, None), ('2', 'v', 1, 0, None), ('3', 'v', 1, 0, None)] local
+   ctl-local n3: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 5), ('2', 'v', 1, 1, 5), ('3', 'v', 1, 1, 5)] 
+   unix-http n2: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 5), ('2', 'v', 1, 1, 5), ('3', 'v', 1, 1, 5)] 
+[15:50:58] follower n1 stopped, after 1 confirmed publish
+   api n1: unparseable: 
+   api n2: NOT-IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 0, 0, 5), ('2', 'v', 1, 1, 6), ('3', 'v', 1, 1, 6)] 
+   api n3: NOT-IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 0, 0, 5), ('2', 'v', 1, 1, 6), ('3', 'v', 1, 1, 6)] 
+   ctl-uri n1: unparseable: 
+   ctl-local n1: unparseable: 
+   ctl-local n2: NOT-IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 0, 0, None), ('2', 'v', 1, 0, None), ('3', 'v', 1, 0, None)] local
+   ctl-local n3: NOT-IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 0, 0, 5), ('2', 'v', 1, 1, 6), ('3', 'v', 1, 1, 6)] 
+   unix-http n2: NOT-IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 0, 0, 5), ('2', 'v', 1, 1, 6), ('3', 'v', 1, 1, 6)] 
+[15:52:24] follower n1 restarting with 120MB backlog (1.5s after start)
+   api n1: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 7), ('2', 'v', 1, 1, 7), ('3', 'v', 1, 1, 7)] 
+   api n2: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 7), ('2', 'v', 1, 1, 7), ('3', 'v', 1, 1, 7)] 
+   api n3: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 7), ('2', 'v', 1, 1, 7), ('3', 'v', 1, 1, 7)] 
+   ctl-uri n1: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 7), ('2', 'v', 1, 1, 7), ('3', 'v', 1, 1, 7)] 
+   ctl-local n1: NOT-IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 0, None), ('2', 'v', 1, 0, None), ('3', 'v', 1, 0, None)] local
+   ctl-local n2: NOT-IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 0, None), ('2', 'v', 1, 0, None), ('3', 'v', 1, 0, None)] local
+   ctl-local n3: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 7), ('2', 'v', 1, 1, 7), ('3', 'v', 1, 1, 7)] 
+   unix-http n2: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 7), ('2', 'v', 1, 1, 7), ('3', 'v', 1, 1, 7)] 
+[15:52:25] after resync
+   api n1: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 7), ('2', 'v', 1, 1, 7), ('3', 'v', 1, 1, 7)] 
+   api n2: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 7), ('2', 'v', 1, 1, 7), ('3', 'v', 1, 1, 7)] 
+   api n3: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 7), ('2', 'v', 1, 1, 7), ('3', 'v', 1, 1, 7)] 
+   ctl-uri n1: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 7), ('2', 'v', 1, 1, 7), ('3', 'v', 1, 1, 7)] 
+   ctl-local n1: NOT-IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 0, None), ('2', 'v', 1, 0, None), ('3', 'v', 1, 0, None)] local
+   ctl-local n2: NOT-IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 0, None), ('2', 'v', 1, 0, None), ('3', 'v', 1, 0, None)] local
+   ctl-local n3: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 7), ('2', 'v', 1, 1, 7), ('3', 'v', 1, 1, 7)] 
+   unix-http n2: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 7), ('2', 'v', 1, 1, 7), ('3', 'v', 1, 1, 7)] 
+[15:52:31] follower n2 SIGSTOPped 5s (hung), idle
+   api n1: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 7), ('2', 'v', 1, 1, 7), ('3', 'v', 1, 1, 7)] 
+   api n2: unparseable: 
+   api n3: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 7), ('2', 'v', 1, 1, 7), ('3', 'v', 1, 1, 7)] 
+   ctl-uri n1: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 7), ('2', 'v', 1, 1, 7), ('3', 'v', 1, 1, 7)] 
+   ctl-local n1: NOT-IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 0, None), ('2', 'v', 1, 0, None), ('3', 'v', 1, 0, None)] local
+   ctl-local n2: unparseable: 
+   ctl-local n3: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 7), ('2', 'v', 1, 1, 7), ('3', 'v', 1, 1, 7)] 
+   unix-http n2: unparseable: 
+[15:52:50] follower n2 SIGSTOPped, 1 publish pending/acked?
+   api n1: NOT-IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 9), ('2', 'v', 0, 0, 7), ('3', 'v', 1, 1, 9)] 
+   api n2: unparseable: 
+   api n3: NOT-IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 9), ('2', 'v', 0, 0, 7), ('3', 'v', 1, 1, 9)] 
+   ctl-uri n1: NOT-IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 9), ('2', 'v', 0, 0, 7), ('3', 'v', 1, 1, 9)] 
+   ctl-local n1: NOT-IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 0, None), ('2', 'v', 0, 0, None), ('3', 'v', 1, 0, None)] local
+   ctl-local n2: unparseable: 
+   ctl-local n3: NOT-IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 9), ('2', 'v', 0, 0, 7), ('3', 'v', 1, 1, 9)] 
+   unix-http n2: unparseable: 
+[15:53:06] n2 resumed
+   api n1: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 10), ('2', 'v', 1, 1, 10), ('3', 'v', 1, 1, 10)] 
+   api n2: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 10), ('2', 'v', 1, 1, 10), ('3', 'v', 1, 1, 10)] 
+   api n3: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 10), ('2', 'v', 1, 1, 10), ('3', 'v', 1, 1, 10)] 
+   ctl-uri n1: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 10), ('2', 'v', 1, 1, 10), ('3', 'v', 1, 1, 10)] 
+   ctl-local n1: NOT-IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 0, None), ('2', 'v', 1, 0, None), ('3', 'v', 1, 0, None)] local
+   ctl-local n2: NOT-IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 0, None), ('2', 'v', 1, 0, None), ('3', 'v', 1, 0, None)] local
+   ctl-local n3: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 10), ('2', 'v', 1, 1, 10), ('3', 'v', 1, 1, 10)] 
+   unix-http n2: IN-SYNC leader=127.0.0.3:5680 [('1', 'v', 1, 1, 10), ('2', 'v', 1, 1, 10), ('3', 'v', 1, 1, 10)] 
+[15:53:07] leader n3 stopped 0.5s ago
+   api n1: NOT-IN-SYNC leader=127.0.0.1:5680 [('1', 'v', 1, 1, 13), ('2', 'v', 0, 1, 13), ('3', 'v', 0, 0, 0)] 
+   api n2: NOT-IN-SYNC leader=127.0.0.1:5680 [('1', 'v', 1, 1, 13), ('2', 'v', 0, 1, 13), ('3', 'v', 0, 0, 0)] 
+   api n3: unparseable: 
+   ctl-uri n1: NOT-IN-SYNC leader=127.0.0.1:5680 [('1', 'v', 1, 1, 13), ('2', 'v', 0, 1, 13), ('3', 'v', 0, 0, 0)] 
+   ctl-local n1: NOT-IN-SYNC leader=127.0.0.1:5680 [('1', 'v', 1, 1, 13), ('2', 'v', 0, 1, 13), ('3', 'v', 0, 0, 0)] 
+   ctl-local n2: NOT-IN-SYNC leader=127.0.0.1:5680 [('1', 'v', 1, 0, None), ('2', 'v', 0, 0, None), ('3', 'v', 0, 0, None)] local
+   ctl-local n3: unparseable: 
+   unix-http n2: NOT-IN-SYNC leader=127.0.0.1:5680 [('1', 'v', 1, 1, 13), ('2', 'v', 0, 1, 13), ('3', 'v', 0, 0, 0)] 
+[15:53:12] leader n3 stopped 5.5s ago
+   api n1: NOT-IN-SYNC leader=127.0.0.1:5680 [('1', 'v', 1, 1, 14), ('2', 'v', 1, 1, 14), ('3', 'v', 0, 0, 0)] 
+   api n2: NOT-IN-SYNC leader=127.0.0.1:5680 [('1', 'v', 1, 1, 14), ('2', 'v', 1, 1, 14), ('3', 'v', 0, 0, 0)] 
+   api n3: unparseable: 
+   ctl-uri n1: NOT-IN-SYNC leader=127.0.0.1:5680 [('1', 'v', 1, 1, 14), ('2', 'v', 1, 1, 14), ('3', 'v', 0, 0, 0)] 
+   ctl-local n1: NOT-IN-SYNC leader=127.0.0.1:5680 [('1', 'v', 1, 1, 14), ('2', 'v', 1, 1, 14), ('3', 'v', 0, 0, 0)] 
+   ctl-local n2: NOT-IN-SYNC leader=127.0.0.1:5680 [('1', 'v', 1, 0, None), ('2', 'v', 1, 0, None), ('3', 'v', 0, 0, None)] local
+   ctl-local n3: unparseable: 
+   unix-http n2: NOT-IN-SYNC leader=127.0.0.1:5680 [('1', 'v', 1, 1, 14), ('2', 'v', 1, 1, 14), ('3', 'v', 0, 0, 0)] 
+[15:53:16] only n1 running of 3 (no quorum)
+   api n1: unparseable: 
+   api n2: unparseable: 
+   api n3: unparseable: 
+   ctl-uri n1: unparseable: 
+   ctl-local n1: NOT-IN-SYNC leader=None [('1', 'v', 1, 0, None), ('2', 'v', 1, 0, None), ('3', 'v', 0, 0, None)] local
+   ctl-local n2: unparseable: 
+   ctl-local n3: unparseable: 
+   unix-http n2: unparseable: 
