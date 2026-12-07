@@ -1,0 +1,7 @@
+== f5c_idle load=idle 40s backend=raft
+published_attempted=39100 confirmed=39100 nack_or_unconfirmed_on_close=0 late_confirms_on_abandoned_conn=0 outages=0 max_down=0 avg_down=0 still_down=false
+confirm gaps >0.5s: 
+elections (max term delta): 0; leader timeline: 1@1 
+n1 saves=0 >64ms=0 >256ms=0 >512ms=0 >1024ms=0 >2048ms=0
+n2 saves=1 >64ms=0 >256ms=0 >512ms=0 >1024ms=0 >2048ms=0
+n3 saves=1 >64ms=0 >256ms=0 >512ms=0 >1024ms=0 >2048ms=0

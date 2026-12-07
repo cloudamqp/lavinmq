@@ -1,0 +1,11 @@
+== f5c_pub1mb_fkill load=pub1mb 120s backend=raft
+Summary:
+Average publish rate: 168 msgs/s
+Average consume rate: 168 msgs/s
+fault: f1_loop_v2.sh fkill 10; 0 ISR-not-full; 10 iterations
+published_attempted=16400 confirmed=16300 nack_or_unconfirmed_on_close=100 late_confirms_on_abandoned_conn=0 outages=1 max_down=3.272 avg_down=3.272 still_down=false
+confirm gaps >0.5s: 0.50 0.75 0.75 0.80 0.86 0.90 0.90 0.91 0.95 0.95 0.95 0.95 0.95 0.95 0.96 1.05 1.05 1.05 1.15 1.15 1.15 1.15 1.15 1.15 1.15 1.15 1.15 1.15 1.16 1.20 1.20 1.20 1.20 1.20 1.20 1.20 1.20 1.20 1.20 1.20 1.20 1.20 1.20 1.25 1.25 1.25 1.25 1.25 1.25 1.25 1.25 1.25 1.25 1.25 1.25 1.25 1.25 1.25 1.25 1.25 1.25 1.25 1.25 1.25 1.25 1.25 1.25 1.25 1.25 1.26 1.26 1.26 1.26 1.26 1.30 1.30 1.30 1.30 1.30 1.30 1.30 1.30 1.30 1.31 1.31 1.35 1.35 1.40 1.40 1.41 1.56 1.60 3.46 
+elections (max term delta): 0; leader timeline: 3@25 
+n1 saves=-51 >64ms=-28 >256ms=-28 >512ms=-27 >1024ms=-27 >2048ms=-26
+n2 saves=19 >64ms=4 >256ms=2 >512ms=0 >1024ms=0 >2048ms=0
+n3 saves=54 >64ms=0 >256ms=0 >512ms=0 >1024ms=0 >2048ms=0

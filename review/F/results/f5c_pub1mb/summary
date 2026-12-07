@@ -1,0 +1,9 @@
+== f5c_pub1mb load=pub1mb 90s backend=raft
+Summary:
+Average publish rate: 214 msgs/s
+Average consume rate: 214 msgs/s
+published_attempted=14700 confirmed=14700 nack_or_unconfirmed_on_close=0 late_confirms_on_abandoned_conn=0 outages=0 max_down=0 avg_down=0 still_down=false
+confirm gaps >0.5s: 0.50 0.85 0.85 0.85 0.85 0.90 0.90 0.90 0.90 0.90 0.90 0.90 0.90 0.90 0.90 0.90 0.90 0.90 0.95 0.95 0.95 0.95 0.95 0.95 0.95 0.95 0.95 0.95 0.95 0.95 0.95 0.95 0.95 1.00 1.00 1.00 1.05 1.05 1.05 1.05 1.05 1.10 1.10 1.10 1.10 1.10 1.10 1.10 1.15 1.20 1.20 1.20 1.20 1.21 1.25 1.25 1.25 1.27 1.35 1.35 1.35 1.40 1.40 1.40 1.40 1.40 1.45 1.45 1.45 1.45 1.55 1.55 1.75 1.76 
+elections (max term delta): 0; leader timeline: 3@25 
+n1 saves=2 >64ms=0 >256ms=0 >512ms=0 >1024ms=0 >2048ms=0
+n3 saves=2 >64ms=0 >256ms=0 >512ms=0 >1024ms=0 >2048ms=0

@@ -1,0 +1,9 @@
+== f5c_dd_fkill load=dd 120s backend=raft
+dd rounds: 40 x 4000 MB
+fault: f1_loop_v2.sh fkill 10; 0 ISR-not-full; 2 iterations
+published_attempted=4100 confirmed=4000 nack_or_unconfirmed_on_close=100 late_confirms_on_abandoned_conn=0 outages=1 max_down=111.65 avg_down=111.65 still_down=false
+confirm gaps >0.5s: 0.70 2.00 113.42 
+elections (max term delta): 24; leader timeline: 1@1 -@2 -@3 -@4 -@5 -@0 -@6 -@8 -@9 -@10 -@11 -@12 -@13 -@15 -@16 -@15 -@17 -@18 -@19 -@0 -@21 -@22 -@23 -@24 -@25 3@25 
+n1 saves=39 >64ms=29 >256ms=29 >512ms=27 >1024ms=27 >2048ms=26
+n2 saves=37 >64ms=26 >256ms=26 >512ms=23 >1024ms=23 >2048ms=23
+n3 saves=-10 >64ms=0 >256ms=0 >512ms=0 >1024ms=0 >2048ms=0

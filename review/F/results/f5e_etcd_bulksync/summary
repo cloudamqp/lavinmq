@@ -1,0 +1,4 @@
+== f5e_etcd_bulksync load=idle 200s backend=etcd
+fault: f5d_bulksync.sh 4; 0 ISR-not-full; 0 iterations
+published_attempted=183400 confirmed=183300 nack_or_unconfirmed_on_close=0 late_confirms_on_abandoned_conn=100 outages=2 max_down=0.705 avg_down=0.405 still_down=false
+confirm gaps >0.5s: 0.60 0.90 0.95 1.00 1.05 1.60 2.01 2.71 

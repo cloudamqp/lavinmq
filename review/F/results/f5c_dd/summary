@@ -1,0 +1,8 @@
+== f5c_dd load=dd 90s backend=raft
+dd rounds: 26 x 4000 MB
+published_attempted=30200 confirmed=30200 nack_or_unconfirmed_on_close=0 late_confirms_on_abandoned_conn=0 outages=0 max_down=0 avg_down=0 still_down=false
+confirm gaps >0.5s: 0.50 0.50 0.50 0.50 0.50 0.50 0.55 0.55 0.55 0.55 0.55 0.55 0.55 0.55 0.55 0.55 0.55 0.55 0.55 0.55 0.55 0.55 0.55 0.55 0.60 0.60 0.60 0.60 0.60 0.90 0.95 1.10 1.15 1.50 
+elections (max term delta): 0; leader timeline: 1@1 
+n1 saves=0 >64ms=0 >256ms=0 >512ms=0 >1024ms=0 >2048ms=0
+n2 saves=0 >64ms=0 >256ms=0 >512ms=0 >1024ms=0 >2048ms=0
+n3 saves=0 >64ms=0 >256ms=0 >512ms=0 >1024ms=0 >2048ms=0

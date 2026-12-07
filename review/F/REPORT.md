@@ -38,7 +38,8 @@ Results branch: `review-f-failover-chaos`, directory `review/F/`.
 | F4 partial (one follower cut from leader) ×6 | PASS | 0 lost; no leader change; 3.1 s stall per cut |
 | F4 latency, raft port | FAIL above RTT ≈ 1 s | RTT 0.4/0.8 s stable; RTT 1.0 s never elects, also with ET 6000 (finding 2) |
 | F4 latency, replication port 300 ms one-way | PASS | stable, every confirm waits ≈ 1 RTT |
-| F5 slow `.raft_state` fsync | FAIL above ≈ 400 ms/fsync | see finding 3; 0 lost |
+| F5 slow `.raft_state` fsync (shim) | FAIL above ≈ 400 ms/fsync | see finding 3; 0 lost |
+| F5 real write load on the same disk | FAIL | 2.5 GB follower full sync: election 4/4 (etcd 0/4); sustained dd + 1 follower restart: 113 s leaderless (etcd: none) |
 | F6 etcd kill -9 leader ×50 | PASS | 1,493,301 confirmed, 0 lost, 0 dup; downtime **7.0–10.1 s** (avg 9.2) vs raft 1.4–2.9 s (avg 2.05) |
 | F6 etcd SIGSTOP leader 1–5 s ×25 | PASS | 323,100 confirmed, 0 lost; **no** leader change (lease outlives the stop), gap = stop length (1.0–5.1 s). Raft instead fails over at stops ≥ 1.5 s |
 | F6 etcd SIGSTOP leader 7–12 s ×25 | PASS | 1,025,100 confirmed, 0 lost, 0 confirms on the stalled connection; 15 leader changes; gaps 7.2–12.0 s |
@@ -84,7 +85,7 @@ neither. The handshake uses a fixed `@connect_timeout = 1.second` as socket read
 connections never complete. Tuning `election_timeout` for a slow network, the natural
 remedy, can't help. RTT 0.8 s works. (`f4_latency.sh`, `results/f4_lat_5680_*`.)
 
-### 3. Slow fsync of `.raft_state` gives a self-sustaining outage (should-fix / docs)
+### 3. Slow fsync of `.raft_state` gives a self-sustaining outage; real disk write bursts trigger it (should-fix, likely blocker for CloudAMQP's shared-disk setup)
 
 `slowfsync.c` (LD_PRELOAD) delays `fsync` of `.raft_state*` and of the data dir on all three
 nodes; one leader `kill -9`, then the time until a leader holds ≥ 10 s (`f5b.sh`):
@@ -100,7 +101,36 @@ nodes; one leader `kill -9`, then the time until a leader holds ≥ 10 s (`f5b.s
 | 500 ms, ET 5000 / HB 1000 | 23 s | 1 |
 | 1000 ms, ET 5000 / HB 1000 | 74 s | 2 |
 
-In a longer run at 500 ms the cluster was leaderless most of ~18 minutes (terms 357 → 600; a
+**With real write load, no shim** (follow-up asked for by the coordinator after workstream E saw
+a leader deposed during a 3 GB learner sync). Filesystem: `/dev/vda` ext4
+`rw,relatime,discard,delalloc,barrier,commit=5`, and dmesg says it's mounted **without a
+journal**. So the coupling here doesn't come from ext4 `data=ordered` journal commits: it comes
+from writeback filling the shared device queue. `data=ordered` with a journal should only make
+it worse. All 3 nodes share one disk, so the write volume per disk is 3× a real cluster's.
+(`fsync_probe.py`, `f5c.sh`, `f5d_bulksync.sh`, `results/f5c_*`, `f5d_*`, `f5e_*`.)
+
+- Raw `Storage#save` pattern (write, fsync, rename, dir fsync): idle p99 4.9 ms. During one
+  6 GB dd: p99 510 ms, max 736 ms. During sustained overwriting dd: p50 3.2 s, max 4.2 s.
+- In steady state raft barely saves (0–1 saves per 40–90 s), so write load alone causes no
+  election. dd alone: 0 elections, confirm gaps up to 1.5 s from the message store's own fsyncs.
+- **Sustained dd + one follower restart (ISR change): no leader for 113 s, 24 elections,
+  until dd stopped**. Most raft saves took > 2 s (n1: 26 of 39, n2: 23 of 37).
+- **Follower full sync of a 2.5 GB backlog (broker data wiped, `.raft_state` kept), ×4: an
+  election in 4 of 4**. The leader steps down in its own term (check-quorum), leader changed in
+  2; client gaps 4.3–5.4 s; voter saves > 1 s. This reproduces E.
+- 1 MB persistent publishes (4 publishers, confirms, ~170–214 MB/s) with or without 10 follower
+  restarts: 0 elections, saves mostly < 256 ms, confirm gaps ~1 s, worst 3.5 s. Steady,
+  frequently fsync'ed broker traffic keeps the dirty backlog small; GB-sized bursts of dirty data
+  (bulk sync, copies, backups) are what trigger it.
+- **etcd backend, same loads** (3 co-located members on the same disk, lease 10 s): dd +
+  follower restart gave 0 LavinMQ and 0 etcd leader changes, worst gap 9.2 s. 2.5 GB bulk sync ×4
+  gave 0 leader changes, worst gap 2.7 s. etcd's raft keeps heartbeating while its WAL fsyncs,
+  and the 10 s lease absorbs the stalls. LavinMQ's raft blocks its single event loop,
+  heartbeats included, on every save.
+- Seen once, unexplained: an etcd-backend node restarted during the dd load died right after
+  startup without logging anything (last line "FD limit"). Not reproduced on restart.
+
+With the shim, in a longer run at 500 ms the cluster was leaderless most of ~18 minutes (terms 357 → 600; a
 leader appears for ≈ 0.15 s at a time) and recovered at once when the delay was removed.
 Every save does two fsyncs (file and directory, src/lavinmq/clustering/raft/storage.cr:69,72)
 on the single raft thread, and votes/appends are persisted before answering, so the cliff is
@@ -135,8 +165,10 @@ confirmed), but it should close with CONNECTION_FORCED like the normal step-down
 
 ## Not tested / limitations
 
-- etcd under slow fsync (F5 comparison): etcd is a Go binary using raw syscalls, so the
-  LD_PRELOAD shim can't slow its WAL fsync; no FUSE/dm-delay available.
+- etcd under the fsync shim: etcd is a Go binary using raw syscalls, so LD_PRELOAD can't slow
+  its WAL fsync. Compared under real write load instead (finding 3).
+- An ext4 filesystem with a journal (`data=ordered`): this container's root fs has none, and
+  loop devices/mkfs weren't an option here.
 - Network faults between LavinMQ and etcd (F4 for the etcd backend) and etcd member loss.
 - etcd 3.4.30 instead of the 3.5 CloudAMQP runs; nginx/unix-socket front end not replicated
   (clients connect over TCP to any node and get forwarded).

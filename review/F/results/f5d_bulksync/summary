@@ -1,0 +1,8 @@
+== f5d_bulksync load=idle 200s backend=raft
+fault: f5d_bulksync.sh 4; 0 ISR-not-full; 0 iterations
+published_attempted=168700 confirmed=168200 nack_or_unconfirmed_on_close=400 late_confirms_on_abandoned_conn=0 outages=5 max_down=3.28 avg_down=2.154 still_down=false
+confirm gaps >0.5s: 1.65 1.70 1.70 1.70 1.75 4.31 4.40 4.86 5.41 
+elections (max term delta): 4; leader timeline: 3@25 -@25 -@26 2@26 -@26 2@27 -@27 2@28 -@28 3@29 
+n1 saves=9 >64ms=0 >256ms=0 >512ms=0 >1024ms=0 >2048ms=0
+n2 saves=53 >64ms=4 >256ms=4 >512ms=4 >1024ms=3 >2048ms=0
+n3 saves=-68 >64ms=-23 >256ms=-24 >512ms=-23 >1024ms=-23 >2048ms=-23

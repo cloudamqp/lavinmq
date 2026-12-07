@@ -1,0 +1,5 @@
+== f5e_etcd_dd_fkill load=dd 120s backend=etcd
+dd rounds: 37 x 4000 MB
+fault: f1_loop_v2.sh fkill 10; 0 ISR-not-full; 2 iterations
+published_attempted=8900 confirmed=8900 nack_or_unconfirmed_on_close=0 late_confirms_on_abandoned_conn=1688 outages=15 max_down=6.999 avg_down=1.456 still_down=false
+confirm gaps >0.5s: 0.55 0.55 0.60 0.65 0.70 0.70 0.75 0.80 0.90 1.00 1.25 1.35 1.40 1.45 1.50 1.50 1.50 1.55 1.56 1.60 1.65 1.67 1.67 1.70 1.75 1.75 1.76 1.80 1.80 1.85 1.90 1.90 1.90 1.90 1.95 1.95 1.95 2.00 2.10 2.10 2.10 2.11 2.20 2.30 2.31 2.35 2.40 2.40 2.40 2.45 3.35 3.50 7.22 7.36 9.21 
