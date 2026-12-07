@@ -1,0 +1,8 @@
+   0.01s started pid 12599
+   3.02s amqp=refused http=hang metrics=200 ctl=rc=2 This node is starting and does not handle lavinmqctl commands yet, try again sho
+   7.77s amqp=tcp-ok/handshake-hang http=hang metrics=200 ctl=rc=2 This node is starting and does not handle lavinmqctl commands yet, try again sho
+   9.71s sd_notify: 'READY=1'
+   9.73s amqp=tcp-ok/handshake-hang http=200 metrics=200 ctl=rc=0 Version: 2.12.0-238-g4297c7e | Node: vm | Uptime: 9 | Connections: 0 | Channels:
+   9.94s amqp=handshake-ok http=200 metrics=200 ctl=rc=0 Version: 2.12.0-238-g4297c7e | Node: vm | Uptime: 9 | Connections: 0 | Channels:
+  10.94s sd_notify: 'STOPPING=1'
+  14.86s terminated rc=0

@@ -1,0 +1,104 @@
+######## raft
+== pp-on-trusted-empty  [tcp_proxy_protocol = true]
+  amqp tcp, no header      -> OK peer=127.0.0.1 ssl=False
+  amqp tcp, PROXY v1       -> OK peer=203.0.113.7 ssl=False
+  amqp unix, PROXY v1      -> OK peer=203.0.113.7 ssl=False
+  amqp unix, no header     -> OK peer=127.0.0.1 ssl=False
+  mqtt tcp, PROXY v1       -> OK peer=203.0.113.7 ssl=False
+  mqtt unix, PROXY v1      -> OK peer=203.0.113.7 ssl=False
+  amqps tcp, PROXY v1      -> OK peer=203.0.113.7 ssl=True
+  amqps tcp, no header     -> OK peer=127.0.0.1 ssl=True
+  log: WARN lmq.server PROXY protocol enabled without trusted sources configured - accepting from all sources
+== pp-on-trusted-10/8  [tcp_proxy_protocol = true; proxy_protocol_trusted_sources = 10.0.0.0/8]
+  amqp tcp, no header      -> OK peer=127.0.0.1 ssl=False
+  amqp tcp, PROXY v1       -> FAIL ConnectionError: closed by server
+  amqp unix, PROXY v1      -> OK peer=203.0.113.7 ssl=False
+  amqp unix, no header     -> OK peer=127.0.0.1 ssl=False
+  mqtt tcp, PROXY v1       -> FAIL ConnectionResetError: [Errno 104] Connection reset by peer
+  mqtt unix, PROXY v1      -> OK peer=203.0.113.7 ssl=False
+  amqps tcp, PROXY v1      -> FAIL SSLEOFError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violatio
+  amqps tcp, no header     -> OK peer=127.0.0.1 ssl=True
+  log: WARN lmq.server Error accepting TLS connection from 127.0.0.1:36832: PROXY header from untrusted source 127.0.0.1:36832
+  log: WARN lmq.server Error accepting connection from 127.0.0.1:51902: PROXY header from untrusted source 127.0.0.1:51902
+  log: WARN lmq.server Error accepting connection from 127.0.0.1:54378: PROXY header from untrusted source 127.0.0.1:54378
+== pp-on-trusted-127  [tcp_proxy_protocol = true; proxy_protocol_trusted_sources = 127.0.0.1]
+  amqp tcp, no header      -> OK peer=127.0.0.1 ssl=False
+  amqp tcp, PROXY v1       -> OK peer=203.0.113.7 ssl=False
+  amqp unix, PROXY v1      -> OK peer=203.0.113.7 ssl=False
+  amqp unix, no header     -> OK peer=127.0.0.1 ssl=False
+  mqtt tcp, PROXY v1       -> OK peer=203.0.113.7 ssl=False
+  mqtt unix, PROXY v1      -> OK peer=203.0.113.7 ssl=False
+  amqps tcp, PROXY v1      -> OK peer=203.0.113.7 ssl=True
+  amqps tcp, no header     -> OK peer=127.0.0.1 ssl=True
+== pp-off-trusted-10/8  [proxy_protocol_trusted_sources = 10.0.0.0/8]
+  amqp tcp, no header      -> OK peer=127.0.0.1 ssl=False
+  amqp tcp, PROXY v1       -> FAIL ConnectionError: closed by server
+  amqp unix, PROXY v1      -> OK peer=203.0.113.7 ssl=False
+  amqp unix, no header     -> OK peer=127.0.0.1 ssl=False
+  mqtt tcp, PROXY v1       -> FAIL ConnectionError: closed by server
+  mqtt unix, PROXY v1      -> OK peer=203.0.113.7 ssl=False
+  amqps tcp, PROXY v1      -> FAIL SSLEOFError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violatio
+  amqps tcp, no header     -> OK peer=127.0.0.1 ssl=True
+  log: WARN lmq.amqp.connection_factory[address: "127.0.0.1:40778"] Unexpected protocol "PROXY TC", closing socket
+== pp-off  []
+  amqp tcp, no header      -> OK peer=127.0.0.1 ssl=False
+  amqp tcp, PROXY v1       -> FAIL ConnectionError: closed by server
+  amqp unix, PROXY v1      -> OK peer=203.0.113.7 ssl=False
+  amqp unix, no header     -> OK peer=127.0.0.1 ssl=False
+  mqtt tcp, PROXY v1       -> FAIL ConnectionError: closed by server
+  mqtt unix, PROXY v1      -> OK peer=203.0.113.7 ssl=False
+  amqps tcp, PROXY v1      -> FAIL SSLEOFError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violatio
+  amqps tcp, no header     -> OK peer=127.0.0.1 ssl=True
+  log: WARN lmq.amqp.connection_factory[address: "127.0.0.1:40802"] Unexpected protocol "PROXY TC", closing socket
+######## 212
+== pp-on-trusted-empty  [tcp_proxy_protocol = true]
+  amqp tcp, no header      -> OK peer=127.0.0.1 ssl=False
+  amqp tcp, PROXY v1       -> OK peer=203.0.113.7 ssl=False
+  amqp unix, PROXY v1      -> OK peer=203.0.113.7 ssl=False
+  amqp unix, no header     -> OK peer=127.0.0.1 ssl=False
+  mqtt tcp, PROXY v1       -> OK peer=203.0.113.7 ssl=False
+  mqtt unix, PROXY v1      -> OK peer=203.0.113.7 ssl=False
+  amqps tcp, PROXY v1      -> OK peer=203.0.113.7 ssl=True
+  amqps tcp, no header     -> OK peer=127.0.0.1 ssl=True
+  log: WARN lmq.server PROXY protocol enabled without trusted sources configured - accepting from all sources
+== pp-on-trusted-10/8  [tcp_proxy_protocol = true; proxy_protocol_trusted_sources = 10.0.0.0/8]
+  amqp tcp, no header      -> OK peer=127.0.0.1 ssl=False
+  amqp tcp, PROXY v1       -> OK peer=127.0.0.1 ssl=False
+  amqp unix, PROXY v1      -> OK peer=203.0.113.7 ssl=False
+  amqp unix, no header     -> OK peer=127.0.0.1 ssl=False
+  mqtt tcp, PROXY v1       -> OK peer=127.0.0.1 ssl=False
+  mqtt unix, PROXY v1      -> OK peer=203.0.113.7 ssl=False
+  amqps tcp, PROXY v1      -> OK peer=127.0.0.1 ssl=True
+  amqps tcp, no header     -> OK peer=127.0.0.1 ssl=True
+  log: WARN lmq.server PROXY protocol from untrusted source 127.0.0.1:37792, ignoring header
+  log: WARN lmq.server PROXY protocol from untrusted source 127.0.0.1:39310, ignoring header
+  log: WARN lmq.server PROXY protocol from untrusted source 127.0.0.1:60732, ignoring header
+== pp-on-trusted-127  [tcp_proxy_protocol = true; proxy_protocol_trusted_sources = 127.0.0.1]
+  amqp tcp, no header      -> OK peer=127.0.0.1 ssl=False
+  amqp tcp, PROXY v1       -> OK peer=203.0.113.7 ssl=False
+  amqp unix, PROXY v1      -> OK peer=203.0.113.7 ssl=False
+  amqp unix, no header     -> OK peer=127.0.0.1 ssl=False
+  mqtt tcp, PROXY v1       -> OK peer=203.0.113.7 ssl=False
+  mqtt unix, PROXY v1      -> OK peer=203.0.113.7 ssl=False
+  amqps tcp, PROXY v1      -> OK peer=203.0.113.7 ssl=True
+  amqps tcp, no header     -> OK peer=127.0.0.1 ssl=True
+== pp-off-trusted-10/8  [proxy_protocol_trusted_sources = 10.0.0.0/8]
+  amqp tcp, no header      -> OK peer=127.0.0.1 ssl=False
+  amqp tcp, PROXY v1       -> FAIL ConnectionError: closed by server
+  amqp unix, PROXY v1      -> OK peer=203.0.113.7 ssl=False
+  amqp unix, no header     -> OK peer=127.0.0.1 ssl=False
+  mqtt tcp, PROXY v1       -> FAIL ConnectionError: closed by server
+  mqtt unix, PROXY v1      -> OK peer=203.0.113.7 ssl=False
+  amqps tcp, PROXY v1      -> FAIL SSLEOFError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violatio
+  amqps tcp, no header     -> OK peer=127.0.0.1 ssl=True
+  log: WARN lmq.amqp.connection_factory[address: "127.0.0.1:58268"] Unexpected protocol "PROXY TC", closing socket
+== pp-off  []
+  amqp tcp, no header      -> OK peer=127.0.0.1 ssl=False
+  amqp tcp, PROXY v1       -> FAIL ConnectionError: closed by server
+  amqp unix, PROXY v1      -> OK peer=203.0.113.7 ssl=False
+  amqp unix, no header     -> OK peer=127.0.0.1 ssl=False
+  mqtt tcp, PROXY v1       -> FAIL ConnectionResetError: [Errno 104] Connection reset by peer
+  mqtt unix, PROXY v1      -> OK peer=203.0.113.7 ssl=False
+  amqps tcp, PROXY v1      -> FAIL SSLEOFError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violatio
+  amqps tcp, no header     -> OK peer=127.0.0.1 ssl=True
+  log: WARN lmq.amqp.connection_factory[address: "127.0.0.1:58300"] Unexpected protocol "PROXY TC", closing socket

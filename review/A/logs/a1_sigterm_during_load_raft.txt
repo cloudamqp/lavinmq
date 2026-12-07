@@ -1,0 +1,8 @@
+   0.00s started pid 357
+   3.02s amqp=refused http=hang metrics=200 ctl=rc=2 This node is starting and does not handle lavinmqctl commands yet, try again sho
+   3.22s sent SIGTERM
+   3.22s sd_notify: 'STOPPING=1'
+   3.22s amqp=tcp-ok/closed(ConnectionResetError) http=refused metrics=refused ctl=rc=1 /tmp/claude-0/s/533380598221/scratchpad/a1/run-term/ctl.sock not found. Is Lavin
+   3.42s amqp=refused http=refused metrics=refused ctl=rc=1 /tmp/claude-0/s/533380598221/scratchpad/a1/run-term/ctl.sock not found. Is Lavin
+   8.48s sd_notify: 'READY=1'
+  12.65s process exited rc=0

@@ -1,0 +1,6 @@
+   0.00s started pid 12619
+   0.03s amqp=refused http=refused metrics=200 ctl=rc=1 /tmp/claude-0/s/533380598221/scratchpad/a1/run-212/ctl.sock not found. Is LavinM
+   8.92s sd_notify: 'READY=1'
+   9.07s amqp=handshake-ok http=200 metrics=200 ctl=rc=0 Version: 2.12.0 | Node: vm | Uptime: 9 | Connections: 0 | Channels: 0 | Consumer
+  10.07s sd_notify: 'STOPPING=1'
+  14.09s terminated rc=0
