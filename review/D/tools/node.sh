@@ -27,7 +27,7 @@ advertised_uri = tcp://127.0.0.$n:5679
 INI
   for l in "$@"; do echo "$l" >> $dir/lavinmq.ini; done
   echo "=== start $(date -u +%T.%3N) $*" >> $dir/log
-  setsid $B/lavinmq -c $dir/lavinmq.ini >> $dir/log 2>&1 < /dev/null &
+  nohup $B/lavinmq -c $dir/lavinmq.ini >> $dir/log 2>&1 < /dev/null &
   echo $! > $dir/pid ;;
 stop) kill -TERM $(cat $dir/pid) 2>/dev/null; for i in $(seq 100); do kill -0 $(cat $dir/pid) 2>/dev/null || break; sleep 0.2; done; echo "=== stopped $(date -u +%T.%3N)" >> $dir/log ;;
 kill) kill -9 $(cat $dir/pid) 2>/dev/null; echo "=== killed $(date -u +%T.%3N)" >> $dir/log ;;
