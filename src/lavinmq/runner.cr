@@ -35,6 +35,10 @@ module LavinMQ
     def on_demote(&_block : Proc(Nil)? -> Bool) : Nil
     end
 
+    # Called once the broker has started, before it accepts client connections
+    def broker_started : Nil
+    end
+
     # Called once the Launcher is done with the broker, before the process
     # exits, so what the runner holds for it can go, e.g. replication: its
     # checksums are stored after the broker's last writes

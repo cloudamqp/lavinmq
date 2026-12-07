@@ -108,8 +108,7 @@ module LavinMQ
       # fsynced yet, fsynced with the next fsync request (see #make_dirs)
       @created_dirs = Set(String).new
 
-      # *on_leader_change* is called after #leader changed
-      def initialize(@config : Config, @id : Int32, @password : String, @on_leader_change : Proc(Nil))
+      def initialize(@config : Config, @id : Int32, @password : String)
         System.maximize_fd_limit
         @data_dir = config.data_dir
         @files = Hash(String, File).new do |h, k|
@@ -125,21 +124,6 @@ module LavinMQ
         FileUtils.rm_rf(backup_dir) if Dir.exists?(backup_dir)
         @checksums = Checksums.new(@data_dir)
         @checksums.restore
-      end
-
-      @connected_leader = Atomic(Leader?).new(nil)
-
-      # The leader while connected to it. Client connections are forwarded to
-      # its host and advertised ports with a PROXY header the leader only
-      # accepts from followers that have authenticated, see ClientListeners.
-      # So nil until this one has, and while reconnecting.
-      def leader : Leader?
-        @connected_leader.get
-      end
-
-      private def connected_leader=(leader : Leader?) : Nil
-        @connected_leader.set(leader)
-        @on_leader_change.call
       end
 
       def follow(uri : String)
@@ -183,7 +167,6 @@ module LavinMQ
           Log.info { "Streaming changes" }
           stream_changes(socket, lz4)
         rescue ex : IO::Error | Error
-          self.connected_leader = nil
           lz4.try &.close
           socket.try &.close
           break if @closed
@@ -237,9 +220,6 @@ module LavinMQ
         Log.info { "Connected" }
         authenticate(socket)
         Log.info { "Authenticated" }
-        # The leader trusts our PROXY headers from before it told us, and
-        # until the file list comes we may wait for another follower's sync
-        self.connected_leader = @leader.get
         set_socket_opts(socket)
         full_sync(socket, lz4)
       end

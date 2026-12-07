@@ -88,7 +88,7 @@ on_leader_lost = /usr/local/bin/drain-connections.sh
 
 ## Clustering Proxy
 
-Every node binds the client ports when it starts and keeps them bound through leadership changes. A node that serves handles the connections itself, a follower forwards them to the current leader, so clients can connect to any node on the normal protocol ports without needing to know which node is the leader. Connections a node forwarded to the old leader are closed when it starts to serve itself, so their clients reconnect to it. While a node neither serves nor knows the leader, such as during an election or while a new leader loads its data, it doesn't accept connections: they wait in the listen backlog until it can serve or forward them.
+Every node binds the client ports when it starts and keeps them bound through leadership changes. A node that serves handles the connections itself, a follower forwards them to the current leader, so clients can connect to any node on the normal protocol ports without needing to know which node is the leader. Connections a node forwarded to the old leader are closed when it starts to serve itself, so their clients reconnect to it. While a node neither serves nor knows the leader, such as during an election, it doesn't accept connections: they wait in the listen backlog until it can serve or forward them. While a new leader loads its data, its connections wait in its listen backlog, forwarded ones included.
 
 Forwarding is transparent and covers:
 
@@ -111,7 +111,9 @@ advertised_uri = tcp://node1.example.com:5679?amqp=30672&https=30671
 
 The advertised ports are `amqp`, `amqps`, `mqtt`, `mqtts`, `http` and `https`. If a leader restarts with other ports, followers start forwarding to the new ones.
 
-A load balancer in front of every node can send its own PROXY header (e.g. HAProxy's `send-proxy`) when `tcp_proxy_protocol` is enabled. A follower then reads that header and forwards a single header to the leader. The load balancer's header comes before TLS. If the load balancer is one of the `proxy_protocol_trusted_sources`, its header is forwarded as is: a v1 header with the same addresses, a v2 header byte for byte, TLVs included. When the follower terminated TLS it's forwarded as a v2 header, with the follower's SSL TLV in place of any the load balancer sent. Otherwise, or for a v2 `LOCAL` header, the follower's own header is forwarded, with the load balancer's address. The leader always accepts the header from a follower, whether or not the follower is listed in `proxy_protocol_trusted_sources`.
+A load balancer in front of every node can send its own PROXY header (e.g. HAProxy's `send-proxy`) when `tcp_proxy_protocol` is enabled. A follower then reads that header and forwards a single header to the leader. The load balancer's header comes before TLS. If the load balancer is one of the `proxy_protocol_trusted_sources`, its header is forwarded as is: a v1 header with the same addresses, a v2 header byte for byte, TLVs included. When the follower terminated TLS it's forwarded as a v2 header, with the follower's SSL TLV in place of any the load balancer sent. A header from a load balancer that isn't listed closes the connection. For a v2 `LOCAL` header the follower's own header is forwarded, with the load balancer's address.
+
+The leader accepts the header from a follower that has authenticated for replication, whether or not the follower is listed in `proxy_protocol_trusted_sources`. A new leader accepts followers before clients, but a connection forwarded before its follower has reconnected after a failover is closed, and its client has to reconnect.
 
 ## Security
 

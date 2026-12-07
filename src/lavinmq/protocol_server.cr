@@ -237,7 +237,7 @@ module LavinMQ
         ssl_client = OpenSSL::SSL::Socket::Server.new(client, context, sync_close: true)
         Log.info { "#{conn_info.remote_address} connected with #{ssl_client.tls_version} #{ssl_client.cipher} kTLS=#{ssl_client.ktls_status}" }
         handle_tls_connection(ssl_client, conn_info)
-      rescue ex : OpenSSL::SSL::Error
+      rescue ex : OpenSSL::SSL::Error | ProxyProtocol::Error
         Log.warn { "Error accepting TLS connection from #{remote_addr}: #{ex.message}" }
         client.close rescue nil
       rescue ex
@@ -262,7 +262,7 @@ module LavinMQ
       # proxy_protocol_trusted_sources, else the client address would be lost
       from_follower = from_follower?(remote_address)
       if from_follower || @config.tcp_proxy_protocol?
-        if (header = ProxyProtocol.read_trusted(client, remote_address, @config, Log, trusted: from_follower)) &&
+        if (header = ProxyProtocol.read_trusted(client, remote_address, @config, trusted: from_follower)) &&
            (conn_info = header.to_conn_info)
           return conn_info
         end
