@@ -1,0 +1,18 @@
+== delay=0ms action=fkill
+published_attempted=162000 confirmed=162000 nack_or_unconfirmed_on_close=0 late_confirms_on_abandoned_conn=0 outages=0 max_down=0 avg_down=0 still_down=false
+confirmed=162000 consumed=162000 lost=0 dup_ids=0 dup_extra=0 unconfirmed_but_delivered=0
+confirm gaps >0.5s: 
+leader/term transitions: 1@349 
+n1 save_sum=2.4608200070000015 save_count=43
+n2 save_sum=0.006646628 save_count=7
+n3 save_sum=0.0024176930000000003 save_count=3
+loop problems: 0
+== delay=0ms action=kill
+published_attempted=109600 confirmed=108805 nack_or_unconfirmed_on_close=195 late_confirms_on_abandoned_conn=0 outages=8 max_down=2.682 avg_down=2.224 still_down=false
+confirmed=108805 consumed=108900 lost=0 dup_ids=0 dup_extra=0 unconfirmed_but_delivered=95
+confirm gaps >0.5s: 1.60 1.70 2.00 2.40 2.45 2.55 2.55 2.70 
+leader/term transitions: 1@349 -@349 2@350 -@350 -@351 1@351 -@351 2@352 -@352 3@353 -@353 1@354 -@354 2@355 -@355 3@356 -@356 2@357 
+n1 save_sum=0.10631394300000001 save_count=20
+n2 save_sum=0.032394815 save_count=14
+n3 save_sum=0.07494050399999999 save_count=3
+loop problems: 0

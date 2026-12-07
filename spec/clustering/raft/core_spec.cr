@@ -18,6 +18,8 @@ private class SimCluster
   getter crashed = Set(Int32).new
   # Nodes whose AppendEntries are lost
   getter appends_lost = Set(Int32).new
+  # Links (from, to) whose messages are lost
+  getter links_cut = Set(Tuple(Int32, Int32)).new
   @disk = Hash(Int32, Raft::HardState?).new
   @addresses = Hash(Int32, String).new
   @seeds : Array(String)
@@ -153,6 +155,7 @@ private class SimCluster
         next if @crashed.includes?(to) || @crashed.includes?(msg.from)
         next if @isolated.includes?(to) || @isolated.includes?(msg.from)
         next if msg.is_a?(Raft::AppendEntries) && @appends_lost.includes?(msg.from)
+        next if @links_cut.includes?({msg.from, to})
         @cores[to]?.try &.step(msg, @now)
       end
     end
@@ -216,6 +219,28 @@ describe Raft::Core do
     sim.propose(sim.leader.should_not(be_nil), Set{1, 2})
     sim.advance(100.milliseconds)
     sim.cores.each { |id, c| c.version.should be > versions[id] }
+  end
+
+  # The remaining voters can always elect one of them when the leader is gone
+  # and one of them is in the committed ISR. Here B's log missed the entries
+  # that put A (and B) back in the ISR, as when B's raft connection to the
+  # leader is down while both replicate broker data from it.
+  it "elects an in-sync node when the other voter's log lags behind the ISR" do
+    sim = SimCluster.new(3)
+    l = sim.elect(Set{1, 2, 3})
+    a, b = sim.cores.keys.reject(l.id)
+    sim.propose(l, Set{l.id})
+    sim.advance(100.milliseconds)
+    sim.links_cut << {l.id, b} << {b, l.id}
+    sim.propose(l, Set{l.id, a})
+    sim.advance(100.milliseconds)
+    sim.propose(l, Set{l.id, a, b})
+    sim.advance(100.milliseconds)
+    l.committed_isr.should eq Set{l.id, a, b}
+    sim[b].latest_isr.should eq Set{l.id}
+    sim.crash(l.id)
+    sim.run_until(5.seconds) { sim.leader.try &.serving_leader? }
+    sim.leader.should_not(be_nil).id.should eq a
   end
 
   it "elects itself in a single node cluster" do

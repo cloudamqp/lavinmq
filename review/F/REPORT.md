@@ -1,0 +1,132 @@
+# Workstream F: failover chaos and durability (raft vs etcd)
+
+Branch under test: `raft-election` @ 4297c7e (top of the stack #2776 → #2777 → #2778 → #2613 → #2299).
+Results branch: `review-f-failover-chaos`, directory `review/F/`.
+
+## Setup
+
+- One host, nodes on 127.0.0.{1..5} with the default ports, release build (Crystal 1.22.3).
+  Each node runs as its own uid (100N), so iptables `owner` + `CONNMARK` rules can cut
+  traffic between two specific nodes on loopback, per port (`net.sh`). No `tc`/`ip`/netns
+  were available and package installs were blocked, so latency is injected with a userspace
+  delay proxy (`delayproxy.py`) reached through owner-matched DNAT.
+- Load: `dtool.cr` publishes persistent messages (ids as bodies) with publisher confirms
+  (window 100) or `tx.commit` (20 per tx), rotating over all nodes on errors, and records
+  every confirmed id plus a confirm-progress timeline; `mqttpub.cr` does the same for MQTT
+  QoS1 (PUBACKed ids) into an `x-mqtt-topic` exchange bound to a durable queue. After each
+  scenario the queue is drained and diffed (`diff.sh`): **lost** = confirmed but not consumed,
+  **dup** = consumed more than once.
+- "Downtime" below is the client-visible gap in confirm progress (`gaps.sh`, gaps > 0.5 s),
+  which includes the client's own reconnect (0.1 s retry, 2-4 s stall watchdog).
+- etcd: 3 local members, etcd **3.4.30** (3.5 not available here), each LavinMQ node uses its
+  co-located member as only endpoint (as CloudAMQP does), default `etcd_lease_ttl` 10 s.
+
+## Results
+
+| Scenario | Result | Evidence |
+|---|---|---|
+| F1 raft kill -9 leader ×60 | PASS | 571,905 confirmed, 0 lost, 0 dup; downtime 1.4–2.9 s (avg 2.05) |
+| F1 tx.commit + MQTT QoS1, kill -9 ×50 | PASS | tx 6,707,720 committed / MQTT 85,750 PUBACKed, 0 lost, 0 dup; 1.4–3.2 s |
+| F2 raft SIGSTOP leader 1–5 s ×50 | PASS | 679,901 confirmed, 0 lost, 0 dup, 0 confirms on the stalled connection after SIGCONT; 45 leader changes (every stop ≥ 1.65 s, none ≤ 1.35 s) |
+| F3 transfer_leadership ×50 | PASS | 531,202 confirmed, 0 lost; 0.52 s per `--wait`, client gap ≈ 0.1 s |
+| F3 rolling graceful restart 1,2,3 ×10 | PASS | 822,322 confirmed, 0 lost; 1.9 leader changes per rolling restart (1 or 2), no gap > 0.5 s |
+| F4 leader cut from both followers, raft port ×10 | PASS | 0 lost; 10 leader changes; gaps ≈ 2.2 s (one 4.8 s) |
+| F4 … replication port only ×6 | PASS | 0 lost; no leader change; 3.1 s publish stall per cut, then ISR shrinks |
+| F4 … both ports ×6 | PASS | 0 lost; gaps 2.1–5.0 s |
+| F4 one-way (leader's packets dropped) ×6 | PASS (durability) / see finding 1 | 0 lost; one iteration had **no leader for 11 s** |
+| F4 one-way (followers' packets dropped) ×6 | PASS | 0 lost; gaps 3.1–4.5 s |
+| F4 partial (one follower cut from leader) ×6 | PASS | 0 lost; no leader change; 3.1 s stall per cut |
+| F4 latency, raft port | FAIL above RTT ≈ 1 s | RTT 0.4/0.8 s stable; RTT 1.0 s never elects, also with ET 6000 (finding 2) |
+| F4 latency, replication port 300 ms one-way | PASS | stable, every confirm waits ≈ 1 RTT |
+| F5 slow `.raft_state` fsync | FAIL above ≈ 400 ms/fsync | see finding 3; 0 lost |
+| F6 etcd kill -9 leader | see below | |
+| F6 etcd SIGSTOP leader | see below | |
+| F7 5-node: kill 2, then a 3rd | PASS | 3/5: new leader in 1.5 s; 2/5: unavailable (leader steps down); back to 3/5: leader in 2 s; 359,600 confirmed, 0 lost |
+
+## Findings
+
+### 1. Election deadlock with two healthy nodes (liveness, blocker candidate)
+
+A follower whose raft log is behind on ISR entries can make the remaining nodes unable to
+elect a leader at all once the leader is gone, although the other follower is in the
+committed ISR with all confirmed data. Seen first without any contrivance in the F4 one-way
+loop (iteration 6: no leader for 11 s, until the old leader was reachable again), then
+reproduced deterministically with `repro_isr_deadlock.sh` (2/2 runs, stuck ≥ 60 s, the term
+never advances; leader elected 1 s after the old leader is restarted):
+
+1. ISR {L,A,B}. Cut replication (5679) L–A and L–B until L commits ISR {L}.
+2. Cut raft (5680) L–B only: B gets no more raft appends; A–B raft stays up.
+3. Restore replication: L commits ISR {L,A} and {L,A,B} with A's ack. B's latest ISR is still {L}.
+4. `kill -9` L.
+
+Views (`results/isr_deadlock/view_stuck_*.json`): A has ISR {L,A,B}, B has {L}.
+`Core#handle_request_vote` (src/lavinmq/clustering/raft/core.cr:714) requires the candidate
+to be in the *voter's own* `latest_isr`, so B refuses A, and sends no `CatchUp` because that is
+only sent when the candidate is in B's ISR (core.cr:727). B can't campaign itself either:
+`may_campaign?` (core.cr:909) needs B in its own latest ISR. Nothing ever updates B's log, so
+the cluster waits for L. If L is lost for good, only the manual "Recovering when no ISR member
+can come back" procedure helps. A natural trigger is a follower whose raft connection to the
+leader recovers more slowly than its replication connection (TCP retransmission backoff after
+a partition heals, as in the F4 occurrence).
+
+Possible directions: send `CatchUp` whenever the voter's log is behind an up-to-date
+candidate (not only when the candidate is in the voter's ISR), or judge ISR membership by the
+candidate's log when it is at least as up to date as the voter's.
+
+### 2. Raft transport handshake times out at RTT ≥ ~1 s regardless of election_timeout (should-fix)
+
+With 500 ms one-way delay on every raft connection (RTT 1.0 s, below the 1.5 s default election
+timeout) no leader is ever elected; with `election_timeout = 6000`, `heartbeat_interval = 1000`
+neither. The handshake uses a fixed `@connect_timeout = 1.second` as socket read timeout
+(src/lavinmq/clustering/raft/transport.cr:90, applied at :169 outbound and :260 inbound), so
+connections never complete. Tuning `election_timeout` for a slow network, the natural
+remedy, can't help. RTT 0.8 s works. (`f4_latency.sh`, `results/f4_lat_5680_*`.)
+
+### 3. Slow fsync of `.raft_state` gives a self-sustaining outage (should-fix / docs)
+
+`slowfsync.c` (LD_PRELOAD) delays `fsync` of `.raft_state*` and of the data dir on all three
+nodes; one leader `kill -9`, then the time until a leader holds ≥ 10 s (`f5b.sh`):
+
+| fsync delay | stable leader after | elections |
+|---|---|---|
+| 0 ms | 1.8 s | 1 |
+| 100 ms | 2.5 s | 1 |
+| 200 ms | 3.0 s | 1 |
+| 300 ms | 3.2 s | 1 |
+| 400 ms | never (120 s) | 24 |
+| 500 ms | never (120 s) | 38 |
+| 500 ms, ET 5000 / HB 1000 | 23 s | 1 |
+| 1000 ms, ET 5000 / HB 1000 | 74 s | 2 |
+
+In a longer run at 500 ms the cluster was leaderless most of ~18 minutes (terms 357 → 600; a
+leader appears for ≈ 0.15 s at a time) and recovered at once when the delay was removed.
+Every save does two fsyncs (file and directory, src/lavinmq/clustering/raft/storage.cr:69,72)
+on the single raft thread, and votes/appends are persisted before answering, so the cliff is
+at ≈ 800 ms per save vs a 1500 ms election timeout: no graceful degradation. Durability was
+unaffected (0 lost in every F5 run). docs/monitoring.md only says unstable leadership is
+"often slow disks"; a stated budget (e.g. election_timeout ≥ 4–5× worst fsync latency) and/or
+avoiding the directory fsync for saves that only change term/vote would help. Not compared
+with etcd under the same shim (etcd has the same class of problem with its WAL fsync).
+
+### 4. Publishers get `541 INTERNAL_ERROR "please report"` when a leader steps down (should-fix, cosmetic)
+
+In F2 ~10 of 45 step-downs: `Coordinator::StaleLeadership` ("Replication is fenced, nothing
+can be acknowledged", raised at src/lavinmq/clustering/server.cr:517 via `MessageStore#push`)
+reaches the generic `rescue ex : Exception` in src/lavinmq/amqp/client.cr:217, which logs an
+ERROR with stack trace and closes with INTERNAL_ERROR. No data issue (the publish isn't
+confirmed), but it should close with CONNECTION_FORCED like the normal step-down path.
+
+### Notes (observed, no action needed or docs only)
+
+- The default user `guest` can't log in through a follower: proxied connections never count
+  as loopback (src/lavinmq/connection_info.cr:25). By design; worth a line in clustering.md.
+- `transfer_leadership` without `--target` always alternates between the same two nodes in a
+  3-node cluster (node 2 was never chosen in 50 transfers, nor in 30 rolling-restart handovers).
+  So a rolling restart in order 1,2,3 costs 1 or 2 leader changes depending on where it starts.
+- A replication-port-only cut (or a follower lost to a partition) stalls confirms ~3.1 s
+  before the ISR shrinks; a raft-only cut of the leader gives ≈ 2.2 s.
+- During failover a follower that still forwards to the dead/old leader resets new client
+  connections, and a new leader closes PROXY-headed connections forwarded before its
+  followers reconnected (documented). Clients see "Invalid frame type 65" from that close.
+- `raft_leader_changes_seen_total` resets on restart, so it under-counts in kill loops.
+- With RTT > election timeout (800 ms one-way) raft can't work at all, as expected.

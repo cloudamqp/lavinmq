@@ -1,0 +1,4 @@
+first leader after 60s: 
+delay=500ms one-way on port 5680, observed 40s: terms 345 -> 345 (0 elections), leaderless 41.0s
+published_attempted=0 confirmed=0 nack_or_unconfirmed_on_close=0 late_confirms_on_abandoned_conn=0 outages=0 max_down=0 avg_down=0 still_down=true
+confirm gaps >0.5s: 

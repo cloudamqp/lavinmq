@@ -1,0 +1,17 @@
+== f7
+published_attempted=359800 confirmed=359600 nack_or_unconfirmed_on_close=100 late_confirms_on_abandoned_conn=0 outages=2 max_down=14.524 avg_down=8.166 still_down=false
+confirmed=359600 consumed=359601 lost=0 dup_ids=0 dup_extra=0 unconfirmed_but_delivered=1
+downtimes(s): 1.808 14.524 
+confirm gaps >0.5s: 1.85 15.87 
+metrics before:
+n1 changes=1 term=1
+n2 changes=1 term=1
+n3 changes=1 term=1
+n4 changes=1 term=1
+n5 changes=1 term=1
+metrics after:
+n1 changes=1 term=3
+n2 changes=1 term=3
+n3 changes=1 term=3
+n4 changes=1 term=3
+n5 changes=3 term=3

@@ -1,0 +1,4 @@
+first leader after 2s: 3
+delay=300ms one-way on port 5679, observed 40s: terms 347 -> 347 (0 elections), leaderless 0.0s
+published_attempted=4600 confirmed=4600 nack_or_unconfirmed_on_close=0 late_confirms_on_abandoned_conn=0 outages=1 max_down=0.203 avg_down=0.203 still_down=false
+confirm gaps >0.5s: 0.60 0.60 0.60 0.60 0.60 0.60 0.60 0.60 0.60 0.60 0.60 0.60 0.60 0.60 0.60 0.60 0.60 0.60 0.60 0.60 0.60 0.60 0.60 0.60 0.60 0.60 0.65 0.70 0.70 0.70 0.70 0.70 0.70 0.70 0.70 0.70 0.70 0.70 0.70 0.70 0.70 0.70 0.70 0.70 0.70 0.70 0.70 0.70 0.70 0.70 0.70 0.70 0.70 0.80 0.80 0.80 1.30 

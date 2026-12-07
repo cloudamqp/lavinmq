@@ -1,0 +1,8 @@
+fsync_delay=0ms leader kill -> stable leader after: 1.8280; elections: 1; save counts n1:128 n2:10 n3:252 
+fsync_delay=100ms leader kill -> stable leader after: 2.5199; elections: 1; save counts n1:139 n2:18 n3:8 
+fsync_delay=200ms leader kill -> stable leader after: 2.9514; elections: 1; save counts n1:8 n2:26 n3:19 
+fsync_delay=300ms leader kill -> stable leader after: 3.1929; elections: 1; save counts n1:19 n2:34 n3:8 
+fsync_delay=400ms leader kill -> stable leader after: NOT WITHIN 120s; elections: 24; save counts n1:46 n2:82 n3:54 
+fsync_delay=500ms leader kill -> stable leader after: NOT WITHIN 120s; elections: 38; save counts n1:111 n2:57 n3:118 
+fsync_delay=500ms [election_timeout = 5000\nheartbeat_interval = 1000] leader kill -> stable leader after: 23.091; elections: 1; save counts n1:19 n2:17 n3:7 
+fsync_delay=1000ms [election_timeout = 5000\nheartbeat_interval = 1000] leader kill -> stable leader after: 73.506; elections: 2; save counts n1:40 n2:13 n3:21 
