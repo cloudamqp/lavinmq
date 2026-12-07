@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- The Docker image is based on Debian 13-slim instead of Ubuntu 24.04. Its OpenSSL 3.5 negotiates the post-quantum X25519MLKEM768 key exchange with TLS 1.3 clients that offer it [#2903](https://github.com/cloudamqp/lavinmq/pull/2903)
+
 ## [2.12.1] - 2026-12-07
 
 ### Fixed
