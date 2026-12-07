@@ -280,6 +280,44 @@ describe LavinMQ::Server do
       end
     end
 
+    it "sends heartbeats to a client that sends its own while a consumer flushes without writing" do
+      with_amqp_server do |s|
+        with_raw_amqp_connection(s, heartbeat: 1_u16) do |io, stream|
+          wait_for { s.connections.size == 1 }
+          client = s.connections.first.as(LavinMQ::AMQP::Client)
+          heartbeat = ::Channel(Nil).new(1)
+          spawn do
+            loop do
+              case stream.next_frame
+              when AMQ::Protocol::Frame::Heartbeat
+                heartbeat.send(nil)
+                break
+              end
+            end
+          rescue IO::Error
+          end
+          # The client's heartbeats come faster than the server's read timeout
+          # (0.5 s), so only the server's heartbeat interval can make it send
+          # one. An idle consumer's deliver loop flushes the client whenever
+          # it waits for messages, also when it has nothing to send.
+          received = false
+          deadline = Time.instant + 3.seconds
+          while Time.instant < deadline
+            io.write_bytes AMQ::Protocol::Frame::Heartbeat.new, IO::ByteFormat::NetworkEndian
+            io.flush
+            client.flush
+            select
+            when heartbeat.receive
+              received = true
+              break
+            when timeout(200.milliseconds)
+            end
+          end
+          received.should be_true
+        end
+      end
+    end
+
     it "closes the connection with unexpected frame for heartbeat on non-zero channel" do
       with_amqp_server do |s|
         with_raw_amqp_connection(s) do |io, stream|
