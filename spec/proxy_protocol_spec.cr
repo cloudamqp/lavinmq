@@ -444,6 +444,27 @@ describe "ProxyProtocol" do
     end
   end
 
+  it "closes a connection whose PROXY header comes from an untrusted source" do
+    with_amqp_server do |s|
+      with_proxy_protocol([LavinMQ::IPMatcher.parse("10.9.9.9")]) do
+        socket = TCPSocket.new("localhost", amqp_port(s))
+        socket.read_timeout = 5.seconds
+        socket.write "PROXY TCP4 203.0.113.7 127.0.0.1 40000 5672\r\n".to_slice
+        socket.write AMQ::Protocol::PROTOCOL_START_0_9_1.to_slice
+        read = begin
+          socket.read(Bytes.new(1))
+        rescue ex : IO::TimeoutError
+          raise ex
+        rescue IO::Error # reset, as what was sent wasn't read
+          0
+        end
+        read.should eq 0
+      ensure
+        socket.try &.close
+      end
+    end
+  end
+
   it "reads a load balancer's header in front of a TLS handshake" do
     with_amqp_server(tls: true) do |s|
       s.@config.tcp_proxy_protocol = true

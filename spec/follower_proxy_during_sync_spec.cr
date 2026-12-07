@@ -49,7 +49,7 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
         begin
           follower_config = leader_config.dup.tap &.data_dir = follower_data_dir
           follower_config.metrics_http_port = -1
-          follower_client = LavinMQ::Clustering::Client.new(follower_config, 2, slow_replicator.password, -> { })
+          follower_client = LavinMQ::Clustering::Client.new(follower_config, 2, slow_replicator.password)
 
           spawn(name: "slow follower sync") do
             follower_client.follow("localhost", leader_tcp_server.local_address.port)
@@ -308,15 +308,15 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
       clients = data_dirs.map_with_index do |dir, i|
         Dir.mkdir dir
         config = leader_config.dup.tap &.data_dir = dir
-        LavinMQ::Clustering::Client.new(config, i + 2, slow_replicator.password, -> { })
+        LavinMQ::Clustering::Client.new(config, i + 2, slow_replicator.password)
       end
       begin
         first, second = clients
         spawn(name: "first follower") { first.follow("localhost", leader_tcp_server.local_address.port) }
-        wait_for { slow_replicator.syncing_followers.size == 1 && first.leader }
+        wait_for { slow_replicator.syncing_followers.size == 1 }
         spawn(name: "second follower") { second.follow("localhost", leader_tcp_server.local_address.port) }
         # Its file list waits for the first follower's sync
-        wait_for { second.leader }
+        wait_for { slow_replicator.@lock.synchronize { slow_replicator.@follower_addresses.values.sum } == 2 }
         slow_replicator.followers.should be_empty # neither has synced
       ensure
         clients.each &.close

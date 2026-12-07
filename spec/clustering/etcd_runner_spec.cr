@@ -230,7 +230,7 @@ describe LavinMQ::Clustering::EtcdRunner do
       uri = config.clustering_advertised_uri.to_s
       etcd = SelfLeaderEtcd.new(uri)
       runner = SelfLeaderRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_listeners)
-      client = LavinMQ::Clustering::Client.new(config, runner.id, "secret", -> { })
+      client = LavinMQ::Clustering::Client.new(config, runner.id, "secret")
       client.@follow_claimed.set(true)
       runner.@repli_client.set(client)
       elected = BoolChannel.new(false)
@@ -687,7 +687,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.clustering_advertised_uri = "tcp://localhost:5686"
       etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
       runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_listeners)
-      client = LavinMQ::Clustering::Client.new(config, runner.id, "secret", -> { })
+      client = LavinMQ::Clustering::Client.new(config, runner.id, "secret")
       runner.following_for_spec(client)
       metrics = Channel(String).new(1)
       spawn(name: "promoted runner") do
@@ -720,7 +720,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
       listeners = LeaderRecordingListeners.new(config)
       runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), listeners)
-      client = LavinMQ::Clustering::Client.new(config, runner.id, "secret", -> { })
+      client = LavinMQ::Clustering::Client.new(config, runner.id, "secret")
       runner.following_for_spec(client)
       # follow was never called, satisfy close's follower-done handshake
       spawn(name: "follower done feeder") { client.@follower_done.send(nil) }
@@ -735,6 +735,46 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
           told.should be_true
         when timeout(5.seconds)
           fail "runner was not elected leader"
+        end
+      ensure
+        runner.shutdown { }
+        runner.close
+      end
+    end
+  end
+
+  # So that the PROXY headers of the connections they forward are trusted
+  it "accepts followers once the broker has started, before it serves clients" do
+    with_datadir do |data_dir|
+      config = LavinMQ::Config.new
+      config.data_dir = data_dir
+      config.clustering_etcd_endpoints = "localhost:12379"
+      config.clustering_advertised_uri = "tcp://localhost:5688"
+      config.clustering_bind = "127.0.0.1"
+      config.clustering_port = free_port
+      etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
+      runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_listeners)
+      authenticated = Channel(UInt8?).new(1)
+      spawn(name: "promoted runner") do
+        runner.run do |replicator|
+          runner.broker_started
+          password = replicator.as(LavinMQ::Clustering::Server).password
+          socket = TCPSocket.new("127.0.0.1", config.clustering_port)
+          socket.read_timeout = 5.seconds
+          socket.write LavinMQ::Clustering::StartV2
+          socket.write_byte password.bytesize.to_u8
+          socket.write password.to_slice
+          authenticated.send socket.read_byte
+          socket.close
+        end
+      rescue SpecExit
+      end
+      begin
+        select
+        when response = authenticated.receive
+          response.should eq 0u8
+        when timeout(10.seconds)
+          fail "runner was not elected leader, or didn't accept the follower"
         end
       ensure
         runner.shutdown { }

@@ -252,8 +252,8 @@ module LavinMQ
 
     # The leader reads a single PROXY header, so a header the client sent
     # (e.g. from a load balancer) can't be forwarded in front of ours. With
-    # tcp_proxy_protocol it's consumed here, and forwarded instead of ours if
-    # the source is trusted, like the leader would have done.
+    # tcp_proxy_protocol it's consumed here and forwarded instead of ours. One
+    # from an untrusted source closes the connection, as the leader would.
     private def inbound_proxy_header(client : TCPSocket) : (ProxyProtocol::V1 | ProxyProtocol::V2)?
       return unless @config.tcp_proxy_protocol?
       # Peeking for the header fills the read buffer, which would be the
@@ -262,7 +262,7 @@ module LavinMQ
       # v1 header is at most 107 bytes and a v2 header is read with
       # read_fully. Reads are unbuffered once what's buffered is drained.
       client.buffer_size = 128
-      ProxyProtocol.read_trusted(client, client.remote_address, @config, Log)
+      ProxyProtocol.read_trusted(client, client.remote_address, @config)
     end
 
     # The TLS session with the client, or the client itself when *l* is
