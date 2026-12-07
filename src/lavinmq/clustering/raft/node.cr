@@ -157,6 +157,7 @@ module LavinMQ::Clustering::Raft
     getter leader_changed = Channel(Nil).new(1)
 
     EVENT_QUEUE_SIZE = 256
+    ETCD_ISR_RETRY   = 5.seconds
     # Upper bounds, in seconds, of the storage save (fsync) histogram
     SAVE_BUCKETS = {0.001, 0.002, 0.004, 0.008, 0.016, 0.032, 0.064, 0.128, 0.256, 0.512, 1.024, 2.048, 4.096, 8.192}
 
@@ -196,12 +197,13 @@ module LavinMQ::Clustering::Raft
     # from etcd, see Core#etcd_isr=.
     def initialize(@address : String, seeds : Enumerable(String), uri : String,
                    @storage : Storage, @election_timeout : Time::Span, heartbeat_interval : Time::Span,
-                   has_data = false, etcd_id : Int32? = nil, @etcd_isr : (-> Set(Int32))? = nil,
+                   has_data = false, etcd_id : Int32? = nil, @etcd_isr : (-> Set(Int32)?)? = nil,
                    @execution_context : Fiber::ExecutionContext = Fiber::ExecutionContext.current)
       state = storage.load || raise ArgumentError.new("No raft state in #{storage.path}")
       @id = state.node_id
       @core = Core.new(@id, @address, seeds, uri, election_timeout, heartbeat_interval,
         Time.instant, state, has_data: has_data, etcd_id: etcd_id)
+      @core.etcd_isr = Set(Int32).new unless @etcd_isr
       @seeds = seeds.to_set << @address
       @term = @core.term
       @committed_isr = @core.committed_isr
@@ -633,14 +635,20 @@ module LavinMQ::Clustering::Raft
       end
     end
 
-    # Reads it once, off the event loop, as etcd may be slow or gone. Empty
-    # when it can't be read: nothing tells whose data is current then.
+    # Reads it off the event loop, as etcd may be slow, and again while etcd
+    # doesn't answer, so every seed gets it
     private def request_etcd_isr : Nil
       return if @etcd_isr_requested
       @etcd_isr_requested = true
-      read = @etcd_isr
+      read = @etcd_isr || return
       Fiber::ExecutionContext.default.spawn(name: "raft etcd ISR") do
-        @events.send EtcdIsr.new(read.try(&.call) || Set(Int32).new)
+        until isr = read.call
+          select
+          when @stopped.receive? then break
+          when timeout(ETCD_ISR_RETRY)
+          end
+        end
+        @events.send EtcdIsr.new(isr) if isr
       rescue Channel::ClosedError
       end
     end

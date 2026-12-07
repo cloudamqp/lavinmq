@@ -47,10 +47,10 @@ module LavinMQ
       raise Error.new("key #{key} not set")
     end
 
-    # Like #get, but asks each endpoint once and returns nil when none
-    # answers, where #get retries and exits the process. For an optional
-    # lookup when etcd may be gone.
-    def try_get(key) : String?
+    # Like #get, but asks each endpoint once and raises Error when none
+    # answers, where #get retries and exits the process. For a lookup when
+    # etcd may be gone.
+    def get_once(key) : String?
       body = %({"key":"#{Base64.strict_encode key}"})
       @endpoints.shuffle.each do |e|
         address = "#{e.host}:#{e.port}"
@@ -67,7 +67,7 @@ module LavinMQ
       rescue ex : IO::Error | Error | OpenSSL::SSL::Error
         Log.debug { "Could not read #{key} from #{address}: #{ex.message}" }
       end
-      nil
+      raise Error.new("No etcd endpoint answered")
     end
 
     def get(key) : String?

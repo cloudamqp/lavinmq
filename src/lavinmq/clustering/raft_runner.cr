@@ -59,13 +59,17 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   # The ISR of the etcd backend, by the clustering ids the nodes had there
   # (in .clustering_id), read when several seeds have broker data but no
   # raft log, as after a migration. It tells whose data is current, see
-  # Raft::Core#etcd_isr=. Empty if it can't be read.
-  protected def self.etcd_isr(config : Config) : Set(Int32)
+  # Raft::Core#etcd_isr=. Empty if there's none, nil while etcd doesn't
+  # answer.
+  protected def self.etcd_isr(config : Config) : Set(Int32)?
     key = "#{config.clustering_etcd_prefix}/isr"
-    raw = Etcd.new(config.clustering_etcd_endpoints).try_get(key) || return Set(Int32).new
+    raw = Etcd.new(config.clustering_etcd_endpoints).get_once(key) || return Set(Int32).new
     Log.info { "The etcd backend's ISR: #{raw}" }
     raw.split(',').compact_map(&.to_i?(36)).to_set
-  rescue ex : ArgumentError
+  rescue ex : Etcd::Error
+    Log.warn { "Can't read the etcd backend's ISR: #{ex.message}" }
+    nil
+  rescue ex : ArgumentError # invalid etcd_endpoints, won't get better
     Log.warn { "Can't read the etcd backend's ISR: #{ex.message}" }
     Set(Int32).new
   end

@@ -575,6 +575,17 @@ describe LavinMQ::Clustering::RaftRunner do
     end
   end
 
+  it "reads the etcd backend's ISR again until etcd answers", tags: %w[etcd slow] do
+    with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300]) do |cluster|
+      cluster.start_all
+      sleep 1.second # the seeds agree on reading it, and etcd doesn't answer
+      with_etcd do
+        LavinMQ::Etcd.new("127.0.0.1:12379").put("lavinmq/isr", 300.to_s(36))
+        cluster.next_leader(timeout: 15.seconds).should eq cluster.runners[2]
+      end
+    end
+  end
+
   it "reports raft metrics without a leader and while following", tags: "slow" do
     # Several nodes with data and no raft state can't elect a first leader.
     # All nodes start at once, a node started later could find its port taken.
