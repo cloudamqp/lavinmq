@@ -11,6 +11,18 @@ private class SpecRunner < LavinMQ::Clustering::RaftRunner
     follow_leader { follow_leader_changes }
   end
 
+  def follow_public : Bool
+    follow(leadership)
+  end
+
+  def stop_public : Nil
+    stop
+  end
+
+  def repli_client : LavinMQ::Clustering::Client?
+    @repli_client.get
+  end
+
   private def serving : BoolChannel
     @fake_serving
   end
@@ -322,6 +334,21 @@ describe LavinMQ::Clustering::RaftRunner do
       runner.fake_leader_uri = config.clustering_advertised_uri
       ex = expect_raises(SpecExit) { runner.follow_leader_public }
       ex.code.should eq 36
+    end
+  end
+
+  it "makes no replication client once stopping" do
+    with_datadir do |data_dir|
+      config = LavinMQ::Config.new
+      config.data_dir = data_dir
+      config.clustering_secret = "secret"
+      config.clustering_advertised_uri = "tcp://localhost:5685"
+      runner = SpecRunner.new(config, no_listeners)
+      runner.fake_leader_uri = "tcp://127.0.0.1:1"
+      runner.stop_public
+      # As the follower monitor would on a leader change while stopping
+      runner.follow_public.should be_false
+      runner.repli_client.should be_nil
     end
   end
 

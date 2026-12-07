@@ -89,7 +89,7 @@ describe LavinMQ::HTTP::ClusterController do
       # Something answering the raft handshake, as clustering id 77 ("25")
       server = TCPServer.new("127.0.0.1", 0)
       learner = "127.0.0.1:#{server.local_address.port}"
-      transport = LavinMQ::Clustering::Raft::TCPTransport.new("cluster-api-spec", 77, learner, Array(String).new,
+      transport = LavinMQ::Clustering::Raft::TCPTransport.new("cluster-api-spec", 77, learner,
         ->(_e : LavinMQ::Clustering::Raft::TransportEvent) { })
       spawn transport.listen(server)
 
