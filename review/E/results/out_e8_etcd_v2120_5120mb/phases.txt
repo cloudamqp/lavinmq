@@ -1,0 +1,11 @@
+16:07:35.47886Z  INFO lmq.clustering.server In-sync replicas: [1066018425]
+16:08:13.11070Z  INFO lmq.clustering.follower[follower: "127.0.0.1:57944"] Accepted ID guowi9
+16:08:13.11074Z  INFO lmq.clustering.follower[follower: "127.0.0.1:57944"] Calculating hashes for 1292 files
+16:08:18.15286Z  INFO lmq.clustering.follower[follower: "127.0.0.1:57944"] File list sent (1292 files)
+16:08:18.19694Z  INFO lmq.clustering.follower[follower: "127.0.0.1:57944"] 1292 files requested
+16:08:35.70285Z  INFO lmq.clustering.follower[follower: "127.0.0.1:57944"] Uploaded all 1292 files
+16:08:35.70332Z  INFO lmq.clustering.follower[follower: "127.0.0.1:57944"] Calculating hashes for 1292 files
+16:08:35.70795Z  INFO lmq.clustering.follower[follower: "127.0.0.1:57944"] File list sent (1292 files)
+16:08:40.00888Z  INFO lmq.clustering.follower[follower: "127.0.0.1:57944"] 1 files requested
+16:08:40.00962Z  INFO lmq.clustering.follower[follower: "127.0.0.1:57944"] Uploaded all 1 files
+16:08:40.00972Z  INFO lmq.clustering.server[follower: "127.0.0.1:57944"] In-sync replicas: [1019009169, 1066018425]

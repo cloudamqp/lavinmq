@@ -1,0 +1,11 @@
+16:01:51.69184Z  WARN lmq.clustering.runner No leader available
+16:01:54.51981Z  INFO lmq.clustering.server In-sync replicas: [2031053441]
+16:02:06.81266Z  INFO lmq.clustering.follower[follower: "127.0.0.1:36616"] Accepted ID 35sfoa
+16:02:06.81273Z  INFO lmq.clustering.follower[follower: "127.0.0.1:36616"] Calculating hashes for 266 files
+16:02:07.82134Z  INFO lmq.clustering.follower[follower: "127.0.0.1:36616"] File list sent (266 files)
+16:02:07.86454Z  INFO lmq.clustering.follower[follower: "127.0.0.1:36616"] 266 files requested
+16:02:08.39573Z  INFO lmq.clustering.follower[follower: "127.0.0.1:36616"] Uploaded all 266 files
+16:02:08.39675Z  INFO lmq.clustering.follower[follower: "127.0.0.1:36616"] Calculating hashes for 266 files
+16:02:08.39735Z  INFO lmq.clustering.follower[follower: "127.0.0.1:36616"] File list sent (266 files)
+16:02:09.25416Z  INFO lmq.clustering.follower[follower: "127.0.0.1:36616"] 0 files requested
+16:02:09.25430Z  INFO lmq.clustering.server[follower: "127.0.0.1:36616"] In-sync replicas: [191123290, 2031053441]

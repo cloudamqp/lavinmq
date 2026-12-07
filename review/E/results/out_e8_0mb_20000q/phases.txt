@@ -1,0 +1,11 @@
+16:04:36.77541Z  WARN lmq.clustering.runner No leader available
+16:04:38.92347Z  INFO lmq.clustering.server In-sync replicas: [2138707334]
+16:05:08.12463Z  INFO lmq.clustering.follower[follower: "127.0.0.1:39256"] Accepted ID 99bjbx
+16:05:08.12469Z  INFO lmq.clustering.follower[follower: "127.0.0.1:39256"] Calculating hashes for 40008 files
+16:05:09.57770Z  INFO lmq.clustering.follower[follower: "127.0.0.1:39256"] File list sent (40008 files)
+16:05:09.68819Z  INFO lmq.clustering.follower[follower: "127.0.0.1:39256"] 40008 files requested
+16:05:12.22384Z  INFO lmq.clustering.follower[follower: "127.0.0.1:39256"] Uploaded all 40008 files
+16:05:12.27155Z  INFO lmq.clustering.follower[follower: "127.0.0.1:39256"] Calculating hashes for 40008 files
+16:05:12.29318Z  INFO lmq.clustering.follower[follower: "127.0.0.1:39256"] File list sent (40008 files)
+16:05:12.72648Z  INFO lmq.clustering.follower[follower: "127.0.0.1:39256"] 0 files requested
+16:05:12.72661Z  INFO lmq.clustering.server[follower: "127.0.0.1:39256"] In-sync replicas: [559850397, 2138707334]

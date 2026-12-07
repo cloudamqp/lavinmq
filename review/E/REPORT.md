@@ -70,6 +70,27 @@ Scripts: `lib.sh`, `common_setup.sh`, `e1_e2.sh`, `e3.sh`, `e4.sh`, `e5.sh`, `e5
    - After a failover, the followers re-authenticate one after another behind those syncs (3.1 s at 3 GB). Until
      a follower has authenticated, connections it forwards are refused (finding 6).
 
+   **E8, at the coordinator's request: is the stall new, and how does it scale?** (`e8_stall.sh`,
+   `e8_stall_etcd.sh`, `results/out_e8_*`). Setup: a single-node leader under 500 msg/s confirmed load, and a new
+   node joining it. On raft-election the new node is a learner. On v2.12.0 the backend is etcd, with a 1-member
+   etcd. Each cell is the longest confirm gap in the two phases: hashing, then the locked final compare.
+
+   | Data | raft-election | v2.12.0 + etcd | Join time |
+   |---|---|---|---|
+   | 1 GB, 266 files | 1.0 s + 1.9 s | 0.96 s + 2.1 s | 2.7–2.8 s |
+   | 5 GB, 1292 files | 5.2 s + 4.6 s (plus 0.4–0.7 s gaps during the upload) | 5.0 s + 6.2 s | 25.9–27.1 s |
+   | 60 MB, 10k files (5000 queues) | 0.4 s | not run | 1.5 s |
+   | 237 MB, 40k files (20000 queues) | 1.5 s + 0.9 s | not run | 5.1 s |
+
+   **The stall was already there.** `sync_and_serve` (`full_sync`, then a capped `full_sync` under `@lock`) is the
+   same code in v2.12.0, main and raft-election (`git diff v2.12.0 origin/main -- server.cr`: 6 lines, none in that
+   path), and v2.12.0 measures the same or worse. It scales at about 1 s per GB in each of the two windows, plus
+   about 30 µs per file. 20 GB would be about 20 s per window (extrapolated, not measured). During the stall,
+   clients stay connected but get no confirms, and the HTTP API times out. With a single voter plus a learner the
+   leader did **not** lose leadership even at 5 GB: finding 2 needs voting followers. An rsync pre-seed (E3h)
+   shortens the transfer, but not these two windows: the leader still hashes everything, and the follower still
+   compares under the lock.
+
 4. **Should-fix: an AMQP client gets `541 INTERNAL_ERROR "Unexpected error, please report"` when the leader loses
    quorum mid-publish.** `Coordinator::StaleLeadership` ("Replication is fenced") is raised from
    `Server#update_isr` (`server.cr:517`) through `flush_isr` → `append` → `MessageStore#push` and isn't handled
@@ -111,7 +132,7 @@ Scripts: `lib.sh`, `common_setup.sh`, `e1_e2.sh`, `e3.sh`, `e4.sh`, `e5.sh`, `e5
 
 | Cluster | Method | Expected client downtime | Redundancy while replacing | Risks | What CloudAMQP tooling must do |
 |---|---|---|---|---|---|
-| **1 node** | **raft-native** (E5) | about 0.5–1 s (one leader transfer), plus the leader stall while the new node syncs (about 1 s per GB of data that isn't in the checksum cache) | 2 voters with a quorum of 2 from promote to remove (seconds): losing either node in that window = down until it's back | If the old node dies during the window, the service is down until it's back. Large data: finding 2 can turn the sync into an 8–11 s outage. | 1. New VM D at a new IP, same version, same `password`, `seeds=<old>`, started.<br>2. `POST /api/cluster/members {"address":"D:5680"}`.<br>3. Poll `GET /api/cluster` until D has `in_isr=true` (and `caught_up`).<br>4. `POST /api/cluster/members/D:5680/promote` (retry on 409 Not caught up).<br>5. `POST /api/cluster/transfer-leadership {"target":"D:5680"}` and poll until `leader`=D (or `lavinmqctl transfer_leadership --wait`).<br>6. Move DNS/IP to D.<br>7. `DELETE /api/cluster/members/<old>:5680`.<br>8. Stop the old node and wipe it.<br>Pass `host:5680` or the node id everywhere (finding 7). |
+| **1 node** | **raft-native** (E5) | about 0.5–1 s (one leader transfer), plus two confirm stalls while the new node syncs (E8; clients stay connected): ≤1 GB about 1 s + 2 s; 5 GB about 5 s + 5–6 s; about 1 s per GB per window. These stalls are not new: v2.12.0 + etcd is the same. Today's rsync is a full outage for the final rsync, the IP move and the start, so raft-native is better up to roughly 10–20 GB. Above that, fix finding 3 first or plan an off-peak window. | 2 voters with a quorum of 2 from promote to remove (seconds): losing either node in that window = down until it's back | If the old node dies during the window, the service is down until it's back. Large data: finding 2 can turn the sync into an 8–11 s outage. | 1. New VM D at a new IP, same version, same `password`, `seeds=<old>`, started.<br>2. `POST /api/cluster/members {"address":"D:5680"}`.<br>3. Poll `GET /api/cluster` until D has `in_isr=true` (and `caught_up`).<br>4. `POST /api/cluster/members/D:5680/promote` (retry on 409 Not caught up).<br>5. `POST /api/cluster/transfer-leadership {"target":"D:5680"}` and poll until `leader`=D (or `lavinmqctl transfer_leadership --wait`).<br>6. Move DNS/IP to D.<br>7. `DELETE /api/cluster/members/<old>:5680`.<br>8. Stop the old node and wipe it.<br>Pass `host:5680` or the node id everywhere (finding 7). |
 | **3 / 5 nodes, healthy node** | **raft-native at a new address** (E3), optionally pre-seeded with rsync and `.raft_state` deleted (E3h) | follower: none beyond the join stalls (about 1–2 s per GB at the leader). Leader: one transfer, 0.6 s, plus about 2 s of forwarded-client errors (finding 6). | Never below 3 voters: the learner doesn't count until promoted. | Large data: findings 2 and 3. Consider a temporarily higher `election_timeout`, and do it off-peak until fixed. | Same steps 1–8, with `seeds` = the current members. Transfer only if the old node is the leader. Keep the "all replicas in sync" check before each step. |
 | **3 / 5 nodes, keep the name/IP** | raft-native at the same address (E4a): stop the old node, remove its id, start the new one, add, promote | as above | **Reduced for the whole sync** (3 nodes: 2 voters, no failure tolerated) | Same as above, plus the window | Stop the old node, then `DELETE /api/cluster/members/<old id>`, wipe or new disk, move the IP, start, add, wait `in_isr`, promote. Adding before the removal gets 409 "Another member has that address". |
 | **dead node** | remove its id, add a new one (E6) | none for a dead follower. Dead leader: failover, about 2 s. | Reduced until the new node is promoted | None found | `DELETE` the dead id (by `node_id`, the address may not resolve), then E3 steps 1–4. This replaces today's block for multi-node etcd clusters. |
@@ -128,9 +149,7 @@ pushing it to large instances, findings 2 and 3 should be fixed, or worked aroun
 
 ## Not tested, or limited
 
-- **5 GB data size**: not run. An early bug in my prefill script filled the session's disk (an unbounded
-  `lavinmqperf -C 0`), so I kept data to ≤3 GB × 4 nodes. 1 GB and 3 GB give the trend (sync 4.2 s → 20.7 s on a
-  shared disk, leader hash stall 1.0 → 3.1 s).
+- **5 GB**: measured for the join stall (E8, single node plus a learner), but not for the 3-node E3 flow. An early bug in my prefill script filled the session disk, so E3 stayed at ≤3 GB × 4 nodes.
 - **Leader CPU during sync**: `ps %cpu` is a lifetime average, so it isn't meaningful. What was observed instead:
   confirms stopped and the HTTP API timed out on the leader during the hashing phases.
 - Real VMs with separate disks and an IP move; nginx with PROXY protocol over unix sockets; mixed versions; etcd

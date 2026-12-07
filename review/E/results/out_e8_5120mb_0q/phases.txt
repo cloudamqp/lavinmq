@@ -1,0 +1,11 @@
+16:02:25.04770Z  WARN lmq.clustering.runner No leader available
+16:02:27.61735Z  INFO lmq.clustering.server In-sync replicas: [1185365948]
+16:03:08.94892Z  INFO lmq.clustering.follower[follower: "127.0.0.1:53906"] Accepted ID qrtcde
+16:03:08.94800Z  INFO lmq.clustering.follower[follower: "127.0.0.1:53906"] Calculating hashes for 1292 files
+16:03:14.18401Z  INFO lmq.clustering.follower[follower: "127.0.0.1:53906"] File list sent (1292 files)
+16:03:14.23292Z  INFO lmq.clustering.follower[follower: "127.0.0.1:53906"] 1292 files requested
+16:03:30.16167Z  INFO lmq.clustering.follower[follower: "127.0.0.1:53906"] Uploaded all 1292 files
+16:03:30.17342Z  INFO lmq.clustering.follower[follower: "127.0.0.1:53906"] Calculating hashes for 1292 files
+16:03:30.17679Z  INFO lmq.clustering.follower[follower: "127.0.0.1:53906"] File list sent (1292 files)
+16:03:33.65218Z  INFO lmq.clustering.follower[follower: "127.0.0.1:53906"] 0 files requested
+16:03:33.65266Z  INFO lmq.clustering.server[follower: "127.0.0.1:53906"] In-sync replicas: [1618839266, 1185365948]

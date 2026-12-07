@@ -1,0 +1,12 @@
+16:03:59.82756Z  WARN lmq.clustering.runner No leader available
+16:04:01.68501Z  INFO lmq.clustering.server In-sync replicas: [551771733]
+16:04:13.84054Z  INFO lmq.clustering.follower[follower: "127.0.0.1:36384"] Accepted ID ribzep
+16:04:13.84060Z  INFO lmq.clustering.follower[follower: "127.0.0.1:36384"] Calculating hashes for 10008 files
+16:04:14.24852Z  INFO lmq.clustering.follower[follower: "127.0.0.1:36384"] File list sent (10008 files)
+16:04:14.27896Z  INFO lmq.clustering.follower[follower: "127.0.0.1:36384"] 10008 files requested
+16:04:14.84223Z  INFO lmq.clustering.follower[follower: "127.0.0.1:36384"] Uploaded all 10008 files
+16:04:14.85688Z  INFO lmq.clustering.follower[follower: "127.0.0.1:36384"] Calculating hashes for 10008 files
+16:04:14.86380Z  INFO lmq.clustering.follower[follower: "127.0.0.1:36384"] File list sent (10008 files)
+16:04:15.04454Z  INFO lmq.clustering.follower[follower: "127.0.0.1:36384"] 1 files requested
+16:04:15.04521Z  INFO lmq.clustering.follower[follower: "127.0.0.1:36384"] Uploaded all 1 files
+16:04:15.04532Z  INFO lmq.clustering.server[follower: "127.0.0.1:36384"] In-sync replicas: [1663378945, 551771733]

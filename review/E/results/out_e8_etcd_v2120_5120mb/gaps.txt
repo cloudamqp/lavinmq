@@ -1,0 +1,10 @@
+16:08:18.154 gap 5.044s before id=2514
+16:08:24.068 gap 0.372s before id=5414
+16:08:25.695 gap 0.52s before id=6154
+16:08:28.655 gap 0.782s before id=7501
+16:08:31.331 gap 0.416s before id=9024
+16:08:32.672 gap 0.402s before id=9701
+16:08:34.390 gap 0.477s before id=10520
+16:08:34.837 gap 0.448s before id=10521
+16:08:41.892 gap 6.19s before id=11416
+16:08:45.172 done confirmed=13184 published=13184 max_gap=6.19s

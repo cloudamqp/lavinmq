@@ -1,0 +1,1 @@
+confirmed=7491 drained=7491 missing=0 duplicates=0 unconfirmed_present=0

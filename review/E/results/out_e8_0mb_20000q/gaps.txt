@@ -1,0 +1,5 @@
+16:05:09.584 gap 1.46s before id=3105
+16:05:10.167 gap 0.509s before id=3272
+16:05:13.135 gap 0.912s before id=4553
+16:05:18.100 done confirmed=7491 published=7491 max_gap=1.46s
+http_timeouts_on_poller=2
