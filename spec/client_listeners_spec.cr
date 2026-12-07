@@ -206,12 +206,32 @@ describe LavinMQ::ClientListeners do
       header.should eq v2_header
     end
 
-    it "strips the PROXY header of an untrusted source" do
+    it "closes a connection with the PROXY header of an untrusted source" do
+      config = listener_config
+      config.tcp_proxy_protocol = true
+      config.proxy_protocol_trusted_sources = LavinMQ::IPMatcher.parse_list("10.9.9.9")
+      leader = TCPServer.new("127.0.0.1", 0)
+      listeners = LavinMQ::ClientListeners.new(config).tap { |l| l.leader = leader_at("127.0.0.1", {"amqp" => leader.local_address.port}) }
+      listeners.bind(tls_context, nil, nil)
+      listeners.listen
       {LB_V1_HEADER.to_slice, proxy_v2_header_with_tlvs}.each do |lb_header|
-        header, client_address = forward_through_follower(lb_header, trusted: "10.9.9.9")
-        String.new(header).match(OWN_V1_HEADER).should_not be_nil
-        String.new(header).should contain " #{client_address.port} "
+        socket = TCPSocket.new("127.0.0.1", config.amqp_port)
+        socket.read_timeout = 5.seconds
+        socket.write lb_header
+        socket.write AMQP_START.to_slice
+        read = begin
+          socket.read(Bytes.new(1))
+        rescue ex : IO::TimeoutError
+          raise ex
+        rescue IO::Error # reset, as what was sent wasn't read
+          0
+        end
+        read.should eq 0
+        socket.close
       end
+    ensure
+      listeners.try &.close
+      leader.try &.close
     end
 
     it "sends its own header in place of a LOCAL header" do

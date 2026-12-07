@@ -22,9 +22,6 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     @elected_leader = BoolChannel.new(false)
     # Closed by #stop
     @stopped = Channel(Nil).new
-    # Once elected, see #run, or stopped, the follower monitor makes no
-    # replication client
-    @follow_lock = Mutex.new
   end
 
   def run(& : Replicator? -> _)
@@ -44,8 +41,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     win_election(lease_released) || return
     @elected_leader.set(true)
     ensure_in_isr!
-    @follow_lock.synchronize { @repli_client.swap(nil) }.try &.close
-    leader_changed # connections wait for this node to serve
+    stop_following # connections wait for this node to serve
     # A stop before this point, e.g. while the replication client closed, must
     # not make this node leader: it would set the ISR to only itself and exit
     if @stopping.get
@@ -54,19 +50,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     end
     @announced_leader.set(true)
     execute_shell_command(@config.clustering_on_leader_elected, "leader_elected")
-    replicator = new_replicator
-    listener = bind_listener
-    begin
-      yield replicator
-      if socket = listener
-        unless @stopping.get
-          spawn(name: "Clustering listener") { replicator.listen(socket) }
-          listener = nil # the listener fiber owns the socket
-        end
-      end
-    ensure
-      listener.try &.close
-    end
+    start_serving { |replicator| yield replicator }
     lease_released.wait # until #stop releases the lease
   rescue Etcd::LeaseAlreadyExists
     Log.fatal { "Cluster ID #{@id.to_s(36)} used by another node" }
@@ -98,12 +82,9 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   @announced_leader = Atomic(Bool).new(false)
 
   private def stop
-    client = @follow_lock.synchronize do
-      @stopping.set(true)
-      @repli_client.swap(nil)
-    end
+    @follow_lock.synchronize { @stopping.set(true) }
     @stopped.close
-    client.try &.close
+    stop_following
     @releasing_lease.set(true)
     release_lease
   end
@@ -142,13 +123,8 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   private def follow_leader_changes
     @etcd.elect_listen("#{@config.clustering_etcd_prefix}/leader") do |uri|
       if repli_client = @repli_client.get # is currently following a leader
-        if repli_client.follows? uri
-          next # if lost connection to etcd we continue follow the leader as is
-        else
-          repli_client.close
-          @repli_client.compare_and_set(repli_client, nil)
-          leader_changed
-        end
+        next if repli_client.follows? uri # if lost connection to etcd we continue follow the leader as is
+        stop_following
       end
       if uri.nil? # no leader yet
         Log.warn { "No leader available" }
@@ -176,7 +152,8 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
       end
       r = @follow_lock.synchronize do
         next if @elected_leader.value || @stopping.get # e.g. while waiting for the secret
-        Clustering::Client.new(@config, @id, secret, ->leader_changed).tap { |c| @repli_client.set(c) }
+        @client_listeners.leader = Clustering::Client::Leader.parse(URI.parse(uri))
+        @repli_client.set(Clustering::Client.new(@config, @id, secret))
       end
       return unless r
       spawn r.follow(uri), name: "Clustering client #{uri}"
