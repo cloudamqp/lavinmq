@@ -1,4 +1,5 @@
 require "../spec_helper"
+require "log/spec"
 
 describe LavinMQ::HTTP::Server do
   describe "LavinMQ-Version header" do
@@ -352,6 +353,22 @@ describe LavinMQ::HTTP::Server do
         body = JSON.parse(response.body)
         keys = ["filtered_count", "items", "item_count", "page", "page_size", "total_count"]
         keys.each { |k| body.as_h.keys.should contain(k) }
+      end
+    end
+
+    it "truncates a result without paging and logs it" do
+      with_http_server do |http, s|
+        vhost = s.vhosts["/"]
+        LavinMQ::HTTP::MAX_PAGE_SIZE.times do |i|
+          vhost.declare_exchange("ex-#{i}", "direct", durable: false, auto_delete: false)
+        end
+        total = vhost.exchanges.size
+        Log.capture("lmq.http", :warn) do |logs|
+          response = http.get("/api/exchanges/%2F")
+          response.status_code.should eq 200
+          JSON.parse(response.body).as_a.size.should eq LavinMQ::HTTP::MAX_PAGE_SIZE
+          logs.check(:warn, "Result set truncated: #{LavinMQ::HTTP::MAX_PAGE_SIZE}/#{total}")
+        end
       end
     end
   end

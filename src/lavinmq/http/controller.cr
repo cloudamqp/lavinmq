@@ -19,12 +19,12 @@ module LavinMQ
       private abstract def register_routes
 
       private def page(context, items : Array(SortableJSON))
-        Controller.page(context, items, Log)
+        Controller.page(context, items)
       end
 
       # The list helpers are class methods: an instance method is compiled again for
       # every controller that calls it, these once per item type
-      def self.page(context, items : Array(SortableJSON), log : ::Log)
+      def self.page(context, items : Array(SortableJSON))
         params = context.request.query_params
         page_size = extract_page_size(context)
         search_term = extract_search_term(params)
@@ -38,14 +38,14 @@ module LavinMQ
               (states.nil? || i.state_match?(states))
           end
         end
-        items = sort(items, context, log)
+        items = sort(items, context)
         columns = params["columns"]?.try(&.split(','))
         JSON.build(context.response.output) do |json|
           if page = params["page"]?.try(&.to_i)
             json.object do
               item_count, filtered_count = json.field("items") do
                 start = (page - 1) * page_size
-                array_iterator_to_json(json, items, columns, start, page_size, log)
+                array_iterator_to_json(json, items, columns, start, page_size)
               end
               json.field("filtered_count", filtered_count)
               json.field("item_count", item_count)
@@ -55,19 +55,19 @@ module LavinMQ
               json.field("total_count", total_count)
             end
           else
-            written, total = array_iterator_to_json(json, items, columns, 0, MAX_PAGE_SIZE, log)
+            written, total = array_iterator_to_json(json, items, columns, 0, MAX_PAGE_SIZE)
             if total > MAX_PAGE_SIZE
-              log.warn { "Result set truncated: #{written}/#{total}" }
+              Log.warn { "Result set truncated: #{written}/#{total}" }
             end
           end
         end
         context
       end
 
-      private def self.sort(items, context, log)
+      private def self.sort(items, context)
         if sort_by = context.request.query_params.fetch("sort", nil).try &.split(".")
           begin
-            items = sort_by_key(items, sort_by, context, log)
+            items = sort_by_key(items, sort_by, context)
           rescue KeyError | TypeCastError
             bad_request(context, "Sort key #{sort_by.join(".")} is not valid")
           end
@@ -80,21 +80,21 @@ module LavinMQ
 
       # The keys are turned into Float64 or String before sorting, so that the sort
       # is compiled for those two types instead of for every item type
-      private def self.sort_by_key(items, sort_by, context, log)
+      private def self.sort_by_key(items, sort_by, context)
         # Find first non-nil value to determine the sort type
         sample_value = items.each do |item|
-          v = sort_key(item, sort_by, log)
+          v = sort_key(item, sort_by)
           break v unless v.nil?
         end
         order = case sample_value
                 when Number
-                  sorted_indexes(items.map { |i| sort_key(i, sort_by, log).as?(Number).try(&.to_f64) || 0.0 })
+                  sorted_indexes(items.map { |i| sort_key(i, sort_by).as?(Number).try(&.to_f64) || 0.0 })
                 when String
-                  sorted_indexes(items.map { |i| (sort_key(i, sort_by, log).as?(String) || "").downcase })
+                  sorted_indexes(items.map { |i| (sort_key(i, sort_by).as?(String) || "").downcase })
                 when Bool
-                  sorted_indexes(items.map { |i| sort_key(i, sort_by, log).as?(Bool) ? 1.0 : 0.0 })
+                  sorted_indexes(items.map { |i| sort_key(i, sort_by).as?(Bool) ? 1.0 : 0.0 })
                 when QueueState
-                  sorted_indexes(items.map { |i| (sort_key(i, sort_by, log).as?(QueueState) || QueueState::Closed).value.to_f64 })
+                  sorted_indexes(items.map { |i| (sort_key(i, sort_by).as?(QueueState) || QueueState::Closed).value.to_f64 })
                 when Nil
                   return items # all values are nil, nothing to sort
                 else
@@ -110,17 +110,17 @@ module LavinMQ
         end
       end
 
-      private def self.sort_key(item : SortableJSON, keys : Array(String), log)
-        if tuple = details(item, log)
+      private def self.sort_key(item : SortableJSON, keys : Array(String))
+        if tuple = details(item)
           dig(tuple, keys)
         end
       end
 
       # An item that can't be described any more (e.g. deleted meanwhile) is left out
-      private def self.details(item : SortableJSON, log)
+      private def self.details(item : SortableJSON)
         item.details_tuple
       rescue ex
-        log.warn(exception: ex) { "Could not list all items" }
+        Log.warn(exception: ex) { "Could not list all items" }
         nil
       end
 
@@ -135,13 +135,13 @@ module LavinMQ
 
       # Writes the page from *start* and returns {written, total}; an item that can't be
       # described is neither written nor counted, the next one takes its slot
-      private def self.array_iterator_to_json(json, items, columns : Array(String)?, start : Int, page_size : Int, log) : Tuple(Int32, Int32)
+      private def self.array_iterator_to_json(json, items, columns : Array(String)?, start : Int, page_size : Int) : Tuple(Int32, Int32)
         written = 0
         total = 0
         json.array do
           items.each do |o|
             if total >= start && written < page_size
-              tuple = details(o, log) || next
+              tuple = details(o) || next
               if columns
                 json.object do
                   columns.each do |col|
