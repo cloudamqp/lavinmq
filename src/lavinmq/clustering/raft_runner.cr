@@ -19,9 +19,6 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   @stop_signal = Channel(Nil).new
   # Set once, by the first #stop
   @stopped = Atomic(Bool).new(false)
-  # Held while setting @stopping or making a replication client, so none is
-  # made once stopping
-  @follow_lock = Mutex.new
   # Closed by the follower monitor once this node is a serving leader, so
   # only that fiber decides between replicating and promoting.
   @promoted = Channel(Nil).new
@@ -137,11 +134,8 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
 
   private def stop
     return if @stopped.swap(true)
-    client = @follow_lock.synchronize do
-      @stopping.set(true)
-      @repli_client.swap(nil)
-    end
-    client.try &.close
+    @follow_lock.synchronize { @stopping.set(true) }
+    stop_following
     # Before releasing #run, so the process can't exit while handing over
     hand_over_leadership
     @stop_signal.close
@@ -338,7 +332,8 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     end
     r = @follow_lock.synchronize do
       next if @stopping.get
-      Clustering::Client.new(@config, @id, password, ->leader_changed).tap do |c|
+      @client_listeners.leader = Clustering::Client::Leader.parse(URI.parse(uri))
+      Clustering::Client.new(@config, @id, password).tap do |c|
         c.member_check = -> { @node.self_member? }
         c.downgrade_allowed = false # raft clusters have no older nodes
         @repli_client.set(c)
@@ -349,11 +344,6 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     spawn r.follow(uri), name: "Clustering client #{uri}"
     SystemD.notify_ready
     false
-  end
-
-  private def stop_following : Nil
-    @repli_client.swap(nil).try &.close
-    leader_changed
   end
 
   private def current_leader_uri : String?

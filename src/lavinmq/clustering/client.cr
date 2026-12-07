@@ -108,8 +108,7 @@ module LavinMQ
       # fsynced yet, fsynced with the next fsync request (see #make_dirs)
       @created_dirs = Set(String).new
 
-      # *on_leader_change* is called after #leader changed
-      def initialize(@config : Config, @id : Int32, @password : String, @on_leader_change : Proc(Nil))
+      def initialize(@config : Config, @id : Int32, @password : String)
         System.maximize_fd_limit
         @data_dir = config.data_dir
         @files = Hash(String, File).new do |h, k|
@@ -127,21 +126,13 @@ module LavinMQ
         @checksums.restore
       end
 
-      @connected_leader = Atomic(Leader?).new(nil)
-
-      # The leader while connected to it. Client connections are forwarded to
-      # its host and advertised ports with a PROXY header the leader only
-      # accepts from followers that have authenticated, see ClientListeners.
-      # So nil until this one has, and while reconnecting.
-      def leader : Leader?
-        @connected_leader.get
-      end
+      @connected = Atomic(Bool).new(false)
 
       # Whether the leader's replication server has let this node in. A
-      # leader binds that listener after its client listeners, so it's
-      # serving then.
+      # leader accepts followers once its broker has started, so it serves
+      # then.
       def connected? : Bool
-        !@connected_leader.get.nil?
+        @connected.get
       end
 
       # Tells whether this node is part of the cluster, to explain why the
@@ -149,11 +140,6 @@ module LavinMQ
       # a membership.
       property member_check : Proc(Bool)? = nil
       property? downgrade_allowed = true
-
-      private def connected_leader=(leader : Leader?) : Nil
-        @connected_leader.set(leader)
-        @on_leader_change.call
-      end
 
       def follow(uri : String)
         follow(URI.parse(uri))
@@ -193,7 +179,7 @@ module LavinMQ
           Log.info { "Streaming changes" }
           stream_changes(socket, lz4)
         rescue ex : IO::Error | Error
-          self.connected_leader = nil
+          @connected.set(false)
           lz4.try &.close
           socket.try &.close
           break if @closed
@@ -271,9 +257,7 @@ module LavinMQ
         Log.info { "Connected" }
         authenticate(socket)
         Log.info { "Authenticated" }
-        # The leader trusts our PROXY headers from before it told us, and
-        # until the file list comes we may wait for another follower's sync
-        self.connected_leader = @leader.get
+        @connected.set(true)
         set_socket_opts(socket)
         full_sync(socket, lz4)
       end

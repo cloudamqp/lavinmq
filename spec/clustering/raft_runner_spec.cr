@@ -202,6 +202,7 @@ private class RunnerCluster
     @replication_listeners.delete(@configs.index!(config)).try &.close
     spawn(name: "runner spec #{runner.id}") do
       runner.run do
+        runner.broker_started # as the Launcher does
         @serving.send runner
         startup.call
       end
@@ -214,7 +215,6 @@ private class RunnerCluster
     end
   end
 
-  # The runner binds it once its startup is done, see Clustering::Runner#listen
   def start_all(startup : Proc(Nil) = -> { })
     @runners.each { |c| start(c, startup) }
   end

@@ -22,6 +22,10 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   getter id : Int32
 
   @repli_client = Atomic(Client?).new(nil)
+  # Serializes changes of the replication client, and of where client
+  # connections are forwarded. Once elected or stopped, the follower monitor
+  # makes no replication client.
+  @follow_lock = Mutex.new
   # Set by #stopping and #stop from the shutdown fiber, read by #run's and
   # the HTTP API's fibers
   @stopping = Atomic(Bool).new(false)
@@ -36,7 +40,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # *id*: this node's unique id, for tracking the ISR. The etcd backend keeps
   # it in .clustering_id, see .clustering_id, the raft backend in its raft
   # state, see RaftRunner. *client_listeners* are told the leader to forward
-  # client connections to, see #leader_changed.
+  # client connections to.
   def initialize(@config : Config, @id : Int32, @client_listeners : ClientListeners)
     @advertised_uri = Runner.advertised_uri(@config)
     Log.info { "ID: #{@id.to_s(36)}" }
@@ -54,9 +58,12 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     Server.new(@config, coordinator, @id).tap { |r| @replicator.set(r) }
   end
 
+  # Bound while the broker of a term this node leads starts, accepted on by
+  # #broker_started
+  @listener = Atomic(TCPServer?).new(nil)
+
   # Makes this term's replication server and yields it to the broker's
-  # startup, then accepts followers. Exits if *armed* fires and the startup
-  # doesn't stop.
+  # startup. Exits if *armed* fires and the startup doesn't stop.
   private def start_serving(armed : Channel, & : Server -> _) : Server
     started = Channel(Nil).new
     spawn(watchdog(started, "Lost leadership while starting to serve, and the startup didn't stop, exiting",
@@ -64,17 +71,12 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     execute_shell_command(@config.clustering_on_leader_elected, "leader_elected")
     # Once the replication client stored the checksums it restores
     replicator = new_replicator
-    # Bound before the broker starts, accepting once it has
-    listener = bind_listener
+    @listener.set(bind_listener)
     begin
       yield replicator
-      if (socket = listener) && !@stopping.get
-        spawn(name: "Clustering listener") { replicator.listen(socket) }
-        listener = nil # the listener fiber owns the socket
-      end
     ensure
       started.close
-      listener.try &.close
+      @listener.swap(nil).try &.close # #broker_started didn't take it
     end
     replicator
   end
@@ -84,6 +86,18 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     TCPServer.new(bind, @config.clustering_port)
   rescue ex : Socket::BindError
     abort "Error: #{ex.message}"
+  end
+
+  # Accepts followers before clients, so that the leader trusts the PROXY
+  # headers of the connections they forward as soon as possible
+  def broker_started : Nil
+    socket = @listener.swap(nil) || return
+    replicator = @replicator.get
+    if replicator.nil? || @stopping.get
+      socket.close
+    else
+      spawn(name: "Clustering listener") { replicator.listen(socket) }
+    end
   end
 
   # Disconnects the followers and stores the checksums, after the broker's
@@ -220,15 +234,16 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     exit 36 # 36 for CF (Cluster Follower)
   end
 
-  # Serializes #leader_changed's calls, so the last one tells the latest
-  # leader, whatever order they ran in
-  @leader_lock = Mutex.new
-
-  # After a change of the replication client, or of its leader host
-  private def leader_changed : Nil
-    @leader_lock.synchronize do
-      @client_listeners.leader = @repli_client.get.try &.leader
-    end
+  # Client connections wait until there's a leader to forward them to again.
+  # The replication client stays visible to a promotion until it's closed, as
+  # that waits for it to stop writing files.
+  private def stop_following : Nil
+    client = @follow_lock.synchronize do
+      @client_listeners.leader = nil
+      @repli_client.get
+    end || return
+    client.close
+    @repli_client.compare_and_set(client, nil)
   end
 
   # The replication client's while following
