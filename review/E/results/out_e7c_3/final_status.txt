@@ -1,0 +1,6 @@
+Leader: 127.0.0.2:5680 (term 2)
+In-sync replicas: qpsxpz, 6jsqmp, shgyoz
+address	node_id	role	in_isr	match_index	caught_up	leader
+127.0.0.1:5680	qpsxpz	voter	true	10	true	false
+127.0.0.2:5680	shgyoz	voter	true	10	true	true
+127.0.0.3:5680	6jsqmp	voter	true	10	true	false

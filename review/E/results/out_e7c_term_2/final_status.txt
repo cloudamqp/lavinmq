@@ -1,0 +1,6 @@
+Leader: 127.0.0.1:5680 (term 2)
+In-sync replicas: 7qux7s, 44gulx, yi0r52
+address	node_id	role	in_isr	match_index	caught_up	leader
+127.0.0.1:5680	yi0r52	voter	true	10	true	true
+127.0.0.2:5680	7qux7s	voter	true	10	true	false
+127.0.0.3:5680	44gulx	voter	true	10	true	false

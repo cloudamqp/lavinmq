@@ -1,0 +1,6 @@
+Leader: 127.0.0.2:5680 (term 2)
+In-sync replicas: cl9l8m, 3g6qb, jz1ejm
+address	node_id	role	in_isr	match_index	caught_up	leader
+127.0.0.1:5680	cl9l8m	voter	true	10	true	false
+127.0.0.2:5680	jz1ejm	voter	true	10	true	true
+127.0.0.3:5680	3g6qb	voter	true	10	true	false

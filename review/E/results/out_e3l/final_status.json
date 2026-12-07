@@ -1,0 +1,38 @@
+{
+    "leader": "127.0.0.4:5680",
+    "term": 2,
+    "isr": [
+        "9syqgt",
+        "x9senw",
+        "hobrqi"
+    ],
+    "members": [
+        {
+            "address": "127.0.0.1:5680",
+            "node_id": "9syqgt",
+            "role": "voter",
+            "in_isr": true,
+            "match_index": 14,
+            "caught_up": true,
+            "leader": false
+        },
+        {
+            "address": "127.0.0.2:5680",
+            "node_id": "x9senw",
+            "role": "voter",
+            "in_isr": true,
+            "match_index": 14,
+            "caught_up": true,
+            "leader": false
+        },
+        {
+            "address": "127.0.0.4:5680",
+            "node_id": "hobrqi",
+            "role": "voter",
+            "in_isr": true,
+            "match_index": 14,
+            "caught_up": true,
+            "leader": true
+        }
+    ]
+}

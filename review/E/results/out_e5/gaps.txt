@@ -1,0 +1,30 @@
+15:35:59.325 connected amqp://test:test@127.0.0.1
+15:36:05.817 gap 0.301s before id=3096
+15:36:06.530 gap 0.546s before id=3331
+15:36:06.717 error amqp://test:test@127.0.0.1: AMQP::Client::Connection::ClosedException CONNECTION_FORCED - Broker shutdown (320)
+15:36:07.022 error amqp://test:test@127.0.0.1: AMQP::Client::Error Invalid frame type 65
+15:36:07.407 connected amqp://test:test@127.0.0.1
+15:36:07.415 gap 0.701s before id=3698
+15:37:48.330 STALL no confirm for 10.3s on amqp://test:test@127.0.0.1, channel_closed=true conn_closed=true
+15:37:49.332 STALL no confirm for 11.3s on amqp://test:test@127.0.0.1, channel_closed=true conn_closed=true
+15:37:50.335 STALL no confirm for 12.3s on amqp://test:test@127.0.0.1, channel_closed=true conn_closed=true
+15:37:51.337 STALL no confirm for 13.3s on amqp://test:test@127.0.0.1, channel_closed=true conn_closed=true
+15:37:52.341 STALL no confirm for 14.3s on amqp://test:test@127.0.0.1, channel_closed=true conn_closed=true
+15:37:53.355 STALL no confirm for 15.3s on amqp://test:test@127.0.0.1, channel_closed=true conn_closed=true
+15:37:54.358 STALL no confirm for 16.3s on amqp://test:test@127.0.0.1, channel_closed=true conn_closed=true
+15:37:55.360 STALL no confirm for 17.3s on amqp://test:test@127.0.0.1, channel_closed=true conn_closed=true
+15:37:56.362 STALL no confirm for 18.3s on amqp://test:test@127.0.0.1, channel_closed=true conn_closed=true
+15:37:57.365 STALL no confirm for 19.3s on amqp://test:test@127.0.0.1, channel_closed=true conn_closed=true
+15:37:58.368 STALL no confirm for 20.3s on amqp://test:test@127.0.0.1, channel_closed=true conn_closed=true
+15:37:59.371 STALL no confirm for 21.3s on amqp://test:test@127.0.0.1, channel_closed=true conn_closed=true
+15:38:00.373 STALL no confirm for 22.3s on amqp://test:test@127.0.0.1, channel_closed=true conn_closed=true
+15:38:01.376 STALL no confirm for 23.3s on amqp://test:test@127.0.0.1, channel_closed=true conn_closed=true
+15:38:02.380 STALL no confirm for 24.3s on amqp://test:test@127.0.0.1, channel_closed=true conn_closed=true
+15:38:03.382 STALL no confirm for 25.3s on amqp://test:test@127.0.0.1, channel_closed=true conn_closed=true
+15:38:04.385 STALL no confirm for 26.3s on amqp://test:test@127.0.0.1, channel_closed=true conn_closed=true
+15:38:05.387 STALL no confirm for 27.3s on amqp://test:test@127.0.0.1, channel_closed=true conn_closed=true
+15:38:06.390 STALL no confirm for 28.3s on amqp://test:test@127.0.0.1, channel_closed=true conn_closed=true
+15:38:07.392 STALL no confirm for 29.3s on amqp://test:test@127.0.0.1, channel_closed=true conn_closed=true
+15:38:08.395 STALL no confirm for 30.3s on amqp://test:test@127.0.0.1, channel_closed=true conn_closed=true
+15:38:08.398 error amqp://test:test@127.0.0.1: Exception stalled
+15:38:08.598 done confirmed=49027 published=49158 max_gap=0.701s

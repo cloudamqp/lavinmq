@@ -1,0 +1,4 @@
+15:35:21.530 connected amqp://test:test@127.0.0.1
+15:35:36.800 gap 0.309s before id=7482
+15:35:37.592 gap 0.324s before id=7724
+15:35:42.740 done confirmed=10605 published=10605 max_gap=0.324s

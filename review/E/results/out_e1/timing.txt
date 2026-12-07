@@ -1,0 +1,1 @@
+rsync1=0.52s stop=0.12s rsync2=0.06s node_down=1.49s (stop->back in isr 1.38s)

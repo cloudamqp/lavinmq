@@ -1,0 +1,40 @@
+      1 2026-12-07T15:50:14.238995Z  INFO lmq.clustering.raft Leader: tcp://127.0.0.2:5679?amqp=5672&mqtt=1883&http=15672 (term 2)
+      1 2026-12-07T15:50:14.239813Z  INFO lmq.clustering.raft Leader: tcp://127.0.0.2:5679?amqp=5672&mqtt=1883&http=15672 (term 2)
+      1 2026-12-07T15:50:20.645903Z  INFO lmq.clustering.raft Leader: tcp://127.0.0.2:5679?amqp=5672&mqtt=1883&http=15672 (term 2)
+      1 2026-12-07T15:50:03.537913Z  INFO lmq.clustering.raft Leader: tcp://127.0.0.3:5679?amqp=5672&mqtt=1883&http=15672 (term 1)
+      1 2026-12-07T15:50:03.539367Z  INFO lmq.clustering.raft Leader: tcp://127.0.0.3:5679?amqp=5672&mqtt=1883&http=15672 (term 1)
+      1 2026-12-07T15:50:03.539456Z  INFO lmq.clustering.raft Leader: tcp://127.0.0.3:5679?amqp=5672&mqtt=1883&http=15672 (term 1)
+      1 2026-12-07T15:50:01.206319Z  INFO lmq.clustering.raft No raft state, starting as a new node with clustering id 8vxgyq. If this node was a member before, remove its old id from the cluster and add it again, see docs/clustering.md
+      1 2026-12-07T15:50:01.210947Z  INFO lmq.clustering.raft No raft state, starting as a new node with clustering id wzyao2. If this node was a member before, remove its old id from the cluster and add it again, see docs/clustering.md
+      1 2026-12-07T15:50:01.206978Z  INFO lmq.clustering.raft No raft state, starting as a new node with clustering id z5qplv. If this node was a member before, remove its old id from the cluster and add it again, see docs/clustering.md
+      1 2026-12-07T15:50:20.603628Z  INFO lmq.clustering.raft Node 8vxgyq moved from 127.0.0.3:5680 to 127.0.0.4:5680
+      1 2026-12-07T15:50:20.649377Z  INFO lmq.clustering.raft Node 8vxgyq moved from 127.0.0.3:5680 to 127.0.0.4:5680
+      1 2026-12-07T15:50:20.740481Z  INFO lmq.clustering.raft Node 8vxgyq moved from 127.0.0.3:5680 to 127.0.0.4:5680
+      1 2026-12-07T15:50:15.096441Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.3:5680 for this node's clustering id
+      1 2026-12-07T15:50:15.196936Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.3:5680 for this node's clustering id
+      1 2026-12-07T15:50:15.397546Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.3:5680 for this node's clustering id
+      1 2026-12-07T15:50:15.798090Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.3:5680 for this node's clustering id
+      1 2026-12-07T15:50:16.598597Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.3:5680 for this node's clustering id
+      1 2026-12-07T15:50:17.599540Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.3:5680 for this node's clustering id
+      1 2026-12-07T15:50:18.600762Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.3:5680 for this node's clustering id
+      1 2026-12-07T15:50:19.602033Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.3:5680 for this node's clustering id
+      1 2026-12-07T15:50:44.120777Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.4:5680 for this node's clustering id
+      1 2026-12-07T15:50:45.121391Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.4:5680 for this node's clustering id
+      1 2026-12-07T15:50:46.121917Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.4:5680 for this node's clustering id
+      1 2026-12-07T15:50:47.122456Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.4:5680 for this node's clustering id
+      1 2026-12-07T15:50:48.122901Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.4:5680 for this node's clustering id
+      1 2026-12-07T15:50:49.123508Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.4:5680 for this node's clustering id
+      1 2026-12-07T15:50:50.124008Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.4:5680 for this node's clustering id
+      1 2026-12-07T15:50:51.127714Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.4:5680 for this node's clustering id
+      1 2026-12-07T15:50:52.128170Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.4:5680 for this node's clustering id
+      1 2026-12-07T15:50:53.128657Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.4:5680 for this node's clustering id
+      1 2026-12-07T15:50:54.130471Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.4:5680 for this node's clustering id
+      1 2026-12-07T15:50:55.130783Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.4:5680 for this node's clustering id
+      1 2026-12-07T15:50:56.131116Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.4:5680 for this node's clustering id
+      1 2026-12-07T15:50:57.132185Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.4:5680 for this node's clustering id
+      1 2026-12-07T15:50:58.133371Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.4:5680 for this node's clustering id
+      1 2026-12-07T15:50:59.134737Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.4:5680 for this node's clustering id
+      1 2026-12-07T15:51:00.135125Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.4:5680 for this node's clustering id
+      1 2026-12-07T15:51:01.135935Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.4:5680 for this node's clustering id
+      1 2026-12-07T15:51:02.136386Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.4:5680 for this node's clustering id
+      1 2026-12-07T15:51:03.136893Z  WARN lmq.clustering.raft.transport Connection to 127.0.0.1:5680 refused: The peer is already connected with 127.0.0.4:5680 for this node's clustering id

@@ -1,0 +1,6 @@
+Leader: 127.0.0.2:5680 (term 2)
+In-sync replicas: wzyao2, 8vxgyq, z5qplv
+address	node_id	role	in_isr	match_index	caught_up	leader
+127.0.0.1:5680	wzyao2	voter	true	12	true	false
+127.0.0.2:5680	z5qplv	voter	true	12	true	true
+127.0.0.4:5680	8vxgyq	voter	true	12	true	false

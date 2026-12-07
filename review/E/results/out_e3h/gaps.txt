@@ -1,0 +1,9 @@
+15:56:55.896 connected amqp://test:test@127.0.0.1
+15:57:05.831 gap 1.02s before id=4459
+15:57:07.084 gap 1.205s before id=4988
+15:57:07.136 error amqp://test:test@127.0.0.1: AMQP::Client::Connection::ClosedException CONNECTION_FORCED - Broker shutdown (320)
+15:57:07.336 error amqp://test:test@127.0.0.2: AMQP::Client::Error Invalid frame type 65
+15:57:08.060 error amqp://test:test@127.0.0.1: AMQP::Client::Error Invalid frame type 65
+15:57:09.147 connected amqp://test:test@127.0.0.2
+15:57:09.156 gap 2.027s before id=5620
+15:57:19.762 done confirmed=10924 published=10926 max_gap=2.027s

@@ -1,0 +1,6 @@
+Leader: 127.0.0.1:5680 (term 2)
+In-sync replicas: dzhfxl, ago804, maw6ju
+address	node_id	role	in_isr	match_index	caught_up	leader
+127.0.0.1:5680	maw6ju	voter	true	10	true	true
+127.0.0.2:5680	ago804	voter	true	10	true	false
+127.0.0.3:5680	dzhfxl	voter	true	10	true	false

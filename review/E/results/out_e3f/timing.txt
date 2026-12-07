@@ -1,0 +1,1 @@
+add=1.08s sync(add->in_isr)=4.19s promote=20.80s transfer=0.00s remove+stop=12.53s total=38.61s

@@ -1,0 +1,11 @@
+A 15:50:06.084 connected amqp://test:test@127.0.0.3
+A 15:50:13.789 error amqp://test:test@127.0.0.3: AMQP::Client::Connection::ClosedException CONNECTION_FORCED - Broker shutdown (320)
+A 15:51:13.990 error amqp://test:test@127.0.0.3: AMQP::Client::Error::NetworkError Read timed out (127.0.0.3:5672)
+A 15:51:14.190 done confirmed=3110 published=3239 max_gap=0.0s
+B 15:50:06.089 connected amqp://test:test@127.0.0.1
+B 15:50:13.790 error amqp://test:test@127.0.0.1: AMQP::Client::Connection::ClosedException CONNECTION_FORCED - Broker shutdown (320)
+B 15:50:14.252 error amqp://test:test@127.0.0.2: AMQP::Client::Connection::ClosedException Connection closed by server host=127.0.0.2 user=test vhost=/
+B 15:50:14.453 error amqp://test:test@127.0.0.1: AMQP::Client::Error Invalid frame type 65
+B 15:50:14.654 connected amqp://test:test@127.0.0.2
+B 15:50:14.655 gap 2.353s before id=3237
+B 15:51:14.238 done confirmed=32899 published=33028 max_gap=2.353s

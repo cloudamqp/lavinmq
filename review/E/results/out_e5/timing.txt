@@ -1,0 +1,1 @@
+add+sync=1.96s promote=0.43s (2-voter window promote->remove 3.76s) transfer=0.32s

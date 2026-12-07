@@ -1,0 +1,2 @@
+A: confirmed=26721 drained=26721 missing=0 duplicates=0 unconfirmed_present=0
+B: confirmed=26818 drained=26818 missing=0 duplicates=0 unconfirmed_present=0

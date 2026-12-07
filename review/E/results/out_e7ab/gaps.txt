@@ -1,0 +1,2 @@
+15:42:48.642 connected amqp://test:test@127.0.0.2
+15:43:54.936 done confirmed=33147 published=33147 max_gap=0.0s

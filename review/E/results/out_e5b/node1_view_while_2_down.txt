@@ -1,0 +1,6 @@
+Leader: none (term 1)
+This node: 127.0.0.1:5680 (follower), its own view; only the leader knows how far members have caught up
+In-sync replicas: yijtb1, x81pmr
+address	node_id	role	in_isr	match_index	caught_up	leader
+127.0.0.1:5680	x81pmr	voter	true			false
+127.0.0.2:5680	yijtb1	voter	true			false

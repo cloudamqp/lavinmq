@@ -1,0 +1,47 @@
+{
+    "leader": "127.0.0.1:5680",
+    "term": 1,
+    "isr": [
+        "egdo62",
+        "fua05y",
+        "9ans1j"
+    ],
+    "members": [
+        {
+            "address": "127.0.0.1:5680",
+            "node_id": "9ans1j",
+            "role": "voter",
+            "in_isr": true,
+            "match_index": 8,
+            "caught_up": true,
+            "leader": true
+        },
+        {
+            "address": "127.0.0.2:5680",
+            "node_id": "hdyr39",
+            "role": "voter",
+            "in_isr": false,
+            "match_index": 7,
+            "caught_up": false,
+            "leader": false
+        },
+        {
+            "address": "127.0.0.3:5680",
+            "node_id": "egdo62",
+            "role": "voter",
+            "in_isr": true,
+            "match_index": 8,
+            "caught_up": true,
+            "leader": false
+        },
+        {
+            "address": "127.0.0.4:5680",
+            "node_id": "fua05y",
+            "role": "learner",
+            "in_isr": true,
+            "match_index": 8,
+            "caught_up": true,
+            "leader": false
+        }
+    ]
+}

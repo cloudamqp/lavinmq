@@ -1,0 +1,47 @@
+{
+    "leader": "127.0.0.1:5680",
+    "term": 3,
+    "isr": [
+        "drizwv",
+        "b925is",
+        "iaur"
+    ],
+    "members": [
+        {
+            "address": "127.0.0.1:5680",
+            "node_id": "iaur",
+            "role": "voter",
+            "in_isr": true,
+            "match_index": 19,
+            "caught_up": true,
+            "leader": true
+        },
+        {
+            "address": "127.0.0.2:5680",
+            "node_id": "l4a21a",
+            "role": "voter",
+            "in_isr": false,
+            "match_index": 0,
+            "caught_up": false,
+            "leader": false
+        },
+        {
+            "address": "127.0.0.3:5680",
+            "node_id": "drizwv",
+            "role": "voter",
+            "in_isr": true,
+            "match_index": 19,
+            "caught_up": true,
+            "leader": false
+        },
+        {
+            "address": "127.0.0.4:5680",
+            "node_id": "b925is",
+            "role": "voter",
+            "in_isr": true,
+            "match_index": 19,
+            "caught_up": true,
+            "leader": false
+        }
+    ]
+}

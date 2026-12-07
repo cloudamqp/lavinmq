@@ -1,0 +1,38 @@
+{
+    "leader": "127.0.0.4:5680",
+    "term": 2,
+    "isr": [
+        "ogwvuy",
+        "weyrxo",
+        "t8x4ke"
+    ],
+    "members": [
+        {
+            "address": "127.0.0.2:5680",
+            "node_id": "weyrxo",
+            "role": "voter",
+            "in_isr": true,
+            "match_index": 14,
+            "caught_up": true,
+            "leader": false
+        },
+        {
+            "address": "127.0.0.3:5680",
+            "node_id": "ogwvuy",
+            "role": "voter",
+            "in_isr": true,
+            "match_index": 14,
+            "caught_up": true,
+            "leader": false
+        },
+        {
+            "address": "127.0.0.4:5680",
+            "node_id": "t8x4ke",
+            "role": "voter",
+            "in_isr": true,
+            "match_index": 14,
+            "caught_up": true,
+            "leader": true
+        }
+    ]
+}

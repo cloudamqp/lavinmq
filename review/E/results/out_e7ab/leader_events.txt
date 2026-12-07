@@ -1,0 +1,5 @@
+2026-12-07T15:42:46.078567Z  INFO lmq.clustering.raft Leader: tcp://127.0.0.2:5679?amqp=5672&mqtt=1883&http=15672 (term 1)
+2026-12-07T15:42:46.078750Z  INFO lmq.clustering.runner Leader: tcp://127.0.0.2:5679?amqp=5672&mqtt=1883&http=15672
+2026-12-07T15:42:46.077398Z  INFO lmq.clustering.raft Leader: tcp://127.0.0.2:5679?amqp=5672&mqtt=1883&http=15672 (term 1)
+2026-12-07T15:42:46.078668Z  INFO lmq.clustering.raft Leader: tcp://127.0.0.2:5679?amqp=5672&mqtt=1883&http=15672 (term 1)
+2026-12-07T15:42:46.078795Z  INFO lmq.clustering.runner Leader: tcp://127.0.0.2:5679?amqp=5672&mqtt=1883&http=15672

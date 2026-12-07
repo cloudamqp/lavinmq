@@ -1,0 +1,78 @@
+== node 1 before
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.128"} 11
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.256"} 11
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.512"} 11
+lavinmq_raft_storage_save_duration_seconds_bucket{le="1.024"} 11
+lavinmq_raft_storage_save_duration_seconds_bucket{le="2.048"} 11
+lavinmq_raft_storage_save_duration_seconds_bucket{le="4.096"} 11
+lavinmq_raft_storage_save_duration_seconds_bucket{le="8.192"} 11
+lavinmq_raft_storage_save_duration_seconds_bucket{le="+Inf"} 11
+lavinmq_raft_storage_save_duration_seconds_sum 0.014342706
+lavinmq_raft_storage_save_duration_seconds_count 11
+== node 2 before
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.128"} 9
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.256"} 9
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.512"} 9
+lavinmq_raft_storage_save_duration_seconds_bucket{le="1.024"} 9
+lavinmq_raft_storage_save_duration_seconds_bucket{le="2.048"} 9
+lavinmq_raft_storage_save_duration_seconds_bucket{le="4.096"} 9
+lavinmq_raft_storage_save_duration_seconds_bucket{le="8.192"} 9
+lavinmq_raft_storage_save_duration_seconds_bucket{le="+Inf"} 9
+lavinmq_raft_storage_save_duration_seconds_sum 0.095325575
+lavinmq_raft_storage_save_duration_seconds_count 9
+== node 3 before
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.128"} 9
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.256"} 9
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.512"} 9
+lavinmq_raft_storage_save_duration_seconds_bucket{le="1.024"} 9
+lavinmq_raft_storage_save_duration_seconds_bucket{le="2.048"} 9
+lavinmq_raft_storage_save_duration_seconds_bucket{le="4.096"} 9
+lavinmq_raft_storage_save_duration_seconds_bucket{le="8.192"} 9
+lavinmq_raft_storage_save_duration_seconds_bucket{le="+Inf"} 9
+lavinmq_raft_storage_save_duration_seconds_sum 0.096183028
+lavinmq_raft_storage_save_duration_seconds_count 9
+== node 4 before
+== node 1 after_sync_promote
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.128"} 22
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.256"} 22
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.512"} 22
+lavinmq_raft_storage_save_duration_seconds_bucket{le="1.024"} 23
+lavinmq_raft_storage_save_duration_seconds_bucket{le="2.048"} 23
+lavinmq_raft_storage_save_duration_seconds_bucket{le="4.096"} 23
+lavinmq_raft_storage_save_duration_seconds_bucket{le="8.192"} 23
+lavinmq_raft_storage_save_duration_seconds_bucket{le="+Inf"} 23
+lavinmq_raft_storage_save_duration_seconds_sum 0.784110141
+lavinmq_raft_storage_save_duration_seconds_count 23
+== node 2 after_sync_promote
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.128"} 24
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.256"} 24
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.512"} 24
+lavinmq_raft_storage_save_duration_seconds_bucket{le="1.024"} 24
+lavinmq_raft_storage_save_duration_seconds_bucket{le="2.048"} 25
+lavinmq_raft_storage_save_duration_seconds_bucket{le="4.096"} 25
+lavinmq_raft_storage_save_duration_seconds_bucket{le="8.192"} 25
+lavinmq_raft_storage_save_duration_seconds_bucket{le="+Inf"} 25
+lavinmq_raft_storage_save_duration_seconds_sum 1.2423243920000002
+lavinmq_raft_storage_save_duration_seconds_count 25
+== node 3 after_sync_promote
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.128"} 21
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.256"} 21
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.512"} 21
+lavinmq_raft_storage_save_duration_seconds_bucket{le="1.024"} 21
+lavinmq_raft_storage_save_duration_seconds_bucket{le="2.048"} 22
+lavinmq_raft_storage_save_duration_seconds_bucket{le="4.096"} 22
+lavinmq_raft_storage_save_duration_seconds_bucket{le="8.192"} 22
+lavinmq_raft_storage_save_duration_seconds_bucket{le="+Inf"} 22
+lavinmq_raft_storage_save_duration_seconds_sum 1.2455314389999999
+lavinmq_raft_storage_save_duration_seconds_count 22
+== node 4 after_sync_promote
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.128"} 11
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.256"} 11
+lavinmq_raft_storage_save_duration_seconds_bucket{le="0.512"} 11
+lavinmq_raft_storage_save_duration_seconds_bucket{le="1.024"} 11
+lavinmq_raft_storage_save_duration_seconds_bucket{le="2.048"} 12
+lavinmq_raft_storage_save_duration_seconds_bucket{le="4.096"} 12
+lavinmq_raft_storage_save_duration_seconds_bucket{le="8.192"} 12
+lavinmq_raft_storage_save_duration_seconds_bucket{le="+Inf"} 12
+lavinmq_raft_storage_save_duration_seconds_sum 1.1410106040000003
+lavinmq_raft_storage_save_duration_seconds_count 12

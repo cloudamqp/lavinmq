@@ -1,0 +1,1 @@
+reduced-redundancy window (old stopped -> new voter) 5.34s

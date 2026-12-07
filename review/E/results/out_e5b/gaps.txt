@@ -1,0 +1,5 @@
+15:40:16.788 connected amqp://test:test@127.0.0.1
+15:40:33.719 error amqp://test:test@127.0.0.1: AMQP::Client::Connection::ClosedException INTERNAL_ERROR - Unexpected error, please report (541)
+15:40:43.079 connected amqp://test:test@127.0.0.1
+15:40:43.080 gap 10.64s before id=7956
+15:40:48.123 done confirmed=10347 published=10477 max_gap=10.64s

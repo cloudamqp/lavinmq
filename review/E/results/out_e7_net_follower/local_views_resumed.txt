@@ -1,0 +1,16 @@
+== node 1 local view
+Leader: 127.0.0.2:5680 (term 1, last heard from 0.1s ago)
+This node: 127.0.0.1:5680 (follower), its own view; only the leader knows how far members have caught up
+In-sync replicas: l0x2q5, jooqsg
+== node 2 local view
+Leader: 127.0.0.2:5680 (term 1)
+In-sync replicas: l0x2q5, jooqsg
+address	node_id	role	in_isr	match_index	caught_up	leader
+== node 3 local view
+Leader: 127.0.0.2:5680 (term 1, last heard from 50.2s ago)
+This node: 127.0.0.3:5680 (follower), its own view; only the leader knows how far members have caught up
+In-sync replicas: ojj8u8, l0x2q5, jooqsg
+== node 4 local view
+Leader: 127.0.0.2:5680 (term 1, last heard from 0.0s ago)
+This node: 127.0.0.4:5680 (follower), its own view; only the leader knows how far members have caught up
+In-sync replicas: l0x2q5, jooqsg

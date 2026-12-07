@@ -1,0 +1,14 @@
+15:41:48.232 connected amqp://test:test@127.0.0.1
+15:41:53.691 connection closed while waiting for confirm window
+15:41:53.691 error amqp://test:test@127.0.0.1: Exception closed
+15:41:53.892 error amqp://test:test@127.0.0.2: AMQP::Client::Error::NetworkError read (#<TCPSocket:0x7fa4a857bc80>): Connection reset by peer (127.0.0.2:5672)
+15:41:54.093 error amqp://test:test@127.0.0.3: AMQP::Client::Error::NetworkError read (#<TCPSocket:0x7fa4a857bb40>): Connection reset by peer (127.0.0.3:5672)
+15:41:54.293 error amqp://test:test@127.0.0.1: AMQP::Client::Error::NetworkError Error connecting to '127.0.0.1:5672': Connection refused (127.0.0.1:5672)
+15:41:54.612 error amqp://test:test@127.0.0.2: AMQP::Client::Error::NetworkError read (#<TCPSocket:0x7fa4a857b8c0>): Connection reset by peer (127.0.0.2:5672)
+15:41:54.813 error amqp://test:test@127.0.0.3: AMQP::Client::Error::NetworkError read (#<TCPSocket:0x7fa4a857b780>): Connection reset by peer (127.0.0.3:5672)
+15:41:55.013 error amqp://test:test@127.0.0.1: AMQP::Client::Error::NetworkError Error connecting to '127.0.0.1:5672': Connection refused (127.0.0.1:5672)
+15:41:55.220 connected amqp://test:test@127.0.0.2
+15:41:55.221 gap 1.992s before id=2630
+15:41:56.407 gap 0.309s before id=3070
+15:41:59.095 gap 0.574s before id=4281
+15:42:04.120 done confirmed=6949 published=7079 max_gap=1.992s
