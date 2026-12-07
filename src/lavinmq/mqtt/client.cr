@@ -132,6 +132,9 @@ module LavinMQ
       rescue ex : Protocol::Error::PacketDecode
         @log.warn(exception: ex) { "Packet decode error" }
         publish_will
+      rescue ex : UnexpectedPacket
+        @log.warn { ex.message }
+        publish_will
       rescue ex : ::IO::TimeoutError
         @log.warn { "Keepalive timeout (keepalive:#{@keepalive}): #{ex.message}" }
         publish_will
@@ -160,7 +163,7 @@ module LavinMQ
 
       def read_and_handle_packet
         packet = @io.read_packet
-        @log.trace { "Received packet:  #{packet.inspect}" }
+        @log.trace { "Received packet: #{packet.inspect}" }
         @recv_oct_count.add(packet.bytesize, :relaxed)
         vhost.add_recv_bytes(packet.bytesize.to_u64)
 
@@ -180,7 +183,7 @@ module LavinMQ
         when Protocol::Unsubscribe then recieve_unsubscribe(packet)
         when Protocol::PingReq     then receive_pingreq(packet)
         when Protocol::Disconnect  then return packet
-        else                            raise "received unexpected packet: #{packet}"
+        else                            raise UnexpectedPacket.new(packet)
         end
         packet
       end
