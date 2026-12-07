@@ -140,9 +140,11 @@ module LavinMQ::Clustering::Raft
     private record CheckTransfer, target : Int32?, reply : Channel(TransferCandidate | TransferRefusal)
     private record GetStatus, reply : Channel(Status)
     private record GetMetrics, reply : Channel(Metrics)
+    private record EtcdIsr, isr : Set(Int32)
     # A proposal that's answered once its entry is committed, or lost
     private record Pending, index : Int64, term : Int64, done : Bool ->
-    private alias Event = TransportEvent | Propose | ChangeMembership | Transfer | CheckTransfer | GetStatus | GetMetrics
+    private alias Event = TransportEvent | Propose | ChangeMembership | Transfer | CheckTransfer | GetStatus | GetMetrics |
+                          EtcdIsr
 
     # The leader's URI and whether it's this node, read together: read apart,
     # a node that lost its term in between looks like another node at its URI
@@ -179,6 +181,7 @@ module LavinMQ::Clustering::Raft
     @id : Int32
     @logged_trust_moved = false
     @logged_bootstrap_wait : BootstrapWait? = nil
+    @etcd_isr_requested = false
     # Metrics, only touched by the event loop
     # The leader and term last counted as a leader change: the same node
     # elected again in a later term is a change too
@@ -188,15 +191,17 @@ module LavinMQ::Clustering::Raft
     @save_count = 0_u64
     @save_sum = 0.0
 
-    # The id is the one in `storage`, see Storage#load_or_create
+    # The id is the one in `storage`, see Storage#load_or_create.
+    # *etcd_id* and *etcd_isr* are for the first leader after a migration
+    # from etcd, see Core#etcd_isr=.
     def initialize(@address : String, seeds : Enumerable(String), uri : String,
                    @storage : Storage, @election_timeout : Time::Span, heartbeat_interval : Time::Span,
-                   has_data = false, prior_in_sync = false,
+                   has_data = false, etcd_id : Int32? = nil, @etcd_isr : (-> Set(Int32))? = nil,
                    @execution_context : Fiber::ExecutionContext = Fiber::ExecutionContext.current)
       state = storage.load || raise ArgumentError.new("No raft state in #{storage.path}")
       @id = state.node_id
       @core = Core.new(@id, @address, seeds, uri, election_timeout, heartbeat_interval,
-        Time.instant, state, has_data: has_data, prior_in_sync: prior_in_sync)
+        Time.instant, state, has_data: has_data, etcd_id: etcd_id)
       @seeds = seeds.to_set << @address
       @term = @core.term
       @committed_isr = @core.committed_isr
@@ -458,6 +463,8 @@ module LavinMQ::Clustering::Raft
         event.reply.send build_status
       in GetMetrics
         event.reply.send build_metrics
+      in EtcdIsr
+        @core.etcd_isr = event.isr
       end
     end
 
@@ -599,6 +606,7 @@ module LavinMQ::Clustering::Raft
       log_seeds_if_different(committed)
       log_trust_moved
       log_bootstrap_wait
+      request_etcd_isr if @core.bootstrap_wait.try &.etcd_isr_unread?
       removed.each do |id|
         Log.info { "Node #{id.to_s(36)} was removed from the cluster" }
         # Broker code, keep it off the raft context
@@ -622,6 +630,18 @@ module LavinMQ::Clustering::Raft
         end
       else
         Log.info { "Leader found, counting only voters at their listed addresses again" }
+      end
+    end
+
+    # Reads it once, off the event loop, as etcd may be slow or gone. Empty
+    # when it can't be read: nothing tells whose data is current then.
+    private def request_etcd_isr : Nil
+      return if @etcd_isr_requested
+      @etcd_isr_requested = true
+      read = @etcd_isr
+      Fiber::ExecutionContext.default.spawn(name: "raft etcd ISR") do
+        @events.send EtcdIsr.new(read.try(&.call) || Set(Int32).new)
+      rescue Channel::ClosedError
       end
     end
 
