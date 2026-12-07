@@ -769,9 +769,12 @@ describe LavinMQ::Clustering::RaftRunner do
       leader.step_down(LavinMQ::Clustering::RaftRunner::Transfer.new(other.id, cluster.address(other), term - 1))
       receive_within(cluster.demotions, 1.second).should be_nil
       leader.node.leader?.should be_true
-      # and it doesn't get in the way of one requested now
-      leader.coordinator.update_isr(cluster.runners.map(&.id).to_set)
-      plan = leader.request_transfer(cluster.address(other)).as(LavinMQ::Clustering::RaftRunner::Transfer)
+      # and it doesn't get in the way of one requested now. The ISR the
+      # replicator keeps, as it would overwrite one set here while followers sync.
+      wait_for(10.seconds) { leader.node.committed_isr == cluster.runners.map(&.id).to_set }
+      plan = leader.request_transfer(cluster.address(other))
+      plan.should be_a(LavinMQ::Clustering::RaftRunner::Transfer)
+      plan = plan.as(LavinMQ::Clustering::RaftRunner::Transfer)
       leader.step_down(plan)
       receive_within(cluster.demotions, 5.seconds).should eq({leader, false})
       cluster.next_leader.should eq other
@@ -782,7 +785,7 @@ describe LavinMQ::Clustering::RaftRunner do
     with_runners do |cluster|
       cluster.start_all
       leader = cluster.next_leader
-      leader.coordinator.update_isr(cluster.runners.map(&.id).to_set)
+      wait_for(10.seconds) { leader.node.committed_isr == cluster.runners.map(&.id).to_set }
       gone, other = cluster.runners.reject(leader)
       gone.shutdown { }
       sleep 500.milliseconds # longer than the election timeout
