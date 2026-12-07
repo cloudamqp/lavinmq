@@ -1,0 +1,2 @@
+1796674794.5006628 connected amqp://t:t@127.0.0.1 gen=1
+published_attempted=58000 confirmed=58000 nack_or_unconfirmed_on_close=0 late_confirms_on_abandoned_conn=0 outages=0 max_down=0 avg_down=0 still_down=false

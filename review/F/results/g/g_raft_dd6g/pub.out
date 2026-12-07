@@ -1,0 +1,9 @@
+2026-12-07T20:36:13.535562Z  ERROR - amqp.client.connection: connection closed unexpectedly: Closed stream
+Closed stream (IO::Error)
+  from ?? in 'unbuffered_read'
+  from /usr/share/crystal/src/io/buffered.cr:272:12 in 'read'
+  from /usr/share/crystal/src/io.cr:570:20 in 'read_greedy'
+  from /usr/share/crystal/src/io.cr:548:13 in 'read_loop'
+  from /usr/share/crystal/src/fiber.cr:165:11 in 'run'
+
+published_attempted=53000 confirmed=53000 nack_or_unconfirmed_on_close=0 late_confirms_on_abandoned_conn=0 outages=0 max_down=0 avg_down=0 still_down=false

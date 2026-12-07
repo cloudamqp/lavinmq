@@ -1,0 +1,7 @@
+== g_etcd_backlog 90s Average consume rate: 0 msgs/s
+confirms: confirmed=77400; gaps between confirm progress (s): p50=0.10 p99=0.85 max=1.45; >1s: 1, >5s: 0
+amqp ping (s): p50=0.00 p99=0.45 max=0.57 errors=0
+http /api/overview (s): p50=0.00 p99=0.52 max=0.57 non-200=0
+leader step-downs in node logs: 0
+server 'Heartbeat timeout' closes: 0
+leader timeline: 2  leaderless_s(polled; for etcd = etcd key unreadable within 1s, not necessarily leaderless)=0.0

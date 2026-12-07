@@ -1,0 +1,5 @@
+1796676108.5497684 connected amqp://t:t@127.0.0.1 gen=1
+1796676119.601023 error amqp://t:t@127.0.0.1 gen=1 Channel::ClosedError: Channel is closed
+1796676119.7017686 connected amqp://t:t@127.0.0.2 gen=2
+1796676121.1048672 recovered downtime=1.504 via amqp://t:t@127.0.0.2
+published_attempted=16200 confirmed=16107 nack_or_unconfirmed_on_close=93 late_confirms_on_abandoned_conn=0 outages=1 max_down=1.504 avg_down=1.504 still_down=false

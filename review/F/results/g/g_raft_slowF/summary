@@ -1,0 +1,7 @@
+== g_raft_slowF 90s slow node: 1 (leader at start: 2)
+confirms: confirmed=15500; gaps between confirm progress (s): p50=0.25 p99=1.00 max=1.10; >1s: 8, >5s: 0
+amqp ping (s): p50=0.01 p99=0.51 max=0.51 errors=0
+http /api/overview (s): p50=0.24 p99=0.95 max=1.00 non-200=0
+leader step-downs in node logs: 0
+server 'Heartbeat timeout' closes: 0
+leader timeline: 2  leaderless_s(polled; for etcd = etcd key unreadable within 1s, not necessarily leaderless)=0.0

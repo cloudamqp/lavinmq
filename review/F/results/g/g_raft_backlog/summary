@@ -1,0 +1,7 @@
+== g_raft_backlog 90s Average consume rate: 0 msgs/s
+confirms: confirmed=76500; gaps between confirm progress (s): p50=0.10 p99=0.90 max=1.25; >1s: 5, >5s: 0
+amqp ping (s): p50=0.00 p99=0.56 max=0.60 errors=0
+http /api/overview (s): p50=0.00 p99=0.58 max=0.67 non-200=0
+leader step-downs in node logs: 0
+server 'Heartbeat timeout' closes: 0
+leader timeline: 2  leaderless_s(polled; for etcd = etcd key unreadable within 1s, not necessarily leaderless)=0.0

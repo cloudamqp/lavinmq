@@ -168,7 +168,36 @@ def consume(path, uri)
   puts "consumed=#{n}"
 end
 
+# Broker responsiveness: basic.qos round trip every 0.5 s on a dedicated connection
+# (heartbeat HB); logs "ts latency_s" or "ts error ...", reconnects on errors.
+def ping(path, secs, uris)
+  f = File.open(path, "w")
+  deadline = Time.instant + secs.seconds
+  ui = 0
+  while Time.instant < deadline
+    uri = uris[ui % uris.size]; ui += 1
+    begin
+      conn = AMQP::Client.new(uri + "?heartbeat=#{ENV.fetch("HB", "10")}").connect
+      ch = conn.channel
+      while Time.instant < deadline
+        t = Time.instant
+        ch.basic_qos(1)
+        f.puts "#{now_s.round(3)} #{(Time.instant - t).total_seconds.round(4)}"
+        f.flush
+        sleep 0.5.seconds
+      end
+      conn.close rescue nil
+    rescue ex
+      f.puts "#{now_s.round(3)} error #{uri} #{ex.class}: #{ex.message}"
+      f.flush
+      sleep 0.2.seconds
+    end
+  end
+  f.close
+end
+
 case ARGV[0]
 when "publish" then publish(ARGV[1], ARGV[2].to_i, ARGV[3], ARGV[4..])
 when "consume" then consume(ARGV[1], ARGV[2])
+when "ping"    then ping(ARGV[1], ARGV[2].to_i, ARGV[3..])
 end

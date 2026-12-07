@@ -1,0 +1,7 @@
+== g_etcd_slowF 90s slow node: 1 (leader at start: 2)
+confirms: confirmed=15600; gaps between confirm progress (s): p50=0.25 p99=0.80 max=2.05; >1s: 1, >5s: 0
+amqp ping (s): p50=0.01 p99=0.50 max=0.50 errors=0
+http /api/overview (s): p50=0.00 p99=0.50 max=2.00 non-200=0
+leader step-downs in node logs: 0
+server 'Heartbeat timeout' closes: 0
+leader timeline: 2  leaderless_s(polled; for etcd = etcd key unreadable within 1s, not necessarily leaderless)=0.0

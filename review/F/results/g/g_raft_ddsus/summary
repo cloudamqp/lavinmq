@@ -1,0 +1,7 @@
+== g_raft_ddsus 90s 
+confirms: confirmed=8100; gaps between confirm progress (s): p50=0.10 p99=65.31 max=65.31; >1s: 9, >5s: 1
+amqp ping (s): p50=0.00 p99=2.98 max=2.98 errors=1
+http /api/overview (s): p50=0.00 p99=57.71 max=57.71 non-200=0
+leader step-downs in node logs: 1
+server 'Heartbeat timeout' closes: 0
+leader timeline: 2 - - - - - - - - - - - - 2  leaderless_s(polled; for etcd = etcd key unreadable within 1s, not necessarily leaderless)=53.2

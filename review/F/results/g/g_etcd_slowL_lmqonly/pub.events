@@ -1,0 +1,2 @@
+1796675212.6404104 connected amqp://t:t@127.0.0.1 gen=1
+published_attempted=18600 confirmed=18600 nack_or_unconfirmed_on_close=0 late_confirms_on_abandoned_conn=0 outages=0 max_down=0 avg_down=0 still_down=false

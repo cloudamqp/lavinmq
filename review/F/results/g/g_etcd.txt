@@ -1,0 +1,39 @@
+== g_etcd_idle 60s 
+confirms: confirmed=58000; gaps between confirm progress (s): p50=0.10 p99=0.15 max=0.15; >1s: 0, >5s: 0
+amqp ping (s): p50=0.00 p99=0.00 max=0.00 errors=0
+http /api/overview (s): p50=0.00 p99=0.00 max=0.00 non-200=0
+server 'Heartbeat timeout' closes: 0
+leader timeline: 2  leaderless_s=0.0
+== g_etcd_ddsus 90s 
+confirms: confirmed=6400; gaps between confirm progress (s): p50=0.10 p99=11.27 max=11.27; >1s: 24, >5s: 4
+amqp ping (s): p50=0.00 p99=2.27 max=2.27 errors=0
+http /api/overview (s): p50=0.00 p99=3.32 max=3.32 non-200=0
+server 'Heartbeat timeout' closes: 0
+leader timeline: 2 - 2 - 2 - 2 - 2 - 2  leaderless_s=36.1
+== g_etcd_dd6g 60s dd6g done at 1796674957
+confirms: confirmed=53100; gaps between confirm progress (s): p50=0.10 p99=0.20 max=1.75; >1s: 3, >5s: 0
+amqp ping (s): p50=0.00 p99=0.93 max=1.37 errors=0
+http /api/overview (s): p50=0.00 p99=0.90 max=1.35 non-200=0
+server 'Heartbeat timeout' closes: 0
+leader timeline: 2  leaderless_s=0.0
+== g_etcd_backlog 90s Average consume rate: 0 msgs/s
+confirms: confirmed=77400; gaps between confirm progress (s): p50=0.10 p99=0.85 max=1.45; >1s: 1, >5s: 0
+amqp ping (s): p50=0.00 p99=0.45 max=0.57 errors=0
+http /api/overview (s): p50=0.00 p99=0.52 max=0.57 non-200=0
+leader step-downs in node logs: 0
+server 'Heartbeat timeout' closes: 0
+leader timeline: 2  leaderless_s(polled; for etcd = etcd key unreadable within 1s, not necessarily leaderless)=0.0
+== g_etcd_slowF 90s slow node: 1 (leader at start: 2)
+confirms: confirmed=15600; gaps between confirm progress (s): p50=0.25 p99=0.80 max=2.05; >1s: 1, >5s: 0
+amqp ping (s): p50=0.01 p99=0.50 max=0.50 errors=0
+http /api/overview (s): p50=0.00 p99=0.50 max=2.00 non-200=0
+leader step-downs in node logs: 0
+server 'Heartbeat timeout' closes: 0
+leader timeline: 2  leaderless_s(polled; for etcd = etcd key unreadable within 1s, not necessarily leaderless)=0.0
+== g_etcd_slowL 90s slow node: 2 (leader at start: 2)
+confirms: confirmed=18600; gaps between confirm progress (s): p50=0.25 p99=0.50 max=0.55; >1s: 0, >5s: 0
+amqp ping (s): p50=0.00 p99=0.17 max=0.25 errors=0
+http /api/overview (s): p50=0.00 p99=0.18 max=0.25 non-200=0
+leader step-downs in node logs: 0
+server 'Heartbeat timeout' closes: 0
+leader timeline: 2  leaderless_s(polled; for etcd = etcd key unreadable within 1s, not necessarily leaderless)=0.0

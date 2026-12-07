@@ -1,0 +1,6 @@
+2026-12-07T20:34:08.741037Z   INFO - amqp.client.connection: Connection closed by server: CONNECTION_FORCED - Broker shutdown (code 320)
+CONNECTION_FORCED - Broker shutdown (320)
+
+Summary:
+Average publish rate: 0 msgs/s
+Average consume rate: 91 msgs/s

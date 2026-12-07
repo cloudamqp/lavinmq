@@ -163,6 +163,69 @@ confirmed), but it should close with CONNECTION_FORCED like the normal step-down
 - `raft_leader_changes_seen_total` resets on restart, so it under-counts in kill loops.
 - With RTT > election timeout (800 ms one-way) raft can't work at all, as expected.
 
+## Slow disk: standalone vs etcd vs raft (round 3, `g.sh`)
+
+Same rig and filesystem (one ext4 disk without a journal, shared by all nodes). Each round:
+publisher with confirms at 1000 msg/s plus a consumer; an AMQP `basic.qos` ping every 0.5 s on
+a heartbeat-10 connection; `GET /api/overview` on node 1 every 0.5 s; leader timeline;
+step-downs counted from node logs. Loads: **ddsus** = sustained overwriting dd (buffered,
+~1 GB/s); **dd6g** = one 6 GB dd; **backlog** = the broker writes 2.5 GB of 1 MB persistent
+messages, no consumer; **slowF/slowL** = one node (a follower / the leader) in a cgroup-v1
+blkio throttle of 30 write IOPS, 4 MB/s with a direct-IO dd inside it, so its fsyncs take
+1.4–1.9 s (measured with `fsync_probe.py`). The other nodes' disks are healthy and with etcd the
+co-located member is throttled too. cgroup v2 `io.max` and device-mapper weren't available; v1
+blkio throttling does slow that process's fsyncs (verified: 20 IOPS → 300 ms per save).
+The message store exposes no fsync metric, so fsync latency comes from the probe. Raw output:
+`results/g/`.
+
+Columns: worst gap in confirm progress / leader step-downs / longest HTTP response (worst
+AMQP ping). Normal confirm progress interval is 0.10–0.25 s.
+
+| Load | Standalone | etcd 3-node | raft 3-node |
+|---|---|---|---|
+| idle | 0.15 s / – / 0.00 s | 0.15 s / 0 / 0.00 s | 0.15 s / 0 / 0.00 s |
+| ddsus 90 s | 2.65 s / – / 2.0 s (1.6 s) | 11.3 s / 0 / 3.3 s (2.3 s) | **65.3 s / 1 step-down, ~53 s leaderless / 57.7 s** (3.0 s, then conn lost) |
+| ddsus + 1–2 follower restarts (round 2) | – | 9.2 s / 0 | **113 s leaderless, 24 elections** |
+| dd6g | 1.1 s / – / 0.0 s | 1.75 s / 0 / 1.35 s | 1.9 s / 0 / 1.15 s |
+| backlog 2.5 GB | 0.25 s / – / 0.01 s | 1.45 s / 0 / 0.57 s | 1.25 s / 0 / 0.67 s |
+| follower full sync of 2.5 GB, ×4 (round 2) | – | 2.7 s / 0 of 4 | 5.4 s / **election 4 of 4** |
+| slowF (one follower's disk slow) | – | 2.05 s / 0 (LavinMQ only throttled); 1.0 s / 0 (with its etcd member) | 1.1 s / 0 / 1.0 s |
+| slowL (the leader's disk slow) | – | 0.55 s / 0 / 0.45 s | 0.55 s / 0 / 0.46 s |
+| slowL + 5 follower restarts | – | not run | 1.75 s / 0 / 1.5 s |
+
+No server-side "Heartbeat timeout" closed a connection in any round. The worst AMQP ping
+outside a raft outage was 3.0 s, far from a 10 s heartbeat's 20 s timeout. During the raft
+outage, connections are closed by the step-down and new ones wait in the listen backlog
+(HTTP took up to 57.7 s).
+
+Why raft fell over under ddsus without any fault injected: a follower missed the ack deadline
+and left the ISR (20:34:04). The ISR change needs a raft save on every voter, those took
+seconds, and the leader stepped down via check-quorum (20:34:08). Then no election could finish
+while every node's raft saves stayed slow. etcd went through the same ISR change without losing
+its leader.
+
+How realistic is it? The slow-one-node case (slowF/slowL) is the realistic production case: a
+node's own volume out of burst credit, or busy with its own backup. There raft and etcd behave
+the same, with no leader change. The all-nodes-slow case is harsher here than in production
+because one disk serves all three nodes. But replication makes write load correlated by design
+(every node writes the same message bytes, and a full sync writes GBs at once), and a fleet-wide
+job (backup, log shipping, an upgrade copying files) hits every node together. 1–2 s fsyncs
+during a GB-scale write burst are ordinary on cloud block storage (measured here: 0.5 s p99
+during one 6 GB dd, 3.2 s p50 under sustained writeback).
+
+Bottom line per situation:
+- **One slow node** (follower or leader): raft = etcd. Both keep their leader, gaps ≤ 2 s.
+  Compared with standalone, the cluster's confirm throughput drops to what the slowest ISR
+  member can ack (≈ 170–200 msg/s vs 1000). That's synchronous replication, the same for both
+  backends.
+- **All nodes' disks slow at once** (sustained writeback, follower full sync of GBs): raft is
+  **worse** than etcd. Raft loses its leader and stays leaderless for as long as the disks stay
+  slow (53–113 s here); etcd keeps its leader (worst gap 9–11 s). The cluster is worse than
+  standalone with both backends (standalone worst gap 2.65 s), and much worse with raft.
+- **Short burst** (one 6 GB dd) and **broker's own backlog writes**: raft = etcd, ≤ 2 s gaps,
+  slightly worse than standalone (≤ 1.1 s).
+- **Node crash / pause**: raft is **better** (failover 1.4–2.9 s vs 7–10 s; F1/F6).
+
 ## Not tested / limitations
 
 - etcd under the fsync shim: etcd is a Go binary using raw syscalls, so LD_PRELOAD can't slow

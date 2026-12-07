@@ -1,0 +1,39 @@
+2026-12-07T20:34:08.740994Z  ERROR - amqp.client.connection: connection closed unexpectedly: End of file reached
+End of file reached (IO::EOFError)
+  from ?? in 'read_loop'
+  from /usr/share/crystal/src/fiber.cr:165:11 in 'run'
+
+2026-12-07T20:34:08.747032Z   INFO - amqp.client.connection: Connection closed by server: CONNECTION_FORCED - Broker shutdown (code 320)
+2026-12-07T20:35:06.949605Z  ERROR - amqp.client.connection: connection closed unexpectedly: Closed stream
+Closed stream (IO::Error)
+  from ?? in 'unbuffered_read'
+  from /usr/share/crystal/src/io/buffered.cr:272:12 in 'read'
+  from /usr/share/crystal/src/io.cr:570:20 in 'read_greedy'
+  from /usr/share/crystal/src/io.cr:548:13 in 'read_loop'
+  from /usr/share/crystal/src/fiber.cr:165:11 in 'run'
+
+2026-12-07T20:35:06.949617Z  ERROR - amqp.client.connection: connection closed unexpectedly: Closed stream
+Closed stream (IO::Error)
+  from ?? in 'unbuffered_read'
+  from /usr/share/crystal/src/io/buffered.cr:272:12 in 'read'
+  from /usr/share/crystal/src/io.cr:570:20 in 'read_greedy'
+  from /usr/share/crystal/src/io.cr:548:13 in 'read_loop'
+  from /usr/share/crystal/src/fiber.cr:165:11 in 'run'
+
+2026-12-07T20:35:06.951489Z  ERROR - amqp.client.connection: connection closed unexpectedly: Closed stream
+Closed stream (IO::Error)
+  from ?? in 'unbuffered_read'
+  from /usr/share/crystal/src/io/buffered.cr:272:12 in 'read'
+  from /usr/share/crystal/src/io.cr:570:20 in 'read_greedy'
+  from /usr/share/crystal/src/io.cr:548:13 in 'read_loop'
+  from /usr/share/crystal/src/fiber.cr:165:11 in 'run'
+
+2026-12-07T20:35:11.414783Z  ERROR - amqp.client.connection: connection closed unexpectedly: Closed stream
+Closed stream (IO::Error)
+  from ?? in 'unbuffered_read'
+  from /usr/share/crystal/src/io/buffered.cr:272:12 in 'read'
+  from /usr/share/crystal/src/io.cr:570:20 in 'read_greedy'
+  from /usr/share/crystal/src/io.cr:548:13 in 'read_loop'
+  from /usr/share/crystal/src/fiber.cr:165:11 in 'run'
+
+published_attempted=8200 confirmed=8100 nack_or_unconfirmed_on_close=100 late_confirms_on_abandoned_conn=0 outages=1 max_down=60.133 avg_down=60.133 still_down=false

@@ -1,0 +1,6 @@
+== g_etcd_ddsus 90s 
+confirms: confirmed=6400; gaps between confirm progress (s): p50=0.10 p99=11.27 max=11.27; >1s: 24, >5s: 4
+amqp ping (s): p50=0.00 p99=2.27 max=2.27 errors=0
+http /api/overview (s): p50=0.00 p99=3.32 max=3.32 non-200=0
+server 'Heartbeat timeout' closes: 0
+leader timeline: 2 - 2 - 2 - 2 - 2 - 2  leaderless_s=36.1

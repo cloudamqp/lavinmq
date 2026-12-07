@@ -1,0 +1,11 @@
+1796676119.586 iter 1: leader=2 action=fkill
+1796676119.590 iter 1: killing follower 1
+1796676124.270 iter 2: leader=2 action=fkill
+1796676124.275 iter 2: killing follower 3
+1796676128.554 iter 3: leader=2 action=fkill
+1796676128.558 iter 3: killing follower 3
+1796676132.837 iter 4: leader=2 action=fkill
+1796676132.841 iter 4: killing follower 3
+1796676137.357 iter 5: leader=2 action=fkill
+1796676137.366 iter 5: killing follower 1
+1796676141.626 done

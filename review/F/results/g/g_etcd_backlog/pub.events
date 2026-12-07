@@ -1,0 +1,2 @@
+1796675013.6734219 connected amqp://t:t@127.0.0.1 gen=1
+published_attempted=77400 confirmed=77400 nack_or_unconfirmed_on_close=0 late_confirms_on_abandoned_conn=0 outages=0 max_down=0 avg_down=0 still_down=false
