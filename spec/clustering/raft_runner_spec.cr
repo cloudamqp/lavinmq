@@ -560,6 +560,32 @@ describe LavinMQ::Clustering::RaftRunner do
     end
   end
 
+  # A follower that switched to raft first saw itself in the etcd ISR, but the
+  # etcd leader went on confirming without it
+  it "elects by the etcd backend's ISR as the seeds agree on the first leader, not as each started",
+    tags: %w[etcd slow] do
+    with_etcd do
+      etcd = LavinMQ::Etcd.new("127.0.0.1:12379")
+      etcd.put("lavinmq/isr", [100, 200].join(',', &.to_s(36)))
+      with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300]) do |cluster|
+        etcd.put("lavinmq/isr", 200.to_s(36))
+        cluster.start_all
+        cluster.next_leader.should eq cluster.runners[1]
+      end
+    end
+  end
+
+  it "reads the etcd backend's ISR again until etcd answers", tags: %w[etcd slow] do
+    with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300]) do |cluster|
+      cluster.start_all
+      sleep 1.second # the seeds agree on reading it, and etcd doesn't answer
+      with_etcd do
+        LavinMQ::Etcd.new("127.0.0.1:12379").put("lavinmq/isr", 300.to_s(36))
+        cluster.next_leader(timeout: 15.seconds).should eq cluster.runners[2]
+      end
+    end
+  end
+
   it "reports raft metrics without a leader and while following", tags: "slow" do
     # Several nodes with data and no raft state can't elect a first leader.
     # All nodes start at once, a node started later could find its port taken.

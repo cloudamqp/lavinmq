@@ -133,7 +133,7 @@ private class StallingTransport < Raft::Transport
     id = @node_ids[to]
     case msg
     when Raft::SeedInfo
-      node.deliver Raft::SeedInfo.new(id, 0, 0, has_data: false, prior_in_sync: false)
+      node.deliver Raft::SeedInfo.new(id, 0, 0, has_data: false, etcd_id: nil)
     when Raft::RequestVote
       node.deliver Raft::VoteResponse.new(id, msg.term, true, pre_vote: msg.pre_vote)
     when Raft::AppendEntries
@@ -833,7 +833,8 @@ describe Raft::Codec do
       Raft::InstallSnapshot.new(1, 3, "tcp://a:5679", 8, 2, Set{42}),
       Raft::TimeoutNow.new(1, 3),
       Raft::CatchUp.new(2, 3, 8, 2, Set{42}, [Raft::Entry.new(3, Set{7})]),
-      Raft::SeedInfo.new(3, 0, 0, has_data: true, prior_in_sync: false),
+      Raft::SeedInfo.new(3, 0, 0, has_data: true, etcd_id: nil),
+      Raft::SeedInfo.new(3, 0, 0, has_data: true, etcd_id: 42),
     ] of Raft::Message
     msgs.each { |m| Raft::Codec.decode(Raft::Codec.encode(m)).should eq m }
   end

@@ -23,9 +23,10 @@ private class SimCluster
   @seeds : Array(String)
   @inflight = Deque(Tuple(Int32, Raft::Message)).new
 
-  # `data`: the nodes with broker data, `prior_in_sync`: those that were in
-  # the etcd backend's ISR, see Core#bootstrap_choice
-  def initialize(size : Int32, seed = 1, @data = [] of Int32, @prior_in_sync = [] of Int32)
+  # `data`: the nodes with broker data, each with its id as the one it had
+  # with etcd. `etcd_isr`: the etcd backend's ISR, given to a node that asks
+  # for it, as the Node reads it, see Core#etcd_isr=
+  def initialize(size : Int32, seed = 1, @data = [] of Int32, @etcd_isr = Set(Int32).new)
     (1..size).each { |id| @addresses[id] = "n#{id}" }
     @seeds = @addresses.values
     @addresses.each_key do |id|
@@ -139,6 +140,7 @@ private class SimCluster
     loop do
       @cores.each_value do |c|
         next if @crashed.includes?(c.id)
+        c.etcd_isr = @etcd_isr if c.bootstrap_wait.try &.etcd_isr_unread?
         if c.dirty?
           @disk[c.id] = c.hard_state
           c.persisted
@@ -169,7 +171,8 @@ private class SimCluster
   private def new_core(id, seed, state = nil)
     address = @addresses[id]
     Raft::Core.new(id, address, @seeds, "tcp://#{address}:5679", ELECTION, HEARTBEAT,
-      @now, state, Random.new(seed + id - 1), has_data: @data.includes?(id), prior_in_sync: @prior_in_sync.includes?(id))
+      @now, state, Random.new(seed + id - 1), has_data: @data.includes?(id),
+      etcd_id: (id if @data.includes?(id)))
   end
 end
 
@@ -184,7 +187,7 @@ end
 # Seeds without a log telling `core` so, as they do before the first leader
 private def announce_fresh(core : Raft::Core, ids : Enumerable(Int32), now : Time::Instant,
                            last_index = 0i64, data = [] of Int32) : Nil
-  ids.each { |i| core.step(Raft::SeedInfo.new(i, 0, last_index, data.includes?(i), false), now) }
+  ids.each { |i| core.step(Raft::SeedInfo.new(i, 0, last_index, data.includes?(i), (i if data.includes?(i))), now) }
 end
 
 private def three_voters : Raft::Membership
@@ -240,7 +243,7 @@ describe Raft::Core do
     sim = SimCluster.new(3, data: [1, 3])
     sim.advance(2.seconds)
     sim.leader.should be_nil
-    sim = SimCluster.new(3, data: [1, 3], prior_in_sync: [3])
+    sim = SimCluster.new(3, data: [1, 3], etcd_isr: Set{3})
     sim.run_until { sim.leader.try &.serving_leader? }
     sim.leader.should_not(be_nil).id.should eq 3
   end

@@ -51,9 +51,9 @@ module LavinMQ::Clustering::Raft
 
   # What a node without a log tells the seeds while there's no cluster yet,
   # so they can agree on the first leader, see Core#bootstrap_choice.
-  # `has_data`: it has broker data. `prior_in_sync`: it was in the ISR of
-  # the etcd backend before a migration.
-  record SeedInfo, from : Int32, term : Int64, last_index : Int64, has_data : Bool, prior_in_sync : Bool
+  # `has_data`: it has broker data. `etcd_id`: the clustering id it had with
+  # the etcd backend before a migration, to look up in its ISR.
+  record SeedInfo, from : Int32, term : Int64, last_index : Int64, has_data : Bool, etcd_id : Int32?
 
   alias Message = RequestVote | VoteResponse | AppendEntries | AppendResponse | InstallSnapshot | TimeoutNow |
                   CatchUp | SeedInfo
@@ -131,7 +131,12 @@ module LavinMQ::Clustering::Raft
         io.write_bytes msg.term, Format
         io.write_bytes msg.last_index, Format
         io.write_byte msg.has_data ? 1u8 : 0u8
-        io.write_byte msg.prior_in_sync ? 1u8 : 0u8
+        if etcd_id = msg.etcd_id
+          io.write_byte 1u8
+          io.write_bytes etcd_id, Format
+        else
+          io.write_byte 0u8
+        end
       end
     end
 
@@ -168,7 +173,9 @@ module LavinMQ::Clustering::Raft
         CatchUp.new(from, term, io.read_bytes(Int64, Format),
           io.read_bytes(Int64, Format), read_isr(io), read_entries(io, size), read_membership(io))
       when 8
-        SeedInfo.new(from, term, io.read_bytes(Int64, Format), read_bool(io), read_bool(io))
+        last_index = io.read_bytes(Int64, Format)
+        has_data = read_bool(io)
+        SeedInfo.new(from, term, last_index, has_data, read_bool(io) ? io.read_bytes(Int32, Format) : nil)
       else
         raise IO::Error.new("Unknown raft message type #{type}")
       end

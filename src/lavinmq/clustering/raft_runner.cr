@@ -45,31 +45,33 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     # Its raft state has its id from the first start, but no log until the
     # cluster has a first leader
     no_log = state.snapshot_index == 0 && state.entries.empty?
-    prior_in_sync = has_data && no_log && self.class.prior_in_sync?(config)
+    etcd_id = self.class.stored_clustering_id(config) if has_data && no_log
     super(config, state.node_id, client_listeners)
     @node = Raft::Node.new(@config.clustering_raft_address, @config.clustering_seed_addresses,
       @advertised_uri, storage,
       @config.clustering_election_timeout.milliseconds, @config.clustering_heartbeat_interval.milliseconds,
-      has_data: has_data, prior_in_sync: prior_in_sync, execution_context: raft_context)
+      has_data: has_data, etcd_id: etcd_id, etcd_isr: -> { self.class.etcd_isr(config) },
+      execution_context: raft_context)
     # The replication server of a term this node leads disconnects it
     @node.on_member_removed { |id| @replicator.get.try &.drop_follower(id) }
   end
 
-  # Whether this node was in the ISR of the etcd backend, read when it starts
-  # raft with broker data but no raft log, as after a migration, by the id it
-  # had there, in .clustering_id. That tells the nodes whose data is current,
-  # see Raft::Core#bootstrap_choice.
-  protected def self.prior_in_sync?(config : Config) : Bool
-    return false if config.clustering_seed_addresses.all?(config.clustering_raft_address)
-    id = stored_clustering_id(config) || return false
+  # The ISR of the etcd backend, by the clustering ids the nodes had there
+  # (in .clustering_id), read when several seeds have broker data but no
+  # raft log, as after a migration. It tells whose data is current, see
+  # Raft::Core#etcd_isr=. Empty if there's none, nil while etcd doesn't
+  # answer.
+  protected def self.etcd_isr(config : Config) : Set(Int32)?
     key = "#{config.clustering_etcd_prefix}/isr"
-    raw = Etcd.new(config.clustering_etcd_endpoints).try_get(key) || return false
-    in_sync = raw.split(',').any? { |i| i.to_i?(36) == id }
-    Log.info { "The etcd backend's ISR (#{raw}) #{in_sync ? "includes" : "doesn't include"} this node" }
-    in_sync
-  rescue ex : ArgumentError
+    raw = Etcd.new(config.clustering_etcd_endpoints).get_once(key) || return Set(Int32).new
+    Log.info { "The etcd backend's ISR: #{raw}" }
+    raw.split(',').compact_map(&.to_i?(36)).to_set
+  rescue ex : Etcd::Error
     Log.warn { "Can't read the etcd backend's ISR: #{ex.message}" }
-    false
+    nil
+  rescue ex : ArgumentError # invalid etcd_endpoints, won't get better
+    Log.warn { "Can't read the etcd backend's ISR: #{ex.message}" }
+    Set(Int32).new
   end
 
   # Checks that `target` (a clustering id or raft address, or without one any

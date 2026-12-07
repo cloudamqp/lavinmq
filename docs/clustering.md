@@ -130,7 +130,7 @@ A node without election state (`.raft_state` in the data dir) doesn't know wheth
 
 - If no node has broker data, the one with the lowest clustering id becomes leader.
 - If one node has broker data, it becomes leader, and the others sync it.
-- If several have broker data, they were in the etcd backend's ISR if that can be read, see [Migrating from etcd to raft](#migrating-from-etcd-to-raft), and one of those in it becomes leader. Otherwise nothing tells whose data is current, so no node becomes leader, and they log a warning. Keep the data dir of the node to lead and empty those of the others (they sync from the leader anyway), or point `etcd_endpoints` at the old etcd cluster.
+- If several have broker data, the seeds read the etcd backend's ISR, see [Migrating from etcd to raft](#migrating-from-etcd-to-raft), and one of those in it becomes leader. They read it once all of them are up, and again every 5 seconds while etcd doesn't answer. If there's no ISR in etcd, or none of them is in it, nothing tells whose data is current, so no node becomes leader, and they log a warning. Keep the data dir of the node to lead and empty those of the others (they sync from the leader anyway), or point `etcd_endpoints` at the old etcd cluster.
 
 A node with election state never takes part, and while a seed is down, or has election state, no first leader is elected: the cluster may already exist. A node with an empty data dir never becomes leader while another seed has data, so replaced nodes can't outvote the one with the data and make it sync their empty state. A cluster of a single node elects itself right away.
 
@@ -160,9 +160,11 @@ LavinMQ 3.0 removes the etcd backend, so migrate before upgrading to it. 3.0 can
 The migration needs a short full cluster downtime. All nodes have to switch backend at the same time, a cluster can't run with both.
 
 1. Stop all nodes, the followers first and the leader last, so the etcd ISR lists only the node with the most recent data.
-2. Add `seeds` (every node, which selects raft) and `password` (or `password_file`) to every node's config and open the raft port between the nodes. Keep `etcd_endpoints` and `etcd_prefix`, and etcd running, until the cluster has elected its first leader.
-3. Start all nodes. Each node with broker data reads `{etcd_prefix}/isr` from etcd once when it starts, and a node in it becomes the first leader, see [Forming a cluster](#forming-a-cluster). The others sync from it.
+2. Add `seeds` (every node, which selects raft) and `password` (or `password_file`) to every node's config and open the raft port between the nodes. Keep `etcd_endpoints` and `etcd_prefix` on every node, and etcd running, until the cluster has elected its first leader.
+3. Start all nodes. Once all of them are up the seeds read `{etcd_prefix}/isr` from etcd, and a node in it becomes the first leader, see [Forming a cluster](#forming-a-cluster). The others sync from it.
 4. Remove `etcd_endpoints` and `etcd_prefix`, raft doesn't use them once it has a leader.
+
+The followers can also be switched one at a time, each restarted with the raft config, and the leader last. They wait for the first leader without replicating, so until the leader is switched it's the only node with the latest data, and there's no failover. The downtime is the same: the leader's restart.
 
 Without etcd, empty the data dirs of all nodes but the former leader before starting them. Until the other nodes have synced, the first leader is the only one that can lead, so if it goes down the cluster waits for it to come back.
 

@@ -61,6 +61,9 @@ module LavinMQ::Clustering::Raft
     SeedsUnidentified
     SeedsSilent
     SeedHasElectionState
+    # Several seeds have broker data, and the etcd backend's ISR, which tells
+    # whose is current after a migration, is being read
+    EtcdIsrUnread
     # Nothing tells whose broker data is current, so it never resolves on its
     # own
     AmbiguousData
@@ -70,6 +73,7 @@ module LavinMQ::Clustering::Raft
       in SeedsUnidentified    then "waiting for every seed to be identified"
       in SeedsSilent          then "waiting to hear from every seed"
       in SeedHasElectionState then "a seed has election state"
+      in EtcdIsrUnread        then "reading the etcd backend's ISR"
       in AmbiguousData
         "several seeds have broker data but no election state, and none was in the ISR of the etcd backend"
       end
@@ -218,6 +222,7 @@ module LavinMQ::Clustering::Raft
     @seed_ids = Hash(String, Int32).new
     # What the seeds without a log told us, by clustering id
     @seed_info = Hash(Int32, SeedInfo).new
+    @etcd_isr : Set(Int32)? = nil
     # Peers connected to us right now, with the address they advertise
     @live = Hash(Int32, String).new
     # Everyone but ourselves that the latest membership lists, voters and learners
@@ -256,7 +261,7 @@ module LavinMQ::Clustering::Raft
     def initialize(@id : Int32, @address : String, seeds : Enumerable(String), @uri : String,
                    @election_timeout : Time::Span, @heartbeat_interval : Time::Span,
                    now : Time::Instant, state : HardState? = nil, @random : Random = Random.new,
-                   @has_data = false, @prior_in_sync = false)
+                   @has_data = false, @etcd_id : Int32? = nil)
       @seed_addresses = seeds.reject(@address).uniq!
       @now = now
       @leaderless_since = now
@@ -658,7 +663,16 @@ module LavinMQ::Clustering::Raft
     # no cluster yet, see #bootstrap_choice
     private def announce(id : Int32) : Nil
       return if latest_membership
-      send id, SeedInfo.new(@id, @term, last_index, @has_data, @prior_in_sync)
+      send id, SeedInfo.new(@id, @term, last_index, @has_data, @etcd_id)
+    end
+
+    # The etcd backend's ISR, by the clustering ids the nodes had there, read
+    # by the owner once #bootstrap_wait asks for it. Read when every seed is
+    # up, so it's the ISR the etcd cluster ended with, and the same on every
+    # seed.
+    def etcd_isr=(isr : Set(Int32)) : Nil
+      @etcd_isr = isr
+      changed
     end
 
     # The node that may become the first leader while no seed has a log, nil
@@ -667,7 +681,7 @@ module LavinMQ::Clustering::Raft
     # may already exist. A node with broker data goes before nodes without,
     # so a new node never takes over another's data. When several have data
     # there's no telling whose is current, unless they were in the etcd ISR
-    # before a migration. Among equals the lowest clustering id leads, so
+    # before a migration, see #etcd_isr=. Among equals the lowest clustering id leads, so
     # every node makes the same choice.
     def bootstrap_choice : Int32?
       bootstrap_state.as?(Int32)
@@ -684,13 +698,15 @@ module LavinMQ::Clustering::Raft
       return BootstrapWait::SeedsUnidentified unless seeds_identified?
       infos = @seed_ids.values.map { |id| @seed_info[id]? || return BootstrapWait::SeedsSilent }
       return BootstrapWait::SeedHasElectionState if infos.any? { |i| i.last_index > 0 }
-      nodes = infos.map { |i| {i.from, i.has_data, i.prior_in_sync} } << {@id, @has_data, @prior_in_sync}
+      nodes = infos.map { |i| {i.from, i.has_data, i.etcd_id} } << {@id, @has_data, @etcd_id}
       with_data = nodes.select(&.[1])
       candidates =
         case with_data.size
         when 0 then nodes
         when 1 then with_data
-        else        with_data.select(&.[2])
+        else
+          isr = @etcd_isr || return BootstrapWait::EtcdIsrUnread
+          with_data.select { |n| (id = n[2]) && isr.includes?(id) }
         end
       candidates.min_of?(&.[0]) || BootstrapWait::AmbiguousData
     end
