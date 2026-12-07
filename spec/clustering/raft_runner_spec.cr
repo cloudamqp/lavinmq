@@ -202,9 +202,9 @@ private class RunnerCluster
     @replication_listeners.delete(@configs.index!(config)).try &.close
     spawn(name: "runner spec #{runner.id}") do
       runner.run do
-        runner.broker_started # as the Launcher does
         @serving.send runner
         startup.call
+        runner.broker_started # after the broker's startup, as the Launcher does
       end
     rescue ex : SpecExit
       @exits.send({runner, ex.code})
