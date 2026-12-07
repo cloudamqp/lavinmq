@@ -155,7 +155,7 @@ If the leader fails, etcd coordinates leader election among ISR members. A faile
 
 ### Migrating from etcd to raft
 
-The migration needs a short full cluster downtime. All nodes have to switch backend at the same time, a cluster can't run with both.
+The migration needs a short downtime: a cluster can't serve with both backends, so it's down from when the leader stops until raft has elected its first leader.
 
 1. Stop all nodes, the followers first and the leader last, so the etcd ISR lists only the node with the most recent data.
 2. Add `seeds` (every node, which selects raft) and `password` (or `password_file`) to every node's config and open the raft port between the nodes. Keep `etcd_endpoints` and `etcd_prefix` on every node, and etcd running, until the cluster has elected its first leader.
