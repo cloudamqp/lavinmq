@@ -1,0 +1,13 @@
+== f6_stop_1_5
+published_attempted=323100 confirmed=323100 nack_or_unconfirmed_on_close=0 late_confirms_on_abandoned_conn=0 outages=0 max_down=0 avg_down=0 still_down=false
+confirmed=323100 consumed=323100 lost=0 dup_ids=0 dup_extra=0 unconfirmed_but_delivered=0
+downtimes(s): 
+confirm gaps >0.5s: 1.00 1.20 1.95 2.10 2.30 2.50 2.60 2.75 2.80 2.95 3.15 3.21 3.55 3.55 3.56 3.85 3.95 4.26 4.61 4.61 4.71 4.76 4.96 4.96 5.06 
+metrics before:
+n1 changes= term=
+n2 changes= term=
+n3 changes= term=
+metrics after:
+n1 changes= term=
+n2 changes= term=
+n3 changes= term=

@@ -1,0 +1,13 @@
+== f6_stop_7_12
+published_attempted=1026600 confirmed=1025100 nack_or_unconfirmed_on_close=1500 late_confirms_on_abandoned_conn=0 outages=15 max_down=2.94 avg_down=0.291 still_down=false
+confirmed=1025100 consumed=1025101 lost=0 dup_ids=0 dup_extra=0 unconfirmed_but_delivered=1
+downtimes(s): 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.102 0.102 0.102 0.102 0.102 0.104 0.105 2.94 
+confirm gaps >0.5s: 7.21 7.81 7.81 7.91 8.11 8.31 8.46 8.46 8.66 8.82 8.86 8.91 9.16 9.56 9.57 9.77 9.81 10.01 10.01 10.31 10.42 10.46 11.21 11.41 11.96 
+metrics before:
+n1 changes= term=
+n2 changes= term=
+n3 changes= term=
+metrics after:
+n1 changes= term=
+n2 changes= term=
+n3 changes= term=

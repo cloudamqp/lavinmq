@@ -39,8 +39,10 @@ Results branch: `review-f-failover-chaos`, directory `review/F/`.
 | F4 latency, raft port | FAIL above RTT ≈ 1 s | RTT 0.4/0.8 s stable; RTT 1.0 s never elects, also with ET 6000 (finding 2) |
 | F4 latency, replication port 300 ms one-way | PASS | stable, every confirm waits ≈ 1 RTT |
 | F5 slow `.raft_state` fsync | FAIL above ≈ 400 ms/fsync | see finding 3; 0 lost |
-| F6 etcd kill -9 leader | see below | |
-| F6 etcd SIGSTOP leader | see below | |
+| F6 etcd kill -9 leader ×50 | PASS | 1,493,301 confirmed, 0 lost, 0 dup; downtime **7.0–10.1 s** (avg 9.2) vs raft 1.4–2.9 s (avg 2.05) |
+| F6 etcd SIGSTOP leader 1–5 s ×25 | PASS | 323,100 confirmed, 0 lost; **no** leader change (lease outlives the stop), gap = stop length (1.0–5.1 s). Raft instead fails over at stops ≥ 1.5 s |
+| F6 etcd SIGSTOP leader 7–12 s ×25 | PASS | 1,025,100 confirmed, 0 lost, 0 confirms on the stalled connection; 15 leader changes; gaps 7.2–12.0 s |
+| F6 etcd rolling restart 1,2,3 ×5 | PASS | 555,401 confirmed, 0 lost; no gap > 0.5 s; ≈ 2.8 leader changes per rolling restart (raft 1.9) |
 | F7 5-node: kill 2, then a 3rd | PASS | 3/5: new leader in 1.5 s; 2/5: unavailable (leader steps down); back to 3/5: leader in 2 s; 359,600 confirmed, 0 lost |
 
 ## Findings
@@ -110,7 +112,7 @@ with etcd under the same shim (etcd has the same class of problem with its WAL f
 
 ### 4. Publishers get `541 INTERNAL_ERROR "please report"` when a leader steps down (should-fix, cosmetic)
 
-In F2 ~10 of 45 step-downs: `Coordinator::StaleLeadership` ("Replication is fenced, nothing
+Raft F2: ~10 of 45 step-downs; etcd F6 (7–12 s stops): 2 of 15, so it isn't raft specific: `Coordinator::StaleLeadership` ("Replication is fenced, nothing
 can be acknowledged", raised at src/lavinmq/clustering/server.cr:517 via `MessageStore#push`)
 reaches the generic `rescue ex : Exception` in src/lavinmq/amqp/client.cr:217, which logs an
 ERROR with stack trace and closes with INTERNAL_ERROR. No data issue (the publish isn't
@@ -130,3 +132,27 @@ confirmed), but it should close with CONNECTION_FORCED like the normal step-down
   followers reconnected (documented). Clients see "Invalid frame type 65" from that close.
 - `raft_leader_changes_seen_total` resets on restart, so it under-counts in kill loops.
 - With RTT > election timeout (800 ms one-way) raft can't work at all, as expected.
+
+## Not tested / limitations
+
+- etcd under slow fsync (F5 comparison): etcd is a Go binary using raw syscalls, so the
+  LD_PRELOAD shim can't slow its WAL fsync; no FUSE/dm-delay available.
+- Network faults between LavinMQ and etcd (F4 for the etcd backend) and etcd member loss.
+- etcd 3.4.30 instead of the 3.5 CloudAMQP runs; nginx/unix-socket front end not replicated
+  (clients connect over TCP to any node and get forwarded).
+- Everything ran on one 4-core host over loopback: absolute downtime numbers are indicative,
+  the raft vs etcd difference is what matters. The F5 shim slows only the raft state fsyncs,
+  not the message store's, so a real slow disk would be worse.
+- Mixed-version clusters and upgrade paths are other workstreams.
+
+## Files
+
+- `cluster.sh`, `etcd.sh`, `net.sh`, `delayproxy.py`, `slowfsync.c`: harness.
+- `dtool.cr`, `mqttpub.cr`, `diff.sh`, `gaps.sh`, `scenario.sh`, `mixed.sh`: load and verification.
+- `f1_loop.sh`, `f1_loop_v2.sh` (waits for a different leader, needed for etcd), `f3_loop.sh`,
+  `f4_loop.sh`, `f4_latency.sh`, `f5.sh`, `f5b.sh`, `f7.sh`: scenario drivers.
+- `repro_isr_deadlock.sh`, `f4_repro_noleader.sh`: finding 1 repro scripts; failing spec
+  `spec/clustering/raft/core_spec.cr` "elects an in-sync node when the other voter's log lags
+  behind the ISR" (on this branch; passes the pre-crash assertions, then no leader in 50
+  election timeouts).
+- `results/<scenario>/`: summaries, fault loop logs, leader timelines, node views.

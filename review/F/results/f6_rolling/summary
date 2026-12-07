@@ -1,0 +1,13 @@
+== f6_rolling
+published_attempted=555712 confirmed=555401 nack_or_unconfirmed_on_close=99 late_confirms_on_abandoned_conn=0 outages=15 max_down=0.111 avg_down=0.103 still_down=false
+confirmed=555401 consumed=555500 lost=0 dup_ids=0 dup_extra=0 unconfirmed_but_delivered=99
+downtimes(s): 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.101 0.102 0.104 0.106 0.11 0.111 
+confirm gaps >0.5s: 
+metrics before:
+n1 changes= term=
+n2 changes= term=
+n3 changes= term=
+metrics after:
+n1 changes= term=
+n2 changes= term=
+n3 changes= term=

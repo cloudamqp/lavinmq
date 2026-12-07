@@ -1,0 +1,13 @@
+== f6_kill
+published_attempted=1498220 confirmed=1493301 nack_or_unconfirmed_on_close=418 late_confirms_on_abandoned_conn=0 outages=50 max_down=10.064 avg_down=9.226 still_down=false
+confirmed=1493301 consumed=1493401 lost=0 dup_ids=0 dup_extra=0 unconfirmed_but_delivered=100
+downtimes(s): 7.034 7.646 7.935 7.941 7.944 7.944 7.945 7.945 8.545 8.855 8.864 8.866 9.136 9.136 9.139 9.14 9.144 9.147 9.149 9.15 9.154 9.441 9.442 9.443 9.444 9.445 9.445 9.446 9.447 9.447 9.448 9.449 9.45 9.45 9.451 9.456 9.456 9.758 10.04 10.042 10.044 10.046 10.047 10.05 10.054 10.055 10.056 10.056 10.063 10.064 
+confirm gaps >0.5s: 7.11 7.71 7.96 7.96 7.96 7.96 7.97 8.01 8.56 8.86 8.91 8.92 9.16 9.16 9.16 9.16 9.16 9.16 9.18 9.18 9.21 9.41 9.46 9.46 9.46 9.46 9.46 9.46 9.46 9.46 9.46 9.51 9.51 9.51 9.51 9.51 9.52 9.81 10.06 10.06 10.06 10.06 10.06 10.06 10.07 10.11 10.11 10.12 10.12 10.12 
+metrics before:
+n1 changes= term=
+n2 changes= term=
+n3 changes= term=
+metrics after:
+n1 changes= term=
+n2 changes= term=
+n3 changes= term=
