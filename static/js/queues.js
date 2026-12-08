@@ -19,7 +19,7 @@ const tableOptions = {
   search: true
 }
 const performMultiAction = (el) => {
-  const action = el.target.dataset.action
+  const action = el.currentTarget.dataset.action
   const elems = document.querySelectorAll('input[data-name]:checked')
   const totalCount = elems.length
   let performed = 0
@@ -52,7 +52,9 @@ const performMultiAction = (el) => {
 const multiSelectControls = document.getElementById('multiselect-controls')
 document.querySelectorAll('#multiselect-controls [data-action]')
   .forEach(e => e.addEventListener('click', performMultiAction))
-document.querySelector('#multiselect-controls .popup-close').addEventListener('click', () => {
+document.getElementById('multi-clear').addEventListener('click', () => {
+  document.querySelectorAll('input[data-name]:checked').forEach(el => { el.checked = false })
+  document.getElementById('multi-check-all').checked = false
   toggleMultiActionControls(false, 0)
 })
 const toggleMultiActionControls = (show, count) => {
@@ -66,7 +68,7 @@ const toggleMultiActionControls = (show, count) => {
 }
 const rowCheckboxChanged = (e) => {
   const checked = document.querySelectorAll('input[data-name]:checked')
-  toggleMultiActionControls(true, checked.length)
+  toggleMultiActionControls(checked.length > 0, checked.length)
 }
 document.getElementById('multi-check-all').addEventListener('change', (el) => {
   const checked = el.target.checked
