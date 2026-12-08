@@ -347,6 +347,37 @@ describe LavinMQ::Server do
     end
   end
 
+  it "doesn't log the password of a second StartOk" do
+    with_amqp_server do |s|
+      io = TCPSocket.new("localhost", amqp_port(s))
+      io.read_timeout = 5.seconds
+      io.write AMQ::Protocol::PROTOCOL_START_0_9_1.to_slice
+      io.flush
+      stream = AMQ::Protocol::Stream.new(io)
+      stream.next_frame.as(AMQ::Protocol::Frame::Connection::Start)
+      start_ok = AMQ::Protocol::Frame::Connection::StartOk.new(
+        AMQ::Protocol::Table.new, "PLAIN", "\u0000guest\u0000guest", "")
+      io.write_bytes start_ok, IO::ByteFormat::NetworkEndian
+      io.flush
+      tune = stream.next_frame.as(AMQ::Protocol::Frame::Connection::Tune)
+      io.write_bytes AMQ::Protocol::Frame::Connection::TuneOk.new(
+        channel_max: tune.channel_max, frame_max: tune.frame_max, heartbeat: 0_u16),
+        IO::ByteFormat::NetworkEndian
+      io.write_bytes AMQ::Protocol::Frame::Connection::Open.new("/"), IO::ByteFormat::NetworkEndian
+      io.flush
+      stream.next_frame.as(AMQ::Protocol::Frame::Connection::OpenOk)
+
+      Log.capture("lmq.amqp.client", :error) do |logs|
+        io.write_bytes start_ok, IO::ByteFormat::NetworkEndian
+        io.flush
+        stream.next_frame.as(AMQ::Protocol::Frame::Connection::Close)
+        logs.check(:error, "Not implemented frame=AMQ::Protocol::Frame::Connection::StartOk channel=0 reason=\"\"")
+      end
+    ensure
+      io.try &.close
+    end
+  end
+
   describe "invalid frame end" do
     it "should respond with frame error when routing key exceeds 255 bytes" do
       with_amqp_server do |s|
