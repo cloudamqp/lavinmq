@@ -32,7 +32,6 @@ module LavinMQ
 
     class Client < LavinMQ::Client
       include Stats
-      include SortableJSON
       include Persister::ConfirmTarget
 
       # A QoS 1 publish waiting for its PUBACK, which is sent once the

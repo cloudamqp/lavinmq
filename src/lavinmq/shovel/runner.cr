@@ -51,6 +51,10 @@ module LavinMQ
         end
       end
 
+      def inspect(io : IO)
+        io << "#<" << self.class << ": " << "@name=" << @name << " @vhost=" << @vhost.name << ">"
+      end
+
       def state
         @state
       end
