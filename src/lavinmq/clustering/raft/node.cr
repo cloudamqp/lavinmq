@@ -642,7 +642,16 @@ module LavinMQ::Clustering::Raft
       @etcd_isr_requested = true
       read = @etcd_isr || return
       Fiber::ExecutionContext.default.spawn(name: "raft etcd ISR") do
+        warned = false
         until isr = read.call
+          unless warned
+            Log.warn do
+              "No first leader: several seeds have broker data, and etcd, which has the ISR that tells whose is " \
+              "current, doesn't answer. Retrying. Start etcd, or empty the data dirs of all but one of them, see " \
+              "\"Forming a cluster\" in docs/clustering.md"
+            end
+            warned = true
+          end
           select
           when @stopped.receive? then break
           when timeout(ETCD_ISR_RETRY)

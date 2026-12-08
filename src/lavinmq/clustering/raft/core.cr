@@ -705,6 +705,9 @@ module LavinMQ::Clustering::Raft
         when 0 then nodes
         when 1 then with_data
         else
+          # Only nodes that were on etcd have an etcd id, so without one
+          # there's no ISR to read
+          return BootstrapWait::AmbiguousData if with_data.none?(&.[2])
           isr = @etcd_isr || return BootstrapWait::EtcdIsrUnread
           with_data.select { |n| (id = n[2]) && isr.includes?(id) }
         end
