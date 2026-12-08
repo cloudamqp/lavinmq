@@ -1,4 +1,5 @@
 require "../spec_helper"
+require "log/spec"
 
 describe LavinMQ::HTTP::ParametersController do
   describe "GET /api/parameters" do
@@ -421,6 +422,27 @@ describe LavinMQ::HTTP::ParametersController do
           JSON
         response = http.put("/api/parameters/shovel/%2f/test-shovel", body: body, headers: hdrs)
         response.status_code.should eq 201
+      end
+    end
+
+    it "should not log the URI credentials of a shovel it can't apply" do
+      with_http_server do |http, _s|
+        body = <<-JSON
+          {
+            "value": {
+              "src-uri": "amqp://someuser:hunter2@external-host",
+              "dest-uri": "amqp://someuser:hunter2@external-host",
+              "src-queue": "source-queue",
+              "dest-queue": "dest-queue",
+              "reconnect-delay": "soon"
+            }
+          }
+          JSON
+        Log.capture("lmq.*", :error) do |logs|
+          response = http.put("/api/parameters/shovel/%2f/test-shovel", body: body)
+          response.status_code.should eq 400
+          logs.check(:error, /could not be applied/).entry.message.should_not contain("hunter2")
+        end
       end
     end
   end
