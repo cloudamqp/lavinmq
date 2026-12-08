@@ -13,8 +13,17 @@ module LavinMQ
 
       @permission_revision = Atomic(UInt32).new(0_u32)
 
-      def inspect(io : IO)
-        io << "#<" << self.class << ": " << "@name=" << name << ">"
+      def to_s(io : IO) : Nil
+        io << name
+      end
+
+      # Leaves out the password
+      def inspect(io : IO) : Nil
+        io << "#<" << self.class << ": @name="
+        name.inspect(io)
+        io << ", @tags=["
+        tags.join(io, ", ")
+        io << "]>"
       end
 
       def details_tuple

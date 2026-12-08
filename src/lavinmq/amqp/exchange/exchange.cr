@@ -45,8 +45,16 @@ module LavinMQ
         self.as(Exchange).handle_arguments
       end
 
-      def inspect(io : IO)
-        io << "#<" << self.class << ": " << "@name=" << @name << " @vhost=" << @vhost.name << ">"
+      def to_s(io : IO) : Nil
+        io << @name
+      end
+
+      def inspect(io : IO) : Nil
+        io << "#<" << self.class << ": @name="
+        @name.inspect(io)
+        io << ", @vhost="
+        @vhost.name.inspect(io)
+        io << ", @durable=" << @durable << ">"
       end
 
       private def apply_policy_argument(key : String, value : JSON::Any) : Bool

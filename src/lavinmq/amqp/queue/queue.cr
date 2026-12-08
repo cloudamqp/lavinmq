@@ -519,8 +519,16 @@ module LavinMQ::AMQP
       data_dir
     end
 
-    def inspect(io : IO)
-      io << "#<" << self.class << ": " << "@name=" << @name << " @vhost=" << @vhost.name << ">"
+    def to_s(io : IO) : Nil
+      io << @name
+    end
+
+    def inspect(io : IO) : Nil
+      io << "#<" << self.class << ": @name="
+      @name.inspect(io)
+      io << ", @vhost="
+      @vhost.name.inspect(io)
+      io << ", @state=" << state.to_s << ">"
     end
 
     def self.generate_name
@@ -1170,14 +1178,14 @@ module LavinMQ::AMQP
       return false unless settings.reject_on_overflow?
       if ml = settings.max_length
         if @msg_store.size >= ml
-          @log.debug { "Overflow reject message msg=#{msg}" }
+          @log.debug { "Overflow reject message #{msg}" }
           return true
         end
       end
 
       if mlb = settings.max_length_bytes
         if @msg_store.bytesize + msg.bytesize >= mlb
-          @log.debug { " Overflow reject message msg=#{msg}" }
+          @log.debug { "Overflow reject message #{msg}" }
           return true
         end
       end

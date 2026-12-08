@@ -17,6 +17,12 @@ describe LavinMQ::Auth::User do
     end
   end
 
+  it "prints its name, and inspects with its tags but without the password" do
+    u = LavinMQ::Auth::User.create("username", "password", "sha256", [LavinMQ::Tag::Monitoring])
+    u.to_s.should eq "username"
+    u.inspect.should eq %(#<LavinMQ::Auth::User: @name="username", @tags=[Monitoring]>)
+  end
+
   describe "Permission cache" do
     it "should have initial revision of 0" do
       cache = LavinMQ::Auth::PermissionCache.new

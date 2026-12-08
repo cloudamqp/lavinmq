@@ -51,8 +51,17 @@ module LavinMQ
         end
       end
 
-      def inspect(io : IO)
-        io << "#<" << self.class << ": " << "@name=" << @name << " @vhost=" << @vhost.name << ">"
+      def to_s(io : IO) : Nil
+        io << @name
+      end
+
+      # Leaves out the source and destination, whose URIs hold passwords
+      def inspect(io : IO) : Nil
+        io << "#<" << self.class << ": @name="
+        @name.inspect(io)
+        io << ", @vhost="
+        @vhost.name.inspect(io)
+        io << ", @state=" << @state << ">"
       end
 
       def state
