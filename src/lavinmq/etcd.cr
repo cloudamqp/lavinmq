@@ -248,7 +248,7 @@ module LavinMQ
       end
       response_finished = true
     ensure
-      tcp.close unless response_finished # the server will otherwise keep sending chunks
+      close_socket(tcp) unless response_finished # the server will otherwise keep sending chunks
     end
 
     private def read_chunks(tcp) : String
@@ -334,12 +334,22 @@ module LavinMQ
           raise ex # don't retry, lease needs to be re-created
         rescue ex : Error
           Log.warn { "Service Unavailable at #{conn.address}, #{ex.message}, retrying" }
-          conn.socket.close rescue nil
+          close_socket(conn.socket) rescue nil
           sleep 0.1.seconds
         ensure
-          @lock.synchronize { @connections.push(conn) } unless conn.socket.closed?
+          release(conn)
         end
       end
+    end
+
+    # Out of line: blocks yielded to with_tcp and read_chunks inline their
+    # ensure clauses at every exit, and a close on IO dispatches over all IO types
+    private def release(conn : Connection) : Nil
+      @lock.synchronize { @connections.push(conn) } unless conn.socket.closed?
+    end
+
+    private def close_socket(socket : IO) : Nil
+      socket.close
     end
 
     private def connect : Connection
