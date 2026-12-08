@@ -704,14 +704,17 @@ module LavinMQ::Clustering::Raft
         case with_data.size
         when 0 then nodes
         when 1 then with_data
-        else
-          # Only nodes that were on etcd have an etcd id, so without one
-          # there's no ISR to read
-          return BootstrapWait::AmbiguousData if with_data.none?(&.[2])
-          isr = @etcd_isr || return BootstrapWait::EtcdIsrUnread
-          with_data.select { |n| (id = n[2]) && isr.includes?(id) }
+        else        in_etcd_isr(with_data) || return BootstrapWait::EtcdIsrUnread
         end
       candidates.min_of?(&.[0]) || BootstrapWait::AmbiguousData
+    end
+
+    # The nodes in the etcd backend's ISR, nil while it's unread. Only nodes
+    # that were on etcd have an etcd id, so without one there's none to read.
+    private def in_etcd_isr(nodes : Array({Int32, Bool, Int32?})) : Array({Int32, Bool, Int32?})?
+      return [] of {Int32, Bool, Int32?} if nodes.none?(&.[2])
+      isr = @etcd_isr || return
+      nodes.select { |n| (id = n[2]) && isr.includes?(id) }
     end
 
     private def handle_request_vote(msg : RequestVote, now : Time::Instant) : Nil
