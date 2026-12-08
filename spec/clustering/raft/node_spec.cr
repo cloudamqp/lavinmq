@@ -171,11 +171,15 @@ end
 
 # Runs a membership change on the current leader, again on the next one if
 # leadership moved first
+# Asks whoever leads, again when leadership moved before the change was
+# committed (Lost), which the next leader may still commit (Pending, then
+# AlreadyMember)
 private def on_current_leader(cluster, & : Raft::Node -> Raft::MembershipError?) : Raft::MembershipError?
   result = nil
   wait_for(5.seconds) do
     result = yield cluster.wait_for_leader
-    !result.in?(Raft::MembershipError::NotLeader, Raft::MembershipError::NotServing)
+    !result.in?(Raft::MembershipError::NotLeader, Raft::MembershipError::NotServing,
+      Raft::MembershipError::Lost, Raft::MembershipError::Pending)
   end
   result
 end
@@ -432,7 +436,7 @@ describe Raft::Node do
       addr, _ = c.start_extra(40, [c.address(0)])
       # With its 100 ms election timeout a loaded runner can move leadership
       # between finding the leader and asking it, so ask whoever leads then
-      on_current_leader(c, &.add_learner(addr)).should be_nil
+      on_current_leader(c, &.add_learner(addr)).in?(nil, Raft::MembershipError::AlreadyMember).should be_true
       membership = c.wait_for_leader.membership.should_not(be_nil)
       membership.learners.should eq Set{40}
       membership.addresses[40].should eq addr
