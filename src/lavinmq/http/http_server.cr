@@ -26,12 +26,12 @@ module LavinMQ
       getter handler : ::HTTP::Handler
 
       # Requests over *control_path*, the lavinmqctl socket, are authenticated
-      # as the direct user. *metrics* writes the runner's own metrics, see
+      # as the direct user. *runner* writes its own metrics, see
       # Runner#write_metrics.
       def initialize(@server : LavinMQ::Server, @amqp_server : LavinMQ::AMQP::Server, @mqtt_server : LavinMQ::MQTT::Server,
                      cluster : Clustering::ClusterAdmin? = nil,
                      control_path = Config.instance.control_unix_path,
-                     metrics : Proc(PrometheusWriter, Nil)? = nil)
+                     runner : LavinMQ::Runner? = nil)
         handlers = [
           (::HTTP::LogHandler.new(log: Log) if Log.level == ::Log::Severity::Debug),
           StrictTransportSecurity.new,
@@ -42,7 +42,7 @@ module LavinMQ
           AuthHandler.new(@server.authenticator, @server.users.direct_user, control_path),
           ApiErrorHandler.new,
           RequireUserHandler.new,
-          PrometheusController.new(@server, require_authentication: true, metrics: metrics),
+          PrometheusController.new(@server, require_authentication: true, runner: runner),
           ApiDefaultsHandler.new,
           MainController.new(@server, @amqp_server, @mqtt_server),
           DefinitionsController.new(@server),
