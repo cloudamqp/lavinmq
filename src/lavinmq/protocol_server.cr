@@ -229,7 +229,7 @@ module LavinMQ
     # TCP listeners, not as unexpected with a backtrace.
     private def tls_conn_info(client, remote_addr) : ConnectionInfo?
       extract_conn_info(client)
-    rescue ex : ProxyProtocol::Error | IO::Error | ArgumentError
+    rescue ex : ProxyProtocol::Error | IO::Error
       Log.warn { "Error accepting TLS connection from #{remote_addr}: #{ex.message}" }
       client.close rescue nil
       nil
