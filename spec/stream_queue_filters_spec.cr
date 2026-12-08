@@ -253,7 +253,7 @@ describe LavinMQ::AMQP::Stream do
         with_channel(s) do |ch|
           q = ch.queue("stream_filter_offset", args: LavinMQ::AMQP::Table.new({"x-queue-type": "stream"}))
           q.publish("msg")
-          expect_raises(AMQP::Client::Channel::ClosedException, /PRECONDITION_FAILED.*x-stream-offset/) do
+          expect_raises(AMQP::Client::Channel::ClosedException, /PRECONDITION_FAILED.*x-stream-offset.*consumer argument/) do
             q.subscribe(no_ack: false, args: AMQP::Client::Arguments.new({
               "x-stream-offset": "first",
               "x-stream-filter": {"x-stream-offset" => "1"},
@@ -298,7 +298,7 @@ describe LavinMQ::AMQP::ConsumerFilter do
     expect_raises(LavinMQ::Error::PreconditionFailed, /x-stream-filter/) do
       consumer_filter({"x-stream-filter": 1})
     end
-    expect_raises(LavinMQ::Error::PreconditionFailed, /x-stream-offset/) do
+    expect_raises(LavinMQ::Error::PreconditionFailed, /x-stream-offset.*consumer argument/) do
       consumer_filter({"x-stream-filter": AMQ::Protocol::Table.new({"x-stream-offset" => "1"})})
     end
   end
