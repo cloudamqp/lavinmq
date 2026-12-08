@@ -179,6 +179,11 @@ module LavinMQ
             @state_lock.synchronize { r.delete_file(@paused_file) }
           end
           @vhost.delete_queue(@name)
+          # Not waited for: this can run under the definitions lock, which the
+          # client's read loop may be waiting for.
+          if client = @client
+            spawn client.close("Session deleted"), name: "MQTT session #{@name} close client"
+          end
         ensure
           @deletion_done.close
         end

@@ -29,8 +29,7 @@ module LavinMQ
       # as the direct user. *runner* writes its own metrics, see
       # Runner#write_metrics.
       def initialize(@server : LavinMQ::Server, @amqp_server : LavinMQ::AMQP::Server, @mqtt_server : LavinMQ::MQTT::Server,
-                     control_path = Config.instance.control_unix_path,
-                     runner : LavinMQ::Runner? = nil)
+                     runner : LavinMQ::Runner, control_path = Config.instance.control_unix_path)
         handlers = [
           (::HTTP::LogHandler.new(log: Log) if Log.level == ::Log::Severity::Debug),
           StrictTransportSecurity.new,
