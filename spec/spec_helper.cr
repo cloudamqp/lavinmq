@@ -513,8 +513,24 @@ def with_follower_metrics_server(&)
   end
 end
 
+# A runner with only the replication client's metrics
+private class ClientMetricsRunner < LavinMQ::Runner
+  def initialize(@client : LavinMQ::Clustering::Client)
+  end
+
+  def run(& : LavinMQ::Clustering::Replicator? -> _)
+  end
+
+  private def stop
+  end
+
+  def write_metrics(writer) : Nil
+    @client.write_metrics(writer)
+  end
+end
+
 def serve_follower_metrics(clustering_client, &)
-  h = LavinMQ::HTTP::MetricsServer.new(metrics: ->clustering_client.write_metrics(LavinMQ::HTTP::PrometheusWriter))
+  h = LavinMQ::HTTP::MetricsServer.new(runner: ClientMetricsRunner.new(clustering_client))
   begin
     addr = h.bind_tcp("127.0.0.1", ENV.has_key?("NATIVE_PORTS") ? 15692 : 0)
     spawn(name: "follower metrics listen") { h.listen }
