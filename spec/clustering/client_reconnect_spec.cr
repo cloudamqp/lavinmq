@@ -104,7 +104,7 @@ module ClientReconnectSpec
     config.data_dir = data_dir
     config.sync = false
     config.metrics_http_port = -1
-    client = GatedClient.new(config, 1, "password", proxy: false)
+    client = GatedClient.new(config, 1, LavinMQ::Secret.new("password"), proxy: false)
     client.hold_before_bind = hold_before_bind
     spawn { client.follow("192.0.2.1", closed_port) }
     Fiber.yield # the loop runs up to the gate

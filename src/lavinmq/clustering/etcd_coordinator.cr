@@ -68,12 +68,12 @@ module LavinMQ::Clustering
       "#{@config.clustering_etcd_prefix}/isr"
     end
 
-    def password : String
+    def password : Secret
       key = "#{@config.clustering_etcd_prefix}/clustering_secret"
       secret = Random::Secure.base64(32)
       stored = @etcd.put_or_get(key, secret)
       Log.info { "Generated new clustering secret" } if stored == secret
-      stored
+      Secret.new(stored)
     end
   end
 end

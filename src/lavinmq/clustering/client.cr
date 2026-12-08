@@ -107,7 +107,7 @@ module LavinMQ
       # fsynced yet, fsynced with the next fsync request (see #make_dirs)
       @created_dirs = Set(String).new
 
-      def initialize(@config : Config, @id : Int32, @password : String, proxy = true)
+      def initialize(@config : Config, @id : Int32, @password : Secret, proxy = true)
         System.maximize_fd_limit
         @data_dir = config.data_dir
         @files = Hash(String, File).new do |h, k|
@@ -810,7 +810,7 @@ module LavinMQ
       private def authenticate(socket)
         socket.write(@protocol_version < 2 ? Start : StartV2)
         socket.write_bytes @password.bytesize.to_u8, IO::ByteFormat::LittleEndian
-        socket.write @password.to_slice
+        @password.reveal { |b| socket.write b }
         case byte = socket.read_byte
         when 0 # ok
         when 1   then raise AuthenticationError.new

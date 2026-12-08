@@ -9,7 +9,7 @@ private def sync_fake_follower(server, port, id : Int32) : {TCPSocket, Compress:
   io = TCPSocket.new("localhost", port)
   io.write LavinMQ::Clustering::Start
   io.write_bytes server.password.bytesize.to_u8, IO::ByteFormat::LittleEndian
-  io.write server.password.to_slice
+  server.password.reveal { |b| io.write b }
   io.read_byte # password-accepted byte
   io.write_bytes id, IO::ByteFormat::LittleEndian
   io.flush

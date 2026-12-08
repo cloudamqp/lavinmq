@@ -1,5 +1,6 @@
 require "./base_user"
 require "./password"
+require "../secret"
 require "./../sortable_json"
 require "./../tag"
 
@@ -12,10 +13,10 @@ module LavinMQ
       getter permissions : Hash(String, Permissions) = Hash(String, Permissions).new
       property tags : Array(Tag)
       getter password
-      property plain_text_password
+      # Only set for hidden users created in-process (the direct user)
+      property plain_text_password : Secret?
 
       @password : Password? = nil
-      @plain_text_password : String?
       @tags = Array(Tag).new
       @permission_revision = Atomic(UInt32).new(0u32)
 
@@ -89,8 +90,8 @@ module LavinMQ
       end
 
       def self.create_hidden_user(name)
-        password = Random::Secure.urlsafe_base64(32)
-        password_hash = hash_password(password, "sha256")
+        password = Secret.random_urlsafe_base64(32)
+        password_hash = hash_password(password.reveal, "sha256")
         user = new(name, password_hash, [Tag::Administrator])
         user.plain_text_password = password
         user

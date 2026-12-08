@@ -30,8 +30,8 @@ class SpyCoordinator < LavinMQ::Clustering::Coordinator
     @lock.synchronize { @failed_updates }
   end
 
-  def password : String
-    "isr-spec-secret"
+  def password : LavinMQ::Secret
+    LavinMQ::Secret.new("isr-spec-secret")
   end
 
   def last_isr : Set(Int32)?
@@ -47,7 +47,7 @@ private def sync_follower(server, port, id : Int32) : TCPSocket
   io = TCPSocket.new("localhost", port)
   io.write LavinMQ::Clustering::Start
   io.write_bytes server.password.bytesize.to_u8, IO::ByteFormat::LittleEndian
-  io.write server.password.to_slice
+  server.password.reveal { |b| io.write b }
   io.read_byte # password-accepted byte
   io.write_bytes id, IO::ByteFormat::LittleEndian
   io.flush

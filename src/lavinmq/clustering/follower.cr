@@ -60,7 +60,7 @@ module LavinMQ
         @lz4 = Compress::LZ4::Writer.new(@socket, Compress::LZ4::CompressOptions.new(auto_flush: false, block_mode_linked: true))
       end
 
-      def negotiate!(password) : Nil
+      def negotiate!(password : Secret) : Nil
         @socket.read_timeout = 5.seconds # prevent idling non-authed sockets
         validate_header!
         authenticate!(password)
@@ -205,10 +205,13 @@ module LavinMQ
         end
       end
 
-      private def authenticate!(password) : Nil
+      private def authenticate!(password : Secret) : Nil
         len = @socket.read_bytes UInt8, IO::ByteFormat::LittleEndian
-        client_password = @socket.read_string(len)
-        if Crypto::Subtle.constant_time_compare(password, client_password)
+        client_password = Bytes.new(len)
+        @socket.read_fully(client_password)
+        ok = password.matches?(client_password)
+        client_password.fill(0u8)
+        if ok
           @socket.write_byte 0u8
         else
           @socket.write_byte 1u8

@@ -66,7 +66,7 @@ private def do_full_sync(tcp_server, replicator, wg : WaitGroup? = nil) : Fiber:
       # Handshake and authentication
       client_io.write LavinMQ::Clustering::Start
       client_io.write_bytes replicator.password.bytesize.to_u8, IO::ByteFormat::LittleEndian
-      client_io.write replicator.password.to_slice
+      replicator.password.reveal { |b| client_io.write b }
       client_io.read_byte
       client_io.write_bytes 2i32, IO::ByteFormat::LittleEndian
       client_io.flush
@@ -274,7 +274,7 @@ describe LavinMQ::Clustering::Client do
       config.amqp_port = free_port.call
       config.http_port = free_port.call
       config.mqtt_port = free_port.call
-      client = LavinMQ::Clustering::Client.new(config, 1, "secret")
+      client = LavinMQ::Clustering::Client.new(config, 1, LavinMQ::Secret.new("secret"))
       spawn client.follow("127.0.0.1", free_port.call) # no leader there, keeps retrying
       Fiber.yield                                      # let the proxies start accepting
       ports = {config.amqp_port, config.http_port, config.mqtt_port}
@@ -317,7 +317,7 @@ describe LavinMQ::Clustering::Client do
     with_datadir do |data_dir|
       config = LavinMQ::Config.new
       config.data_dir = data_dir
-      client = LavinMQ::Clustering::Client.new(config, 1, "secret", proxy: false)
+      client = LavinMQ::Clustering::Client.new(config, 1, LavinMQ::Secret.new("secret"), proxy: false)
       spawn client.follow("tcp://127.0.0.1:1?amqp=5682") # no leader there, keeps retrying
       # The follow fiber may not have run yet, e.g. on another thread
       wait_for { client.follows?("tcp://127.0.0.1:1?amqp=5682") }
@@ -417,7 +417,7 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
     client_io = TCPSocket.new("localhost", tcp_server.local_address.port)
     client_io.write LavinMQ::Clustering::Start
     client_io.write_bytes replicator.password.bytesize.to_u8, IO::ByteFormat::LittleEndian
-    client_io.write replicator.password.to_slice
+    replicator.password.reveal { |b| client_io.write b }
     client_io.read_byte
     client_io.write_bytes 2i32, IO::ByteFormat::LittleEndian
     client_io.flush
@@ -935,7 +935,7 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
     # This is raw clustering negotiation
     client_io.write LavinMQ::Clustering::Start
     client_io.write_bytes replicator.password.bytesize.to_u8, IO::ByteFormat::LittleEndian
-    client_io.write replicator.password.to_slice
+    replicator.password.reveal { |b| client_io.write b }
     # Read the password accepted byte (we assume it's correct)
     client_io.read_byte
     # Send the follower id

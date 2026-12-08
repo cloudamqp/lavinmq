@@ -32,7 +32,7 @@ module LavinMQ
       @lock = Mutex.new(:unchecked)
       @sync_lock = Mutex.new(:unchecked)
       @followers = Array(Follower).new(4)
-      @password : String
+      @password : Secret
       @dirty_isr = true
       @id : Int32
       @config : Config
@@ -327,7 +327,7 @@ module LavinMQ
         end
       end
 
-      def password : String
+      def password : Secret
         @coordinator.password
       end
 

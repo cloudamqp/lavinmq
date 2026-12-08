@@ -1,4 +1,5 @@
 require "../mfile"
+require "../secret"
 
 module LavinMQ
   module Clustering
@@ -39,7 +40,7 @@ module LavinMQ
       abstract def close
       abstract def listen(server : TCPServer)
       abstract def clear
-      abstract def password : String
+      abstract def password : Secret
     end
   end
 end

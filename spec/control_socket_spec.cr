@@ -188,7 +188,7 @@ describe "control socket" do
         with_datadir do |data_dir|
           config.data_dir = data_dir
           begin
-            client = LavinMQ::Clustering::Client.new(config, 1, "secret", proxy: false)
+            client = LavinMQ::Clustering::Client.new(config, 1, LavinMQ::Secret.new("secret"), proxy: false)
             File.exists?(socket_path).should be_false
           ensure
             client.try &.close

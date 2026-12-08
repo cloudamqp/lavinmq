@@ -50,7 +50,7 @@ module LavinMQ
             # unless uri.user
             if direct_user
               uri.user = direct_user.name
-              uri.password = direct_user.plain_text_password
+              uri.password = direct_user.plain_text_password.try &.reveal
             else
               raise ArgumentError.new("direct_user required")
             end

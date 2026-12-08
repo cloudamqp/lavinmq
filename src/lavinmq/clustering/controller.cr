@@ -179,7 +179,7 @@ class LavinMQ::Clustering::Controller
           break
         end
       end
-      @repli_client = r = Clustering::Client.new(@config, @id, secret)
+      @repli_client = r = Clustering::Client.new(@config, @id, Secret.new(secret))
       @metrics_server.try &.follower = r
       spawn r.follow(uri), name: "Clustering client #{uri}"
       SystemD.notify_ready

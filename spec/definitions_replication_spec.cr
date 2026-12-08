@@ -94,8 +94,8 @@ class DiskVisibilitySpyReplicator
   def clear
   end
 
-  def password : String
-    ""
+  def password : LavinMQ::Secret
+    LavinMQ::Secret.new("")
   end
 end
 

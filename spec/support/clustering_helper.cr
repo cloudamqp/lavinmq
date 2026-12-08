@@ -93,7 +93,7 @@ module ClusteringSpecHelper
     config.data_dir = data_dir
     config.sync = sync
     config.metrics_http_port = -1
-    TestClient.new(config, 1, "password", proxy: false)
+    TestClient.new(config, 1, LavinMQ::Secret.new("password"), proxy: false)
   end
 
   # Serve `rounds` passes of the file sync protocol (full_sync runs two).

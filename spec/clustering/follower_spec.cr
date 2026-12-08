@@ -16,7 +16,7 @@ private def negotiate(follower, client_socket, header) : Nil
   client_socket.write_bytes password.bytesize.to_u8, IO::ByteFormat::LittleEndian
   client_socket.write password.to_slice
   client_socket.write_bytes 1, IO::ByteFormat::LittleEndian # id
-  follower.negotiate!(password)
+  follower.negotiate!(LavinMQ::Secret.new(password))
   client_socket.read_byte.should eq 0u8
 end
 
@@ -36,7 +36,7 @@ module FollowerSpec
           client_socket.write invalid_start
 
           expect_raises(LavinMQ::Clustering::InvalidStartHeaderError) do
-            follower.negotiate!("foo")
+            follower.negotiate!(LavinMQ::Secret.new("foo"))
           end
         ensure
           follower_socket.try &.close
@@ -56,7 +56,7 @@ module FollowerSpec
           client_socket.write password.to_slice
 
           expect_raises(LavinMQ::Clustering::AuthenticationError) do
-            follower.negotiate!("bar")
+            follower.negotiate!(LavinMQ::Secret.new("bar"))
           end
 
           response = client_socket.read_bytes UInt8, IO::ByteFormat::LittleEndian
@@ -79,7 +79,7 @@ module FollowerSpec
           client_socket.write password.to_slice
           client_socket.write_bytes 1, IO::ByteFormat::LittleEndian # id
 
-          follower.negotiate!("foo")
+          follower.negotiate!(LavinMQ::Secret.new("foo"))
 
           response = client_socket.read_byte
           response.should eq 0u8
@@ -844,7 +844,7 @@ module FollowerSpec
         follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, FakeFileIndex.new(data_dir))
         client_socket.write Bytes['R'.ord, 'E'.ord, 'P'.ord, 'L'.ord, 'I'.ord, 3, 0, 0]
         expect_raises(LavinMQ::Clustering::InvalidStartHeaderError) do
-          follower.negotiate!("foo")
+          follower.negotiate!(LavinMQ::Secret.new("foo"))
         end
         header = Bytes.new(8)
         client_socket.read_fully(header)

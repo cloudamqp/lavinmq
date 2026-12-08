@@ -1,3 +1,5 @@
+require "../secret"
+
 module LavinMQ::Clustering
   # What Clustering::Server uses to write ISR and read/write the shared
   # replication secret.
@@ -8,6 +10,6 @@ module LavinMQ::Clustering
     abstract def update_isr(synced_node_ids : Set(Int32)) : Nil
 
     # Read the cluster's shared replication secret, generating one if missing.
-    abstract def password : String
+    abstract def password : Secret
   end
 end
