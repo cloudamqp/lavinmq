@@ -218,13 +218,12 @@ module LavinMQ
       end
 
       # Handles a connection/runtime error during a run. Returns true if the run
-      # loop should break (stopped, or the shoveled queue was deleted), false to
-      # reconnect with backoff. A reconnect starts clean: both ends are stopped,
+      # loop should break (the shovel was stopped), false to reconnect with
+      # backoff. A reconnect starts clean: both ends are stopped,
       # so a multi-destination shovel draws a destination again on the next start.
       private def handle_run_error(ex, run_generation) : Bool
         return true if should_stop_loop?(run_generation)
         @state = State::Error
-        return true if ex.message.to_s.starts_with?("404") # shoveled queue was deleted
         Log.warn { ex.message }
         @error = ex.message
         @source.stop
@@ -309,8 +308,9 @@ module LavinMQ
 
       # Does not trigger reconnect, but a graceful close
       def terminate
+        already_terminated = terminated?
         halt(State::Terminated)
-        return if terminated?
+        return if already_terminated
         Log.info &.emit("Terminated", name: @name, vhost: @vhost.name)
       end
 
