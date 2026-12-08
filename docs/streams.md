@@ -54,7 +54,7 @@ Publish messages with the `x-stream-filter-value` header set to a string value, 
 
 ### Key-Value Filtering
 
-Filter on arbitrary message header key-value pairs. Set `x-stream-filter` to a table of key-value pairs. Only messages whose headers contain all (or any, depending on match type) of the specified pairs are delivered. The broker adds the `x-stream-offset` header at delivery, after filtering, so it can't be used as a filter key: a consumer that filters on it is rejected with `PRECONDITION_FAILED`.
+Filter on arbitrary message header key-value pairs. Set `x-stream-filter` to a table of key-value pairs. Only messages whose headers contain all (or any, depending on match type) of the specified pairs are delivered. The broker adds the `x-stream-offset` header at delivery, after filtering, so `x-stream-offset` is ignored as a filter key.
 
 ### GIS Filtering
 
