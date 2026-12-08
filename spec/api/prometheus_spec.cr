@@ -656,7 +656,7 @@ end
 describe LavinMQ::HTTP::FollowerPrometheusController do
   it "is replaced by the broker's metrics once the node serves" do
     with_amqp_server do |s|
-      metrics = LavinMQ::HTTP::MetricsServer.new
+      metrics = LavinMQ::HTTP::MetricsServer.new(LavinMQ::StandaloneRunner.new)
       addr = metrics.bind_tcp("127.0.0.1", 0)
       spawn metrics.listen
       begin
