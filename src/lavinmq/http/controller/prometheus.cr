@@ -4,6 +4,7 @@ require "../controller"
 require "../binding_helpers"
 require "../../../stdlib/io_buffered"
 require "../../gc_pause"
+require "../../runner"
 
 module LavinMQ
   module HTTP
@@ -243,8 +244,8 @@ module LavinMQ
 
       Log = LavinMQ::Log.for "http.prometheus"
 
-      # *metrics* writes the runner's own metrics, see Runner#write_metrics
-      def initialize(@metrics : Proc(PrometheusWriter, Nil)? = nil)
+      # *runner* writes its own metrics, see Runner#write_metrics
+      def initialize(@runner : LavinMQ::Runner? = nil)
         register_routes
       end
 
@@ -260,7 +261,7 @@ module LavinMQ
 
           report(context.response.output, prefix) do |writer|
             gc_metrics(writer)
-            @metrics.try &.call(writer)
+            @runner.try &.write_metrics(writer)
           end
           context
         end
@@ -279,7 +280,7 @@ module LavinMQ
       include Prometheus
 
       def initialize(amqp_server : LavinMQ::Server, @require_authentication : Bool,
-                     @metrics : Proc(PrometheusWriter, Nil)? = nil)
+                     @runner : LavinMQ::Runner? = nil)
         super(amqp_server)
       end
 
@@ -309,7 +310,7 @@ module LavinMQ
             buffer_pool_metrics(writer)
             gc_metrics(writer)
             global_metrics(writer)
-            @metrics.try &.call(writer)
+            @runner.try &.write_metrics(writer)
           end
           context
         end

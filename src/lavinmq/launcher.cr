@@ -49,7 +49,7 @@ module LavinMQ
       print_data_dir_read_ahead
 
       @runner = @config.clustering? ? Clustering::Runner.create(@config) : StandaloneRunner.new
-      @metrics_server = LavinMQ::HTTP::MetricsServer.new(metrics: runner_metrics) unless @config.metrics_http_port == -1
+      @metrics_server = LavinMQ::HTTP::MetricsServer.new(runner: @runner) unless @config.metrics_http_port == -1
 
       if @config.tls_configured?
         @amqp_tls_context = create_tls_context
@@ -69,7 +69,7 @@ module LavinMQ
       server.start_log_exchange
       @amqp_server = amqp_server = LavinMQ::AMQP::Server.new(server, @config)
       @mqtt_server = mqtt_server = LavinMQ::MQTT::Server.new(server, @config)
-      @http_server = http_server = LavinMQ::HTTP::Server.new(server, amqp_server, mqtt_server, metrics: runner_metrics)
+      @http_server = http_server = LavinMQ::HTTP::Server.new(server, amqp_server, mqtt_server, runner: @runner)
       start_listeners(amqp_server, mqtt_server, http_server)
       @metrics_server.try &.broker = server
       SystemD.notify_ready
@@ -203,10 +203,6 @@ module LavinMQ
     rescue ex
       Log.error(exception: ex) { "Failed to load definitions from '#{path}'" }
       exit 1
-    end
-
-    private def runner_metrics : Proc(HTTP::PrometheusWriter, Nil)
-      ->@runner.write_metrics(HTTP::PrometheusWriter)
     end
 
     # Bound once, before the node knows its role, and kept until shutdown so
