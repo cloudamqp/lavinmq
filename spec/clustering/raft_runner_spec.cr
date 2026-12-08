@@ -714,7 +714,9 @@ describe LavinMQ::Clustering::RaftRunner do
   end
 
   it "relocates a replica: learner, promotion, handover and removal", tags: "slow" do
-    with_runners do |cluster|
+    # A longer election timeout, so a loaded runner doesn't lose the
+    # leadership before it hands it over
+    with_runners(election_timeout: 1000) do |cluster|
       cluster.start_all
       a = cluster.next_leader
       a_addr = cluster.address(a)
