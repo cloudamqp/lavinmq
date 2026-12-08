@@ -5,6 +5,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- The Docker image is based on Debian 13-slim instead of Ubuntu 24.04. Its OpenSSL 3.5 negotiates the post-quantum X25519MLKEM768 key exchange with TLS 1.3 clients that offer it [#2903](https://github.com/cloudamqp/lavinmq/pull/2903)
+
+## [2.12.1] - 2026-12-07
+
+### Fixed
+
+- A node refused to start when its data directory had lost its `schema_version` file, for example after a power loss, and crashed at startup when the file was empty. 2.12.0 took such a directory for one from before LavinMQ 1.0. The node now writes the file again and starts with its messages. A data directory from before 1.0 is still refused: upgrade it with 2.11.3 first [#2870](https://github.com/cloudamqp/lavinmq/pull/2870)
+- Users deleted with `POST /api/users/bulk-delete` were only deleted in memory. After a restart or a failover they came back with their passwords and permissions, and could log in again. If you used this endpoint, check that the users are gone [#2815](https://github.com/cloudamqp/lavinmq/pull/2815)
+- A config reload changed settings that are only read at startup, such as ports, bind addresses, `data_dir` and the `[clustering]` settings, when a follower was promoted to leader. Since 2.12.0, removing such a line from the file did this too. The promoted node could listen on other ports than the clients used. A reload now keeps the running values and logs that a restart is required [#2891](https://github.com/cloudamqp/lavinmq/pull/2891)
+- The HTTP API could delete the default exchange, and every publish to it then failed with `NOT_FOUND`. The delete is now refused with 403. To restore a deleted default exchange, import definitions with an exchange named `""` in that vhost [#2825](https://github.com/cloudamqp/lavinmq/pull/2825)
+- Since 2.12.0, resuming a shovel didn't answer while a pause of it waited for a stalled source connection [#2888](https://github.com/cloudamqp/lavinmq/pull/2888)
+
+## [2.11.3] - 2026-12-07
+
+### Changed
+
+- In a cluster, followers now also exit (code 3) when no etcd lease keepalive has succeeded within `etcd_lease_ttl` (10 s by default), so an etcd outage that long restarts every node. Before, only the leader exited. A keepalive answered slower than a third of `etcd_lease_ttl` now counts as failed, so a third of the TTL must be longer than an etcd leader election (about 1-2 s). Both changes come with the fix for etcd lease keepalives that stopped after one `no leader` answer, under Fixed [#2749](https://github.com/cloudamqp/lavinmq/pull/2749)
+
+### Fixed
+
+- A data directory without its `schema_version` file, after a power loss or an interrupted migration from before LavinMQ 1.0, was migrated at startup as one from before 1.0. A queue already in the current format could lose the messages in its first segment, the rest of the migration was skipped, and the broker still logged "Migration successful". Such queues are now skipped [#2874](https://github.com/cloudamqp/lavinmq/pull/2874)
+- Users deleted with `POST /api/users/bulk-delete` were only deleted in memory. After a restart or a failover they came back with their passwords and permissions, and could log in again. If you used this endpoint, check that the users are gone [#2815](https://github.com/cloudamqp/lavinmq/pull/2815)
+- A single `etcdserver: no leader` answer, as etcd gives during its own leader election, stopped a node's etcd lease keepalives. A leader then exited, and a follower kept running and could hang at the next failover. Keepalives are now retried, and a node exits once no keepalive has succeeded within the lease TTL [#2749](https://github.com/cloudamqp/lavinmq/pull/2749)
+- Since 2.11.0, a clustered node that was stopped in the second after it won the leader election became leader anyway and then exited, and the cluster had no leader until that node was started again [#2726](https://github.com/cloudamqp/lavinmq/pull/2726)
+
 ## [2.12.0] - 2026-12-01
 
 This release is about memory. A broker with many idle queues and connections uses far less of it, and stops for shorter garbage collections.
