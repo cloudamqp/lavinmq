@@ -27,11 +27,10 @@ module LavinMQ
 
       # Requests over *control_path*, the lavinmqctl socket, are authenticated
       # as the direct user. *runner* writes its own metrics, see
-      # Runner#write_metrics.
+      # Runner#write_metrics, and administers the cluster, see
+      # Runner#cluster_admin.
       def initialize(@server : LavinMQ::Server, @amqp_server : LavinMQ::AMQP::Server, @mqtt_server : LavinMQ::MQTT::Server,
-                     cluster : Clustering::ClusterAdmin? = nil,
-                     control_path = Config.instance.control_unix_path,
-                     runner : LavinMQ::Runner? = nil)
+                     runner : LavinMQ::Runner, control_path = Config.instance.control_unix_path)
         handlers = [
           (::HTTP::LogHandler.new(log: Log) if Log.level == ::Log::Severity::Debug),
           StrictTransportSecurity.new,
@@ -60,7 +59,7 @@ module LavinMQ
           ParametersController.new(@server),
           ShovelsController.new(@server),
           NodesController.new(@server),
-          ClusterController.new(@server, cluster),
+          ClusterController.new(@server, runner.cluster_admin),
           LogsController.new(@server),
         ].select(::HTTP::Handler) # drops nil entries and types the array to Array(::HTTP::Handler)
         @handler = ::HTTP::Server.build_middleware(handlers)

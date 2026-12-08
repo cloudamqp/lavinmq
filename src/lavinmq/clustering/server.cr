@@ -376,9 +376,10 @@ module LavinMQ
         address = Replicator.plain_address(socket.remote_address.address)
         follower = Follower.new(socket, @data_dir, self)
         follower.authenticate!(@password)
-        # Before the follower hears that it authenticated, as it starts to
-        # forward client connections then, which the full sync of another
-        # follower, under @sync_lock, mustn't hold up
+        # The follower forwards client connections from when it knows the
+        # leader, so their PROXY headers are trusted as soon as it has
+        # authenticated, before the full sync of another follower, under
+        # @sync_lock, can hold it up
         add_follower_address(address)
         authenticated = true
         follower.accept!

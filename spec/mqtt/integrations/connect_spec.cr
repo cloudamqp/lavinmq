@@ -247,6 +247,33 @@ module MqttSpecs
           end
         end
 
+        it "for a client id too long to name its session" do
+          with_server do |server|
+            with_client_io(server) do |io|
+              connack = connect(io, client_id: "a" * 251, clean_session: false)
+              connack.should be_a(MQTT::Protocol::Connack)
+              connack = connack.as(MQTT::Protocol::Connack)
+              connack.return_code.should eq(MQTT::Protocol::Connack::ReturnCode::IdentifierRejected)
+              io.should be_closed
+            end
+            server.vhosts["/"].sessions_size.should eq 0
+          end
+        end
+
+        it "for the longest client id that can name its session" do
+          with_server do |server|
+            with_client_io(server) do |io|
+              connack = connect(io, client_id: "a" * 250, clean_session: false)
+              connack.should be_a(MQTT::Protocol::Connack)
+              connack = connack.as(MQTT::Protocol::Connack)
+              connack.return_code.should eq(MQTT::Protocol::Connack::ReturnCode::Accepted)
+              suback = subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
+              suback.as(MQTT::Protocol::SubAck).return_codes.should eq [MQTT::Protocol::SubAck::ReturnCode::QoS1]
+            end
+            server.vhosts["/"].session?("mqtt.#{"a" * 250}").should_not be_nil
+          end
+        end
+
         it "for empty client id with non-clean session [MQTT-3.1.3-8]" do
           with_server do |server|
             with_client_io(server) do |io|
