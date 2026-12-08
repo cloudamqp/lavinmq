@@ -77,6 +77,10 @@ module LavinMQ
       # doesn't walk every subscription in the vhost
       @subscriptions = Hash(String, UInt8).new
 
+      def inspect(io : IO)
+        io << "#<" << self.class << ": " << "@name=" << @name << " @vhost=" << @vhost.name << ">"
+      end
+
       protected def initialize(@vhost : VHost,
                                @name : String,
                                @auto_delete = false,

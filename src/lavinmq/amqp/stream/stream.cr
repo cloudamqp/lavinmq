@@ -127,7 +127,7 @@ module LavinMQ::AMQP
       false
     end
 
-    private def start : Nil
+    protected def start : Nil
       restore_state
       handle_arguments
     end

@@ -13,6 +13,10 @@ module LavinMQ
 
       @permission_revision = Atomic(UInt32).new(0_u32)
 
+      def inspect(io : IO)
+        io << "#<" << self.class << ": " << "@name=" << name << ">"
+      end
+
       def details_tuple
         user_details.merge(permissions: @permissions)
       end
