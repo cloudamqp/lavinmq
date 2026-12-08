@@ -20,13 +20,17 @@ module LavinMQ
         # count as credentials.
         if auth = explicit_credentials(context)
           username, password = auth
-          context.user = authenticate(username, password, context.request.remote_address)
+          begin
+            context.user = authenticate(username, password, context.request.remote_address)
+          ensure
+            Secret.wipe(password) # the buffer `decode` allocated
+          end
         end
 
         call_next(context)
       end
 
-      private def explicit_credentials(context) : Tuple(String, String)?
+      private def explicit_credentials(context) : Tuple(String, Bytes)?
         if auth = cookie_auth(context)
           return auth unless auth[1].empty?
         end
@@ -54,20 +58,19 @@ module LavinMQ
         end
       end
 
-      private def decode(base64) : Tuple(String, String)?
-        string = Base64.decode_string(base64)
-        if idx = string.index(':')
-          username = string[0...idx]
-          password = string[idx + 1..]
-          return {username, password}
+      # Returns the username and a slice of the decoded buffer holding the
+      # password, so the caller can zero it once it has been checked
+      private def decode(base64) : Tuple(String, Bytes)?
+        bytes = Base64.decode(base64)
+        if idx = bytes.index(':'.ord.to_u8)
+          {String.new(bytes[0, idx]), bytes[(idx + 1)..]}
         end
       rescue Base64::Error
       end
 
       private def authenticate(username, password, remote_address) : Auth::BaseUser?
         return if password.empty?
-        auth_context = LavinMQ::Auth::Context.new(
-          username, password.to_slice, remote_address)
+        auth_context = LavinMQ::Auth::Context.new(username, password, remote_address)
         user = @authenticator.authenticate(auth_context)
         return if user.nil?
         return if user.tags.empty?

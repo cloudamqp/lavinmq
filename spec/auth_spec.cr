@@ -478,3 +478,67 @@ describe LavinMQ::Auth::Chain do
     end
   end
 end
+
+describe LavinMQ::AMQP::ConnectionFactory do
+  describe "#authenticate" do
+    # Like a frame read from the network: the response is a heap string the
+    # frame owns, not a literal
+    plain_start_ok = ->(username : String, password : String) do
+      AMQ::Protocol::Frame::Connection::StartOk.new(
+        AMQ::Protocol::Table.new, "PLAIN", "\u0000#{username}\u0000#{password}", "en_US")
+    end
+
+    authenticate = ->(s : LavinMQ::Server, start_ok : AMQ::Protocol::Frame::Connection::StartOk) do
+      spy = SpyAuthenticator.new(s.authenticator)
+      factory = LavinMQ::AMQP::ConnectionFactory.new(spy, s.vhosts)
+      user = factory.authenticate(IO::Memory.new, LavinMQ::ConnectionInfo.local, start_ok,
+        LavinMQ::Logger.new(LavinMQ::Log))
+      {user, spy.passwords}
+    end
+
+    it "zeroes the PLAIN response after a successful login" do
+      with_amqp_server do |s|
+        start_ok = plain_start_ok.call("guest", "guest")
+        user, passwords = authenticate.call(s, start_ok)
+        user.try(&.name).should eq "guest"
+        buffer, seen = passwords.first
+        seen.should eq "guest"
+        buffer.all?(&.zero?).should be_true
+        start_ok.response.to_slice.all?(&.zero?).should be_true
+      end
+    end
+
+    it "zeroes the PLAIN response after a failed login" do
+      with_amqp_server do |s|
+        start_ok = plain_start_ok.call("guest", "wrong")
+        user, passwords = authenticate.call(s, start_ok)
+        user.should be_nil
+        passwords.first[1].should eq "wrong"
+        passwords.first[0].all?(&.zero?).should be_true
+        start_ok.response.to_slice.all?(&.zero?).should be_true
+      end
+    end
+
+    it "reads a PLAIN username with multibyte characters" do
+      with_amqp_server do |s|
+        s.users.create("åsa", "pass")
+        s.users.add_permission("åsa", "/", /.*/, /.*/, /.*/)
+        user, _ = authenticate.call(s, plain_start_ok.call("åsa", "pass"))
+        user.try(&.name).should eq "åsa"
+      end
+    end
+
+    it "zeroes the AMQPLAIN password and response" do
+      with_amqp_server do |s|
+        table = AMQ::Protocol::Table.new({LOGIN: "guest", PASSWORD: "guest"})
+        start_ok = AMQ::Protocol::Frame::Connection::StartOk.new(
+          AMQ::Protocol::Table.new, "AMQPLAIN", String.new(table.to_slice), "en_US")
+        user, passwords = authenticate.call(s, start_ok)
+        user.try(&.name).should eq "guest"
+        passwords.first[1].should eq "guest"
+        passwords.first[0].all?(&.zero?).should be_true
+        start_ok.response.to_slice.all?(&.zero?).should be_true
+      end
+    end
+  end
+end

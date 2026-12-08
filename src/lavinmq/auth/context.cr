@@ -1,4 +1,5 @@
 require "socket"
+require "../secret"
 
 module LavinMQ
   module Auth

@@ -72,7 +72,13 @@ module LavinMQ
 
         context = Auth::Context.new(username, password, loopback: connection_info.loopback?)
 
-        user = @authenticator.authenticate(context)
+        begin
+          user = @authenticator.authenticate(context)
+        ensure
+          # The GC frees memory without zeroing it, so the password would stay
+          # in the heap until the memory is reused. Nothing reads it after this.
+          Secret.wipe(password)
+        end
         raise Protocol::Error::NotAuthorized.new("authentication failure for user \"#{username}\"") unless user
         raise Protocol::Error::NotAuthorized.new("user \"#{username}\" lacks permission for vhost \"#{vhost}\"") unless user.find_permission(vhost)
         v = @vhosts[vhost]?

@@ -91,12 +91,15 @@ module LavinMQ
         start_ok
       end
 
-      def credentials(start_ok)
+      # Returns the username and a slice holding the password. For PLAIN the
+      # slice points into the frame's response; for AMQPLAIN it is the string
+      # parsed from the response table. `authenticate` zeroes both afterwards.
+      def credentials(start_ok) : Tuple(String, Bytes)
         case start_ok.mechanism
         when "PLAIN"
           resp = start_ok.response
-          if i = resp.index('\u0000', 1)
-            {resp[1...i], resp[(i + 1)..-1]}
+          if i = resp.byte_index(0u8, 1)
+            {String.new(resp.to_slice[1, i - 1]), resp.to_slice[(i + 1)..]}
           else
             raise "Invalid authentication response"
           end
@@ -105,7 +108,7 @@ module LavinMQ
           tbl = AMQP::Table.from_io(io, ::IO::ByteFormat::NetworkEndian, io.bytesize.to_u32)
           user = tbl["LOGIN"]?.as(String?) || ""
           password = tbl["PASSWORD"]?.as(String?) || ""
-          {user, password}
+          {user, password.to_slice}
         else raise "Unsupported authentication mechanism: #{start_ok.mechanism}"
         end
       end
@@ -114,10 +117,17 @@ module LavinMQ
         username, password = credentials(start_ok)
         context = Auth::Context.new(
           username,
-          password.to_slice,
+          password,
           loopback: connection_info.loopback?
         )
-        user = @authenticator.authenticate(context)
+        begin
+          user = @authenticator.authenticate(context)
+        ensure
+          # The GC frees memory without zeroing it, so the password would stay
+          # in the heap until the memory is reused. Nothing reads it after this.
+          Secret.wipe(password)
+          Secret.wipe(start_ok.response)
+        end
         return user if user
 
         log.info { "Authentication failure for user \"#{username}\"" }

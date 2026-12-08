@@ -1221,6 +1221,45 @@ describe LavinMQ::Shovel do
       end
     end
 
+    describe "direct user" do
+      it "keeps its password out of the URIs and still connects" do
+        with_amqp_server do |s|
+          # No host and no user: the shovel connects as the direct user
+          local = "amqp://:#{URI.parse(s.amqp_server.url).port}"
+          direct_user = s.users.direct_user
+          source = LavinMQ::Shovel::AMQPSource.new("spec", [URI.parse(local)], "direct_user_q",
+            direct_user: direct_user)
+          dest = LavinMQ::Shovel::AMQPDestination.new("spec", URI.parse(local), "direct_user_q",
+            direct_user: direct_user)
+          uri, password = source.@endpoints.first
+          uri.user.should eq direct_user.name
+          uri.password.should be_nil
+          password.should be direct_user.plain_text_password
+          dest.@uri.user.should eq direct_user.name
+          dest.@uri.password.should be_nil
+          dest.start
+          source.start
+          dest.started?.should be_true
+          source.started?.should be_true
+        ensure
+          source.try &.stop
+          dest.try &.stop
+        end
+      end
+
+      it "isn't used for a URI that names its own user" do
+        with_amqp_server do |s|
+          local = "amqp://other@:#{URI.parse(s.amqp_server.url).port}"
+          source = LavinMQ::Shovel::AMQPSource.new("spec", [URI.parse(local)], "q",
+            direct_user: s.users.direct_user)
+          dest = LavinMQ::Shovel::AMQPDestination.new("spec", URI.parse(local), "q",
+            direct_user: s.users.direct_user)
+          source.@endpoints.first[1].should be_nil
+          dest.@password.should be_nil
+        end
+      end
+    end
+
     describe "authentication error" do
       it "should be stopped" do
         with_amqp_server do |s|

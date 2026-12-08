@@ -1,5 +1,6 @@
 require "amqp-client"
 require "./source"
+require "./amqp_connect"
 
 module LavinMQ
   module Shovel
@@ -38,19 +39,22 @@ module LavinMQ
 
       getter delete_after
 
-      def initialize(@name : String, @uris : Array(URI), @queue : String?, @exchange : String? = nil,
+      # Each URI with the direct user's password, if it connects as that user
+      @endpoints : Array({URI, Secret?})
+
+      def initialize(@name : String, uris : Array(URI), @queue : String?, @exchange : String? = nil,
                      @exchange_key : String? = nil,
                      @delete_after = DEFAULT_DELETE_AFTER, @prefetch = DEFAULT_PREFETCH,
                      @ack_mode = DEFAULT_ACK_MODE, consumer_args : Hash(String, JSON::Any)? = nil,
                      direct_user : Auth::User? = nil, @batch_ack_timeout : Time::Span = DEFAULT_BATCH_ACK_TIMEOUT)
         @tag = "Shovel"
-        raise ArgumentError.new("At least one source uri is required") if @uris.empty?
-        @uris.each do |uri|
+        raise ArgumentError.new("At least one source uri is required") if uris.empty?
+        @endpoints = uris.map do |uri|
+          password = nil
           if uri.user.nil? && uri.host.to_s.empty?
-            # unless uri.user
             if direct_user
               uri.user = direct_user.name
-              uri.password = direct_user.plain_text_password.try &.reveal
+              password = direct_user.plain_text_password
             else
               raise ArgumentError.new("direct_user required")
             end
@@ -58,6 +62,7 @@ module LavinMQ
           params = uri.query_params
           params["name"] ||= "Shovel #{@name} source"
           uri.query = params.to_s
+          {uri, password}
         end
         if @queue.nil? && @exchange.nil?
           raise ArgumentError.new("Shovel source requires a queue or an exchange")
@@ -76,7 +81,8 @@ module LavinMQ
         if c = @conn
           c.close
         end
-        @conn = ::AMQP::Client.new(@uris.sample).connect
+        uri, password = @endpoints.sample
+        @conn = Shovel.amqp_connect(uri, password)
         open_channel
       end
 

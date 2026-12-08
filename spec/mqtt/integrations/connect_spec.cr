@@ -389,5 +389,41 @@ module MqttSpecs
         end
       end
     end
+
+    describe "password buffer" do
+      authenticate = ->(server : LavinMQ::Server, password : String) do
+        spy = SpyAuthenticator.new(server.authenticator)
+        factory = LavinMQ::MQTT::ConnectionFactory.new(spy, server.vhosts, LavinMQ::Config.instance)
+        # A writable buffer, like one the protocol reader allocates
+        packet = MQTT::Protocol::Connect.new(client_id: "c", clean_session: true, keepalive: 30u16,
+          username: "guest", password: password.to_slice.dup, will: nil)
+        result = begin
+          factory.authenticate(packet, LavinMQ::ConnectionInfo.local)
+        rescue ex : MQTT::Protocol::Error::NotAuthorized
+          ex
+        end
+        {result, spy.passwords, packet}
+      end
+
+      it "is zeroed after a successful login" do
+        with_server do |server|
+          result, passwords, packet = authenticate.call(server, "guest")
+          result.should be_a(Tuple(LavinMQ::Auth::BaseUser, LavinMQ::MQTT::Broker))
+          passwords.first[1].should eq "guest"
+          password = packet.password.should_not be_nil
+          password.all?(&.zero?).should be_true
+        end
+      end
+
+      it "is zeroed after a failed login" do
+        with_server do |server|
+          result, passwords, packet = authenticate.call(server, "wrong")
+          result.should be_a(MQTT::Protocol::Error::NotAuthorized)
+          passwords.first[1].should eq "wrong"
+          password = packet.password.should_not be_nil
+          password.all?(&.zero?).should be_true
+        end
+      end
+    end
   end
 end

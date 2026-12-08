@@ -80,6 +80,16 @@ module LavinMQ
       @bytes.fill(0u8)
     end
 
+    # Zeroes a buffer that held a password once it has been used.
+    #
+    # Only pass a buffer the caller allocated and no one else reads anymore,
+    # such as a frame field parsed from the network. A String is overwritten
+    # in place even though strings are meant to be immutable, so never pass a
+    # literal (it lives in read-only memory) or a string that is still in use.
+    def self.wipe(buffer : Bytes | String) : Nil
+      buffer.to_unsafe.as(UInt8*).clear(buffer.bytesize)
+    end
+
     class NotSerializableError < Exception
       def initialize
         super("Refusing to serialize a Secret, use Secret#reveal")

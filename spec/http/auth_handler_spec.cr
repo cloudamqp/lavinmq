@@ -80,4 +80,43 @@ describe LavinMQ::HTTP::AuthHandler do
       end
     end
   end
+
+  describe "password buffer" do
+    with_spy = ->(headers : ::HTTP::Headers) do
+      users = LavinMQ::Auth::UserStore.new(LavinMQ::Config.instance.data_dir, nil)
+      spy = SpyAuthenticator.new(LavinMQ::Auth::LocalAuthenticator.new(users))
+      handler = LavinMQ::HTTP::AuthHandler.new(spy, users.direct_user, LavinMQ::Config.instance.control_unix_path)
+      context = request_context(headers)
+      handler.call(context)
+      {context.user, spy.passwords}
+    end
+
+    it "is zeroed after Basic auth" do
+      user, passwords = with_spy.call(basic_auth_headers("guest:guest"))
+      user.try(&.name).should eq "guest"
+      passwords.first[1].should eq "guest"
+      passwords.first[0].all?(&.zero?).should be_true
+    end
+
+    it "is zeroed after a failed Basic auth" do
+      user, passwords = with_spy.call(basic_auth_headers("guest:wrong"))
+      user.should be_nil
+      passwords.first[1].should eq "wrong"
+      passwords.first[0].all?(&.zero?).should be_true
+    end
+
+    it "is zeroed after cookie auth" do
+      value = URI.encode_path_segment(Base64.strict_encode("guest:guest"))
+      user, passwords = with_spy.call(::HTTP::Headers{"Cookie" => "m=|guest:#{value}"})
+      user.try(&.name).should eq "guest"
+      passwords.first[1].should eq "guest"
+      passwords.first[0].all?(&.zero?).should be_true
+    end
+
+    it "keeps a colon in the password" do
+      user, passwords = with_spy.call(basic_auth_headers("guest:a:b"))
+      user.should be_nil
+      passwords.first[1].should eq "a:b"
+    end
+  end
 end

@@ -1,18 +1,21 @@
 require "amqp-client"
 require "./destination"
+require "./amqp_connect"
 
 module LavinMQ
   module Shovel
     class AMQPDestination < Destination
       @conn : ::AMQP::Client::Connection?
       @ch : ::AMQP::Client::Channel?
+      # The direct user's password, if the URI connects as that user
+      @password : Secret?
 
       def initialize(@name : String, @uri : URI, @queue : String?, @exchange : String? = nil,
                      @exchange_key : String? = nil, @ack_mode = DEFAULT_ACK_MODE, direct_user : Auth::User? = nil)
         if @uri.user.nil? && @uri.host.to_s.empty?
           if direct_user
             @uri.user = direct_user.name
-            @uri.password = direct_user.plain_text_password.try &.reveal
+            @password = direct_user.plain_text_password
           else
             raise ArgumentError.new("direct_user required")
           end
@@ -34,7 +37,7 @@ module LavinMQ
         if c = @conn
           c.close
         end
-        conn = ::AMQP::Client.new(@uri).connect
+        conn = Shovel.amqp_connect(@uri, @password)
         @conn = conn
         @ch = ch = conn.channel
         if q = @queue
