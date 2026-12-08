@@ -152,11 +152,13 @@ module LavinGC
   # Written page ranges the kernel reports per call
   NREGIONS = 4096_u64
   {% if flag?(:x86_64) %}
-    SYS_USERFAULTFD = 323
-    SYS_IOCTL       =  16
+    SYS_USERFAULTFD       = 323
+    SYS_IOCTL             =  16
+    SYS_SCHED_GETAFFINITY = 204
   {% else %}
-    SYS_USERFAULTFD = 282
-    SYS_IOCTL       =  29
+    SYS_USERFAULTFD       = 282
+    SYS_IOCTL             =  29
+    SYS_SCHED_GETAFFINITY = 123
   {% end %}
 
   K_FREE  = 0_u8
@@ -323,7 +325,7 @@ module LavinGC
     @@threshold = 4_u64 << 20
     @@log = !LibC.getenv("LAVINMQ_GC_LOG").null?
     @@stress = env_int("LAVINMQ_GC_STRESS", 0_u64)
-    cpus = LibC.sysconf(LibC::SC_NPROCESSORS_ONLN).to_u64
+    cpus = available_cpus
     markers = env_int("GC_MARKERS", cpus).clamp(1_u64, 16_u64)
     @@nmarkers = markers.to_i32
     @@markers = small_table(markers * sizeof(LibLavinGC::Marker)).as(LibLavinGC::Marker*)
@@ -398,6 +400,16 @@ module LavinGC
     ptr = map(bytes.to_u64, LibC::PROT_READ | LibC::PROT_WRITE)
     fatal("can't allocate a table") if ptr.null?
     ptr
+  end
+
+  # The CPUs the process may run on, which can be fewer than the machine has:
+  # markers without a CPU to run on only make a collection wait for them
+  private def self.available_cpus : UInt64
+    set = uninitialized UInt8[1024]
+    bytes = LibC.syscall(SYS_SCHED_GETAFFINITY, 0, 1024, set.to_unsafe)
+    count = 0_u64
+    bytes.times { |i| count &+= set[i].popcount } if bytes > 0
+    count > 0 ? count : LibC.sysconf(LibC::SC_NPROCESSORS_ONLN).to_u64
   end
 
   private def self.env_int(name : String, default : UInt64) : UInt64
@@ -611,7 +623,9 @@ module LavinGC
         @@span[block + i] = i.to_u32
       end
     end
-    ptr.clear(bytes) if dirty && !atomic
+    # All of it, not only what's asked for: `realloc` lets the object grow
+    # into the rest of its last block, and takes that for zeroed
+    ptr.clear(count << BLOCK_SHIFT) if dirty && !atomic
     count_allocated(count << BLOCK_SHIFT)
     ptr.as(Void*)
   end
@@ -888,6 +902,9 @@ module LavinGC
       rec.value.next = Pointer(LibLavinGC::ThreadRec).null
     end
     @@threads = rec
+    # A thread that was switching fibers, or being started, isn't in the child
+    pointerof(@@rwlock).as(UInt8*).clear(sizeof(Crystal::RWLock))
+    @@starting = Pointer(LibLavinGC::ThreadStart).null
     @@nmarkers = 1
     # The kernel doesn't track the child's writes
     @@generational = false

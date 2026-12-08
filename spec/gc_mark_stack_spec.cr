@@ -140,6 +140,23 @@ describe "GC" do
     (GC.stats.heap_size.to_i64 - before.to_i64).should be < 512_i64 << 20
   end
 
+  {% if flag?(:gc_lavinmq) %}
+    it "has no stale pointers in a large object that grew in place" do
+      junk = Array.new(50) { Pointer(Void*).malloc(1536) } # four blocks each
+      junk.each { |ptr| 1536.times { |i| ptr[i] = Pointer(Void).new(0xDEADBEEF_u64) } }
+      junk.each { |ptr| GC.free(ptr.as(Void*)) }
+      grown = 0
+      50.times do
+        ptr = Pointer(Void*).malloc(1024) # three of those blocks
+        bigger = ptr.realloc(1500)
+        next unless bigger == ptr
+        grown += 1
+        (1024...1500).count { |i| !bigger[i].null? }.should eq 0
+      end
+      grown.should be > 0
+    end
+  {% end %}
+
   it "keeps what threads allocate while other threads collect" do
     threads = 4
     results = Channel(Bool).new
