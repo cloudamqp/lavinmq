@@ -1,0 +1,221 @@
+# Two 3-node LavinMQ clusters running the raft clustering stack (PR 2299: cloudamqp/lavinmq:pr-2299 = raft-election @4297c7e)
+#
+#   etcd backend:  management UI http://localhost:15601 .. 15603   AMQP localhost:5601 .. 5603
+#   raft backend:  management UI http://localhost:15701 .. 15703   AMQP localhost:5701 .. 5703
+#   login guest / guest
+#
+#   docker compose up -d                          start
+#   docker compose exec raft-lavinmq1 lavinmqctl cluster_status
+#   docker compose stop raft-lavinmq2              kill/stop a node, watch failover
+#   docker compose down -v                         stop and wipe everything
+x-etcd-env: &etcd-env
+  ETCD_INITIAL_CLUSTER: etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
+  ETCD_INITIAL_CLUSTER_STATE: new
+  ETCD_INITIAL_CLUSTER_TOKEN: lavinmq-testbed
+  ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+  ETCD_LISTEN_PEER_URLS: http://0.0.0.0:2380
+  ETCD_DATA_DIR: /etcd-data
+
+services:
+  etcd1:
+    image: quay.io/coreos/etcd:v3.5.16
+    hostname: etcd1
+    restart: unless-stopped
+    environment:
+      <<: *etcd-env
+      ETCD_NAME: etcd1
+      ETCD_ADVERTISE_CLIENT_URLS: http://etcd1:2379
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd1:2380
+    volumes: [etcd1:/etcd-data]
+  etcd2:
+    image: quay.io/coreos/etcd:v3.5.16
+    hostname: etcd2
+    restart: unless-stopped
+    environment:
+      <<: *etcd-env
+      ETCD_NAME: etcd2
+      ETCD_ADVERTISE_CLIENT_URLS: http://etcd2:2379
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd2:2380
+    volumes: [etcd2:/etcd-data]
+  etcd3:
+    image: quay.io/coreos/etcd:v3.5.16
+    hostname: etcd3
+    restart: unless-stopped
+    environment:
+      <<: *etcd-env
+      ETCD_NAME: etcd3
+      ETCD_ADVERTISE_CLIENT_URLS: http://etcd3:2379
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd3:2380
+    volumes: [etcd3:/etcd-data]
+  etcd-lavinmq1:
+    image: ${LAVINMQ_IMAGE:-cloudamqp/lavinmq:pr-2299}
+    hostname: etcd-lavinmq1
+    restart: unless-stopped
+    command: ["-c", "/etc/lavinmq/lavinmq.ini"]
+    configs: [{source: etcd-1, target: /etc/lavinmq/lavinmq.ini}]
+    volumes: [etcd-lavinmq1:/var/lib/lavinmq]
+    ports: ["15601:15672", "5601:5672"]
+    depends_on: [etcd1, etcd2, etcd3]
+  etcd-lavinmq2:
+    image: ${LAVINMQ_IMAGE:-cloudamqp/lavinmq:pr-2299}
+    hostname: etcd-lavinmq2
+    restart: unless-stopped
+    command: ["-c", "/etc/lavinmq/lavinmq.ini"]
+    configs: [{source: etcd-2, target: /etc/lavinmq/lavinmq.ini}]
+    volumes: [etcd-lavinmq2:/var/lib/lavinmq]
+    ports: ["15602:15672", "5602:5672"]
+    depends_on: [etcd1, etcd2, etcd3]
+  etcd-lavinmq3:
+    image: ${LAVINMQ_IMAGE:-cloudamqp/lavinmq:pr-2299}
+    hostname: etcd-lavinmq3
+    restart: unless-stopped
+    command: ["-c", "/etc/lavinmq/lavinmq.ini"]
+    configs: [{source: etcd-3, target: /etc/lavinmq/lavinmq.ini}]
+    volumes: [etcd-lavinmq3:/var/lib/lavinmq]
+    ports: ["15603:15672", "5603:5672"]
+    depends_on: [etcd1, etcd2, etcd3]
+  raft-lavinmq1:
+    image: ${LAVINMQ_IMAGE:-cloudamqp/lavinmq:pr-2299}
+    hostname: raft-lavinmq1
+    restart: unless-stopped
+    command: ["-c", "/etc/lavinmq/lavinmq.ini"]
+    configs: [{source: raft-1, target: /etc/lavinmq/lavinmq.ini}]
+    volumes: [raft-lavinmq1:/var/lib/lavinmq]
+    ports: ["15701:15672", "5701:5672"]
+  raft-lavinmq2:
+    image: ${LAVINMQ_IMAGE:-cloudamqp/lavinmq:pr-2299}
+    hostname: raft-lavinmq2
+    restart: unless-stopped
+    command: ["-c", "/etc/lavinmq/lavinmq.ini"]
+    configs: [{source: raft-2, target: /etc/lavinmq/lavinmq.ini}]
+    volumes: [raft-lavinmq2:/var/lib/lavinmq]
+    ports: ["15702:15672", "5702:5672"]
+  raft-lavinmq3:
+    image: ${LAVINMQ_IMAGE:-cloudamqp/lavinmq:pr-2299}
+    hostname: raft-lavinmq3
+    restart: unless-stopped
+    command: ["-c", "/etc/lavinmq/lavinmq.ini"]
+    configs: [{source: raft-3, target: /etc/lavinmq/lavinmq.ini}]
+    volumes: [raft-lavinmq3:/var/lib/lavinmq]
+    ports: ["15703:15672", "5703:5672"]
+
+configs:
+  etcd-1:
+    content: |
+      [main]
+      data_dir = /var/lib/lavinmq
+      log_level = info
+      [mgmt]
+      bind = 0.0.0.0
+      [amqp]
+      bind = 0.0.0.0
+      [mqtt]
+      bind = 0.0.0.0
+      [clustering]
+      enabled = true
+      bind = 0.0.0.0
+      port = 5679
+      advertised_uri = tcp://etcd-lavinmq1:5679
+      etcd_endpoints = etcd1:2379,etcd2:2379,etcd3:2379
+      etcd_prefix = lavinmq
+  etcd-2:
+    content: |
+      [main]
+      data_dir = /var/lib/lavinmq
+      log_level = info
+      [mgmt]
+      bind = 0.0.0.0
+      [amqp]
+      bind = 0.0.0.0
+      [mqtt]
+      bind = 0.0.0.0
+      [clustering]
+      enabled = true
+      bind = 0.0.0.0
+      port = 5679
+      advertised_uri = tcp://etcd-lavinmq2:5679
+      etcd_endpoints = etcd1:2379,etcd2:2379,etcd3:2379
+      etcd_prefix = lavinmq
+  etcd-3:
+    content: |
+      [main]
+      data_dir = /var/lib/lavinmq
+      log_level = info
+      [mgmt]
+      bind = 0.0.0.0
+      [amqp]
+      bind = 0.0.0.0
+      [mqtt]
+      bind = 0.0.0.0
+      [clustering]
+      enabled = true
+      bind = 0.0.0.0
+      port = 5679
+      advertised_uri = tcp://etcd-lavinmq3:5679
+      etcd_endpoints = etcd1:2379,etcd2:2379,etcd3:2379
+      etcd_prefix = lavinmq
+  raft-1:
+    content: |
+      [main]
+      data_dir = /var/lib/lavinmq
+      log_level = info
+      [mgmt]
+      bind = 0.0.0.0
+      [amqp]
+      bind = 0.0.0.0
+      [mqtt]
+      bind = 0.0.0.0
+      [clustering]
+      enabled = true
+      bind = 0.0.0.0
+      port = 5679
+      advertised_uri = tcp://raft-lavinmq1:5679
+      seeds = raft-lavinmq1,raft-lavinmq2,raft-lavinmq3
+      password = testbed-not-a-secret
+  raft-2:
+    content: |
+      [main]
+      data_dir = /var/lib/lavinmq
+      log_level = info
+      [mgmt]
+      bind = 0.0.0.0
+      [amqp]
+      bind = 0.0.0.0
+      [mqtt]
+      bind = 0.0.0.0
+      [clustering]
+      enabled = true
+      bind = 0.0.0.0
+      port = 5679
+      advertised_uri = tcp://raft-lavinmq2:5679
+      seeds = raft-lavinmq1,raft-lavinmq2,raft-lavinmq3
+      password = testbed-not-a-secret
+  raft-3:
+    content: |
+      [main]
+      data_dir = /var/lib/lavinmq
+      log_level = info
+      [mgmt]
+      bind = 0.0.0.0
+      [amqp]
+      bind = 0.0.0.0
+      [mqtt]
+      bind = 0.0.0.0
+      [clustering]
+      enabled = true
+      bind = 0.0.0.0
+      port = 5679
+      advertised_uri = tcp://raft-lavinmq3:5679
+      seeds = raft-lavinmq1,raft-lavinmq2,raft-lavinmq3
+      password = testbed-not-a-secret
+
+volumes:
+  etcd1: {}
+  etcd2: {}
+  etcd3: {}
+  etcd-lavinmq1: {}
+  etcd-lavinmq2: {}
+  etcd-lavinmq3: {}
+  raft-lavinmq1: {}
+  raft-lavinmq2: {}
+  raft-lavinmq3: {}
