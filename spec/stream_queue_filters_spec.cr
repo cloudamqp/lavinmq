@@ -223,6 +223,32 @@ describe LavinMQ::AMQP::Stream do
         end
       end
     end
+    it "does not match on the broker-added x-stream-offset header" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          ch.prefetch 1
+          q = ch.queue("stream_filter_offset", args: LavinMQ::AMQP::Table.new({"x-queue-type": "stream"}))
+          q.publish("skipped")
+          hdrs = AMQP::Client::Arguments.new({"x-sentinel" => "yes"})
+          q.publish("matched", props: AMQP::Client::Properties.new(headers: hdrs))
+
+          msgs = Channel(AMQP::Client::DeliverMessage).new
+          filters = {"x-stream-offset" => "1", "x-sentinel" => "yes"}
+          q.subscribe(no_ack: false, args: AMQP::Client::Arguments.new({
+            "x-stream-offset":     "first",
+            "x-stream-filter":     filters,
+            "x-filter-match-type": "any",
+          })) do |msg|
+            msgs.send msg
+            msg.ack
+          end
+
+          msg = msgs.receive
+          msg.body_io.to_s.should eq "matched"
+          msg.properties.headers.try(&.["x-stream-offset"]).should eq 2
+        end
+      end
+    end
   end
 end
 
