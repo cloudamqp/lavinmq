@@ -529,6 +529,12 @@ private class FailingOnceServer < TCPServer
 end
 
 describe Raft::TCPTransport do
+  it "inspects without the password" do
+    transport = Raft::TCPTransport.new("hunter2", 1, "node1:5680", ->(_e : Raft::TransportEvent) { })
+    transport.inspect.should_not contain "hunter2"
+    transport.inspect.should contain "node1:5680"
+  end
+
   it "keeps accepting after an accept fails" do
     server = FailingOnceServer.new("127.0.0.1", 0)
     addr = "127.0.0.1:#{server.local_address.port}"

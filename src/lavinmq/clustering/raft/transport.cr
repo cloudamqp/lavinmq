@@ -90,6 +90,10 @@ module LavinMQ::Clustering::Raft
                    @handler : TransportEvent ->, @connect_timeout = 1.second, @write_timeout = 2.seconds)
     end
 
+    def inspect(io : IO)
+      io << "#<" << self.class << ": " << "@id=" << @id.to_s(36) << " @address=" << @address << ">"
+    end
+
     # Starts outbound connections to new addresses and closes those to
     # addresses that are no longer wanted.
     def update_peers(addrs : Enumerable(String)) : Nil
