@@ -33,7 +33,7 @@ module LavinMQ
         end
       end
 
-      def initialize(broker : LavinMQ::Server? = nil, @runner : LavinMQ::Runner? = nil)
+      def initialize(@runner : LavinMQ::Runner, broker : LavinMQ::Server? = nil)
         @closed = false
         @source = Source.new(FollowerPrometheusController.new(@runner))
         handlers = [

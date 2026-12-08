@@ -67,7 +67,7 @@ module LavinMQ
                   StandaloneRunner.new
                 end
       @runner.on_demote { |hand_over| demote(hand_over) }
-      @metrics_server = LavinMQ::HTTP::MetricsServer.new(runner: @runner) unless @config.metrics_http_port == -1
+      @metrics_server = LavinMQ::HTTP::MetricsServer.new(@runner) unless @config.metrics_http_port == -1
       @control_socket = HTTP::ControlSocket.new(@config.control_unix_path, -> { @runner.cluster_status })
 
       if @config.tls_configured?
@@ -95,8 +95,8 @@ module LavinMQ
       server.start_log_exchange
       @amqp_server = amqp_server = LavinMQ::AMQP::Server.new(server, @config)
       @mqtt_server = mqtt_server = LavinMQ::MQTT::Server.new(server, @config)
-      @http_server = http_server = LavinMQ::HTTP::Server.new(server, amqp_server, mqtt_server, @runner.cluster_admin,
-        @control_socket.path, @runner)
+      @http_server = http_server = LavinMQ::HTTP::Server.new(server, amqp_server, mqtt_server, @runner,
+        @control_socket.path)
       @runner.broker_started
       @client_listeners.serve(ClientListeners::Brokers.new(amqp_server, mqtt_server, http_server))
       # If it couldn't be bound when the process started, e.g. while another
