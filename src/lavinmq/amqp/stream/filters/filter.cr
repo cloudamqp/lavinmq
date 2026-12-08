@@ -43,8 +43,8 @@ module LavinMQ::AMQP
           end
         end
       when "x-stream-offset"
-        # Ignored: the broker adds this header at delivery, after filtering,
-        # so it can't be matched, and a published value would be overwritten
+        # The broker adds this header at delivery, after filtering
+        raise LavinMQ::Error::PreconditionFailed.new("x-stream-offset can't be used as a stream filter key")
       when "geo-within-radius"
         table_value = validate_table_value(value, key)
         filters << GISFilter.parse_radius_filter(table_value)
