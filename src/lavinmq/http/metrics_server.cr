@@ -11,7 +11,7 @@ module LavinMQ
   module HTTP
     # Serves Prometheus metrics for the whole life of the process. It reports
     # the broker's metrics once this node serves (see #broker=), and
-    # *metrics*, the runner's own (see Runner#write_metrics), throughout.
+    # the runner's own (see Runner#write_metrics) throughout.
     class MetricsServer
       Log = LavinMQ::Log.for "metrics.server"
 
@@ -33,9 +33,9 @@ module LavinMQ
         end
       end
 
-      def initialize(broker : LavinMQ::Server? = nil, @metrics : Proc(PrometheusWriter, Nil)? = nil)
+      def initialize(broker : LavinMQ::Server? = nil, @runner : LavinMQ::Runner? = nil)
         @closed = false
-        @source = Source.new(FollowerPrometheusController.new(@metrics))
+        @source = Source.new(FollowerPrometheusController.new(@runner))
         handlers = [
           ApiErrorHandler.new,
           ApiDefaultsHandler.new,
@@ -49,7 +49,7 @@ module LavinMQ
       # Reports the broker's metrics from now on, or with nil, once this node
       # stopped serving, the runner's only
       def broker=(server : LavinMQ::Server?) : Nil
-        @source.leader = server.try { |s| PrometheusController.new(s, require_authentication: false, metrics: @metrics) }
+        @source.leader = server.try { |s| PrometheusController.new(s, require_authentication: false, runner: @runner) }
       end
 
       def bind_tcp(address, port)

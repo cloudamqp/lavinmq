@@ -259,7 +259,7 @@ end
 
 # Serves *runner*'s metrics as the Launcher sets it up, yields a scrape
 private def with_metrics_of(runner : LavinMQ::Clustering::RaftRunner, &)
-  metrics = LavinMQ::HTTP::MetricsServer.new(metrics: ->runner.write_metrics(LavinMQ::HTTP::PrometheusWriter))
+  metrics = LavinMQ::HTTP::MetricsServer.new(runner: runner)
   addr = metrics.bind_tcp("127.0.0.1", 0)
   spawn metrics.listen
   yield -> { HTTP::Client.get("http://#{addr}/metrics").body rescue "" }
