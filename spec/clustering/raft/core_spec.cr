@@ -186,8 +186,8 @@ end
 
 # Seeds without a log telling `core` so, as they do before the first leader
 private def announce_fresh(core : Raft::Core, ids : Enumerable(Int32), now : Time::Instant,
-                           last_index = 0i64, data = [] of Int32) : Nil
-  ids.each { |i| core.step(Raft::SeedInfo.new(i, 0, last_index, data.includes?(i), (i if data.includes?(i))), now) }
+                           last_index = 0i64, data = [] of Int32, etcd_ids = data) : Nil
+  ids.each { |i| core.step(Raft::SeedInfo.new(i, 0, last_index, data.includes?(i), (i if etcd_ids.includes?(i))), now) }
 end
 
 private def three_voters : Raft::Membership
@@ -246,6 +246,16 @@ describe Raft::Core do
     sim = SimCluster.new(3, data: [1, 3], etcd_isr: Set{3})
     sim.run_until { sim.leader.try &.serving_leader? }
     sim.leader.should_not(be_nil).id.should eq 3
+  end
+
+  it "doesn't wait for the etcd ISR when no seed with data was on etcd" do
+    now = Time.instant
+    core = Raft::Core.new(1, "n1", ["n1", "n2", "n3"], "u1", SimCluster::ELECTION, SimCluster::HEARTBEAT,
+      now, nil, Random.new(1), has_data: true)
+    core.connected(2, "n2", now)
+    core.connected(3, "n3", now)
+    announce_fresh(core, [2, 3], now, data: [2], etcd_ids: [] of Int32)
+    core.bootstrap_wait.should eq Raft::BootstrapWait::AmbiguousData
   end
 
   it "doesn't campaign for the first leader before every seed has told it has no log" do
