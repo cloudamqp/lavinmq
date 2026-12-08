@@ -21,6 +21,7 @@ require "../src/lavinmq/amqp/server"
 require "../src/lavinmq/mqtt/server"
 require "../src/lavinmq/http/http_server"
 require "../src/lavinmq/http/metrics_server"
+require "../src/lavinmq/standalone_runner"
 require "http/client"
 require "amqp-client"
 require "./support/*"
@@ -60,7 +61,7 @@ class LavinMQ::Server
   # are collected with the (fresh per-spec) server, so no cleanup is needed.
   getter(amqp_server : LavinMQ::AMQP::Server) { LavinMQ::AMQP::Server.new(self, @config) }
   getter(mqtt_server : LavinMQ::MQTT::Server) { LavinMQ::MQTT::Server.new(self, @config) }
-  getter(http_server : LavinMQ::HTTP::Server) { LavinMQ::HTTP::Server.new(self, amqp_server, mqtt_server) }
+  getter(http_server : LavinMQ::HTTP::Server) { LavinMQ::HTTP::Server.new(self, amqp_server, mqtt_server, LavinMQ::StandaloneRunner.new) }
 
   # Close the spec-built servers (if any) before tearing down the stores, so
   # specs only have to close the server they were handed. HTTP first, since it
@@ -478,7 +479,7 @@ def with_http_server(authenticator : LavinMQ::Auth::Authenticator? = nil,
 end
 
 def serve_metrics(amqp_server, &)
-  h = LavinMQ::HTTP::MetricsServer.new(amqp_server)
+  h = LavinMQ::HTTP::MetricsServer.new(LavinMQ::StandaloneRunner.new, amqp_server)
   begin
     addr = h.bind_tcp("127.0.0.1", ENV.has_key?("NATIVE_PORTS") ? 15692 : 0)
     spawn(name: "metrics listen") { h.listen }
@@ -530,7 +531,7 @@ private class ClientMetricsRunner < LavinMQ::Runner
 end
 
 def serve_follower_metrics(clustering_client, &)
-  h = LavinMQ::HTTP::MetricsServer.new(runner: ClientMetricsRunner.new(clustering_client))
+  h = LavinMQ::HTTP::MetricsServer.new(ClientMetricsRunner.new(clustering_client))
   begin
     addr = h.bind_tcp("127.0.0.1", ENV.has_key?("NATIVE_PORTS") ? 15692 : 0)
     spawn(name: "follower metrics listen") { h.listen }

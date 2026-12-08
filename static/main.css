@@ -1430,6 +1430,58 @@ footer .logo {
   }
 }
 
+/* While rows are selected the bulk actions take the place of the page info */
+.table-subheader:has(.bulk-actions:not(.hide)) .table-page-info {
+  display: none;
+}
+
+.bulk-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+
+  .btn-small {
+    margin-right: 0;
+  }
+
+  .btn-small[data-action] {
+    padding-left: 0.5rem;
+    padding-right: 0.5rem;
+  }
+}
+
+.bulk-actions-selection {
+  display: flex;
+  align-items: stretch;
+}
+
+.bulk-actions-count {
+  padding: 0.375rem 0.5rem;
+  border: 1px dashed var(--color-border-primary);
+  border-radius: 0.5rem 0 0 0.5rem;
+  color: var(--color-text-primary);
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.bulk-actions .bulk-actions-clear {
+  padding: 0.375rem 0.5rem;
+  border-style: dashed;
+  border-left-width: 0;
+  border-radius: 0 0.5rem 0.5rem 0;
+}
+
+.bulk-actions-divider {
+  align-self: center;
+  width: 1px;
+  height: 1rem;
+  margin: 0 0.25rem;
+  background-color: var(--color-border-separator);
+}
+
 .table-subheader {
   position: relative;
   padding: 0.875rem 1.5rem;
@@ -1449,6 +1501,9 @@ footer .logo {
     border: 1px solid var(--color-border-primary);
     top: auto;
     right: auto;
+    min-height: 30px;
+    display: inline-flex;
+    align-items: center;
     padding: .4rem .4rem .4rem 1.4rem;
     border-radius: .5rem;
     font-size: 12px;
@@ -3506,6 +3561,24 @@ html[data-reachability="stale"] .refresh-ring {
     &:has(.col-toggle) {
       padding: .5rem 1rem;
     }
+
+    /* Icon-only Columns button */
+    .col-toggle {
+      justify-content: center;
+      width: 30px;
+      height: 30px;
+      padding: 0;
+      background-position: center;
+
+      span {
+        display: none;
+      }
+    }
+  }
+
+  /* Just the number in the selected count */
+  .bulk-actions-count-label {
+    display: none;
   }
 
   .login-col {

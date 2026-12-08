@@ -245,7 +245,7 @@ module LavinMQ
       Log = LavinMQ::Log.for "http.prometheus"
 
       # *runner* writes its own metrics, see Runner#write_metrics
-      def initialize(@runner : LavinMQ::Runner? = nil)
+      def initialize(@runner : LavinMQ::Runner)
         register_routes
       end
 
@@ -261,7 +261,7 @@ module LavinMQ
 
           report(context.response.output, prefix) do |writer|
             gc_metrics(writer)
-            @runner.try &.write_metrics(writer)
+            @runner.write_metrics(writer)
           end
           context
         end
@@ -280,7 +280,7 @@ module LavinMQ
       include Prometheus
 
       def initialize(amqp_server : LavinMQ::Server, @require_authentication : Bool,
-                     @runner : LavinMQ::Runner? = nil)
+                     @runner : LavinMQ::Runner)
         super(amqp_server)
       end
 
@@ -310,7 +310,7 @@ module LavinMQ
             buffer_pool_metrics(writer)
             gc_metrics(writer)
             global_metrics(writer)
-            @runner.try &.write_metrics(writer)
+            @runner.write_metrics(writer)
           end
           context
         end

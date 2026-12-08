@@ -27,5 +27,16 @@ module MqttSpecs
         end
       end
     end
+
+    it "disconnects the client when its session is deleted" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "deleted")
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
+          server.vhosts["/"].delete_queue("mqtt.deleted")
+          io.should be_closed
+        end
+      end
+    end
   end
 end
