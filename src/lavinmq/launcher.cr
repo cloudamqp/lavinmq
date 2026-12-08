@@ -63,7 +63,7 @@ module LavinMQ
                 else
                   StandaloneRunner.new
                 end
-      @metrics_server = LavinMQ::HTTP::MetricsServer.new(metrics: runner_metrics) unless @config.metrics_http_port == -1
+      @metrics_server = LavinMQ::HTTP::MetricsServer.new(runner: @runner) unless @config.metrics_http_port == -1
       @control_socket = HTTP::ControlSocket.new(@config.control_unix_path)
 
       if @config.tls_configured?
@@ -86,7 +86,7 @@ module LavinMQ
       @amqp_server = amqp_server = LavinMQ::AMQP::Server.new(server, @config)
       @mqtt_server = mqtt_server = LavinMQ::MQTT::Server.new(server, @config)
       @http_server = http_server = LavinMQ::HTTP::Server.new(server, amqp_server, mqtt_server,
-        @control_socket.path, runner_metrics)
+        @control_socket.path, @runner)
       @runner.broker_started
       @client_listeners.serve(ClientListeners::Brokers.new(amqp_server, mqtt_server, http_server))
       # If it couldn't be bound when the process started, e.g. while another
@@ -239,10 +239,6 @@ module LavinMQ
     rescue ex
       Log.error(exception: ex) { "Failed to load definitions from '#{path}'" }
       exit 1
-    end
-
-    private def runner_metrics : Proc(HTTP::PrometheusWriter, Nil)
-      ->@runner.write_metrics(HTTP::PrometheusWriter)
     end
 
     # Bound once, before the node knows its role, and kept until shutdown so
