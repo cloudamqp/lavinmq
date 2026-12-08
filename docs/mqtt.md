@@ -55,6 +55,10 @@ The reuse of packet IDs on redelivery is remembered in-process only, so after a 
 
 If a client connects with a client ID that already has an active connection, the existing connection is closed and the new client takes over the session.
 
+### Deleting a Session
+
+A session can be deleted like a queue, through the HTTP API, the management UI or `lavinmqctl`. This disconnects its client, and the client's Will is published. The session's subscriptions are deleted with it, so the client must subscribe again after it reconnects.
+
 ### Session Limits
 
 Sessions count towards the vhost's `max-queues` [limit](vhosts.md#vhost-limits), together with AMQP queues. A session is created on the client's first SUBSCRIBE, so CONNECT still succeeds when the vhost is at the limit, but the SUBSCRIBE is answered with a SUBACK where every topic filter gets return code `0x80` (failure). Clients that already have a session can keep subscribing, since reusing a session consumes no new resource.
@@ -69,7 +73,7 @@ Sessions count towards the vhost's `max-queues` [limit](vhosts.md#vhost-limits),
 
 A session can be paused and resumed like a [queue](queues.md#queue-states), through `PUT /api/queues/:vhost/mqtt.<client_id>/pause` and `/resume`, the management UI and `lavinmqctl`. Both need `configure` permission on `mqtt.<client_id>`. A paused session delivers nothing, but its client stays connected and messages routed to it are still stored. The pause is kept when the broker restarts.
 
-A session whose message store fails is handled like a [queue's](queues.md#message-store-errors). After a temporary error it's paused, with the `paused_reason` `store_error`: fix the cause and resume it. If its message data can't be read, its state is `failed` and a resume is refused. Messages routed to a failed session are dropped, and their publishers still get a PUBACK. Delete the session to recover. A delete doesn't disconnect the session's client, which then gets nothing until it subscribes again, so also close its connection to make it reconnect and subscribe.
+A session whose message store fails is handled like a [queue's](queues.md#message-store-errors). After a temporary error it's paused, with the `paused_reason` `store_error`: fix the cause and resume it. If its message data can't be read, its state is `failed` and a resume is refused. Messages routed to a failed session are dropped, and their publishers still get a PUBACK. [Delete the session](#deleting-a-session) to recover.
 
 ## Connection Limits
 
