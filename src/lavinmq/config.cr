@@ -36,6 +36,10 @@ module LavinMQ
     protected def initialize(@io : IO = STDERR)
     end
 
+    def inspect(io : IO)
+      to_s(io)
+    end
+
     # Parse configuration from environment, command line arguments and configuration file.
     # Command line arguments take precedence over environment variables,
     # which take precedence over the configuration file.
