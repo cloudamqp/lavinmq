@@ -125,6 +125,10 @@ module LavinMQ
         @checksums.restore
       end
 
+      def inspect(io : IO)
+        io << "#<" << self.class << ": " << "@id=" << @id.to_s(36) << ">"
+      end
+
       def follow(uri : String)
         follow(URI.parse(uri))
       end
