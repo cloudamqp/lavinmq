@@ -146,7 +146,14 @@ module LavinMQ
       forwarded.each { |io| io.close rescue nil }
     end
 
-    # The leader to forward to while not serving, nil when there's none
+    # The leader to forward to while not serving, nil when there's none.
+    # Set as soon as the runner knows the leader, not once the replication
+    # client has authenticated with it, so this doesn't depend on
+    # replication. The leader only trusts the PROXY header of an
+    # authenticated follower, so until then it refuses forwarded AMQP and
+    # MQTT connections: while the follower hashes its files on startup, after
+    # a replication reconnect, or for as long as replication can't
+    # authenticate. A follower behaved the same before forwarding moved here.
     def leader=(leader : Clustering::Client::Leader?) : Nil
       @lock.synchronize { @leader = leader }
       update_accepting
