@@ -95,7 +95,11 @@ module LavinMQ
             product_name:    "LavinMQ",
             node:            System.hostname,
             uptime:          @server.uptime.to_i,
-            object_totals:   {
+            clustering:      {
+              enabled: LavinMQ::Config.instance.clustering?,
+              backend: LavinMQ::Config.instance.clustering_backend_name,
+            },
+            object_totals: {
               channels:    channels,
               connections: connections,
               consumers:   consumers,

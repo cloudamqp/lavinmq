@@ -23,7 +23,7 @@ Aggregate broker, queue, runtime, and clustering metrics.
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `identity_info` | gauge | Server version and hostname as labels |
+| `identity_info` | gauge | Server version, hostname and clustering backend (`etcd`, `builtin` or `none`) as labels |
 | `connections_opened_total` | counter | Total number of connections opened |
 | `connections_closed_total` | counter | Total number of connections closed or terminated |
 | `channels_opened_total` | counter | Total number of channels opened |

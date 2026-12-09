@@ -18,6 +18,16 @@ describe LavinMQ::HTTP::PrometheusController do
     end
   end
   describe "GET /metrics" do
+    it "labels identity_info with the clustering backend" do
+      with_metrics_server do |http, _|
+        http.get("/metrics").body.lines.find!(&.starts_with?("lavinmq_identity_info")).should contain %(clustering_backend="none")
+        LavinMQ::Config.instance.clustering = true
+        http.get("/metrics").body.lines.find!(&.starts_with?("lavinmq_identity_info")).should contain %(clustering_backend="etcd")
+      ensure
+        LavinMQ::Config.instance.clustering = false
+      end
+    end
+
     it "should return metrics in prometheus style" do
       with_metrics_server do |http, _|
         response = http.get("/metrics")

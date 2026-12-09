@@ -13,6 +13,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   Log = LavinMQ::Log.for "clustering.runner"
 
   def self.create(config : Config, client_listeners : ClientListeners) : Runner
+    Log.info { "Clustering backend: #{config.clustering_backend_name}" }
     case config.clustering_backend
     in .etcd?    then EtcdRunner.new(config, client_listeners)
     in .builtin? then RaftRunner.new(config, client_listeners)
