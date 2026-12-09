@@ -34,6 +34,7 @@ module LavinMQ
             bad_request(context, "address '#{address}' #{error}")
           end
           change(context, cluster.add_learner(address), 201, address)
+          context
         end
 
         post "/api/cluster/members/:member/promote" do |context, params|
@@ -42,6 +43,7 @@ module LavinMQ
           member = params["member"]
           id = require_member(context, cluster, member)
           change(context, cluster.promote(id), 200, member)
+          context
         end
 
         delete "/api/cluster/members/:member" do |context, params|
@@ -50,6 +52,7 @@ module LavinMQ
           member = params["member"]
           id = require_member(context, cluster, member)
           change(context, cluster.remove_member(id), 204, member)
+          context
         end
 
         post "/api/cluster/transfer-leadership" do |context, _params|
@@ -106,7 +109,7 @@ module LavinMQ
         status.resolve(ref) || not_found(context, "#{ref} is not a member of the cluster")
       end
 
-      private def change(context, error : Clustering::Raft::MembershipError?, success : Int32, member : String)
+      private def change(context, error : Clustering::Raft::MembershipError?, success : Int32, member : String) : Nil
         if error
           case error
           in .unknown_member?
@@ -121,7 +124,6 @@ module LavinMQ
           end
         end
         context.response.status_code = success
-        context
       end
     end
   end
