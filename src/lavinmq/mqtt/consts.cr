@@ -8,6 +8,10 @@ module LavinMQ
 
     SESSION_PREFIX = "mqtt."
 
+    def self.session_name(client_id : String) : String
+      "#{SESSION_PREFIX}#{client_id}"
+    end
+
     # Topics become routing keys and topic filters binding keys, both stored as
     # AMQP short strings, so longer ones can't be written to a queue. MQTT itself
     # allows topics up to 65535 bytes.
