@@ -327,6 +327,7 @@ module LavinMQ
           bad_request(context, "Prefix too long (max 20 characters)") if prefix.bytesize > 20
           families = context.request.query_params.fetch_all("family")
           vhosts = target_vhosts(context)
+          connections = nil # copied once, on first use, for all families
           report(context.response.output, prefix) do |writer|
             families.each do |family|
               case family
@@ -337,9 +338,11 @@ module LavinMQ
               when "queue_consumer_count"
                 detailed_queue_consumer_count(vhosts, writer)
               when "connection_coarse_metrics", "connection_metrics"
-                detailed_connection_coarse_metrics(vhosts, writer)
+                connections ||= connections_by_vhost(vhosts)
+                detailed_connection_coarse_metrics(connections, writer)
               when "channel_metrics"
-                detailed_channel_metrics(vhosts, writer)
+                connections ||= connections_by_vhost(vhosts)
+                detailed_channel_metrics(connections, writer)
               when "exchange_metrics"
                 detailed_exchange_metrics(vhosts, writer)
               when "vhost_message_stats"
@@ -793,8 +796,7 @@ module LavinMQ
         vhosts.map { |vhost| {vhost, vhost.connections} }
       end
 
-      private def detailed_connection_coarse_metrics(vhosts, writer)
-        connections = connections_by_vhost(vhosts)
+      private def detailed_connection_coarse_metrics(connections, writer)
         # Group TYPE, HELP and values together for each metric
         writer.write_header("detailed_connection_incoming_bytes_total", "counter",
           "Total number of bytes received on a connection")
@@ -824,8 +826,7 @@ module LavinMQ
         end
       end
 
-      private def detailed_channel_metrics(vhosts, writer)
-        connections = connections_by_vhost(vhosts)
+      private def detailed_channel_metrics(connections, writer)
         # Group TYPE, HELP and values together for each metric
         writer.write_header("detailed_channel_consumers", "gauge", "Consumers on a channel")
         connections.each do |vhost, conns|
