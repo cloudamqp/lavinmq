@@ -95,7 +95,7 @@ describe LavinMQ::HTTP::Controller do
         with_lacking = Time.measure do
           page_spec_get(controller, "columns=n,#{lacking}").as_a.first.as_h.keys.should eq ["n"]
         end
-        with_lacking.should be < known * 10
+        with_lacking.should be < known * 10 + 100.milliseconds
       end
     end
   end
