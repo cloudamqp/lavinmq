@@ -14,7 +14,6 @@ module LavinMQ
     abstract class Exchange < LavinMQ::Exchange
       include PolicyTarget
       include Stats
-      include SortableJSON
 
       getter name, arguments, vhost, type, alternate_exchange
       getter? durable, internal, auto_delete
@@ -41,7 +40,21 @@ module LavinMQ
       def initialize(@vhost : VHost, @name : String, @durable = false,
                      @auto_delete = false, @internal = false,
                      @arguments = AMQP::Table.new)
-        handle_arguments
+        # Dispatch through Exchange+ so the compiler instantiates it once, not per subclass
+        # The cast hides self from the ivar initialization check: keep this last
+        self.as(Exchange).handle_arguments
+      end
+
+      def to_s(io : IO) : Nil
+        io << @name
+      end
+
+      def inspect(io : IO) : Nil
+        io << "#<" << self.class << ": @name="
+        @name.inspect(io)
+        io << ", @vhost="
+        @vhost.name.inspect(io)
+        io << ", @durable=" << @durable << ">"
       end
 
       private def apply_policy_argument(key : String, value : JSON::Any) : Bool
@@ -147,6 +160,12 @@ module LavinMQ
           @auto_delete == auto_delete &&
           @internal == internal &&
           @arguments == frame_args
+      end
+
+      # True only for the nameless AMQP default exchange, not the
+      # pre-declared `amq.*` exchanges.
+      def default_exchange? : Bool
+        false
       end
 
       def in_use?

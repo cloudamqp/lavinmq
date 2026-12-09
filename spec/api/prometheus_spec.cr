@@ -342,6 +342,7 @@ describe LavinMQ::HTTP::PrometheusController do
         with_channel(s, vhost: vhost.name) do |ch|
           q = ch.queue("ch_q", durable: false, auto_delete: true)
           q.subscribe(no_ack: false) { |_| }
+          wait_for { !ch.@consumers.empty? }
 
           raw = http.get("/metrics/detailed?family=channel_metrics").body
           lines = raw.lines.select(&.starts_with?("lavinmq_detailed_channel_consumers{"))
@@ -576,6 +577,23 @@ describe "LavinMQ::HTTP::PrometheusController counter monotonicity" do
 
       after = prometheus_counter(http, "lavinmq_global_messages_delivered_total")
       after.should be >= before
+    end
+  end
+
+  it "keeps global_messages_published_total when the vhost is deleted" do
+    with_metrics_server do |http, s|
+      vhost = s.vhosts.create("published_vdel")
+      s.users.add_permission("guest", vhost.name, /.*/, /.*/, /.*/)
+      with_channel(s, vhost: vhost.name) do |ch|
+        q = ch.queue("q")
+        3.times { q.publish_confirm "m" }
+      end
+
+      prometheus_counter(http, "lavinmq_global_messages_published_total").should eq 3
+
+      s.vhosts.delete("published_vdel")
+
+      prometheus_counter(http, "lavinmq_global_messages_published_total").should eq 3
     end
   end
 
@@ -839,6 +857,7 @@ module PrometheusMqttSpecs
           s.vhosts.delete("mqtt_gone")
           metric_value(http, "lavinmq_mqtt_connections").should eq 0
           metric_value(http, "lavinmq_global_mqtt_messages_published_total", {"qos" => "1"}).should eq 1
+          metric_value(http, "lavinmq_global_messages_published_total").should eq 1
         end
       end
     end

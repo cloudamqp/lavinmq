@@ -1,5 +1,6 @@
 require "./spec_helper"
 require "../src/lavinmq/proxy_protocol"
+require "log/spec"
 
 # Counts the writes it gets, to check that a header isn't written in pieces
 private class WriteCountingIO < IO
@@ -43,6 +44,38 @@ describe "ProxyProtocol" do
       w.write "PROXY TCP 1.2.3.4 127.0.0.2 34567 1234\r\n".to_slice
 
       expect_raises(LavinMQ::ProxyProtocol::InvalidFamily, "TCP") do
+        LavinMQ::ProxyProtocol::V1.from_io(r)
+      end
+    end
+
+    it "raises an Error for an invalid address" do
+      r, w = IO.pipe
+      w.write "PROXY TCP4 a 127.0.0.2 34567 1234\r\n".to_slice
+      expect_raises(LavinMQ::ProxyProtocol::Error, /Invalid IP address/) do
+        LavinMQ::ProxyProtocol::V1.from_io(r)
+      end
+    end
+
+    it "raises an Error for a port that isn't a number" do
+      r, w = IO.pipe
+      w.write "PROXY TCP4 1.2.3.4 127.0.0.2 x 1234\r\n".to_slice
+      expect_raises(LavinMQ::ProxyProtocol::Error, /Invalid port/) do
+        LavinMQ::ProxyProtocol::V1.from_io(r)
+      end
+    end
+
+    it "raises an Error for a port out of range" do
+      r, w = IO.pipe
+      w.write "PROXY TCP4 1.2.3.4 127.0.0.2 34567 65536\r\n".to_slice
+      expect_raises(LavinMQ::ProxyProtocol::Error, /Invalid port/) do
+        LavinMQ::ProxyProtocol::V1.from_io(r)
+      end
+    end
+
+    it "raises an Error for a header with missing fields" do
+      r, w = IO.pipe
+      w.write "PROXY TCP4 1.2.3.4\r\n".to_slice
+      expect_raises(LavinMQ::ProxyProtocol::Error, /Truncated/) do
         LavinMQ::ProxyProtocol::V1.from_io(r)
       end
     end
@@ -459,6 +492,20 @@ describe "ProxyProtocol" do
     ensure
       ssl_client.try &.close rescue nil
       tcp_client.try &.close rescue nil
+    end
+  end
+
+  it "logs an invalid PROXY header in front of a TLS handshake as a warning" do
+    with_amqp_server(tls: true) do |s|
+      s.@config.tcp_proxy_protocol = true
+      Log.capture("lmq.server", :warn) do |logs|
+        socket = TCPSocket.new("localhost", amqp_tls_port(s))
+        socket.read_timeout = 5.seconds
+        socket.write "PROXY TCP4 1.2.3.4 127.0.0.2 x 1234\r\n".to_slice
+        socket.read(Bytes.new(1)).should eq 0 # closed by the server
+        socket.close
+        logs.check(:warn, /^Error accepting TLS connection from /).empty
+      end
     end
   end
 end

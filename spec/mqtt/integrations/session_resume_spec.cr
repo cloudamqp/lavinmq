@@ -1,4 +1,5 @@
 require "../spec_helper.cr"
+require "log/spec"
 
 # A connection replaced mid-delivery: its send swaps the session over to the
 # replacement, as a takeover does, then fails like the replaced socket.
@@ -47,6 +48,14 @@ module SessionResumeHelpers
       payloads.each { |payload| publish(io, topic: topic, payload: payload.to_slice, qos: qos) }
       disconnect(io)
     end
+  end
+
+  # Owed messages are requeued once a ping is answered, so a new message first means none were owed
+  def expect_nothing_owed(server, io, topic = "a/b")
+    ping(io)
+    read_packet(io).should be_a(MQTT::Protocol::PingResp)
+    publish_from(server, topic, ["new"])
+    String.new(read_publish(io).payload).should eq "new"
   end
 
   def read_publishes(io, count : Int) : Array(MQTT::Protocol::Publish)
@@ -179,7 +188,9 @@ module MqttSpecs
           resent = read_publish(io)
           resent.packet_id.should eq second.try &.packet_id
           String.new(resent.payload).should eq "1"
-          read_packet(io).should be_nil
+          # Anything else owed was requeued with it, so before a new message
+          publish_from(server, "a/b", ["new"])
+          String.new(read_publish(io).payload).should eq "new"
 
           disconnect(io)
         end
@@ -199,7 +210,7 @@ module MqttSpecs
 
         with_client_io(server) do |io|
           connect(io, client_id: "resumer")
-          read_packet(io).should be_nil
+          expect_nothing_owed(server, io)
           disconnect(io)
         end
       end
@@ -248,7 +259,7 @@ module MqttSpecs
         with_client_io(server) do |io|
           connect(io, client_id: "cleaner", clean_session: true)
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
-          read_packet(io).should be_nil
+          expect_nothing_owed(server, io)
           disconnect(io)
         end
       end
@@ -293,7 +304,7 @@ module MqttSpecs
 
         with_client_io(server) do |io|
           connect(io, client_id: "resumer")
-          read_packet(io).should be_nil
+          expect_nothing_owed(server, io)
           disconnect(io)
         end
       end
@@ -324,7 +335,7 @@ module MqttSpecs
           # Not stored, it would be lost with the rest when the session is deleted
           count = session.message_count
           publish_from(server, "a/b", ["2"])
-          read_packet(io).should be_nil
+          expect_no_packet(io)
           session.client.should_not be_nil
           session.closed?.should be_false
           session.message_count.should eq count
@@ -335,7 +346,7 @@ module MqttSpecs
           # Resuming is refused, the message still can't be read
           expect_raises(LavinMQ::Error::PreconditionFailed, /can't be resumed/) { session.resume! }
           session.state.should eq LavinMQ::QueueState::Failed
-          read_packet(io).should be_nil
+          expect_no_packet(io)
 
           expect_raises(LavinMQ::Error::PreconditionFailed, /can't be read/) { session.purge }
           session.state.should eq LavinMQ::QueueState::Failed
@@ -394,7 +405,7 @@ module MqttSpecs
           session.client.should_not be_nil
 
           publish_from(server, "a/b", ["2"])
-          read_packet(io).should be_nil
+          expect_no_packet(io)
           session.message_count.should eq 1
 
           session.resume!
@@ -434,7 +445,28 @@ module MqttSpecs
       end
     end
 
-    it "enforces max-length before it resumes, and stays paused if that fails again" do
+    it "logs one error, not one per ack, also while paused by an operator" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "resumer")
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
+          session = server.vhosts["/"].session("mqtt.resumer")
+          publish_from(server, "a/b", ["1", "2", "3"])
+          pubs = Array.new(3) { read_publish(io) }
+          session.pause!
+          Dir.mkdir(File.join(session.@msg_store.@msg_dir, "acks.0000000001"))
+          Log.capture("lmq.mqtt.session", :error) do |logs|
+            pubs.each { |pub| puback(io, pub.packet_id) }
+            wait_for { session.unacked_count == 0 }
+            session.state.paused?.should be_true
+            logs.next(:error, /Paused due to a temporary message store error/).empty
+          end
+          disconnect(io)
+        end
+      end
+    end
+
+    it "enforces max-length before it resumes, and logs and stays paused if that fails again" do
       with_server do |server|
         deliver_unacked(server, [] of String)
         session = server.vhosts["/"].session("mqtt.resumer")
@@ -448,7 +480,10 @@ module MqttSpecs
 
         # The limit fails again: still paused, nothing is delivered that it would drop
         LavinMQ::MQTT::SessionMessageStore.fail_next_delete = true
-        session.resume!
+        Log.capture("lmq.mqtt.session", :error) do |logs|
+          session.resume!
+          logs.next(:error, /Paused due to a temporary message store error/).empty
+        end
         session.paused_reason.should eq "store_error"
         session.message_count.should be > 1
 
@@ -483,7 +518,7 @@ module MqttSpecs
           session.state.should eq LavinMQ::QueueState::Paused
           session.paused_reason.should eq "operator"
           publish_from(server, "a/b", ["1"])
-          read_packet(io).should be_nil
+          expect_no_packet(io)
           session.message_count.should eq 1
           disconnect(io)
         end
@@ -493,7 +528,7 @@ module MqttSpecs
         session.state.should eq LavinMQ::QueueState::Paused
         with_client_io(server) do |io|
           connect(io, client_id: "resumer")
-          read_packet(io).should be_nil
+          expect_no_packet(io)
           session.resume!
           session.state.should eq LavinMQ::QueueState::Running
           session.paused_reason.should be_nil
@@ -631,7 +666,7 @@ module MqttSpecs
           publish_from(server, "a/b", ["0", "1", "2", "3"])
 
           sent = read_publishes(io, 3).map &.packet_id
-          read_packet(io).should be_nil
+          expect_no_packet(io)
           disconnect(io)
         end
 
@@ -642,7 +677,7 @@ module MqttSpecs
           resent.each &.dup?.should be_true
           resent.map(&.packet_id).should eq sent
           # The window is still full, so the fourth message stays in the store.
-          read_packet(io).should be_nil
+          expect_no_packet(io)
 
           # Acking one frees a slot, and the fourth is delivered with a fresh id.
           puback(io, resent.first.packet_id)

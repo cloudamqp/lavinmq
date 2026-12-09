@@ -96,7 +96,7 @@ A queue can be in one of the following states:
 | `closed` | Queue is being shut down, with the broker or before it is deleted |
 | `deleted` | Queue has been deleted |
 
-Pause and resume are available via the management API (`PUT /api/queues/:vhost/:name/pause` and `/resume`), the management UI and `lavinmqctl`. Both routes need `configure` permission on the queue, and are refused with 403 without it. A pause is kept when the broker restarts.
+Pause and resume are available via the management API (`PUT /api/queues/:vhost/:name/pause` and `/resume`), the management UI and `lavinmqctl`. Both routes need `configure` permission on the queue, and are refused with 403 without it. A pause is kept when the broker restarts. In a cluster the call returns once the followers have the change, so it can take a few seconds while a follower is unresponsive, until it's removed from the ISR.
 
 The queue list endpoints (`GET /api/queues` and `GET /api/queues/:vhost`) accept a `state` query parameter to only return queues in the given state(s), comma separated, e.g. `?state=failed` or `?state=paused,failed`.
 
@@ -115,7 +115,7 @@ A queue's retry queue and the queue of a delayed exchange are paused or failed t
 
 Streams follow the same rule: delete a stream with data it can't read. Its consumer offsets go with it, and a stream declared again starts from offset 1.
 
-MQTT sessions are paused or failed the same way, with their client still connected: resume the session after a failed file operation, delete it if its data can't be read. Publishes to a session with data it can't read aren't stored for it. A client that connects after the delete gets a new session, without its subscriptions. Like a queue, a session can also be paused and resumed through the API and the management UI, and that pause is kept when the broker restarts.
+MQTT sessions are paused or failed the same way, with their client still connected: resume the session after a failed file operation, delete it if its data can't be read. Publishes to a session with data it can't read aren't stored for it. The delete disconnects the session's client. A client that connects after the delete gets a new session, without its subscriptions. Like a queue, a session can also be paused and resumed through the API and the management UI, and that pause is kept when the broker restarts.
 
 ## Reserved Queue Name Prefixes
 

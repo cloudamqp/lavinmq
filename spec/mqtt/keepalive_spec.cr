@@ -9,8 +9,9 @@ module MqttSpecs
       with_server do |server|
         with_client_io(server) do |io|
           connect(io, clean_session: false, keepalive: 1u16)
-          sleep 1.6.seconds
-          io.should be_closed
+          elapsed = Time.measure { io.should be_closed }
+          elapsed.should be >= 1.4.seconds
+          elapsed.should be < 2.seconds
         end
       end
     end

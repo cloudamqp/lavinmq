@@ -9,6 +9,7 @@ require "./in_memory_backend"
 require "./auth/password"
 require "./sni_config"
 require "./config/options"
+require "./config/oauth_provider_config"
 require "./filesystem"
 
 module LavinMQ
@@ -32,6 +33,10 @@ module LavinMQ
 
     # Protected rather than private so #reload can build a fresh config
     protected def initialize(@io : IO = STDERR)
+    end
+
+    def inspect(io : IO)
+      to_s(io)
     end
 
     # Parse configuration from environment, command line arguments and configuration file.
@@ -65,6 +70,21 @@ module LavinMQ
         puts LavinMQ::BUILD_INFO
         exit 0
       end
+    end
+
+    # The OAuth provider configured in the [oauth] section, or nil if no
+    # issuer is set.
+    def oauth_provider : OAuthProviderConfig?
+      return unless issuer_url = @oauth_issuer_url
+      OAuthProviderConfig.new(
+        issuer_url: issuer_url,
+        resource_server_id: @oauth_resource_server_id,
+        preferred_username_claims: @oauth_preferred_username_claims,
+        additional_scopes_keys: @oauth_additional_scopes_keys,
+        scope_prefix: @oauth_scope_prefix,
+        verify_aud: @oauth_verify_aud,
+        audience: @oauth_audience,
+        jwks_cache_ttl: @oauth_jwks_cache_ttl)
     end
 
     def oauth_mgmt_ui_enabled? : Bool
@@ -395,9 +415,10 @@ module LavinMQ
     # and swap it in only if parsing and validation fully succeed. A setting
     # removed from the config file therefore goes back to its default, and
     # environment variables and command line arguments still take precedence
-    # over the file. Values set in code after #parse are not kept. On failure
-    # the running config is untouched and it raises, so the SIGHUP handler can
-    # log and keep serving.
+    # over the file. Values set in code after #parse are not kept, and
+    # startup-only settings keep their running value. On failure the running
+    # config is untouched and it raises, so the SIGHUP handler can log and keep
+    # serving.
     def reload
       new_config = Config.new(@io)
       new_config.parse_for_reload(@config_file, @argv)
@@ -448,12 +469,19 @@ module LavinMQ
       raise Error.new("Cannot open log_file '#{@log_file}': #{ex.message}")
     end
 
-    # Copy every instance variable from the parsed config in one non-yielding
-    # loop, so no fiber sees a half-applied state. @@instance is a class
+    # Copy the settings from the parsed config. Settings marked
+    # `reloadable: false` keep their running value. @@instance is a class
     # variable and is untouched, keeping `Config.instance` references valid.
     protected def apply(other : self)
       {% for ivar in @type.instance_vars %}
-        @{{ ivar.id }} = other.@{{ ivar.id }}
+        {% ann = ivar.annotation(IniOpt) %}
+        {% if ann && ann[:reloadable] == false %}
+          unless @{{ ivar.id }} == other.@{{ ivar.id }}
+            Log.warn { "A restart is required to change '{{ (ann[:ini_name] || ivar.name).id }}' in section [{{ ann[:section].id }}]" }
+          end
+        {% else %}
+          @{{ ivar.id }} = other.@{{ ivar.id }}
+        {% end %}
       {% end %}
     end
 

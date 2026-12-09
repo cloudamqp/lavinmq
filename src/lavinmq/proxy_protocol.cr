@@ -81,10 +81,8 @@ module LavinMQ
       def self.from_io(io : IO, format = nil) : self
         header = io.gets('\n', 107, chomp: true) || raise IO::EOFError.new
 
-        src_addr = "127.0.0.1"
-        dst_addr = "127.0.0.1"
-        src_port = 0
-        dst_port = 0
+        src_addr = dst_addr = ""
+        src_port = dst_port = 0u16
 
         i = 0
         header.split(' ') do |v|
@@ -93,13 +91,26 @@ module LavinMQ
           when 1 then raise InvalidFamily.new(v) unless v.in?("TCP4", "TCP6")
           when 2 then src_addr = v
           when 3 then dst_addr = v
-          when 4 then src_port = v.to_i32
-          when 5 then dst_port = v.to_i32
+          when 4 then src_port = parse_port(v)
+          when 5 then dst_port = parse_port(v)
           else        break
           end
           i += 1
         end
-        new(Socket::IPAddress.new(src_addr, src_port), Socket::IPAddress.new(dst_addr, dst_port))
+        raise Error.new("Truncated header: #{header}") if i < 6
+        new(parse_address(src_addr, src_port), parse_address(dst_addr, dst_port))
+      end
+
+      # A malformed header is raised as an Error, like any other invalid
+      # header, not as the ArgumentError or Socket::Error of the conversions
+      private def self.parse_port(value : String) : UInt16
+        value.to_u16? || raise Error.new("Invalid port: #{value}")
+      end
+
+      private def self.parse_address(address : String, port : UInt16) : Socket::IPAddress
+        Socket::IPAddress.new(address, port.to_i32)
+      rescue ex : Socket::Error
+        raise Error.new(ex.message)
       end
 
       def to_conn_info : ConnectionInfo

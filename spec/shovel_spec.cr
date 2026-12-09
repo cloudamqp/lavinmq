@@ -104,6 +104,45 @@ module ShovelSpecHelpers
     end
   end
 
+  # A source whose first stop stalls until released, as closing a connection
+  # does when the peer stops answering. Each run blocks until stopped.
+  class StallingStopSource < LavinMQ::Shovel::Source
+    @stopped = Channel(Nil).new
+    @stops = Atomic(UInt32).new(0_u32)
+
+    getter delete_after = LavinMQ::Shovel::DeleteAfter::Never
+    getter stop_entered = Channel(Nil).new(1)
+    getter release_stop = Channel(Nil).new
+    getter starts = Atomic(UInt32).new(0_u32)
+
+    def start
+      @starts.add(1_u32, :relaxed)
+      @stopped = Channel(Nil).new
+    end
+
+    def stop
+      if @stops.add(1_u32, :relaxed).zero?
+        @stop_entered.send nil
+        @release_stop.receive?
+      end
+      @stopped.close
+    end
+
+    def started? : Bool
+      true
+    end
+
+    def ack(delivery_tag, batch = true)
+    end
+
+    def reject(delivery_tag, requeue)
+    end
+
+    def each(&_blk : ::AMQP::Client::DeliverMessage -> Nil)
+      @stopped.receive?
+    end
+  end
+
   class PauseRaceDestination < LavinMQ::Shovel::Destination
     def start
     end
@@ -558,7 +597,7 @@ describe LavinMQ::Shovel do
           delete_after: LavinMQ::Shovel::DeleteAfter::QueueLength,
           direct_user: s.users.direct_user)
         dest = LavinMQ::Shovel::HTTPDestination.new("spec", URI.parse("http://#{addr}/"))
-        shovel = LavinMQ::Shovel::Runner.new(source, dest, "qf_shovel", vhost)
+        shovel = LavinMQ::Shovel::Runner.new(source, dest, "qf_shovel", vhost, delivery_backoff: 10.milliseconds)
         with_channel(s) do |ch|
           x = ch.exchange("", "direct", passive: true)
           q1 = ch.queue("qf_q1")
@@ -608,7 +647,7 @@ describe LavinMQ::Shovel do
           addr = server.bind_unused_port
           spawn server.listen
           dest = LavinMQ::Shovel::HTTPDestination.new("spec", URI.parse("http://#{addr}/"))
-          shovel = LavinMQ::Shovel::Runner.new(source, dest, "nw_shovel", vhost)
+          shovel = LavinMQ::Shovel::Runner.new(source, dest, "nw_shovel", vhost, delivery_backoff: 10.milliseconds)
           x.publish_confirm "m1", "nw_q1"
           x.publish_confirm "m2", "nw_q1"
           shovel.run
@@ -761,7 +800,7 @@ describe LavinMQ::Shovel do
           delete_after: LavinMQ::Shovel::DeleteAfter::QueueLength,
           direct_user: s.users.direct_user)
         dest = LavinMQ::Shovel::HTTPDestination.new("spec", URI.parse("http://#{addr}/"))
-        shovel = LavinMQ::Shovel::Runner.new(source, dest, "qr_shovel", vhost)
+        shovel = LavinMQ::Shovel::Runner.new(source, dest, "qr_shovel", vhost, delivery_backoff: 10.milliseconds)
         with_channel(s) do |ch|
           x = ch.exchange("", "direct", passive: true)
           q1 = ch.queue("qr_q1")
@@ -851,6 +890,56 @@ describe LavinMQ::Shovel do
         10.times { Fiber.yield }
         shovel.running?.should be_true
       ensure
+        shovel.try &.terminate
+      end
+    end
+
+    it "resumes a shovel while its pause waits for a stalled source to stop" do
+      with_amqp_server do |s|
+        source = ShovelSpecHelpers::StallingStopSource.new
+        dest = ShovelSpecHelpers::PauseRaceDestination.new
+        shovel = LavinMQ::Shovel::Runner.new(source, dest, "stalled-pause", s.vhosts["/"])
+        spawn shovel.run
+        wait_for { shovel.running? }
+        spawn shovel.pause
+        source.stop_entered.receive
+        resumed = Channel(Nil).new(1)
+        spawn { shovel.resume; resumed.send nil }
+        select
+        when resumed.receive
+        when timeout(1.second)
+          fail "resume waited for the stalled pause"
+        end
+        File.exists?(shovel.@paused_file_path).should be_false
+        # The resumed run starts the source only once the stalled stop is done
+        source.starts.get.should eq 1
+        source.release_stop.close
+        wait_for { shovel.running? }
+        source.starts.get.should eq 2
+      ensure
+        source.try &.release_stop.close
+        shovel.try &.terminate
+      end
+    end
+
+    it "doesn't start a resumed run that is deleted while a pause waits for a stalled source" do
+      with_amqp_server do |s|
+        source = ShovelSpecHelpers::StallingStopSource.new
+        dest = ShovelSpecHelpers::PauseRaceDestination.new
+        shovel = LavinMQ::Shovel::Runner.new(source, dest, "stalled-delete", s.vhosts["/"])
+        spawn shovel.run
+        wait_for { shovel.running? }
+        spawn shovel.pause
+        source.stop_entered.receive
+        shovel.resume
+        deleted = Channel(Nil).new(1)
+        spawn { shovel.delete; deleted.send nil }
+        wait_for { shovel.terminated? }
+        source.release_stop.close
+        deleted.receive
+        source.starts.get.should eq 1
+      ensure
+        source.try &.release_stop.close
         shovel.try &.terminate
       end
     end
@@ -1284,7 +1373,8 @@ describe LavinMQ::Shovel do
           [URI.parse(s.amqp_server.url)],
           "#{queue_name}q1",
           delete_after: LavinMQ::Shovel::DeleteAfter::Never,
-          direct_user: s.users.direct_user
+          direct_user: s.users.direct_user,
+          batch_ack_timeout: 50.milliseconds # flush the acks waited for below sooner
         )
         dest = LavinMQ::Shovel::AMQPDestination.new(
           "#{queue_name}q2",
@@ -1857,10 +1947,12 @@ describe LavinMQ::Shovel do
     it "stops delivering once the shovel is paused, mid-stream (#1612 part 2 / #5.4)" do
       with_amqp_server do |s|
         received = Atomic(Int32).new(0)
+        answered = Atomic(Int32).new(0)
         server = HTTP::Server.new do |context|
           received.add(1)
           sleep 0.3.seconds
           context.response.print "ok"
+          answered.add(1)
           context
         end
         addr = server.bind_unused_port
@@ -1870,7 +1962,8 @@ describe LavinMQ::Shovel do
         source = LavinMQ::Shovel::AMQPSource.new(
           "spec", [URI.parse(s.amqp_server.url)], "pf_q1", direct_user: s.users.direct_user)
         dest = LavinMQ::Shovel::HTTPDestination.new("spec", URI.parse("http://#{addr}/"))
-        shovel = LavinMQ::Shovel::Runner.new(source, dest, "pf_shovel", vhost)
+        # A short backoff makes a retry after the pause (the bug) come quickly
+        shovel = LavinMQ::Shovel::Runner.new(source, dest, "pf_shovel", vhost, delivery_backoff: 50.milliseconds)
         with_channel(s) do |ch|
           x = ch.exchange("", "direct", passive: true)
           ch.queue("pf_q1")
@@ -1881,9 +1974,9 @@ describe LavinMQ::Shovel do
           shovel.state.paused?.should be_true
           # Delivery must halt promptly: at most an in-flight/buffered straggler
           # drains, then it stops. The bug let retries continue after pause.
-          sleep 1.second
+          wait_for { answered.get == received.get }
           settled = received.get
-          sleep 1.second
+          sleep 0.5.seconds              # 10x the delivery backoff a retry would wait out
           received.get.should eq settled # no ongoing retries after pause
           settled.should be < 6          # halted mid-stream, didn't drain
         end
