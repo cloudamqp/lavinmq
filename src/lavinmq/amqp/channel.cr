@@ -444,7 +444,7 @@ module LavinMQ
           return
         end
         if direct_reply_to?(frame.queue)
-          return unless add_direct_reply_consumer(frame)
+          add_direct_reply_consumer(frame) || return
         elsif q = @client.vhost.queue?(frame.queue)
           if @client.queue_exclusive_to_other_client?(q)
             @client.send_resource_locked(frame, "Exclusive queue")
