@@ -1,11 +1,11 @@
 require "wait_group"
-require "sync/exclusive"
+require "sync/shared"
 require "./client/client"
 require "./logger"
 
 module LavinMQ
   class ConnectionStore
-    @connections = Sync::Exclusive(Set(Client)).new(Set(Client).new(512), :unchecked)
+    @connections = Sync::Shared(Set(Client)).new(Set(Client).new(512), :unchecked)
 
     def add(client : Client) : Nil
       @connections.lock &.add(client)
@@ -15,28 +15,31 @@ module LavinMQ
       @connections.lock &.delete(client)
     end
 
+    # Iterates without copying, holding a shared lock that blocks `add` and
+    # `delete`. The block must not add or remove clients (that deadlocks), nor
+    # do anything slow such as socket IO. Iterate `to_a` for that instead.
     def each(& : Client ->) : Nil
-      # A callback can close a client, which removes itself from this store.
-      to_a.each { |c| yield c }
+      @connections.shared &.each { |c| yield c }
     end
 
     def to_a : Array(Client)
-      @connections.lock &.to_a
+      @connections.shared &.to_a
     end
 
     def size : Int32
-      @connections.lock &.size
+      @connections.shared &.size
     end
 
     def empty? : Bool
-      @connections.lock &.empty?
+      @connections.shared &.empty?
     end
 
     def close_all(reason : String, log : Logger) : Nil
       WaitGroup.wait do |wg|
         to_close = Channel(Client).new
         fiber_count = 0
-        each do |client|
+        # A copy, as a closing client removes itself from the store
+        to_a.each do |client|
           select
           when to_close.send client
           else
