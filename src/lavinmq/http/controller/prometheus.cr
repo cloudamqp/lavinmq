@@ -352,6 +352,7 @@ module LavinMQ
                       labels: {
                         "#{writer.prefix}_version" => LavinMQ::VERSION,
                         "#{writer.prefix}_cluster" => System.hostname,
+                        "clustering_backend"       => LavinMQ::Config.instance.clustering_backend_name || "none",
                       }})
 
         writer.write({name:  "connections_opened_total",

@@ -5,7 +5,7 @@ LavinMQ supports multi-node clustering with leader-based replication. Leader ele
 - **`builtin`** (when `seeds` are set) — the nodes elect the leader themselves with a built-in [Raft](https://raft.github.io/) implementation, no external coordination service is needed. Recommended for new clusters.
 - **`etcd`** (otherwise) — an external [etcd](https://etcd.io/) cluster does leader election and stores the ISR. Kept so that existing clusters keep working unchanged when upgraded; they can [migrate to the builtin backend](#migrating-from-etcd-to-the-builtin-backend) when convenient. **Deprecated:** LavinMQ 3.0 removes the etcd backend, and a node using it logs a warning when it starts.
 
-The backend follows from the config: setting `seeds`, which the builtin backend requires and etcd ignores, selects it. `backend = etcd` or `backend = builtin` in `[clustering]` overrides that, e.g. to keep etcd while `seeds` are already in place for a migration. A node never switches backend while it runs.
+The backend follows from the config: setting `seeds`, which the builtin backend requires and etcd ignores, selects it. `backend = etcd` or `backend = builtin` in `[clustering]` overrides that, e.g. to keep etcd while `seeds` are already in place for a migration. A node never switches backend while it runs. The backend in effect is logged at startup (`Clustering backend: builtin`), shown as `clustering.backend` in `GET /api/overview`, and as the `clustering_backend` label of the `lavinmq_identity_info` metric.
 
 ## Architecture
 

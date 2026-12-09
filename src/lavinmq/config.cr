@@ -222,6 +222,11 @@ module LavinMQ
       @clustering_backend || (@clustering_seeds.strip.empty? ? ClusteringBackend::Etcd : ClusteringBackend::Builtin)
     end
 
+    # "etcd" or "builtin" when clustering, else nil
+    def clustering_backend_name : String?
+      clustering_backend.to_s.downcase if @clustering
+    end
+
     # The URI followers replicate from, and forward clients to. Defaults to
     # the address bound to, or this host's name when bound to all interfaces.
     def clustering_advertised_uri_or_default : String
