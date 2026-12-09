@@ -311,6 +311,20 @@ describe Raft::Core do
     sim.leader.should be_nil
   end
 
+  it "forgets a leader it hasn't heard from for an election timeout, also when it can't elect another" do
+    sim = SimCluster.new(3)
+    leader = sim.elect(Set{1, 2, 3})
+    survivor = sim.cores.keys.reject(leader.id).first
+    sim.cores.each_key { |id| sim.crash(id) unless id == survivor }
+    sim[survivor].leader.should eq leader.id
+    version = sim[survivor].version
+    sim.advance(SimCluster::ELECTION * 3)
+    sim.leader.should be_nil
+    sim[survivor].leader.should be_nil
+    sim[survivor].leader_uri.should be_nil
+    sim[survivor].version.should_not eq version
+  end
+
   it "fails over to an ISR member that missed an entry committed through a non-ISR node" do
     sim = SimCluster.new(3)
     sim.run_until { sim.leader.try &.serving_leader? }

@@ -108,7 +108,7 @@ one can still be monitored.
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `clustering_has_leader` | gauge | 1 if this node knows of a leader |
+| `clustering_has_leader` | gauge | 1 if this node knows of a leader. A node forgets a leader it hasn't heard from for an election timeout, also when it can't elect another |
 | `clustering_is_leader` | gauge | 1 if this node is the leader |
 | `clustering_leader_changes_seen_total` | counter | Leader changes this node has seen since it started, including the same node elected again in a later term |
 | `clustering_term` | gauge | Current election term |

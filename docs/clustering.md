@@ -134,7 +134,7 @@ A node without election state (`.raft_state` in the data dir) doesn't know wheth
 
 A node with election state never takes part, and while a seed is down, or has election state, no first leader is elected: the cluster may already exist. A node with an empty data dir never becomes leader while another seed has data, so replaced nodes can't outvote the one with the data and make it sync their empty state. A cluster of a single node elects itself right away.
 
-`lavinmqctl cluster_status` (or `GET /api/cluster`, followers proxy it to the leader) shows the leader, the ISR and how far each member has caught up. When there's no leader, `lavinmqctl cluster_status` run on a node without `--uri` answers over that node's control socket with its own view: its role and term, the leader it last knew of, and the committed ISR and membership it has.
+`lavinmqctl cluster_status` (or `GET /api/cluster`, followers proxy it to the leader) shows the leader, the ISR and how far each member has caught up. When there's no leader, `lavinmqctl cluster_status` run on a node without `--uri` answers over that node's control socket with its own view: its role and term, the leader if it has heard from one within the election timeout, and the committed ISR and membership it has.
 
 Every node exposes its election state as Prometheus metrics, also while there's no leader, see [clustering metrics](monitoring.md#clustering).
 
