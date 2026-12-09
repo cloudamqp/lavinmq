@@ -185,9 +185,12 @@ private def campaigns?(core : Raft::Core, now : Time::Instant, after = 1.second)
 end
 
 # Seeds without a log telling `core` so, as they do before the first leader
+# with the same seeds unless given others
 private def announce_fresh(core : Raft::Core, ids : Enumerable(Int32), now : Time::Instant,
-                           last_index = 0i64, data = [] of Int32, etcd_ids = data) : Nil
-  ids.each { |i| core.step(Raft::SeedInfo.new(i, 0, last_index, data.includes?(i), (i if etcd_ids.includes?(i))), now) }
+                           last_index = 0i64, data = [] of Int32, etcd_ids = data, seeds = core.seed_set) : Nil
+  ids.each do |i|
+    core.step(Raft::SeedInfo.new(i, 0, last_index, data.includes?(i), (i if etcd_ids.includes?(i)), seeds), now)
+  end
 end
 
 private def three_voters : Raft::Membership
@@ -801,6 +804,38 @@ describe Raft::Core, "membership" do
     sim.cores.each_value { |c| c.committed_membership.should eq three_voters }
   end
 
+  it "elects no first leader when a node has other seeds than the rest" do
+    sim = SimCluster.new(2)
+    third = sim.join(3, seeds: [1, 2])
+    sim.advance(2.seconds)
+    sim.leader.should be_nil
+    sim.cores.each_value(&.bootstrap_wait.should(eq(Raft::BootstrapWait::SeedsDiffer)))
+    third.bootstrap_wait.try(&.blocked?).should be_true
+  end
+
+  it "doesn't agree on a first leader with a seed that has other seeds" do
+    now = Time.instant
+    core = Raft::Core.new(1, "n1", ["n1", "n2"], "u1", SimCluster::ELECTION, SimCluster::HEARTBEAT,
+      now, nil, Random.new(1))
+    core.connected(2, "n2", now)
+    announce_fresh(core, [2], now, seeds: Set{1, 2, 3})
+    core.bootstrap_wait.should eq Raft::BootstrapWait::SeedsDiffer
+    campaigns?(core, now).should be_false
+    announce_fresh(core, [2], now)
+    core.bootstrap_choice.should eq 1
+  end
+
+  it "tells about a node that has it as a seed but isn't a member" do
+    sim = SimCluster.new(2)
+    sim.elect(Set{1, 2})
+    third = sim.join(3, seeds: [1, 2])
+    sim.advance(2.seconds)
+    third.latest_membership.should be_nil
+    outsiders = Hash(Int32, String).new
+    sim[1].each_outsider { |id, address| outsiders[id] = address }
+    outsiders.should eq({3 => "n3"})
+  end
+
   it "seeds the membership from the clustering ids of every configured peer" do
     now = Time.instant
     core = Raft::Core.new(1, "n1", ["n1", "n2", "n3"], "u1", SimCluster::ELECTION, SimCluster::HEARTBEAT,
@@ -811,7 +846,8 @@ describe Raft::Core, "membership" do
     core.connect_to.should eq Set{"n2", "n3"}
     campaigns?(core, now).should be_false # n3's id is unknown
     core.identified("n3", 3)
-    announce_fresh(core, [3], now)
+    # n2 again, as each election timeout, now that it has identified n3 too
+    announce_fresh(core, [2, 3], now)
     now += 2.seconds
     core.tick(now)
     core.step(Raft::VoteResponse.new(2, 1, true, pre_vote: true), now)

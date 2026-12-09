@@ -27,9 +27,11 @@ member:
       description: Clustering id (base 36), what identifies the node. Its address may change.
     role:
       type: string
+      description: pending until the cluster has a membership, before its first leader.
       enum:
       - voter
       - learner
+      - pending
     in_isr:
       type: boolean
       description: Whether the node has the broker data, as part of the committed in-sync replica set.

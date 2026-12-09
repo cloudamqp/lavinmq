@@ -53,7 +53,10 @@ module LavinMQ::Clustering::Raft
   # so they can agree on the first leader, see Core#bootstrap_choice.
   # `has_data`: it has broker data. `etcd_id`: the clustering id it had with
   # the etcd backend before a migration, to look up in its ISR.
-  record SeedInfo, from : Int32, term : Int64, last_index : Int64, has_data : Bool, etcd_id : Int32?
+  # `seeds`: the clustering ids of the sender's seeds, itself included,
+  # nil until it has identified them all
+  record SeedInfo, from : Int32, term : Int64, last_index : Int64, has_data : Bool, etcd_id : Int32?,
+    seeds : Set(Int32)?
 
   alias Message = RequestVote | VoteResponse | AppendEntries | AppendResponse | InstallSnapshot | TimeoutNow |
                   CatchUp | SeedInfo
@@ -137,6 +140,7 @@ module LavinMQ::Clustering::Raft
         else
           io.write_byte 0u8
         end
+        write_isr io, msg.seeds
       end
     end
 
@@ -175,7 +179,8 @@ module LavinMQ::Clustering::Raft
       when 8
         last_index = io.read_bytes(Int64, Format)
         has_data = read_bool(io)
-        SeedInfo.new(from, term, last_index, has_data, read_bool(io) ? io.read_bytes(Int32, Format) : nil)
+        etcd_id = read_bool(io) ? io.read_bytes(Int32, Format) : nil
+        SeedInfo.new(from, term, last_index, has_data, etcd_id, read_isr(io))
       else
         raise IO::Error.new("Unknown raft message type #{type}")
       end

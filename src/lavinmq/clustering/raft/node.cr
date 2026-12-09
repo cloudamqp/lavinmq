@@ -59,7 +59,7 @@ module LavinMQ::Clustering::Raft
               json.object do
                 json.field "address", addr
                 json.field "node_id", member.to_s(36)
-                json.field "role", membership.try(&.learners.includes?(member)) ? "learner" : "voter"
+                json.field "role", membership.try { |m| m.learners.includes?(member) ? "learner" : "voter" } || "pending"
                 json.field "in_isr", committed_isr.try(&.includes?(member)) || false
                 json.field "match_index", leading ? (me ? last_index : match_index[member]?) : nil
                 json.field "caught_up", leading ? (me || caught_up.includes?(member)) : nil
@@ -182,6 +182,7 @@ module LavinMQ::Clustering::Raft
     @id : Int32
     @logged_trust_moved = false
     @logged_bootstrap_wait : BootstrapWait? = nil
+    @logged_outsiders = Set(Int32).new
     @etcd_isr_requested = false
     # Metrics, only touched by the event loop
     # The leader and term last counted as a leader change: the same node
@@ -608,6 +609,7 @@ module LavinMQ::Clustering::Raft
       log_seeds_if_different(committed)
       log_trust_moved
       log_bootstrap_wait
+      log_outsiders
       request_etcd_isr if @core.bootstrap_wait.try &.etcd_isr_unread?
       removed.each do |id|
         Log.info { "Node #{id.to_s(36)} was removed from the cluster" }
@@ -669,13 +671,30 @@ module LavinMQ::Clustering::Raft
       return if wait == @logged_bootstrap_wait
       @logged_bootstrap_wait = wait
       return unless wait
-      if wait.blocked?
+      if wait.seeds_differ?
+        Log.warn do
+          "No first leader: #{wait.message}. Give every node the same seeds, see \"Forming a cluster\" in " \
+          "docs/clustering.md"
+        end
+      elsif wait.blocked?
         Log.warn do
           "No first leader: #{wait.message}. Keep etcd_endpoints set until the cluster has a leader, or empty " \
           "the data dirs of all but one of them, see \"Forming a cluster\" in docs/clustering.md"
         end
       else
         Log.info { "No first leader yet: #{wait.message}" }
+      end
+    end
+
+    # Logged once per node
+    private def log_outsiders : Nil
+      @core.each_outsider do |id, address|
+        next unless @logged_outsiders.add?(id)
+        Log.warn do
+          "Node #{id.to_s(36)} at #{address} has this node as a seed but isn't a member, so it waits. Add it with " \
+          "add_cluster_member, or if it was meant to form the cluster with the others, it has other seeds than " \
+          "they had, see \"Forming a cluster\" in docs/clustering.md"
+        end
       end
     end
 

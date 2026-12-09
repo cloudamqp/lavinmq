@@ -61,6 +61,9 @@ module LavinMQ::Clustering::Raft
     SeedsUnidentified
     SeedsSilent
     SeedHasElectionState
+    # Not every seed has the same seeds, so they'd disagree on who's in the
+    # cluster. Never resolves on its own.
+    SeedsDiffer
     # Several seeds have broker data, and the etcd backend's ISR, which tells
     # whose is current after a migration, is being read
     EtcdIsrUnread
@@ -73,6 +76,7 @@ module LavinMQ::Clustering::Raft
       in SeedsUnidentified    then "waiting for every seed to be identified"
       in SeedsSilent          then "waiting to hear from every seed"
       in SeedHasElectionState then "a seed has election state"
+      in SeedsDiffer          then "the nodes are configured with different seeds"
       in EtcdIsrUnread        then "reading the etcd backend's ISR"
       in AmbiguousData
         "several seeds have broker data but no election state, and none was in the ISR of the etcd backend"
@@ -81,7 +85,7 @@ module LavinMQ::Clustering::Raft
 
     # Whether an operator has to act before a first leader can be elected
     def blocked? : Bool
-      ambiguous_data?
+      ambiguous_data? || seeds_differ?
     end
   end
 
@@ -220,7 +224,8 @@ module LavinMQ::Clustering::Raft
     @seed_addresses : Array(String)
     # The clustering ids of the configured seeds that we know of
     @seed_ids = Hash(String, Int32).new
-    # What the seeds without a log told us, by clustering id
+    # What the seeds without a log told us, by clustering id, also nodes
+    # that have us as a seed without being one of ours
     @seed_info = Hash(Int32, SeedInfo).new
     @etcd_isr : Set(Int32)? = nil
     # Peers connected to us right now, with the address they advertise
@@ -664,7 +669,12 @@ module LavinMQ::Clustering::Raft
     # no cluster yet, see #bootstrap_choice
     private def announce(id : Int32) : Nil
       return if latest_membership
-      send id, SeedInfo.new(@id, @term, last_index, @has_data, @etcd_id)
+      send id, SeedInfo.new(@id, @term, last_index, @has_data, @etcd_id, seed_set)
+    end
+
+    # This node and its seeds by clustering id, once it knows them all
+    def seed_set : Set(Int32)?
+      @seed_ids.values.to_set << @id if seeds_identified?
     end
 
     # The etcd backend's ISR, by the clustering ids the nodes had there, read
@@ -698,7 +708,9 @@ module LavinMQ::Clustering::Raft
       return if latest_membership || last_index > 0 || @seed_addresses.empty?
       return BootstrapWait::SeedsUnidentified unless seeds_identified?
       infos = @seed_ids.values.map { |id| @seed_info[id]? || return BootstrapWait::SeedsSilent }
-      return BootstrapWait::SeedHasElectionState if infos.any? { |i| i.last_index > 0 }
+      if wait = seed_infos_wait(infos)
+        return wait
+      end
       nodes = infos.map { |i| {i.from, i.has_data, i.etcd_id} } << {@id, @has_data, @etcd_id}
       with_data = nodes.select(&.[1])
       candidates =
@@ -708,6 +720,13 @@ module LavinMQ::Clustering::Raft
         else        in_etcd_isr(with_data) || return BootstrapWait::EtcdIsrUnread
         end
       candidates.min_of?(&.[0]) || BootstrapWait::AmbiguousData
+    end
+
+    # What stops the seeds from agreeing, in what they told us
+    private def seed_infos_wait(infos : Array(SeedInfo)) : BootstrapWait?
+      return BootstrapWait::SeedsDiffer if seeds_differ?
+      return BootstrapWait::SeedsUnidentified if infos.any? &.seeds.nil?
+      BootstrapWait::SeedHasElectionState if infos.any? { |i| i.last_index > 0 }
     end
 
     # The nodes in the etcd backend's ISR, nil while it's unread. Only nodes
@@ -859,6 +878,28 @@ module LavinMQ::Clustering::Raft
     private def record_seed_info(msg : SeedInfo) : Nil
       @seed_info[msg.from] = msg
       changed
+    end
+
+    # Whether a node that has us as a seed, ours or one connected to us, has
+    # other seeds than we do
+    private def seeds_differ? : Bool
+      mine = seed_set || return false
+      @seed_info.any? do |id, info|
+        next false unless @seed_ids.has_value?(id) || @live.has_key?(id)
+        (theirs = info.seeds) && theirs != mine
+      end
+    end
+
+    # Yields the nodes connected to us that aren't members but have us as a seed, so
+    # are waiting for a first leader that has been elected without them,
+    # by clustering id and the address they advertise
+    def each_outsider(& : Int32, String ->) : Nil
+      m = latest_membership || return
+      @seed_info.each_key do |id|
+        next if m.includes?(id)
+        address = @live[id]? || next
+        yield id, address
+      end
     end
 
     # ameba:disable Metrics/CyclomaticComplexity
