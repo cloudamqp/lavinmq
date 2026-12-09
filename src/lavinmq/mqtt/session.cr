@@ -363,7 +363,8 @@ module LavinMQ
       private def write_metadata_file(username : String?) : Nil
         tmp = "#{@metadata_file}.tmp"
         begin
-          File.write(tmp, {name: @name, client_id: @client_id, username: username}.to_json)
+          json = {name: @name, client_id: @client_id, username: username}.to_json
+          File.open(tmp, "w") { |f| f.sync = true; f.print json }
           File.rename(tmp, @metadata_file)
         ensure
           File.delete?(tmp)
