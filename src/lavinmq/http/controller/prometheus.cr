@@ -238,58 +238,33 @@ module LavinMQ
       end
     end
 
-    class FollowerPrometheusController
+    # Writes the runner's own metrics (see Runner#write_metrics), and the
+    # broker's while there is one: the metrics port is served for the life of
+    # the process, also while this node isn't serving
+    class PrometheusController
       include Router
       include Prometheus
 
       Log = LavinMQ::Log.for "http.prometheus"
 
-      # *runner* writes its own metrics, see Runner#write_metrics
-      def initialize(@runner : LavinMQ::Runner)
+      # Set by the fiber that starts or stops the broker, read by request fibers
+      @server = Atomic(LavinMQ::Server?).new(nil)
+
+      def initialize(server : LavinMQ::Server?, *, @require_authentication : Bool, @runner : LavinMQ::Runner)
+        @server.set(server)
         register_routes
       end
 
-      private def register_routes
-        get "/metrics" do |context, _|
-          context.response.content_type = "text/plain"
-          prefix = context.request.query_params["prefix"]? || "lavinmq"
-          if prefix.bytesize > 20
-            context.response.status_code = 400
-            reason = "Prefix too long (max 20 characters)"
-            raise Controller::HaltRequest.new(reason)
-          end
-
-          report(context.response.output, prefix) do |writer|
-            gc_metrics(writer)
-            @runner.write_metrics(writer)
-          end
-          context
-        end
-
-        # Followers have no AMQP state for per-family samples. Respond 200 with only the
-        # scrape telemetry so Prometheus doesn't mark `/metrics/detailed` targets as failed.
-        get "/metrics/detailed" do |context, _|
-          context.response.content_type = "text/plain"
-          report(context.response.output, "lavinmq") { }
-          context
-        end
-      end
-    end
-
-    class PrometheusController < Controller
-      include Prometheus
-
-      def initialize(amqp_server : LavinMQ::Server, @require_authentication : Bool,
-                     @runner : LavinMQ::Runner)
-        super(amqp_server)
+      def server=(server : LavinMQ::Server?) : Nil
+        @server.set(server)
       end
 
-      private def target_vhosts(context)
+      private def target_vhosts(server, context)
         vhosts = if @require_authentication
-                   u = user(context)
-                   vhosts(u)
+                   user = context.user || halt(context, 403, {error: "access_refused", reason: "Access refused"})
+                   Controller.vhosts(server, user)
                  else
-                   @server.vhosts.values
+                   server.vhosts.values
                  end
 
         selected = context.request.query_params.fetch_all("vhost")
@@ -297,56 +272,78 @@ module LavinMQ
         vhosts.to_a
       end
 
+      private def prefix(context)
+        prefix = context.request.query_params["prefix"]? || "lavinmq"
+        if prefix.bytesize > 20
+          halt(context, 400, {error: "bad_request", reason: "Prefix too long (max 20 characters)"})
+        end
+        prefix
+      end
+
+      private def halt(context, status_code, body) : NoReturn
+        context.response.status_code = status_code
+        body.to_json(context.response.output)
+        raise Controller::HaltRequest.new(body[:reason])
+      end
+
       private def register_routes
         get "/metrics" do |context, _|
           context.response.content_type = "text/plain"
-          prefix = context.request.query_params["prefix"]? || "lavinmq"
-          bad_request(context, "Prefix too long (max 20 characters)") if prefix.bytesize > 20
-          vhosts = target_vhosts(context)
+          prefix = prefix(context)
+          server = @server.get
+          vhosts = server.try { |s| target_vhosts(s, context) }
           report(context.response.output, prefix) do |writer|
-            overview_broker_metrics(vhosts, writer)
-            overview_queue_metrics(vhosts, writer)
-            custom_metrics(writer)
-            buffer_pool_metrics(writer)
+            if server && vhosts
+              overview_broker_metrics(server, vhosts, writer)
+              overview_queue_metrics(server, vhosts, writer)
+              custom_metrics(server, writer)
+              buffer_pool_metrics(writer)
+            end
             gc_metrics(writer)
-            global_metrics(writer)
+            global_metrics(server, writer) if server
             @runner.write_metrics(writer)
           end
           context
         end
 
+        # Without a broker it answers with only the scrape telemetry, so
+        # Prometheus doesn't mark the target as failed
         get "/metrics/detailed" do |context, _|
           context.response.content_type = "text/plain"
-          prefix = context.request.query_params["prefix"]? || "lavinmq"
-          bad_request(context, "Prefix too long (max 20 characters)") if prefix.bytesize > 20
+          prefix = prefix(context)
           families = context.request.query_params.fetch_all("family")
-          vhosts = target_vhosts(context)
+          server = @server.get
+          vhosts = server.try { |s| target_vhosts(s, context) }
           report(context.response.output, prefix) do |writer|
-            families.each do |family|
-              case family
-              when "connection_churn_metrics"
-                detailed_connection_churn_metrics(vhosts, writer)
-              when "queue_coarse_metrics"
-                detailed_queue_coarse_metrics(vhosts, writer)
-              when "queue_consumer_count"
-                detailed_queue_consumer_count(vhosts, writer)
-              when "connection_coarse_metrics", "connection_metrics"
-                detailed_connection_coarse_metrics(vhosts, writer)
-              when "channel_metrics"
-                detailed_channel_metrics(vhosts, writer)
-              when "exchange_metrics"
-                detailed_exchange_metrics(vhosts, writer)
-              when "vhost_message_stats"
-                detailed_vhost_message_stats(vhosts, writer)
-              end
-            end
+            detailed_metrics(server, vhosts, families, writer) if server && vhosts
           end
           context
         end
       end
 
-      private def overview_broker_metrics(vhosts, writer)
-        stats = vhost_stats(vhosts)
+      private def detailed_metrics(server, vhosts, families, writer)
+        families.each do |family|
+          case family
+          when "connection_churn_metrics"
+            detailed_connection_churn_metrics(server, vhosts, writer)
+          when "queue_coarse_metrics"
+            detailed_queue_coarse_metrics(vhosts, writer)
+          when "queue_consumer_count"
+            detailed_queue_consumer_count(vhosts, writer)
+          when "connection_coarse_metrics", "connection_metrics"
+            detailed_connection_coarse_metrics(vhosts, writer)
+          when "channel_metrics"
+            detailed_channel_metrics(vhosts, writer)
+          when "exchange_metrics"
+            detailed_exchange_metrics(vhosts, writer)
+          when "vhost_message_stats"
+            detailed_vhost_message_stats(vhosts, writer)
+          end
+        end
+      end
+
+      private def overview_broker_metrics(server, vhosts, writer)
+        stats = vhost_stats(server, vhosts)
         writer.write({name:   "identity_info",
                       type:   "gauge",
                       value:  1,
@@ -385,30 +382,30 @@ module LavinMQ
                       type:  "gauge",
                       help:  "Open file descriptors"})
         writer.write({name:  "process_open_tcp_sockets",
-                      value: @server.vhosts.sum { |_, v| v.connections_size },
+                      value: server.vhosts.sum { |_, v| v.connections_size },
                       type:  "gauge",
                       help:  "Open TCP sockets"})
         writer.write({name:  "process_resident_memory_bytes",
                       type:  "gauge",
-                      value: @server.rss,
+                      value: server.rss,
                       help:  "Memory used in bytes"})
         writer.write({name:  "disk_space_available_bytes",
                       type:  "gauge",
-                      value: @server.disk_free,
+                      value: server.disk_free,
                       help:  "Disk space available in bytes"})
         writer.write({name:  "process_max_fds",
                       value: System.file_descriptor_limit[0],
                       type:  "gauge",
                       help:  "Open file descriptors limit"})
         writer.write({name:  "resident_memory_limit_bytes",
-                      value: @server.mem_limit,
+                      value: server.mem_limit,
                       type:  "gauge",
                       help:  "Memory available to the broker in bytes: the cgroup memory limit, or physical memory if no limit is set"})
       end
 
-      private def global_metrics(writer)
-        deleted_stats = @server.vhosts.deleted_stats
-        message_stats = @server.vhosts.map { |_, v| v.message_details[:message_stats] }
+      private def global_metrics(server, writer)
+        deleted_stats = server.vhosts.deleted_stats
+        message_stats = server.vhosts.map { |_, v| v.message_details[:message_stats] }
         writer.write({name:  "global_messages_published_total",
                       value: deleted_stats.publish +
                              message_stats.sum { |ms| ms[:publish] },
@@ -439,13 +436,13 @@ module LavinMQ
                              message_stats.sum { |ms| ms[:return_unroutable] },
                       type: "counter",
                       help: "Total number of unroutable messages returned to publishers"})
-        dead_lettered_metrics(writer, deleted_stats)
-        mqtt_published_metrics(writer, deleted_stats)
+        dead_lettered_metrics(server, writer, deleted_stats)
+        mqtt_published_metrics(server, writer, deleted_stats)
       end
 
       # Written from the first MQTT connection on, zeros included, so rate() sees each counter start
-      private def mqtt_published_metrics(writer, deleted_stats)
-        vhosts = @server.vhosts
+      private def mqtt_published_metrics(server, writer, deleted_stats)
+        vhosts = server.vhosts
         return unless vhosts.mqtt_client_connected?
         writer.write_header("global_mqtt_messages_published_total", "counter", "Total number of messages published by MQTT clients, by QoS")
         {% for qos in {0, 1, 2} %}
@@ -463,8 +460,8 @@ module LavinMQ
         rejected:       "Total number of messages dead-lettered due to basic.reject or basic.nack",
       }
 
-      private def dead_lettered_metrics(writer, deleted_stats)
-        vhosts = @server.vhosts
+      private def dead_lettered_metrics(server, writer, deleted_stats)
+        vhosts = server.vhosts
         {% for reason, help in DEAD_LETTER_REASONS %}
           writer.write_header("global_messages_dead_lettered_{{ reason.id }}_total", "counter", {{ help }})
           {% for strategy in {"disabled", "at_most_once"} %}
@@ -476,7 +473,7 @@ module LavinMQ
         {% end %}
       end
 
-      private def overview_queue_metrics(vhosts, writer)
+      private def overview_queue_metrics(server, vhosts, writer)
         ready = unacked = connections = channels = consumers = queues = bindings = 0_u64
         mqtt_connections = 0_u64
         vhosts.each do |vhost|
@@ -498,7 +495,7 @@ module LavinMQ
                       value: connections,
                       type:  "gauge",
                       help:  "Connections currently open"})
-        if @server.vhosts.mqtt_client_connected?
+        if server.vhosts.mqtt_client_connected?
           writer.write({name:  "mqtt_connections",
                         value: mqtt_connections,
                         type:  "gauge",
@@ -534,35 +531,35 @@ module LavinMQ
                       help:  "Sum of ready and unacknowledged messages - total queue depth"})
       end
 
-      private def custom_metrics(writer)
-        writer.write({name: "uptime", value: @server.uptime.to_i,
+      private def custom_metrics(server, writer)
+        writer.write({name: "uptime", value: server.uptime.to_i,
                       type: "counter",
                       help: "Server uptime in seconds"})
         writer.write({name:  "cpu_system_time_total",
-                      value: @server.sys_time,
+                      value: server.sys_time,
                       type:  "counter",
                       help:  "Total CPU system time"})
         writer.write({name:  "cpu_user_time_total",
-                      value: @server.user_time,
+                      value: server.user_time,
                       type:  "counter",
                       help:  "Total CPU user time"})
         writer.write({name:  "stats_collection_duration_seconds_total",
-                      value: @server.stats_collection_duration_seconds_total.to_f,
+                      value: server.stats_collection_duration_seconds_total.to_f,
                       type:  "gauge",
                       help:  "Total time it takes to collect metrics (stats_loop)"})
         writer.write({name:  "stats_rates_collection_duration_seconds",
-                      value: @server.stats_rates_collection_duration_seconds.to_f,
+                      value: server.stats_rates_collection_duration_seconds.to_f,
                       type:  "gauge",
                       help:  "Time it takes to update stats rates (update_stats_rates)"})
         writer.write({name:  "stats_system_collection_duration_seconds",
-                      value: @server.stats_system_collection_duration_seconds.to_f,
+                      value: server.stats_system_collection_duration_seconds.to_f,
                       type:  "gauge",
                       help:  "Time it takes to collect system metrics"})
         writer.write({name:  "total_connected_followers",
-                      value: @server.followers.size,
+                      value: server.followers.size,
                       type:  "gauge",
                       help:  "Amount of follower nodes connected"})
-        @server.followers.each do |f|
+        server.followers.each do |f|
           writer.write({name:   "follower_lag_in_bytes",
                         labels: {id: f.id.to_s(36)},
                         value:  f.lag_in_bytes,
@@ -606,8 +603,8 @@ module LavinMQ
       SERVER_METRICS = {:connection_created, :connection_closed, :channel_created, :channel_closed,
                         :queue_declared, :queue_deleted, :consumer_added, :consumer_removed}
 
-      private def vhost_stats(vhosts)
-        deleted_stats = @server.vhosts.deleted_stats
+      private def vhost_stats(server, vhosts)
+        deleted_stats = server.vhosts.deleted_stats
         {% for sm in SERVER_METRICS %}
           {{ sm.id }} = deleted_stats.{{ sm.id }}
         {% end %}
@@ -626,8 +623,8 @@ module LavinMQ
         {% end %}
       end
 
-      private def detailed_connection_churn_metrics(vhosts, writer)
-        stats = vhost_stats(vhosts)
+      private def detailed_connection_churn_metrics(server, vhosts, writer)
+        stats = vhost_stats(server, vhosts)
         writer.write({name:  "detailed_connections_opened_total",
                       value: stats[:connection_created],
                       type:  "counter",
