@@ -358,8 +358,8 @@ module LavinMQ::Clustering::Raft
       listed unless listed == @address
     end
 
-    # How long ago a follower last heard from the leader it knows of. A
-    # follower keeps that leader while no new one is elected.
+    # How long ago a follower last heard from the leader, also after it has
+    # forgotten it.
     def leader_heard_ago(now : Time::Instant) : Time::Span?
       return if @role.leader?
       @last_heard_leader.try { |heard| now - heard }
@@ -572,6 +572,7 @@ module LavinMQ::Clustering::Raft
         end
         if now >= @election_deadline
           @election_deadline = now + randomized_election_timeout
+          forget_leader
           # Again each election timeout, in case one got lost
           @seed_ids.each_value { |id| announce(id) }
           start_pre_vote(now)
@@ -919,6 +920,16 @@ module LavinMQ::Clustering::Raft
       return false if moved_from && !@trust_moved
       return false unless in_isr?(latest_isr, @id)
       last_index > 0 || @seed_addresses.empty? || bootstrap_choice == @id
+    end
+
+    # Not heard from for an election timeout, so it's likely gone. Followers
+    # in a minority would otherwise keep reporting and forwarding to it, as
+    # they can't elect a new one.
+    private def forget_leader : Nil
+      return if @leader.nil?
+      @leader = nil
+      @leader_uri = nil
+      changed
     end
 
     private def start_pre_vote(now : Time::Instant) : Nil
