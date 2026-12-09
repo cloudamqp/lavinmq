@@ -55,7 +55,7 @@ module LavinMQ
     # What *role* answers in the version 3 handshake, a MAC over both sides'
     # nonces. The role is part of it so one side's answer can't be replayed
     # as the other's, and the header so neither can be replayed against the
-    # raft port, which uses the same password.
+    # coordination port, which uses the same password.
     def self.challenge_response(password : String, role : Role, leader_nonce : Bytes,
                                 follower_nonce : Bytes) : Bytes
       signed = IO::Memory.new

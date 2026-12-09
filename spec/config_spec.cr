@@ -47,7 +47,7 @@ describe LavinMQ::Config do
         config = LavinMQ::Config.new
         config.clustering_bind = bind
         config.clustering_advertised_uri_or_default.should eq "tcp://#{System.hostname}:5679"
-        config.clustering_raft_address.should eq "#{System.hostname}:5680"
+        config.clustering_coordination_address.should eq "#{System.hostname}:5680"
       end
     end
 
@@ -57,7 +57,7 @@ describe LavinMQ::Config do
         config.clustering_seeds = seeds
         config.clustering_bind = "10.0.0.5"
         config.clustering_advertised_uri_or_default.should eq "tcp://10.0.0.5:5679"
-        config.clustering_raft_address.should eq "10.0.0.5:5680"
+        config.clustering_coordination_address.should eq "10.0.0.5:5680"
       end
     end
 
@@ -66,15 +66,15 @@ describe LavinMQ::Config do
       config.clustering_seeds = "[fd00::5],[fd00::6]"
       config.clustering_bind = "fd00::5"
       config.clustering_advertised_uri_or_default.should eq "tcp://[fd00::5]:5679"
-      config.clustering_raft_address.should eq "[fd00::5]:5680"
+      config.clustering_coordination_address.should eq "[fd00::5]:5680"
     end
 
-    it "takes the raft address's host from the advertised URI" do
+    it "takes the coordination address's host from the advertised URI" do
       config = LavinMQ::Config.new
       config.clustering_bind = "::"
       config.clustering_advertised_uri = "tcp://node1.example:5679"
-      config.clustering_raft_port = 5690
-      config.clustering_raft_address.should eq "node1.example:5690"
+      config.clustering_coordination_port = 5690
+      config.clustering_coordination_address.should eq "node1.example:5690"
     end
   end
 
@@ -266,11 +266,11 @@ describe LavinMQ::Config do
           enabled = true
           bind = 0.0.0.0
           port = 5680
-          backend = raft
+          backend = builtin
           etcd_endpoints = localhost:2380,localhost:2381
           etcd_prefix = test-lavinmq
           seeds = node1:5690,node2:5690,node3:5690
-          raft_port = 5690
+          coordination_port = 5690
           election_timeout = 2000
           heartbeat_interval = 400
           password_file = #{password_file}
@@ -362,12 +362,12 @@ describe LavinMQ::Config do
     config.clustering?.should be_true
     config.clustering_bind.should eq "0.0.0.0"
     config.clustering_port.should eq 5680
-    config.clustering_backend.should eq LavinMQ::ClusteringBackend::Raft
+    config.clustering_backend.should eq LavinMQ::ClusteringBackend::Builtin
     config.clustering_etcd_endpoints.should eq "localhost:2380,localhost:2381"
     config.clustering_etcd_prefix.should eq "test-lavinmq"
     config.clustering_seed_addresses.should eq ["node1:5690", "node2:5690", "node3:5690"]
-    config.clustering_raft_port.should eq 5690
-    config.clustering_raft_address.should eq "localhost:5690"
+    config.clustering_coordination_port.should eq 5690
+    config.clustering_coordination_address.should eq "localhost:5690"
     config.clustering_election_timeout.should eq 2000
     config.clustering_heartbeat_interval.should eq 400
     config.clustering_secret.should eq "ini-secret"
@@ -420,7 +420,7 @@ describe LavinMQ::Config do
       "--raise-gc-warn",
       "--clustering-advertised-uri=lavinmq://test:5679",
       "--clustering-bind=0.0.0.0",
-      "--clustering-backend=raft",
+      "--clustering-backend=builtin",
       "--clustering-etcd-endpoints=etcd1:2379,etcd2:2379",
       "--clustering-etcd-prefix=cli-prefix",
       "--clustering-seeds=cli1:5680,cli2:5680",
@@ -468,11 +468,11 @@ describe LavinMQ::Config do
     config.raise_gc_warn?.should be_true
     config.clustering_advertised_uri.should eq "lavinmq://test:5679"
     config.clustering_bind.should eq "0.0.0.0"
-    config.clustering_backend.should eq LavinMQ::ClusteringBackend::Raft
+    config.clustering_backend.should eq LavinMQ::ClusteringBackend::Builtin
     config.clustering_etcd_endpoints.should eq "etcd1:2379,etcd2:2379"
     config.clustering_etcd_prefix.should eq "cli-prefix"
     config.clustering_seed_addresses.should eq ["cli1:5680", "cli2:5680"]
-    config.clustering_raft_address.should eq "test:5680"
+    config.clustering_coordination_address.should eq "test:5680"
     config.clustering_election_timeout.should eq 3000
     config.clustering_heartbeat_interval.should eq 300
     config.clustering_etcd_lease_ttl.should eq 20
@@ -489,7 +489,7 @@ describe LavinMQ::Config do
         File.write(path, <<-INI)
           [clustering]
           enabled = true
-          backend = raft
+          backend = builtin
           bind = 0.0.0.0
           seeds = a:1
           password = ini-secret
@@ -515,8 +515,8 @@ describe LavinMQ::Config do
         File.write(path, "file-secret\n")
         File.chmod(path, 0o600)
         config = LavinMQ::Config.new(IO::Memory.new)
-        config.parse(["--clustering", "--clustering-backend=raft", "--clustering-bind=0.0.0.0", "--clustering-seeds=a:1",
-                      "--clustering-advertised-uri=tcp://a:5679", "--clustering-raft-port=1", "--clustering-password=file-overrides-this",
+        config.parse(["--clustering", "--clustering-backend=builtin", "--clustering-bind=0.0.0.0", "--clustering-seeds=a:1",
+                      "--clustering-advertised-uri=tcp://a:5679", "--clustering-coordination-port=1", "--clustering-password=file-overrides-this",
                       "--clustering-password-file=#{path}"])
         config.clustering_secret.should eq "file-secret"
       end
@@ -530,8 +530,8 @@ describe LavinMQ::Config do
           File.chmod(path, mode)
           warnings = IO::Memory.new
           config = LavinMQ::Config.new(warnings)
-          config.parse(["--clustering", "--clustering-backend=raft", "--clustering-bind=0.0.0.0", "--clustering-seeds=a:1",
-                        "--clustering-advertised-uri=tcp://a:5679", "--clustering-raft-port=1", "--clustering-password-file=#{path}"])
+          config.parse(["--clustering", "--clustering-backend=builtin", "--clustering-bind=0.0.0.0", "--clustering-seeds=a:1",
+                        "--clustering-advertised-uri=tcp://a:5679", "--clustering-coordination-port=1", "--clustering-password-file=#{path}"])
           config.clustering_secret.should eq "file-secret"
           warnings.to_s.should contain("WARNING: clustering password_file #{path} is accessible by group or others")
           warnings.to_s.should contain("chmod 600")
@@ -544,8 +544,8 @@ describe LavinMQ::Config do
       {"", "a" * 256}.each do |password|
         config = LavinMQ::Config.new(IO::Memory.new)
         expect_raises(LavinMQ::Config::Error, /clustering.*password/) do
-          config.parse(["--clustering", "--clustering-backend=raft", "--clustering-bind=0.0.0.0", "--clustering-seeds=a:1",
-                        "--clustering-advertised-uri=tcp://a:5679", "--clustering-raft-port=1", "--clustering-password=#{password}"])
+          config.parse(["--clustering", "--clustering-backend=builtin", "--clustering-bind=0.0.0.0", "--clustering-seeds=a:1",
+                        "--clustering-advertised-uri=tcp://a:5679", "--clustering-coordination-port=1", "--clustering-password=#{password}"])
         end
       end
     end
@@ -553,21 +553,21 @@ describe LavinMQ::Config do
     it "rejects a missing password_file" do
       config = LavinMQ::Config.new(IO::Memory.new)
       expect_raises(LavinMQ::Config::Error, /password_file/) do
-        config.parse(["--clustering", "--clustering-backend=raft", "--clustering-advertised-uri=tcp://a:5679", "--clustering-raft-port=1", "--clustering-password-file=/nonexistent/pw"])
+        config.parse(["--clustering", "--clustering-backend=builtin", "--clustering-advertised-uri=tcp://a:5679", "--clustering-coordination-port=1", "--clustering-password-file=/nonexistent/pw"])
       end
     end
 
     it "requires a clustering password" do
       config = LavinMQ::Config.new
       expect_raises(LavinMQ::Config::Error, /password_file/) do
-        config.parse(["--clustering", "--clustering-backend=raft", "--clustering-advertised-uri=tcp://a:5679", "--clustering-raft-port=1"])
+        config.parse(["--clustering", "--clustering-backend=builtin", "--clustering-advertised-uri=tcp://a:5679", "--clustering-coordination-port=1"])
       end
     end
 
     it "accepts seeds without this node, as when joining through a member" do
       ENV["LAVINMQ_CLUSTERING_PASSWORD_FILE"] = password_file = clustering_password_file
       config = LavinMQ::Config.new
-      config.parse(["--clustering", "--clustering-backend=raft", "--clustering-bind=0.0.0.0", "--clustering-seeds=a:1,b:1", "--clustering-advertised-uri=tcp://c:5679", "--clustering-raft-port=1"])
+      config.parse(["--clustering", "--clustering-backend=builtin", "--clustering-bind=0.0.0.0", "--clustering-seeds=a:1,b:1", "--clustering-advertised-uri=tcp://c:5679", "--clustering-coordination-port=1"])
       config.clustering_seed_addresses.should eq ["a:1", "b:1"]
     ensure
       ENV.delete("LAVINMQ_CLUSTERING_PASSWORD_FILE")
@@ -576,17 +576,17 @@ describe LavinMQ::Config do
 
     it "defaults seed ports to 5680 and deduplicates the resulting addresses" do
       config = LavinMQ::Config.new(IO::Memory.new)
-      config.parse(["--clustering", "--clustering-password=secret", "--clustering-raft-port=5690",
+      config.parse(["--clustering", "--clustering-password=secret", "--clustering-coordination-port=5690",
                     "--clustering-bind=0.0.0.0",
                     "--clustering-seeds= node1 ,node1:5680,127.0.0.1,[::1],[::1]:5680,node2:5691,[::2]:5692"])
       config.clustering_seed_addresses.should eq ["node1:5680", "127.0.0.1:5680", "[::1]:5680", "node2:5691", "[::2]:5692"]
     end
 
-    it "recognizes a single-node seed with an omitted port as its own raft address" do
+    it "recognizes a single-node seed with an omitted port as its own coordination address" do
       config = LavinMQ::Config.new(IO::Memory.new)
       config.parse(["--clustering", "--clustering-password=secret", "--clustering-bind=127.0.0.1",
                     "--clustering-seeds=127.0.0.1"])
-      config.clustering_seed_addresses.should eq [config.clustering_raft_address]
+      config.clustering_seed_addresses.should eq [config.clustering_coordination_address]
     end
 
     it "rejects binding to loopback with a seed on another host" do
@@ -628,10 +628,10 @@ describe LavinMQ::Config do
       ENV["LAVINMQ_CLUSTERING_PASSWORD_FILE"] = password_file = clustering_password_file
       config = LavinMQ::Config.new
       expect_raises(LavinMQ::Config::Error, /seeds is required.*a:1 alone/) do
-        config.parse(["--clustering", "--clustering-backend=raft", "--clustering-advertised-uri=tcp://a:5679", "--clustering-raft-port=1"])
+        config.parse(["--clustering", "--clustering-backend=builtin", "--clustering-advertised-uri=tcp://a:5679", "--clustering-coordination-port=1"])
       end
       config = LavinMQ::Config.new
-      config.parse(["--clustering", "--clustering-backend=raft", "--clustering-bind=0.0.0.0", "--clustering-seeds=a:1", "--clustering-advertised-uri=tcp://a:5679", "--clustering-raft-port=1"])
+      config.parse(["--clustering", "--clustering-backend=builtin", "--clustering-bind=0.0.0.0", "--clustering-seeds=a:1", "--clustering-advertised-uri=tcp://a:5679", "--clustering-coordination-port=1"])
       config.clustering_seed_addresses.should eq ["a:1"]
     ensure
       ENV.delete("LAVINMQ_CLUSTERING_PASSWORD_FILE")
@@ -646,34 +646,34 @@ describe LavinMQ::Config do
       config.clustering_etcd_prefix.should eq "lavinmq"
     end
 
-    it "uses the raft backend when seeds are set" do
+    it "uses the builtin backend when seeds are set" do
       ENV["LAVINMQ_CLUSTERING_PASSWORD_FILE"] = password_file = clustering_password_file
       config = LavinMQ::Config.new
       config.parse(["--clustering", "--clustering-bind=0.0.0.0", "--clustering-seeds=a:1"])
-      config.clustering_backend.should eq LavinMQ::ClusteringBackend::Raft
+      config.clustering_backend.should eq LavinMQ::ClusteringBackend::Builtin
     ensure
       ENV.delete("LAVINMQ_CLUSTERING_PASSWORD_FILE")
       File.delete?(password_file) if password_file
     end
 
-    it "applies the raft requirements when seeds select it" do
+    it "applies the builtin backend requirements when seeds select it" do
       config = LavinMQ::Config.new
       expect_raises(LavinMQ::Config::Error, /password/) do
         config.parse(["--clustering", "--clustering-bind=0.0.0.0", "--clustering-seeds=a:1"])
       end
     end
 
-    it "doesn't apply the raft requirements to the etcd backend" do
+    it "doesn't apply the builtin backend requirements to the etcd backend" do
       config = LavinMQ::Config.new
-      config.parse(["--clustering", "--clustering-backend=etcd", "--clustering-bind=0.0.0.0", "--clustering-seeds=a:1,b:1", "--clustering-advertised-uri=tcp://c:5679", "--clustering-raft-port=1"])
+      config.parse(["--clustering", "--clustering-backend=etcd", "--clustering-bind=0.0.0.0", "--clustering-seeds=a:1,b:1", "--clustering-advertised-uri=tcp://c:5679", "--clustering-coordination-port=1"])
       config.clustering_backend.should eq LavinMQ::ClusteringBackend::Etcd
     end
 
     it "parses the backend case insensitively" do
       ENV["LAVINMQ_CLUSTERING_PASSWORD_FILE"] = password_file = clustering_password_file
       config = LavinMQ::Config.new
-      config.parse(["--clustering", "--clustering-backend=Raft", "--clustering-bind=0.0.0.0", "--clustering-seeds=a:1", "--clustering-advertised-uri=tcp://a:5679", "--clustering-raft-port=1"])
-      config.clustering_backend.should eq LavinMQ::ClusteringBackend::Raft
+      config.parse(["--clustering", "--clustering-backend=Builtin", "--clustering-bind=0.0.0.0", "--clustering-seeds=a:1", "--clustering-advertised-uri=tcp://a:5679", "--clustering-coordination-port=1"])
+      config.clustering_backend.should eq LavinMQ::ClusteringBackend::Builtin
     ensure
       ENV.delete("LAVINMQ_CLUSTERING_PASSWORD_FILE")
       File.delete?(password_file) if password_file
@@ -681,7 +681,7 @@ describe LavinMQ::Config do
 
     it "rejects an unknown backend" do
       config = LavinMQ::Config.new
-      expect_raises(LavinMQ::Config::Error, /etcd or raft/) do
+      expect_raises(LavinMQ::Config::Error, /etcd or builtin/) do
         config.parse(["--clustering", "--clustering-backend=zookeeper"])
       end
     end
@@ -717,7 +717,7 @@ describe LavinMQ::Config do
     ENV["LAVINMQ_CLUSTERING"] = "true"
     ENV["LAVINMQ_CLUSTERING_ADVERTISED_URI"] = "lavinmq://env:5679"
     ENV["LAVINMQ_CLUSTERING_BIND"] = "10.3.3.3"
-    ENV["LAVINMQ_CLUSTERING_BACKEND"] = "raft"
+    ENV["LAVINMQ_CLUSTERING_BACKEND"] = "builtin"
     ENV["LAVINMQ_CLUSTERING_ETCD_ENDPOINTS"] = "env-etcd:2379"
     ENV["LAVINMQ_CLUSTERING_ETCD_PREFIX"] = "env-prefix"
     ENV["LAVINMQ_CLUSTERING_SEEDS"] = "env1:5680"
@@ -748,7 +748,7 @@ describe LavinMQ::Config do
     config.clustering?.should be_true
     config.clustering_advertised_uri.should eq "lavinmq://env:5679"
     config.clustering_bind.should eq "10.3.3.3"
-    config.clustering_backend.should eq LavinMQ::ClusteringBackend::Raft
+    config.clustering_backend.should eq LavinMQ::ClusteringBackend::Builtin
     config.clustering_etcd_endpoints.should eq "env-etcd:2379"
     config.clustering_etcd_prefix.should eq "env-prefix"
     config.clustering_seed_addresses.should eq ["env1:5680"]

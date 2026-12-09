@@ -4,7 +4,7 @@
     tags:
     - cluster
     description: |
-      The leader, the members of the cluster and how far they have caught up. Only available with the raft clustering backend.
+      The leader, the members of the cluster and how far they have caught up. Only available with the builtin clustering backend.
       Requests to a follower are proxied to the leader, which is the node that knows how far the others have caught up.
       Requires administrator permission.
     summary: Cluster status
@@ -46,7 +46,7 @@
     - cluster
     description: |
       Add a node to the cluster as a non-voting learner. The node must be running, the leader connects to it to learn its
-      clustering id. The learner gets the Raft log and starts replicating broker data,
+      clustering id. The learner gets the coordination log and starts replicating broker data,
       but doesn't count towards quorum until it is promoted. The request returns when the change is committed.
       Requires administrator permission.
     summary: Add a cluster member
@@ -85,13 +85,13 @@
     required: true
     schema:
       type: string
-      description: Clustering id (base 36) or raft address (host:port, the colon may be URL encoded) of the member.
+      description: Clustering id (base 36) or coordination address (host:port, the colon may be URL encoded) of the member.
   post:
     tags:
     - cluster
     description: |
       Make a learner a voter. The learner must be in the in-sync replica set, i.e. have the broker data,
-      and must have caught up with the leader's Raft log. The request returns when the change is committed.
+      and must have caught up with the leader's coordination log. The request returns when the change is committed.
       Requires administrator permission.
     summary: Promote a learner
     operationId: PromoteClusterMember
@@ -123,7 +123,7 @@
     required: true
     schema:
       type: string
-      description: Clustering id (base 36) or raft address (host:port, the colon may be URL encoded) of the member.
+      description: Clustering id (base 36) or coordination address (host:port, the colon may be URL encoded) of the member.
   delete:
     tags:
     - cluster

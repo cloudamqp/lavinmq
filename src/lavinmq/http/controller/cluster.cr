@@ -29,8 +29,8 @@ module LavinMQ
           body = parse_body(context)
           address = body["address"]?.try(&.as_s?).presence || bad_request(context, "Field 'address' is required")
           # Like a seed's, the port defaults to 5680
-          address = Config.raft_address(address)
-          if error = Config.raft_address_error(address)
+          address = Config.coordination_address(address)
+          if error = Config.coordination_address_error(address)
             bad_request(context, "address '#{address}' #{error}")
           end
           change(context, cluster.add_learner(address), 201, address)
@@ -62,7 +62,7 @@ module LavinMQ
           # Absent or null is any caught up voter, anything else must name one
           target = nil
           if (t = body["target"]?) && !t.raw.nil?
-            target = t.as_s?.presence || bad_request(context, "target must be a raft address or clustering id")
+            target = t.as_s?.presence || bad_request(context, "target must be a coordination address or clustering id")
           end
           case plan = cluster.request_transfer(target)
           in Clustering::ClusterAdmin::Transfer
@@ -89,7 +89,7 @@ module LavinMQ
           return cluster
         end
         if Config.instance.clustering?
-          bad_request(context, "Requires the raft clustering backend")
+          bad_request(context, "Requires the builtin clustering backend")
         else
           not_found(context, "Clustering is not enabled")
         end
@@ -97,12 +97,12 @@ module LavinMQ
 
       private def require_status(context, cluster : Clustering::ClusterAdmin) : Clustering::Raft::Status
         status = cluster.status ||
-                 halt(context, 503, {error: "service_unavailable", reason: "The raft node didn't answer in time, try again"})
+                 halt(context, 503, {error: "service_unavailable", reason: "The cluster didn't answer in time, try again"})
         conflict(context, "This node is not the leader") unless status.role.leader?
         status
       end
 
-      # The clustering id of the member `ref` (a clustering id or raft address)
+      # The clustering id of the member `ref` (a clustering id or coordination address)
       # refers to.
       private def require_member(context, cluster : Clustering::ClusterAdmin, ref : String) : Int32
         status = require_status(context, cluster)

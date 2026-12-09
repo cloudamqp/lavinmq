@@ -669,7 +669,7 @@ class LavinMQCtl
 
   @[Cmd("Display cluster status", "", section: "Cluster")]
   private def cluster_status
-    # The raft backend has members, leader and replication progress to show.
+    # The builtin backend has members, leader and replication progress to show.
     # Without it the answer is 400, or 404 without clustering or from a
     # server that doesn't have the endpoint. Any other error is the answer.
     resp = http.get "/api/cluster", @headers
@@ -720,7 +720,7 @@ class LavinMQCtl
     output JSON.parse(resp.body).as_h
   end
 
-  @[Cmd("Add a node, by its raft address, to the cluster as a non-voting learner", "<address>", section: "Cluster")]
+  @[Cmd("Add a node, by its coordination address, to the cluster as a non-voting learner", "<address>", section: "Cluster")]
   private def add_cluster_member
     address = ARGV.shift?
     abort @banner unless address
@@ -745,7 +745,7 @@ class LavinMQCtl
   end
 
   @[Cmd("Hand over leadership to a node, the leader continues as a follower", "[--target=address|node_id] [--wait] [--timeout=seconds]", section: "Cluster")]
-  @[Opt("--target=address|node_id", "Raft address or clustering id of the node to hand over to, default any caught up voter", options: "target")]
+  @[Opt("--target=address|node_id", "Coordination address or clustering id of the node to hand over to, default any caught up voter", options: "target")]
   @[Opt("--wait", "Wait until the target is the leader", options: "wait", value: "true")]
   @[Opt("--timeout=seconds", "How long to wait with --wait (60)", options: "timeout")]
   private def transfer_leadership

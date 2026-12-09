@@ -134,7 +134,7 @@
           <h3>Add cluster member</h3>
           <p>The node is added as a non-voting learner. Promote it once it is in sync.</p>
           <label>
-            <span>Raft address</span>
+            <span>Coordination address</span>
             <input type="text" name="address" placeholder="host:5680" required>
           </label>
           <button type="submit" class="btn btn-green">Add member</button>

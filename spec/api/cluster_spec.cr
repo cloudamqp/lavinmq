@@ -10,7 +10,7 @@ private def with_cluster_api(&)
     config.data_dir = dir
     config.clustering = true
     config.clustering_bind = "127.0.0.1"
-    config.clustering_raft_port = port
+    config.clustering_coordination_port = port
     config.clustering_seeds = "127.0.0.1:#{port}"
     config.clustering_secret = "cluster-api-spec"
     config.clustering_election_timeout = 300

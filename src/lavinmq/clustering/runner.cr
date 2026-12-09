@@ -14,8 +14,8 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
 
   def self.create(config : Config, client_listeners : ClientListeners) : Runner
     case config.clustering_backend
-    in .etcd? then EtcdRunner.new(config, client_listeners)
-    in .raft? then RaftRunner.new(config, client_listeners)
+    in .etcd?    then EtcdRunner.new(config, client_listeners)
+    in .builtin? then RaftRunner.new(config, client_listeners)
     end
   end
 
@@ -38,7 +38,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   property demotion_timeout : Time::Span = 60.seconds
 
   # *id*: this node's unique id, for tracking the ISR. The etcd backend keeps
-  # it in .clustering_id, see .clustering_id, the raft backend in its raft
+  # it in .clustering_id, see .clustering_id, the builtin backend in its raft
   # state, see RaftRunner. *client_listeners* are told the leader to forward
   # client connections to.
   def initialize(@config : Config, @id : Int32, @client_listeners : ClientListeners)

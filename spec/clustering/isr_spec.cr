@@ -26,7 +26,7 @@ class SpyCoordinator
     end
   end
 
-  # Not the leader anymore, as the raft backend reports it
+  # Not the leader anymore, as the builtin backend reports it
   def stale=(value : Bool)
     @lock.synchronize { @stale = value }
   end

@@ -2,23 +2,23 @@
 
 LavinMQ supports multi-node clustering with leader-based replication. Leader election and the in-sync replica set (ISR) are kept by one of two backends:
 
-- **`raft`** (when `seeds` are set) — the nodes elect the leader themselves with a built-in [Raft](https://raft.github.io/) implementation, no external coordination service is needed. Recommended for new clusters.
-- **`etcd`** (otherwise) — an external [etcd](https://etcd.io/) cluster does leader election and stores the ISR. Kept so that existing clusters keep working unchanged when upgraded; they can [migrate to raft](#migrating-from-etcd-to-raft) when convenient.
+- **`builtin`** (when `seeds` are set) — the nodes elect the leader themselves with a built-in [Raft](https://raft.github.io/) implementation, no external coordination service is needed. Recommended for new clusters.
+- **`etcd`** (otherwise) — an external [etcd](https://etcd.io/) cluster does leader election and stores the ISR. Kept so that existing clusters keep working unchanged when upgraded; they can [migrate to the builtin backend](#migrating-from-etcd-to-the-builtin-backend) when convenient.
 
-The backend follows from the config: setting `seeds`, which raft requires and etcd ignores, selects raft. `backend = etcd` or `backend = raft` in `[clustering]` overrides that, e.g. to keep etcd while `seeds` are already in place for a migration. A node never switches backend while it runs.
+The backend follows from the config: setting `seeds`, which the builtin backend requires and etcd ignores, selects it. `backend = etcd` or `backend = builtin` in `[clustering]` overrides that, e.g. to keep etcd while `seeds` are already in place for a migration. A node never switches backend while it runs.
 
 ## Architecture
 
 - **Leader** — accepts all client connections and writes. Replicates data to followers.
 - **Followers** — receive replicated data from the leader. Can be promoted to leader on failover.
-- **Raft backend** — every node takes part in leader election over the raft port (`5680` by default). A majority of the voting members must be reachable to elect a leader and to change the ISR.
+- **Builtin backend** — every node takes part in leader election over the coordination port (`5680` by default). A majority of the voting members must be reachable to elect a leader and to change the ISR.
 - **etcd backend** — external coordination service for leader election, ISR tracking, and the shared replication secret.
 
 Only the leader handles client traffic. Followers maintain a synchronized copy of the data.
 
 ## Enabling Clustering
 
-### Raft backend
+### Builtin backend
 
 ```ini
 [clustering]
@@ -30,9 +30,9 @@ seeds = node1.example.com,node2.example.com,node3.example.com
 password = replace-with-your-shared-secret
 ```
 
-- `seeds` are the raft addresses to form or join a cluster with. The port defaults to `5680`; set it explicitly for a member using another port, e.g. `node1.example.com:5690`. IPv6 addresses use brackets, e.g. `[::1]` or `[::1]:5690`. The default seed port is independent of this node's `raft_port`. When a new cluster is started, list every node: the first leader makes them its voters, so the list sets the quorum. A node joining an existing cluster only needs one member. A node can be listed under any name that reaches it, e.g. its short hostname or IP address: it recognizes itself when it connects to that seed, and doesn't count it as another voter. Once a node has the membership from the raft log, that is used, and `seeds` are only read again when starting from scratch. Three or five voters are recommended: a cluster of `N` voters keeps working with `(N - 1) / 2` of them down. `seeds` is required, so that a node left out of the config doesn't silently form a cluster of its own; a single node cluster lists only its own address.
+- `seeds` are the coordination addresses to form or join a cluster with. The port defaults to `5680`; set it explicitly for a member using another port, e.g. `node1.example.com:5690`. IPv6 addresses use brackets, e.g. `[::1]` or `[::1]:5690`. The default seed port is independent of this node's `coordination_port`. When a new cluster is started, list every node: the first leader makes them its voters, so the list sets the quorum. A node joining an existing cluster only needs one member. A node can be listed under any name that reaches it, e.g. its short hostname or IP address: it recognizes itself when it connects to that seed, and doesn't count it as another voter. Once a node has the membership from the raft log, that is used, and `seeds` are only read again when starting from scratch. Three or five voters are recommended: a cluster of `N` voters keeps working with `(N - 1) / 2` of them down. `seeds` is required, so that a node left out of the config doesn't silently form a cluster of its own; a single node cluster lists only its own address.
 - `advertised_uri` is the URI followers replicate from, and its host is where they forward clients to: `tcp://hostname:port` when `bind` is all interfaces (`::` or `0.0.0.0`), otherwise `tcp://bind:port`.
-- Other nodes reach this node's raft port at the host of `advertised_uri` with `raft_port`, so nodes sharing a host each need their own `raft_port`. Use a stable name in `advertised_uri`: if the address changes, e.g. with the hostname of a recreated container, and that happens to most nodes at once, the cluster is without a leader for a few election timeouts (see [Changing a node's address](#changing-a-nodes-address)).
+- Other nodes reach this node's coordination port at the host of `advertised_uri` with `coordination_port`, so nodes sharing a host each need their own `coordination_port`. Use a stable name in `advertised_uri`: if the address changes, e.g. with the hostname of a recreated container, and that happens to most nodes at once, the cluster is without a leader for a few election timeouts (see [Changing a node's address](#changing-a-nodes-address)).
 - A password shared by all nodes is required. It authenticates both election traffic and followers replicating from the leader. Set `password` in `[clustering]`, `LAVINMQ_CLUSTERING_PASSWORD`, or `--clustering-password`. CLI overrides environment, which overrides the config file. The password must be nonempty and at most 255 bytes. Protect any config file or environment containing the password; command-line passwords may be visible in process listings.
 - Alternatively, put the password in a file and point `password_file` at it. If both `password` and `password_file` are set, the file takes precedence. Mode `0600` is recommended; startup warns if the file is accessible by group or others, but still loads it. An unreadable or missing file still prevents startup.
 
@@ -40,7 +40,7 @@ password = replace-with-your-shared-secret
   openssl rand -base64 32 > /etc/lavinmq/clustering_password  # copy the same file to every node
   chown lavinmq: /etc/lavinmq/clustering_password && chmod 600 /etc/lavinmq/clustering_password
   ```
-- The raft listener binds to the same address as `bind`. Since that defaults to `127.0.0.1`, set `bind` to `0.0.0.0`, `::` or an address the other nodes can reach: startup is refused when `bind` is a loopback address and a seed is on another host.
+- The coordination listener binds to the same address as `bind`. Since that defaults to `127.0.0.1`, set `bind` to `0.0.0.0`, `::` or an address the other nodes can reach: startup is refused when `bind` is a loopback address and a seed is on another host.
 - A new cluster elects its first leader once every node in `seeds` is up, see [Forming a cluster](#forming-a-cluster).
 
 ### etcd backend
@@ -55,7 +55,7 @@ etcd_endpoints = etcd1:2379,etcd2:2379,etcd3:2379
 etcd_prefix = lavinmq
 ```
 
-The raft options (`seeds`, `password`, `password_file`, `election_timeout`, ...) are ignored with the etcd backend.
+The builtin backend's options (`seeds`, `password`, `password_file`, `election_timeout`, ...) are ignored with the etcd backend.
 
 See [Configuration](configuration.md) for all clustering options.
 
@@ -87,7 +87,7 @@ Replication protocol version 2 carries these synchronization requests, allowing 
 
 Replication protocol version 3 adds a challenge-response: instead of sending the clustering password, both sides prove they know it with an HMAC-SHA256 over a nonce from each. The follower checks the leader's proof before it sends anything else, so it never follows, or deletes data for, something at the leader's address that doesn't know the password. A follower whose handshake fails logs it and retries, waiting twice as long each time, up to a minute. The replication stream itself isn't encrypted, so the network between the nodes should be trusted.
 
-Version 1 and 2 peers, such as 2.11.0-rc.1 nodes, remain compatible, so an etcd cluster can be upgraded one node at a time. They send the password, and version 1 connections use the previous behavior: the follower syncs the whole filesystem before each acknowledgment. The protocol version is negotiated automatically: a follower tries version 3 with each new leader, and falls back to the version an older leader answers with. With the raft backend, where every node speaks version 3, followers never fall back, so the password is never sent.
+Version 1 and 2 peers, such as 2.11.0-rc.1 nodes, remain compatible, so an etcd cluster can be upgraded one node at a time. They send the password, and version 1 connections use the previous behavior: the follower syncs the whole filesystem before each acknowledgment. The protocol version is negotiated automatically: a follower tries version 3 with each new leader, and falls back to the version an older leader answers with. With the builtin backend, where every node speaks version 3, followers never fall back, so the password is never sent.
 
 Synchronization is enabled by default. Setting `sync=false` in `[main]` (or using `--no-sync`) on a node disables its disk synchronization; replication acknowledgments from that node then do not guarantee disk durability. The leader and each follower use their own configuration. See [Publisher Confirms](publisher-confirms.md#durability-and-synchronization) for the leader's synchronization behavior.
 
@@ -101,7 +101,7 @@ Synchronization is enabled by default. Setting `sync=false` in `[main]` (or usin
 
 The ISR set tracks which followers are fully synchronized. A follower joins the ISR after completing bulk sync and staying current. A follower that disconnects while caught up stays in the ISR until the next replicated write, so after a full cluster restart any node can become leader.
 
-A node is identified by the clustering id in its data directory: in `.raft_state` with the raft backend, in `.clustering_id` with etcd. If a node's data directory is lost or restored from a backup or disk snapshot, delete that file too, so the node joins as a new member instead of under an identity whose data it no longer has. With raft, remove its old id from the cluster and add it again then, see [Changing the cluster membership](#changing-the-cluster-membership).
+A node is identified by the clustering id in its data directory: in `.raft_state` with the builtin backend, in `.clustering_id` with etcd. If a node's data directory is lost or restored from a backup or disk snapshot, delete that file too, so the node joins as a new member instead of under an identity whose data it no longer has. With raft, remove its old id from the cluster and add it again then, see [Changing the cluster membership](#changing-the-cluster-membership).
 
 | Config Key | Section | Default | Description |
 |-----------|---------|---------|-------------|
@@ -109,7 +109,7 @@ A node is identified by the clustering id in its data directory: in `.raft_state
 
 ## Failover
 
-### Raft backend
+### Builtin backend
 
 If the leader stops sending heartbeats for `election_timeout` (1500 ms by default), the other nodes elect a new one. A node only votes for a candidate that is in the ISR and whose election log is at least as recent as its own, so a node lacking confirmed data can never become leader. If no ISR member is reachable, no leader is elected until one comes back.
 
@@ -130,13 +130,13 @@ A node without election state (`.raft_state` in the data dir) doesn't know wheth
 
 - If no node has broker data, the one with the lowest clustering id becomes leader.
 - If one node has broker data, it becomes leader, and the others sync it.
-- If several have broker data, and any of them was on the etcd backend (it has a `.clustering_id` file), the seeds read the etcd backend's ISR, see [Migrating from etcd to raft](#migrating-from-etcd-to-raft), and one of those in it becomes leader. They read it once all of them are up, and again every 5 seconds while etcd doesn't answer. If none was on etcd, there's no ISR in etcd, or none of them is in it, nothing tells whose data is current, so no node becomes leader, and they log a warning. Keep the data dir of the node to lead and empty those of the others (they sync from the leader anyway), or point `etcd_endpoints` at the old etcd cluster.
+- If several have broker data, and any of them was on the etcd backend (it has a `.clustering_id` file), the seeds read the etcd backend's ISR, see [Migrating from etcd to the builtin backend](#migrating-from-etcd-to-the-builtin-backend), and one of those in it becomes leader. They read it once all of them are up, and again every 5 seconds while etcd doesn't answer. If none was on etcd, there's no ISR in etcd, or none of them is in it, nothing tells whose data is current, so no node becomes leader, and they log a warning. Keep the data dir of the node to lead and empty those of the others (they sync from the leader anyway), or point `etcd_endpoints` at the old etcd cluster.
 
 A node with election state never takes part, and while a seed is down, or has election state, no first leader is elected: the cluster may already exist. A node with an empty data dir never becomes leader while another seed has data, so replaced nodes can't outvote the one with the data and make it sync their empty state. A cluster of a single node elects itself right away.
 
 `lavinmqctl cluster_status` (or `GET /api/cluster`, followers proxy it to the leader) shows the leader, the ISR and how far each member has caught up. When there's no leader, `lavinmqctl cluster_status` run on a node without `--uri` answers over that node's control socket with its own view: its role and term, the leader it last knew of, and the committed ISR and membership it has.
 
-Every node exposes its raft state as Prometheus metrics, also while there's no leader, see [Raft metrics](monitoring.md#raft).
+Every node exposes its election state as Prometheus metrics, also while there's no leader, see [clustering metrics](monitoring.md#clustering).
 
 #### Recovering when no ISR member can come back
 
@@ -153,16 +153,16 @@ Only an ISR member can become leader, so if all of them are lost for good, no le
 
 If the leader fails, etcd coordinates leader election among ISR members. A failed leader is detected when its etcd lease expires. The leader renews the lease every third of `etcd_lease_ttl` (default 10 seconds), so after a crash the lease expires between two thirds of `etcd_lease_ttl` and `etcd_lease_ttl` seconds later. A leader that pauses longer than two thirds of `etcd_lease_ttl`, for example in a long GC pause, can lose its leadership. A lease counts as lost when etcd reports it gone or when no lease keepalive has succeeded within `etcd_lease_ttl`. Transient etcd errors, for example during an etcd leader election, are retried. A keepalive held by an unresponsive etcd leader is only retried after a third of `etcd_lease_ttl`, so keep a third of `etcd_lease_ttl` above the time etcd needs to elect a new leader. A leader that loses its lease stops serving without exiting: it disconnects its followers first, so nothing more is confirmed, then its clients, and continues as a follower of the new leader in the same process. It does the same, and revokes its lease so another node can lead, if etcd rejects its ISR writes while its lease is still alive, for example after its election key was deleted, as nothing can be confirmed then. It exits with code 3 instead if stopping to serve fails or takes longer than 60 seconds, if leadership is lost while it loads the broker, or if leadership is lost later in its startup and the startup doesn't stop within 60 seconds. A node that loses its lease while it isn't leading, as a follower or while it campaigns, exits and rejoins as a follower after the restart. A node that can't connect to any of its etcd endpoints exits at once, so with only the local etcd member as endpoint, a restart of that member restarts LavinMQ too. The first ISR member to successfully campaign becomes the new leader. A node that wins the election while no longer in the ISR (its candidacy was queued before it fell out of sync) steps down immediately: it releases its lease and exits so an in-sync candidate can win, and rejoins as a follower after re-syncing.
 
-### Migrating from etcd to raft
+### Migrating from etcd to the builtin backend
 
-The migration needs a short downtime: a cluster can't serve with both backends, so it's down from when the leader stops until raft has elected its first leader.
+The migration needs a short downtime: a cluster can't serve with both backends, so it's down from when the leader stops until the builtin backend has elected its first leader.
 
 1. Stop all nodes, the followers first and the leader last, so the etcd ISR lists only the node with the most recent data.
-2. Add `seeds` (every node, which selects raft) and `password` (or `password_file`) to every node's config and open the raft port between the nodes. Keep `etcd_endpoints` and `etcd_prefix` on every node, and etcd running, until the cluster has elected its first leader.
+2. Add `seeds` (every node, which selects the builtin backend) and `password` (or `password_file`) to every node's config and open the coordination port between the nodes. Keep `etcd_endpoints` and `etcd_prefix` on every node, and etcd running, until the cluster has elected its first leader.
 3. Start all nodes. Once all of them are up the seeds read `{etcd_prefix}/isr` from etcd, and a node in it becomes the first leader, see [Forming a cluster](#forming-a-cluster). The others sync from it.
-4. Remove `etcd_endpoints` and `etcd_prefix`, raft doesn't use them once it has a leader.
+4. Remove `etcd_endpoints` and `etcd_prefix`, the builtin backend doesn't use them once it has a leader.
 
-The followers can also be switched one at a time, each restarted with the raft config, and the leader last. They wait for the first leader without replicating, so until the leader is switched it's the only node with the latest data, and there's no failover. The downtime is the same: the leader's restart.
+The followers can also be switched one at a time, each restarted with the builtin backend's config, and the leader last. They wait for the first leader without replicating, so until the leader is switched it's the only node with the latest data, and there's no failover. The downtime is the same: the leader's restart.
 
 Without etcd, empty the data dirs of all nodes but the former leader before starting them. Until the other nodes have synced, the first leader is the only one that can lead, so if it goes down the cluster waits for it to come back.
 
@@ -170,14 +170,14 @@ To roll back to etcd, stop all nodes the same way, followers first and the leade
 
 ### Changing the cluster membership
 
-With the raft backend the membership is kept in the Raft log, so nodes are added, promoted and removed at runtime with the operations below. Editing `seeds` doesn't change the membership: they're only used to start a new cluster and to let a joining node find it. If they differ from the committed membership, the node logs that it uses the membership.
+With the builtin backend the membership is kept in the coordination log, so nodes are added, promoted and removed at runtime with the operations below. Editing `seeds` doesn't change the membership: they're only used to start a new cluster and to let a joining node find it. If they differ from the committed membership, the node logs that it uses the membership.
 
 Changes are made one server at a time and only on the leader, and the leader only has one uncommitted change at a time (a second one gets `409`). A node can be:
 
-- a **learner**: it gets the Raft log and replicates broker data like a follower, so it can end up in the ISR, but it doesn't vote, count towards commit or quorum, or campaign. Adding one doesn't change the quorum.
-- a **voter**: a promoted learner. It can only be promoted once it is in the ISR (has the broker data) and has caught up in the Raft log.
+- a **learner**: it gets the coordination log and replicates broker data like a follower, so it can end up in the ISR, but it doesn't vote, count towards commit or quorum, or campaign. Adding one doesn't change the quorum.
+- a **voter**: a promoted learner. It can only be promoted once it is in the ISR (has the broker data) and has caught up in the coordination log.
 
-Nodes are identified by the clustering id in their `.raft_state`, the membership records where to reach each of them. `add_cluster_member` takes the new node's raft address (the port defaults to 5680, as in `seeds`) and asks the node for its id, so the node must be running. The other operations take either the address or the id (as shown by `cluster_status`).
+Nodes are identified by the clustering id in their `.raft_state`, the membership records where to reach each of them. `add_cluster_member` takes the new node's coordination address (the port defaults to 5680, as in `seeds`) and asks the node for its id, so the node must be running. The other operations take either the address or the id (as shown by `cluster_status`).
 
 Removing a node also removes it from the ISR in the same entry, so a removed node that missed it can still never win an election. The leader can't be removed, transfer leadership first. Non-members are refused when they try to replicate broker data, and a removed node's replication connection is closed.
 
@@ -192,7 +192,7 @@ The operations are available in `lavinmqctl` (`cluster_status`, `add_cluster_mem
 To move a replica from node A to a new node D:
 
 1. Start D with `seeds` listing at least one existing member and the same shared password. It doesn't campaign with an empty log, as the members have election state. **Don't** list only D in `seeds`, a node that is its only seed starts a new cluster of its own.
-2. `lavinmqctl add_cluster_member <D>`. D gets the Raft log and syncs the broker data. `cluster_status` shows `in_isr` for D when it is done.
+2. `lavinmqctl add_cluster_member <D>`. D gets the coordination log and syncs the broker data. `cluster_status` shows `in_isr` for D when it is done.
 3. `lavinmqctl promote_cluster_member <D>`.
 4. `lavinmqctl transfer_leadership --target <D> --wait` if A is the leader. A continues as a follower.
 5. `lavinmqctl remove_cluster_member <A>`, then shut A down and wipe its data dir before reusing it. A removed node logs that it isn't a member and retries once a minute until it is stopped, or right away if it's added back.
@@ -201,7 +201,7 @@ To move a replica from node A to a new node D:
 
 To give a node a new address but keep its data dir, restart it with the new `advertised_uri`. When it connects from there, the leader makes it a learner at the new address and promotes it back once it has synced and caught up again. Meanwhile the cluster has one voter less: in a three node cluster the other two must both be up. A node at a new address doesn't campaign until the leader has moved it.
 
-Moving a voter takes a majority of the voters at their old addresses, so if most of them come back at new addresses together, e.g. after changing `raft_port` on every node or when the hostnames change and `advertised_uri` isn't set, no leader can be elected the normal way. The nodes find each other through `seeds`, so set them to the new addresses on every node first. After three election timeouts without a leader the nodes count each other's votes wherever they are and log a warning that they do. The leader elected then records the new addresses in the membership, without demoting anyone, and the normal rules apply again. Until then the cluster is unavailable, about four election timeouts (6 s by default) plus the election itself, so prefer moving one node at a time.
+Moving a voter takes a majority of the voters at their old addresses, so if most of them come back at new addresses together, e.g. after changing `coordination_port` on every node or when the hostnames change and `advertised_uri` isn't set, no leader can be elected the normal way. The nodes find each other through `seeds`, so set them to the new addresses on every node first. After three election timeouts without a leader the nodes count each other's votes wherever they are and log a warning that they do. The leader elected then records the new addresses in the membership, without demoting anyone, and the normal rules apply again. Until then the cluster is unavailable, about four election timeouts (6 s by default) plus the election itself, so prefer moving one node at a time.
 
 That shortcut trusts that a node connecting from a new address with a known clustering id is that node, moved, and not a copy of its data dir running next to the original. Never run a node and a copy of it at the same time; with a leader around the copy is refused, but without one for long enough both could be counted. If the cluster still doesn't elect a leader, for example because the nodes in the ISR are gone, see [Recovering when no ISR member can come back](#recovering-when-no-isr-member-can-come-back).
 
@@ -248,7 +248,7 @@ The leader accepts the header from a follower that has authenticated for replica
 
 ## Security
 
-With the raft backend, nodes authenticate each other with the shared password from `password` or `password_file`: both raft connections and followers connecting to the leader's replication port answer an HMAC-SHA256 challenge, so the password is never sent over the network. A raft follower refuses to authenticate to a leader that only speaks the older replication protocol, which sent the password in clear text.
+With the builtin backend, nodes authenticate each other with the shared password from `password` or `password_file`: both coordination connections and followers connecting to the leader's replication port answer an HMAC-SHA256 challenge, so the password is never sent over the network. A raft follower refuses to authenticate to a leader that only speaks the older replication protocol, which sent the password in clear text.
 
 With the etcd backend, followers authenticate to the leader the same way, using a shared secret stored in etcd. The secret is randomly generated on first cluster initialization and stored under `{etcd_prefix}/clustering_secret`.
 

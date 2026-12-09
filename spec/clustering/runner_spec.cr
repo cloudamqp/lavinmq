@@ -9,7 +9,7 @@ private def clustering_config(data_dir : String) : LavinMQ::Config
   config.clustering_bind = "127.0.0.1"
   config.clustering_port = free_port
   config.clustering_advertised_uri = "tcp://127.0.0.1:#{config.clustering_port}"
-  config.clustering_raft_port = free_port
+  config.clustering_coordination_port = free_port
   config.clustering_secret = "runner-spec"
   config
 end
@@ -19,7 +19,7 @@ end
 private def raft_launcher_configs(dirs : Enumerable(String)) : Array(LavinMQ::Config)
   configs = dirs.map do |dir|
     config = clustering_config(dir)
-    config.clustering_backend = LavinMQ::ClusteringBackend::Raft
+    config.clustering_backend = LavinMQ::ClusteringBackend::Builtin
     config.clustering_election_timeout = 300
     config.clustering_heartbeat_interval = 50
     config.amqp_bind = config.http_bind = config.mqtt_bind = "127.0.0.1"
@@ -31,7 +31,7 @@ private def raft_launcher_configs(dirs : Enumerable(String)) : Array(LavinMQ::Co
     config.metrics_http_port = free_port
     config
   end.to_a
-  seeds = configs.join(',', &.clustering_raft_address)
+  seeds = configs.join(',', &.clustering_coordination_address)
   configs.each &.clustering_seeds = seeds
   File.write(File.join(configs[0].data_dir, "spec-broker-data"), "") # the first leader, see Raft::Core#bootstrap_choice
   configs
@@ -91,10 +91,10 @@ describe LavinMQ::Clustering::Runner do
     end
   end
 
-  it "uses the raft backend when configured" do
+  it "uses the builtin backend when configured" do
     with_datadir do |data_dir|
       config = clustering_config(data_dir)
-      config.clustering_backend = LavinMQ::ClusteringBackend::Raft
+      config.clustering_backend = LavinMQ::ClusteringBackend::Builtin
       LavinMQ::Clustering::Runner.create(config, LavinMQ::ClientListeners.new(config)).should be_a LavinMQ::Clustering::RaftRunner
     end
   end
@@ -102,7 +102,7 @@ describe LavinMQ::Clustering::Runner do
   it "runs a single node raft cluster from the launcher", tags: "slow" do
     with_datadir do |data_dir|
       config = clustering_config(data_dir)
-      config.clustering_backend = LavinMQ::ClusteringBackend::Raft
+      config.clustering_backend = LavinMQ::ClusteringBackend::Builtin
       config.clustering_election_timeout = 300
       config.clustering_heartbeat_interval = 50
       config.amqp_bind = "127.0.0.1"
@@ -142,7 +142,7 @@ describe LavinMQ::Clustering::Runner do
       with_datadir do |follower_dir|
         configs = {leader_dir, follower_dir}.map do |dir|
           config = clustering_config(dir)
-          config.clustering_backend = LavinMQ::ClusteringBackend::Raft
+          config.clustering_backend = LavinMQ::ClusteringBackend::Builtin
           config.clustering_election_timeout = 300
           config.clustering_heartbeat_interval = 50
           config.amqp_bind = config.http_bind = config.mqtt_bind = "127.0.0.1"
@@ -155,7 +155,7 @@ describe LavinMQ::Clustering::Runner do
           config.data_dir_lock = true
           config
         end
-        seeds = configs.join(',', &.clustering_raft_address)
+        seeds = configs.join(',', &.clustering_coordination_address)
         configs.each &.clustering_seeds = seeds
         File.write(File.join(configs[0].data_dir, "spec-broker-data"), "") # the first leader, see Raft::Core#bootstrap_choice
         launchers = configs.map { |c| LavinMQ::Launcher.new(c) }
@@ -166,7 +166,7 @@ describe LavinMQ::Clustering::Runner do
         metrics = "http://127.0.0.1:#{configs[1].metrics_http_port}/metrics"
         wait_for(10.seconds) do
           body = HTTP::Client.get(metrics).body rescue ""
-          body.includes?("lavinmq_cluster_received_bytes_total") && body.includes?("lavinmq_raft_has_leader 1")
+          body.includes?("lavinmq_cluster_received_bytes_total") && body.includes?("lavinmq_clustering_has_leader 1")
         end
       ensure
         # Before the data dirs are removed, closing writes to them
@@ -260,7 +260,7 @@ describe LavinMQ::Clustering::Runner do
         exited.receive
         wait_for(5.seconds) { !leader.node.leader? }
         wait_for(5.seconds) { !metrics_of(configs[0]).includes?("lavinmq_uptime") }
-        metrics_of(configs[0]).should contain "lavinmq_raft_has_leader 0"
+        metrics_of(configs[0]).should contain "lavinmq_clustering_has_leader 0"
 
         # It comes back, and a leader serves again
         launchers[1] = LavinMQ::Launcher.new(configs[1])
