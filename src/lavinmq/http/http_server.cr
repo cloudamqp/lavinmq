@@ -44,7 +44,7 @@ module LavinMQ
           AuthHandler.new(@server.authenticator, @server.users.direct_user, @internal_unix_socket_path),
           ApiErrorHandler.new,
           RequireUserHandler.new,
-          PrometheusController.new(@server, require_authentication: true, runner: runner),
+          PrometheusController.new(runner, @server, require_authentication: true),
           ApiDefaultsHandler.new,
           MainController.new(@server, @amqp_server, @mqtt_server),
           DefinitionsController.new(@server),
