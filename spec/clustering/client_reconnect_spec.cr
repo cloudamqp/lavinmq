@@ -84,7 +84,7 @@ module ClientReconnectSpec
     (sizeof(Int32) + filename.bytesize + sizeof(Int64)).to_i64
   end
 
-  describe LavinMQ::Clustering::Client do
+  describe LavinMQ::Clustering::Replication::Client do
     # A file is appended to (open handle in @files), the connection drops, and
     # the resync replaces the file on disk because its content diverged. The
     # handle in @files still points to the deleted inode, so appends on the

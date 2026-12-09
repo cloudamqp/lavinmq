@@ -123,7 +123,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   # follows again, all in this process: the raft node keeps running, so a
   # node that hands over leadership still counts for the new leader's quorum.
   # Returns once the node is stopped.
-  def run(& : Replicator? -> _)
+  def run(& : Replication::Replicator? -> _)
     start_node
     loop do
       await_promotion || break
@@ -192,7 +192,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
 
   # Serves as the leader until leadership is lost, a transfer is requested,
   # or the node stops. Returns the requested transfer, if that's why.
-  private def lead(& : Server -> _) : Transfer?
+  private def lead(& : Replication::Server -> _) : Transfer?
     term = @node.term
     ensure_in_isr!
     stop_following
@@ -334,8 +334,8 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     end
     r = @follow_lock.synchronize do
       next if @stopping.get
-      @client_listeners.leader = Clustering::Client::Leader.parse(URI.parse(uri))
-      Clustering::Client.new(@config, @id, password).tap do |c|
+      @client_listeners.leader = Clustering::Replication::Client::Leader.parse(URI.parse(uri))
+      Clustering::Replication::Client.new(@config, @id, password).tap do |c|
         c.member_check = -> { @node.self_member? }
         c.downgrade_allowed = false # raft clusters have no older nodes
         @repli_client.set(c)
@@ -343,7 +343,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     end
     r || return false
     Log.info { "Leader: #{uri}" }
-    spawn r.follow(uri), name: "Clustering client #{uri}"
+    spawn r.follow(uri), name: "Replication client #{uri}"
     SystemD.notify_ready
     false
   end

@@ -1,12 +1,12 @@
 require "log/spec"
 require "./spec_helper"
 require "../src/lavinmq/launcher"
-require "../src/lavinmq/clustering/client"
+require "../src/lavinmq/clustering/replication/client"
 require "../src/lavinmq/proxy_protocol"
 require "mqtt-protocol"
 
 # Create a custom slow clustering server for testing
-class SlowClusteringServer < LavinMQ::Clustering::Server
+class SlowClusteringServer < LavinMQ::Clustering::Replication::Server
   # Override files_with_hash to add delays during sync to simulate slow network
   def files_with_hash(caps : Hash(String, Int64)? = nil, & : Tuple(String, Bytes) -> Nil)
     super(caps) do |tuple|
@@ -49,7 +49,7 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
         begin
           follower_config = leader_config.dup.tap &.data_dir = follower_data_dir
           follower_config.metrics_http_port = -1
-          follower_client = LavinMQ::Clustering::Client.new(follower_config, 2, slow_replicator.password)
+          follower_client = LavinMQ::Clustering::Replication::Client.new(follower_config, 2, slow_replicator.password)
 
           spawn(name: "slow follower sync") do
             follower_client.follow("localhost", leader_tcp_server.local_address.port)
@@ -253,7 +253,7 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
   it "trusts a follower's PROXY header from when it authenticates, before it's registered" do
     config = LavinMQ::Config.instance.dup
     FileUtils.mkdir_p(config.data_dir)
-    replicator = LavinMQ::Clustering::Server.new(config, NullCoordinator.new, 0)
+    replicator = LavinMQ::Clustering::Replication::Server.new(config, NullCoordinator.new, 0)
     listener = TCPServer.new("127.0.0.1", 0)
     spawn(replicator.listen(listener), name: "leader clustering")
     password = replicator.password
@@ -282,7 +282,7 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
   it "trusts a follower's PROXY header on a dual-stack listener when it replicates over an IPv4 one" do
     config = LavinMQ::Config.instance.dup
     FileUtils.mkdir_p(config.data_dir)
-    replicator = LavinMQ::Clustering::Server.new(config, NullCoordinator.new, 0)
+    replicator = LavinMQ::Clustering::Replication::Server.new(config, NullCoordinator.new, 0)
     listener = TCPServer.new("127.0.0.1", 0)
     spawn(replicator.listen(listener), name: "leader clustering")
     password = replicator.password
@@ -313,7 +313,7 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
       clients = data_dirs.map_with_index do |dir, i|
         Dir.mkdir dir
         config = leader_config.dup.tap &.data_dir = dir
-        LavinMQ::Clustering::Client.new(config, i + 2, slow_replicator.password)
+        LavinMQ::Clustering::Replication::Client.new(config, i + 2, slow_replicator.password)
       end
       begin
         first, second = clients

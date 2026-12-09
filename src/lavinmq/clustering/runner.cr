@@ -1,8 +1,8 @@
 require "systemd"
 require "../filesystem"
-require "./client"
+require "./replication/client"
 require "./coordinator"
-require "./server"
+require "./replication/server"
 require "../runner"
 require "../client_listeners"
 
@@ -21,7 +21,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
 
   getter id : Int32
 
-  @repli_client = Atomic(Client?).new(nil)
+  @repli_client = Atomic(Replication::Client?).new(nil)
   # Serializes changes of the replication client, and of where client
   # connections are forwarded. Once elected or stopped, the follower monitor
   # makes no replication client.
@@ -50,12 +50,12 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
 
   # The replication server of the term this node leads, from #run's fiber
   # until it's closed, see #close
-  @replicator = Atomic(Server?).new(nil)
+  @replicator = Atomic(Replication::Server?).new(nil)
 
   # The replication server for a term this node leads, which #run yields to
   # the broker. See #close.
-  private def new_replicator : Server
-    Server.new(@config, coordinator, @id).tap { |r| @replicator.set(r) }
+  private def new_replicator : Replication::Server
+    Replication::Server.new(@config, coordinator, @id).tap { |r| @replicator.set(r) }
   end
 
   # Bound while the broker of a term this node leads starts, accepted on by
@@ -65,7 +65,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # Makes this term's replication server and yields it to the broker's
   # startup. Exits if *lost* fires and the startup doesn't stop. Fenced from
   # the start if *lost* fired before it was stored, as nothing fenced it then.
-  private def start_serving(lost : Channel, & : Server -> _) : Server
+  private def start_serving(lost : Channel, & : Replication::Server -> _) : Replication::Server
     started = Channel(Nil).new
     spawn(watchdog(started, "Lost leadership while starting to serve, and the startup didn't stop, exiting",
       armed: lost), name: "Startup watchdog")
@@ -101,7 +101,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     if replicator.nil? || @stopping.get
       socket.close
     else
-      spawn(name: "Clustering listener") { replicator.listen(socket) }
+      spawn(name: "Replication listener") { replicator.listen(socket) }
     end
   end
 
@@ -138,7 +138,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # The block will be yielded when the runner's prerequisites for a leader
   # to start are met, i.e when the current node has been elected leader.
   # The method is blocking.
-  abstract def run(& : Replicator? -> _)
+  abstract def run(& : Replication::Replicator? -> _)
 
   # A graceful shutdown starts, before client connections are closed, see
   # #shutdown.
