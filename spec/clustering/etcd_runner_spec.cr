@@ -1179,6 +1179,57 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     end
   end
 
+  it "doesn't start once the builtin backend has taken the cluster over" do
+    with_datadir do |data_dir|
+      config = LavinMQ::Config.new
+      config.data_dir = data_dir
+      config.clustering_etcd_endpoints = "localhost:12379"
+      config.clustering_advertised_uri = "tcp://localhost:5681"
+      config.clustering_etcd_prefix = "migrated-#{Random::Secure.hex(4)}"
+      LavinMQ::Etcd.new(config.clustering_etcd_endpoints).put("#{config.clustering_etcd_prefix}/isr", LavinMQ::Clustering::MIGRATED_ETCD_ISR)
+      runner = LavinMQ::Clustering::EtcdRunner.new(config, no_listeners)
+      expect_raises(SpecExit) { runner.run { fail "led with the ISR from before the migration" } }.code.should eq 1
+    end
+  end
+
+  it "doesn't start with a data dir that has the builtin backend's log" do
+    with_datadir do |data_dir|
+      config = LavinMQ::Config.new
+      config.data_dir = data_dir
+      config.clustering_etcd_endpoints = "localhost:12379"
+      config.clustering_advertised_uri = "tcp://localhost:5681"
+      storage = LavinMQ::Clustering::Raft::Storage.new(data_dir)
+      storage.save(storage.load_or_create.copy_with(term: 2i64, snapshot_index: 5i64, snapshot_term: 2i64, snapshot_isr: Set{1}))
+      runner = LavinMQ::Clustering::EtcdRunner.new(config, no_listeners)
+      expect_raises(SpecExit) { runner.run { fail "led with a builtin backend log in the data dir" } }.code.should eq 1
+    end
+  end
+
+  it "starts with a data dir whose builtin backend state has no log yet" do
+    with_datadir do |data_dir|
+      config = LavinMQ::Config.new
+      config.data_dir = data_dir
+      config.clustering_etcd_endpoints = "localhost:12379"
+      config.clustering_advertised_uri = "tcp://localhost:5681"
+      LavinMQ::Clustering::Raft::Storage.new(data_dir).load_or_create
+      runner = LavinMQ::Clustering::EtcdRunner.new(config, no_listeners)
+      led = Channel(Nil).new
+      spawn do
+        runner.run { led.close }
+      rescue SpecExit
+      end
+      begin
+        select
+        when led.receive?
+        when timeout(5.seconds) then fail "didn't lead"
+        end
+      ensure
+        runner.shutdown { }
+        runner.close
+      end
+    end
+  end
+
   # The replication client shares checksums.sha1 with the replication server,
   # one that never listened has nothing to write to it
   it "keeps the replication checksums when stopped while waiting to be in sync" do

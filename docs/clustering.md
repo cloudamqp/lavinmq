@@ -162,11 +162,13 @@ The migration needs a short downtime: a cluster can't serve with both backends, 
 3. Start all nodes. Once all of them are up the seeds read `{etcd_prefix}/isr` from etcd, and a node in it becomes the first leader, see [Forming a cluster](#forming-a-cluster). The others sync from it.
 4. Remove `etcd_endpoints` and `etcd_prefix`, the builtin backend doesn't use them once it has a leader.
 
+The first leader replaces `{etcd_prefix}/isr` with a marker, as the ISR in etcd is stale from then on. A node started with the etcd backend refuses to start while the marker is there, also on 2.11 and 2.12, instead of trusting that ISR and losing messages confirmed after the migration. While etcd doesn't answer, the leader retries every 5 seconds and logs a warning once.
+
 The followers can also be switched one at a time, each restarted with the builtin backend's config, and the leader last. They wait for the first leader without replicating, so until the leader is switched it's the only node with the latest data, and there's no failover. The downtime is the same: the leader's restart.
 
 Without etcd, empty the data dirs of all nodes but the former leader before starting them. Until the other nodes have synced, the first leader is the only one that can lead, so if it goes down the cluster waits for it to come back.
 
-To roll back to etcd, stop all nodes the same way, followers first and the leader last. Delete `{etcd_prefix}/isr` in etcd (`etcdctl del lavinmq/isr`), since it's from before the migration and may list nodes that are no longer in sync. Remove `seeds`, or set `backend = etcd`, on every node and delete `.raft_state` from the data dirs. Then start the former leader first, and the other nodes once it has been elected.
+To roll back to etcd, stop all nodes the same way, followers first and the leader last. Delete the marker in `{etcd_prefix}/isr` (`etcdctl del lavinmq/isr`). Remove `seeds`, or set `backend = etcd`, on every node and delete `.raft_state` from the data dirs: the etcd backend refuses to start with a `.raft_state` that has a coordination log, as a later migration back would trust the ISR in that log, which is stale once the etcd backend has served. Then start the former leader first, and the other nodes once it has been elected.
 
 ### Changing the cluster membership
 

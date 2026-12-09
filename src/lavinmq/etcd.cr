@@ -70,6 +70,27 @@ module LavinMQ
       raise Error.new("No etcd endpoint answered")
     end
 
+    # Like #put, but asks each endpoint once and raises Error when none
+    # answers, see #get_once
+    def put_once(key, value) : Nil
+      body = %({"key":"#{Base64.strict_encode key}","value":"#{Base64.strict_encode value}"})
+      @endpoints.shuffle.each do |e|
+        address = "#{e.host}:#{e.port}"
+        tcp = create_tcp_socket(e.host, e.port)
+        begin
+          tcp.read_timeout = tcp.write_timeout = 5.seconds
+          socket = e.tls ? wrap_with_tls(tcp, e.host) : tcp
+          post_request(socket, address, e.auth, "/v3/kv/put", body)
+          return
+        ensure
+          tcp.close rescue nil
+        end
+      rescue ex : IO::Error | Error | OpenSSL::SSL::Error
+        Log.debug { "Could not write #{key} to #{address}: #{ex.message}" }
+      end
+      raise Error.new("No etcd endpoint answered")
+    end
+
     def get(key) : String?
       json = post("/v3/kv/range", %({"key":"#{Base64.strict_encode key}"}))
       if value = json.dig?("kvs", 0, "value").try(&.as_s)

@@ -26,6 +26,12 @@ module LavinMQ
     # or rolling back .raft_state could let the node vote twice in a term.
     NODE_LOCAL_FILES = {".lock", ".clustering_id", ".raft_state", ".raft_state.tmp"}
 
+    # What the builtin backend writes to the etcd backend's ISR key once it
+    # has taken a cluster over from etcd, so that the etcd backend, also in
+    # 2.11 and 2.12, refuses to start instead of trusting the ISR from before
+    # the migration. It isn't a list of base 36 ids.
+    MIGRATED_ETCD_ISR = "migrated to the builtin clustering backend"
+
     # Entries of the data dir that aren't the broker's: backups, this node's
     # own files (NODE_LOCAL_FILES), which the raft node may be replacing
     # meanwhile, and sockets, like the lavinmqctl one when it's configured in
