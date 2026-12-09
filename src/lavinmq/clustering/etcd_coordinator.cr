@@ -11,7 +11,7 @@ module LavinMQ::Clustering
     Log = LavinMQ::Log.for "clustering.etcd_coordinator"
 
     # Reads happen on every update_isr (cold path: follower join/leave) but are
-    # already serialized by Clustering::Server's @lock; the write happens once
+    # already serialized by Clustering::Replication::Server's @lock; the write happens once
     # per leadership term. No concurrent readers to parallelize, so Exclusive
     # (Mutex) over Shared (RWLock). Keeps ElectionLeader a struct: the value is
     # an immutable record, so get returns a safe value-copy.

@@ -6,7 +6,7 @@ require "./amqp/server"
 require "./mqtt/server"
 require "./http/http_server"
 require "./bool_channel"
-require "./clustering/client"
+require "./clustering/replication/client"
 
 module LavinMQ
   # The client ports (AMQP, MQTT and HTTP, with TLS and on unix sockets),
@@ -27,7 +27,7 @@ module LavinMQ
     end
 
     # It's forwarded to the leader's port for *target_protocol* ("amqp",
-    # "amqps" etc, see Clustering::Client::Leader), or to *target_port*, this
+    # "amqps" etc, see Clustering::Replication::Client::Leader), or to *target_port*, this
     # node's own port for it, if the leader doesn't advertise it. Nil when
     # there is no such port (a unix socket without the plain TCP port). With
     # *tls_passthrough* TLS is forwarded unterminated, to the leader's TLS
@@ -45,7 +45,7 @@ module LavinMQ
     @listeners = Array(Listener).new
     @brokers : Brokers? = nil
     # Where connections are forwarded while not serving, see #leader=
-    @leader : Clustering::Client::Leader? = nil
+    @leader : Clustering::Replication::Client::Leader? = nil
     # Forwarded client connections, closed when this node starts to serve
     @forwarded = Set(IO).new
     @lock = Mutex.new
@@ -154,7 +154,7 @@ module LavinMQ
     # MQTT connections: while the follower hashes its files on startup, after
     # a replication reconnect, or for as long as replication can't
     # authenticate. A follower behaved the same before forwarding moved here.
-    def leader=(leader : Clustering::Client::Leader?) : Nil
+    def leader=(leader : Clustering::Replication::Client::Leader?) : Nil
       @lock.synchronize { @leader = leader }
       update_accepting
     end
@@ -169,7 +169,7 @@ module LavinMQ
     end
 
     # Where what's accepted goes now, nil when nowhere
-    private def destination : (Brokers | Clustering::Client::Leader)?
+    private def destination : (Brokers | Clustering::Replication::Client::Leader)?
       @lock.synchronize { @closed ? nil : (@brokers || @leader) }
     end
 
@@ -191,7 +191,7 @@ module LavinMQ
           in .http? then dest.http.accept(client, l.tls)
           end
           return
-        in Clustering::Client::Leader
+        in Clustering::Replication::Client::Leader
           # Follower: forward it to the leader. Unless this node began
           # serving or closed meanwhile, then it goes where things go now.
           next unless track(client)
@@ -208,7 +208,7 @@ module LavinMQ
       end
     end
 
-    private def forward(l : Listener, client : Socket, leader : Clustering::Client::Leader) : Nil
+    private def forward(l : Listener, client : Socket, leader : Clustering::Replication::Client::Leader) : Nil
       host = leader.host
       unless port = leader_port(l, leader)
         Log.debug { "Closing a #{l.kind} connection to #{l.address}, no port to forward it to" }
@@ -308,7 +308,7 @@ module LavinMQ
 
     # The leader's port of the same kind and TLS as *l*: the one it
     # advertises, else the same as this node's
-    private def leader_port(l : Listener, leader : Clustering::Client::Leader) : Int32?
+    private def leader_port(l : Listener, leader : Clustering::Replication::Client::Leader) : Int32?
       l.target_port.try { |own| leader.forward_port(l.target_protocol, own) }
     end
 

@@ -19,7 +19,7 @@ private class SpecRunner < LavinMQ::Clustering::RaftRunner
     stop
   end
 
-  def repli_client : LavinMQ::Clustering::Client?
+  def repli_client : LavinMQ::Clustering::Replication::Client?
     @repli_client.get
   end
 
@@ -53,7 +53,7 @@ private class LeaderRecordingListeners < LavinMQ::ClientListeners
     @told_no_leader.get
   end
 
-  def leader=(leader : LavinMQ::Clustering::Client::Leader?) : Nil
+  def leader=(leader : LavinMQ::Clustering::Replication::Client::Leader?) : Nil
     @told_no_leader.set(true) if leader.nil?
     super
   end

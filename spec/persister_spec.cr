@@ -32,7 +32,7 @@ describe LavinMQ::Persister do
       config = LavinMQ::Config.instance.dup
       config.data_dir = data_dir
       # A new replicator's ISR is dirty, so waiting for the followers writes it
-      replicator = LavinMQ::Clustering::Server.new(config, StaleCoordinator.new, 0)
+      replicator = LavinMQ::Clustering::Replication::Server.new(config, StaleCoordinator.new, 0)
       persister = LavinMQ::Persister.new(data_dir, replicator)
       target = RecordingConfirmTarget.new
       persister.enqueue_ack(target, 1_u64)
@@ -696,7 +696,7 @@ describe LavinMQ::Persister, "segments the stores have emptied" do
     with_datadir do |data_dir|
       config = LavinMQ::Config.instance.dup
       config.data_dir = data_dir
-      replicator = LavinMQ::Clustering::Server.new(config, StaleCoordinator.new, 0)
+      replicator = LavinMQ::Clustering::Replication::Server.new(config, StaleCoordinator.new, 0)
       persister = LavinMQ::Persister.new(data_dir, replicator)
       dir = File.join(data_dir, "q")
       Dir.mkdir(dir)

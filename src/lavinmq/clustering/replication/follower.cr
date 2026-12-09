@@ -1,18 +1,19 @@
+require "../../clustering"
 require "crypto/subtle"
 require "./file_index"
-require "../config"
-require "../rate_limiter"
+require "../../config"
+require "../../rate_limiter"
 require "socket"
 require "wait_group"
 
 module LavinMQ
-  module Clustering
+  module Clustering::Replication
     class Follower
       enum State
         Syncing
         Synced
       end
-      Log = LavinMQ::Log.for "clustering.follower"
+      Log = LavinMQ::Log.for "clustering.replication.follower"
 
       # Max time a connected follower may go without acking outstanding data
       # before it's disconnected from the replica set. Mirrors the
@@ -101,7 +102,7 @@ module LavinMQ
 
       def ack_loop(ack_timeout : Time::Span = ACK_TIMEOUT, fallback_flush_interval : Time::Span = 100.milliseconds)
         @running.add
-        @running.spawn(name: "Clustering follower flush loop") { flush_loop }
+        @running.spawn(name: "Replication follower flush loop") { flush_loop }
         # The ack deadline as write timeout while streaming; full_sync used SYNC_WRITE_TIMEOUT
         @socket.write_timeout = ack_timeout
         @socket.read_timeout = fallback_flush_interval # Wait for an ack max this time, otherwise flush the buffer to trigger acks

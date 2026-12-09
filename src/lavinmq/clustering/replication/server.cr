@@ -1,20 +1,20 @@
-require "../clustering"
+require "../../clustering"
 require "./file_index"
 require "./replicator"
 require "./follower"
 require "./checksums"
-require "./coordinator"
-require "../config"
-require "../accept_loop"
-require "../bool_channel"
-require "../message"
-require "../mfile"
+require "../coordinator"
+require "../../config"
+require "../../accept_loop"
+require "../../bool_channel"
+require "../../message"
+require "../../mfile"
 require "crypto/subtle"
 require "lz4"
 require "sync/shared"
 
 module LavinMQ
-  module Clustering
+  module Clustering::Replication
     # When a follower connects:
     # It sends a static header (wrong header disconnects the client)
     # It sends its password (servers closes the connection if the password is wrong)
@@ -28,7 +28,7 @@ module LavinMQ
     class Server
       include FileIndex
       include Replicator
-      Log = LavinMQ::Log.for "clustering.server"
+      Log = LavinMQ::Log.for "clustering.replication.server"
 
       @lock = Mutex.new(:unchecked)
       @fenced = BoolChannel.new(false)
@@ -366,8 +366,8 @@ module LavinMQ
         end
         Log.info { "Listening on #{server.local_address}" }
 
-        AcceptLoop.each(server, "Clustering listener") do |socket|
-          spawn(name: "Clustering follower") { handle_socket(socket) }
+        AcceptLoop.each(server, "Replication listener") do |socket|
+          spawn(name: "Replication follower") { handle_socket(socket) }
         end
       end
 
