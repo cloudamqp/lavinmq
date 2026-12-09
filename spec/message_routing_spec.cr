@@ -230,6 +230,43 @@ module MessageRoutingSpec
         matches(x, "a.b.c").should be_empty
         x.unbind(q, "a.b")
       end
+
+      it "does not match empty routing key against bindings requiring at least one word" do
+        q = LavinMQ::QueueFactory.make(vhost, "q_empty_rk")
+        {"*", "*.*", "#.*", "*.#", "#.*.#", "a", "a.#", "#.a", ".", "#.", ".#", ".*", "*."}.each do |bk|
+          x.bind(q, bk)
+          matches(x, "").should be_empty
+          x.unbind(q, bk)
+        end
+      end
+
+      it "matches empty routing key against empty and hash-only bindings" do
+        q_empty = LavinMQ::QueueFactory.make(vhost, "q_empty")
+        q_hash = LavinMQ::QueueFactory.make(vhost, "q_hash")
+        q_double_hash = LavinMQ::QueueFactory.make(vhost, "q_double_hash")
+        q_triple_hash = LavinMQ::QueueFactory.make(vhost, "q_triple_hash")
+
+        # Single "#" binding exercises the acts_as_fanout? shortcut
+        x.bind(q_hash, "#")
+        matches(x, "").should eq(Set{q_hash})
+
+        # Multiple bindings bypass acts_as_fanout? and exercise HashSegment and empty-key matching
+        x.bind(q_empty, "").should be_true
+        x.bind(q_empty, "").should be_false
+        x.bind(q_double_hash, "#.#")
+        x.bind(q_triple_hash, "#.#.#")
+
+        matches(x, "").should eq(Set{q_empty, q_hash, q_double_hash, q_triple_hash})
+        {"a", "a.b", ".", "a.", ".a"}.each do |rk|
+          matches(x, rk).should eq(Set{q_hash, q_double_hash, q_triple_hash})
+        end
+
+        x.bindings_details.any? { |b| b.destination == q_empty && b.binding_key.routing_key == "" }.should be_true
+
+        x.unbind(q_empty, "").should be_true
+        x.unbind(q_empty, "").should be_false
+        matches(x, "").should eq(Set{q_hash, q_double_hash, q_triple_hash})
+      end
     end
   end
 

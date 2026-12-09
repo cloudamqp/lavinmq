@@ -88,12 +88,11 @@ module LavinMQ
         end
       end
 
-      def matches?(rk) : Bool
-        return false unless rk
+      def matches?(rk : RkIterator?) : Bool
         if checker = @checker
           checker.match?(rk)
         else
-          false
+          rk.nil?
         end
       end
 
@@ -128,7 +127,7 @@ module LavinMQ
       def bind(destination : AMQP::Destination, routing_key, arguments = nil)
         validate_delayed_binding!(destination)
         binding_key = BindingKey.new(routing_key, arguments)
-        rk = TopicBindingKey.new(routing_key.split("."))
+        rk = TopicBindingKey.new(split_binding_key(routing_key))
         return false unless @bindings[rk].add?({destination, binding_key})
         data = BindingDetails.new(name, vhost.name, binding_key, destination)
         upstreams_bound(data)
@@ -136,8 +135,7 @@ module LavinMQ
       end
 
       def unbind(destination : AMQP::Destination, routing_key, arguments = nil)
-        rks = routing_key.split(".")
-        rk = TopicBindingKey.new(rks)
+        rk = TopicBindingKey.new(split_binding_key(routing_key))
         bds = @bindings[rk]? || return false
         binding_key = BindingKey.new(routing_key, arguments)
         return false unless bds.delete({destination, binding_key})
@@ -166,7 +164,7 @@ module LavinMQ
           end
         end
 
-        rk = RkIterator.new(routing_key.to_slice)
+        rk = routing_key.empty? ? nil : RkIterator.new(routing_key.to_slice)
         bindings.each do |bks, dests|
           if bks.matches? rk
             dests.each do |destination, _binding_key|
@@ -174,6 +172,10 @@ module LavinMQ
             end
           end
         end
+      end
+
+      private def split_binding_key(routing_key : String) : Array(String)
+        routing_key.empty? ? Array(String).new : routing_key.split(".")
       end
     end
   end
