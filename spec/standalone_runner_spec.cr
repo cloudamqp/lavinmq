@@ -1,36 +1,42 @@
 require "spec"
 require "../src/lavinmq/standalone_runner"
 
-describe LavinMQ::StandaloneRunner do
-  it "yields to block immediately" do
-    runner = LavinMQ::StandaloneRunner.new
-    yielded = false
+private class RecordingService < LavinMQ::Service
+  getter? started = false
+  getter? closed = false
 
-    spawn do
-      runner.run do
-        yielded = true
-      end
-    end
-
-    Fiber.yield
-    yielded.should be_true
-    runner.shutdown { }
+  def start(replicator : LavinMQ::Clustering::Replication::Replicator?) : Nil
+    @started = true
   end
 
-  it "stops when stop is called" do
-    runner = LavinMQ::StandaloneRunner.new
-    stopped = false
+  def close : Nil
+    @closed = true
+  end
+end
 
+describe LavinMQ::StandaloneRunner do
+  it "starts the service immediately" do
+    runner = LavinMQ::StandaloneRunner.new
+    service = RecordingService.new
+    spawn { runner.run(service) }
+    Fiber.yield
+    service.started?.should be_true
+    runner.shutdown
+  end
+
+  it "closes the service and returns from run on shutdown" do
+    runner = LavinMQ::StandaloneRunner.new
+    service = RecordingService.new
+    stopped = false
     spawn do
-      runner.run { }
+      runner.run(service)
       stopped = true
     end
-
     Fiber.yield
     stopped.should be_false
-
-    runner.shutdown { }
+    runner.shutdown
     Fiber.yield
+    service.closed?.should be_true
     stopped.should be_true
   end
 end

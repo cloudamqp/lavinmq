@@ -130,8 +130,8 @@ private def with_leader_and_candidate(name : String, candidate_ttl = 10, &)
         wait_for { etcd.get("lavinmq/leader/#{candidate.id.to_s(16)}") }
         yield leader, candidate, etcd
       ensure
-        leader.shutdown { } rescue nil
-        candidate.shutdown { } rescue nil
+        leader.shutdown rescue nil
+        candidate.shutdown rescue nil
       end
     end
   end
@@ -245,7 +245,7 @@ describe LavinMQ::Clustering::EtcdRunner do
         done.close
       end
       etcd.getting.receive
-      runner.shutdown { }
+      runner.shutdown
       etcd.gate.close
       select
       when done.receive?
@@ -302,7 +302,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         returned.close
       end
       etcd.watching_isr.receive?
-      runner.shutdown { }
+      runner.shutdown
       select
       when returned.receive?
       when timeout(5.seconds)
@@ -322,7 +322,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       runner.run do
         expect_raises(Socket::BindError) { TCPServer.new("127.0.0.1", config.clustering_port).close }
       ensure
-        runner.shutdown { }
+        runner.shutdown
       end
     end
   end
@@ -367,20 +367,20 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     leader = listen.receive
     case leader
     when .try &.starts_with?(config1.clustering_advertised_uri.to_s)
-      runner1.shutdown { }
+      runner1.shutdown
       listen.receive.to_s.should start_with config2.clustering_advertised_uri.to_s
       sleep 0.1.seconds
-      runner2.shutdown { }
+      runner2.shutdown
     when .try &.starts_with?(config2.clustering_advertised_uri.to_s)
-      runner2.shutdown { }
+      runner2.shutdown
       listen.receive.to_s.should start_with config1.clustering_advertised_uri.to_s
       sleep 0.1.seconds
-      runner1.shutdown { }
+      runner1.shutdown
     else fail("no leader elected")
     end
   ensure
-    runner1.try { |r| r.shutdown { } } rescue nil
-    runner2.try { |r| r.shutdown { } } rescue nil
+    runner1.try &.shutdown rescue nil
+    runner2.try &.shutdown rescue nil
   end
 
   it "steps down if it wins the election while not in the ISR" do
@@ -430,7 +430,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     # runner2 falls out of the ISR (e.g. lagging replication) while its
     # candidacy stays queued; the leader then dies.
     etcd.put("lavinmq/isr", runner1.id.to_s(36))
-    runner1.shutdown { }
+    runner1.shutdown
 
     # Winning the election out of the ISR means it lacks confirmed data:
     # it must step down instead of serving.
@@ -442,7 +442,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     end
     served2.should be_false
   ensure
-    runner2.try { |r| r.shutdown { } } rescue nil # closes the replication client, its lease is gone
+    runner2.try &.shutdown rescue nil # closes the replication client, its lease is gone
     FileUtils.rm_rf "/tmp/isr-stepdown1"
     FileUtils.rm_rf "/tmp/isr-stepdown2"
   end
@@ -463,7 +463,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         done.send ex.code
       end
       sleep 0.5.seconds # waiting to be in sync
-      runner.shutdown { }
+      runner.shutdown
       select
       when code = done.receive
         code.should be_nil
@@ -501,7 +501,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         when served.receive
         when timeout(5.seconds)
         end
-        runner.shutdown { }
+        runner.shutdown
       end
     end
   end
@@ -531,7 +531,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
           fail "runner was not elected leader"
         end
       ensure
-        runner.shutdown { }
+        runner.shutdown
       end
     end
   end
@@ -578,7 +578,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     it "exits once when it steps down for not being in the ISR" do
       with_leader_and_candidate("lease-isr") do |leader, candidate, etcd|
         etcd.put("lavinmq/isr", leader.id.to_s(36))
-        leader.shutdown { }
+        leader.shutdown
         exit_code(candidate, within: 5.seconds).should eq 3
         # Stepping down releases the lease, which the lease watcher mustn't
         # take for a lost lease
@@ -591,16 +591,18 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
 
     it "exits when the leader loses its lease while draining the broker" do
       with_leader_and_candidate("lease-drain") do |leader, _, etcd|
-        leader.shutdown do
+        leader.@service.get.as(SpecService).on_close = -> do
           etcd.lease_revoke(leader.id)
           exit_code(leader, within: 12.seconds).should eq 3
+          nil
         end
+        leader.shutdown
       end
     end
 
     it "does not exit when a follower is stopped" do
       with_leader_and_candidate("lease-stop") do |_leader, candidate, _etcd|
-        candidate.shutdown { }
+        candidate.shutdown
         exit_code(candidate, within: 1.second).should be_nil
         candidate.leader_lost_hook_ran?.should be_false
       end
@@ -625,7 +627,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
           LavinMQ::Etcd.new("localhost:12379").lease_revoke(runner.id)
           exit_code(runner, within: 5.seconds).should eq 3
         ensure
-          runner.shutdown { } rescue nil
+          runner.shutdown rescue nil
         end
       end
     end
@@ -640,7 +642,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.clustering_on_leader_elected = "touch #{hook_ran}"
       runner = LavinMQ::Clustering::EtcdRunner.new(config)
       LavinMQ::Etcd.new(config.clustering_etcd_endpoints).put("lavinmq/isr", (runner.id + 1).to_s(36))
-      runner.shutdown { }
+      runner.shutdown
 
       started = Channel(Nil).new
       returned = Channel(Nil).new
@@ -757,7 +759,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         end
         etcd.lease_ttl(lease_id).should be > 10
       ensure
-        runner.shutdown { }
+        runner.shutdown
       end
     end
   end

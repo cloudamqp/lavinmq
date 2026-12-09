@@ -2,10 +2,6 @@ require "./spec_helper"
 require "../src/lavinmq/launcher"
 
 class LavinMQ::Launcher
-  def start_for_spec
-    start(nil)
-  end
-
   def runner_for_spec=(@runner : LavinMQ::Runner)
   end
 end
@@ -16,16 +12,18 @@ private class EarlyReturnRunner < LavinMQ::Runner
   getter? stopped = false
   getter started = Channel(Nil).new
   @stopping = Channel(Nil).new
+  @service : LavinMQ::Service?
 
-  def run(& : LavinMQ::Clustering::Replication::Replicator? -> _)
-    yield nil
+  def run(service : LavinMQ::Service) : Nil
+    @service = service
+    service.start(nil)
     @started.close
     @stopping.receive?
   end
 
-  def shutdown(& : -> _) : Nil
+  def shutdown : Nil
     @stopping.close
-    yield
+    @service.try &.close
     sleep 200.milliseconds
     @stopped = true
   end
@@ -54,7 +52,7 @@ describe LavinMQ::Launcher do
       launcher = LavinMQ::Launcher.new(config)
 
       expect_raises(SpecExit, /Exiting with code 1/) do
-        launcher.start_for_spec
+        launcher.run
       end
     ensure
       launcher.try &.stop
@@ -85,7 +83,7 @@ describe LavinMQ::Launcher do
       launcher = LavinMQ::Launcher.new(config)
 
       expect_raises(SpecExit, /Exiting with code 1/) do
-        launcher.start_for_spec
+        launcher.run
       end
       File.exists?(socket_path).should be_true
     ensure

@@ -17,6 +17,8 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   getter id : Int32
 
   @repli_client = Atomic(Replication::Client?).new(nil)
+  # What #run starts once this node leads, closed by #shutdown
+  @service = Atomic(Service?).new(nil)
   # Set by #shutdown and #stop from the shutdown fiber, read by #run's and
   # the HTTP API's fibers
   @stopping = Atomic(Bool).new(false)
@@ -34,8 +36,8 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # until it's closed, see #close_replicator
   @replicator = Atomic(Replication::Server?).new(nil)
 
-  # The replication server for a term this node leads, which #run yields to
-  # the broker. See #close_replicator.
+  # The replication server for a term this node leads, which #run starts the
+  # service with. See #close_replicator.
   private def new_replicator : Replication::Server
     Replication::Server.new(@config, coordinator, @id).tap { |r| @replicator.set(r) }
   end
@@ -77,10 +79,10 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     uri.to_s
   end
 
-  def shutdown(& : -> _) : Nil
+  def shutdown : Nil
     @stopping.set(true)
     begin
-      yield
+      @service.get.try &.close
     ensure
       stop
       close_replicator

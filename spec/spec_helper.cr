@@ -502,16 +502,38 @@ def with_follower_metrics_server(&)
   end
 end
 
+# A service that runs a block when started, and *on_close* when closed
+class SpecService < LavinMQ::Service
+  property on_close : Proc(Nil)? = nil
+
+  def initialize(&@on_start : LavinMQ::Clustering::Replication::Replicator? -> Nil)
+  end
+
+  def start(replicator : LavinMQ::Clustering::Replication::Replicator?) : Nil
+    @on_start.call(replicator)
+  end
+
+  def close : Nil
+    @on_close.try &.call
+  end
+end
+
+abstract class LavinMQ::Runner
+  # Runs with a SpecService that runs the block when started
+  def run(&block : LavinMQ::Clustering::Replication::Replicator? -> Nil) : Nil
+    run(SpecService.new(&block))
+  end
+end
+
 # A runner with only the replication client's metrics
 private class ClientMetricsRunner < LavinMQ::Runner
   def initialize(@client : LavinMQ::Clustering::Replication::Client)
   end
 
-  def run(& : LavinMQ::Clustering::Replication::Replicator? -> _)
+  def run(service : LavinMQ::Service) : Nil
   end
 
-  def shutdown(& : -> _) : Nil
-    yield
+  def shutdown : Nil
   end
 
   def write_metrics(writer) : Nil

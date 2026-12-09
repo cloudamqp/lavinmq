@@ -1,18 +1,14 @@
 require "log"
 require "file"
 require "systemd"
-require "./server"
 require "../stdlib/io_buffered"
 require "../stdlib/fiber"
-require "./amqp/server"
-require "./mqtt/server"
-require "./http/http_server"
+require "./broker_service"
 require "./http/metrics_server"
 require "./data_dir_lock"
 require "./pidfile"
 require "./clustering/runner"
 require "./standalone_runner"
-require "./definitions"
 require "../stdlib/openssl_on_server_name"
 
 module LavinMQ
@@ -30,9 +26,7 @@ module LavinMQ
     # Closed when #stop is done
     @stopped = Channel(Nil).new
     @runner : Runner
-    @server : LavinMQ::Server?
-    @amqp_server : LavinMQ::AMQP::Server?
-    @mqtt_server : LavinMQ::MQTT::Server?
+    @service : BrokerService
     @metrics_server : LavinMQ::HTTP::MetricsServer?
 
     def initialize(@config : Config)
@@ -57,34 +51,20 @@ module LavinMQ
         @http_tls_context = create_tls_context
         warn_if_ktls_unavailable if @config.tls_ktls?
       end
+      @service = BrokerService.new(@config, @runner, @metrics_server,
+        @amqp_tls_context, @mqtt_tls_context, @http_tls_context)
       setup_sni_callbacks
       setup_signal_traps
       GCPauseRecorder.install
     end
 
-    private def start(replicator : Clustering::Replication::Replicator?) : self
-      started_at = Time.instant
-      @server = server = LavinMQ::Server.new(@config, replicator)
-      load_definitions(server)
-      server.start_log_exchange
-      @amqp_server = amqp_server = LavinMQ::AMQP::Server.new(server, @config)
-      @mqtt_server = mqtt_server = LavinMQ::MQTT::Server.new(server, @config)
-      @http_server = http_server = LavinMQ::HTTP::Server.new(server, amqp_server, mqtt_server, @runner)
-      start_listeners(amqp_server, mqtt_server, http_server)
-      @metrics_server.try &.broker = server
-      SystemD.notify_ready
-      Fiber.yield # Yield to let listeners spawn before logging startup time
-      Log.info { "Finished startup in #{(Time.instant - started_at).total_seconds}s" }
-      self
-    rescue ex : Socket::BindError | HTTP::ControlSocketError
-      stop
-      abort "Error: #{ex.message}"
-    end
-
     def run
       start_metrics_server
-      @runner.run do |replicator|
-        start(replicator)
+      begin
+        @runner.run(@service)
+      rescue ex : Socket::BindError | HTTP::ControlSocketError # from the service's startup
+        stop
+        abort "Error: #{ex.message}"
       end
       # The runner returns once a shutdown has started, e.g. when its lease
       # expires meanwhile, and the broker may still be closing, so the data
@@ -100,13 +80,8 @@ module LavinMQ
       begin
         Log.warn { "Stopping" }
         SystemD.notify_stopping
-        @runner.shutdown do
-          @http_server.try &.close rescue nil
-          @amqp_server.try &.close rescue nil
-          @mqtt_server.try &.close rescue nil
-          @server.try &.close rescue nil
-          @metrics_server.try &.close rescue nil
-        end
+        @runner.shutdown
+        @metrics_server.try &.close rescue nil
       ensure
         @stopped.close
       end
@@ -187,24 +162,6 @@ module LavinMQ
       nil
     end
 
-    private def load_definitions(amqp_server)
-      path = @config.load_definitions
-      return if path.empty?
-      GlobalDefinitions.import_from_file(path, amqp_server)
-    rescue File::NotFoundError
-      Log.error { "Failed to load definitions: file '#{path}' does not exist" }
-      exit 1
-    rescue File::AccessDeniedError
-      Log.error { "Failed to load definitions: cannot read '#{path}': permission denied" }
-      exit 1
-    rescue ex : JSON::ParseException
-      Log.error { "Failed to load definitions: invalid JSON in '#{path}': #{ex.message}" }
-      exit 1
-    rescue ex
-      Log.error(exception: ex) { "Failed to load definitions from '#{path}'" }
-      exit 1
-    end
-
     # Bound once, before the node knows its role, and kept until shutdown so
     # that the port isn't rebound when a follower becomes leader
     private def start_metrics_server
@@ -216,38 +173,6 @@ module LavinMQ
     rescue ex : Socket::BindError
       stop
       abort "Error: #{ex.message}"
-    end
-
-    private def start_listeners(amqp_server, mqtt_server, http_server)
-      bind_listeners(amqp_server, @config.amqp_bind, @config.amqp_port, @config.amqps_port, @amqp_tls_context, @config.unix_path)
-      bind_listeners(mqtt_server, @config.mqtt_bind, @config.mqtt_port, @config.mqtts_port, @mqtt_tls_context, @config.mqtt_unix_path)
-      bind_listeners(http_server, @config.http_bind, @config.http_port, @config.https_port, @http_tls_context, @config.http_unix_path)
-      http_server.bind_internal_unix
-
-      unless amqp_server.listeners.empty?
-        spawn(name: "AMQP listener") do
-          amqp_server.listen
-        end
-      end
-      unless mqtt_server.listeners.empty?
-        spawn(name: "MQTT listener") do
-          mqtt_server.listen
-        end
-      end
-      spawn(name: "HTTP listener") do
-        http_server.listen
-      end
-    end
-
-    # Binds the plain TCP, TLS and unix listeners a server is configured for.
-    # Works for any server exposing bind_tcp/bind_tls/bind_unix (the protocol
-    # servers and the HTTP server).
-    private def bind_listeners(server, bind, port, tls_port, tls_context, unix_path)
-      server.bind_tcp(bind, port) if port > 0
-      if tls_port > 0 && (ctx = tls_context)
-        server.bind_tls(bind, tls_port, ctx)
-      end
-      server.bind_unix(unix_path) unless unix_path.empty?
     end
 
     private def dump_debug_info
@@ -320,7 +245,7 @@ module LavinMQ
     end
 
     private def reload_authenticator
-      @server.try &.authenticator.reload(@config)
+      @service.server.try &.authenticator.reload(@config)
     rescue ex
       Log.error(exception: ex) { "Could not apply authentication changes on reload, a restart is required: #{ex.message}" }
     end
@@ -334,7 +259,7 @@ module LavinMQ
         # A started node closes the broker's replication when #run returns, then the main
         # fiber exits. Exiting from here before that closes the log backend
         # while it may still be logging. A follower has nothing to close.
-        return if @server && run_finished?
+        return if @service.server && run_finished?
         Fiber.yield
         exit 0
       else
