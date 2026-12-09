@@ -508,7 +508,7 @@ def with_metrics_server(file = __FILE__, line = __LINE__, &)
 end
 
 def with_follower_metrics_server(&)
-  # Passing nil for amqp_server wires up FollowerPrometheusController — the same path a real follower takes.
+  # Without a broker, the same as on a follower
   serve_metrics(nil) do |http|
     yield http
   end

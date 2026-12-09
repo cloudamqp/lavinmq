@@ -1219,7 +1219,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
           rescue SpecExit
           end
           # The metrics server is pointed at the leader at the end of startup
-          wait_for { launcher.@metrics_server.try { |metrics| metrics.@source.@leader.get } }
+          wait_for { launcher.@metrics_server.try { |metrics| metrics.@controller.@server.get } }
 
           # Exiting from the signal handler while #run still closed the replicator
           # closed the log backend under it, and the leader exited with code 1
