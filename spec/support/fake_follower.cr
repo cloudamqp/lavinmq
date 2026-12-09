@@ -27,7 +27,7 @@ class FakeFileIndex
     yield nil, 0i64
   end
 
-  def nr_of_files
+  def nr_of_files : Int32
     @files_with_hash.size
   end
 end
