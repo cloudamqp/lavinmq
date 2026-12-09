@@ -33,39 +33,53 @@ private class FirstWriteServer < LavinMQ::Clustering::Replication::Server
   end
 end
 
-# Stops the launcher just before yielding to start serving, as a shutdown can
-# race with a clustering runner's election. With *during_start* it stops it
-# at the broker's first replicated write instead, as a shutdown can arrive
-# while the broker loads.
-private class StoppingRunner < LavinMQ::StandaloneRunner
-  @replicator : FirstWriteServer?
-
-  def initialize(@config : LavinMQ::Config, @stop_launcher : Proc(Nil), @during_start = false)
+# Starts *service* with *replicator*
+private class ReplicatingService < LavinMQ::Service
+  def initialize(@service : LavinMQ::Service, @replicator : LavinMQ::Clustering::Replication::Server?)
   end
 
-  def run(& : LavinMQ::Clustering::Replication::Replicator? -> _)
-    @stop_launcher.call unless @during_start
-    replicator = @replicator = FirstWriteServer.new(@config, @stop_launcher) if @during_start
-    super do
-      yield replicator
-    end
+  def start(replicator : LavinMQ::Clustering::Replication::Replicator?) : Nil
+    @service.start(@replicator)
+  end
+
+  def accept_clients : Nil
+    @service.accept_clients
+  end
+
+  def stop : Nil
+    @service.stop
   end
 
   def close : Nil
+    @service.close
+  end
+end
+
+# Serves with *replicator*, as a clustering runner does
+private class ReplicatingRunner < LavinMQ::StandaloneRunner
+  def initialize(@replicator : LavinMQ::Clustering::Replication::Server? = nil)
+  end
+
+  def run(service : LavinMQ::Service) : Nil
+    super(ReplicatingService.new(service, @replicator))
+  end
+
+  def shutdown : Nil
+    super
+  ensure
     @replicator.try &.close
   end
 end
 
-# Serves with a replicator that has lost leadership, as when it's lost
-# while the broker loads
-private class StaleLeaderRunner < LavinMQ::StandaloneRunner
-  def initialize(@config : LavinMQ::Config)
+# Stops the launcher just before starting to serve, as a shutdown can race
+# with a clustering runner's election
+private class StoppingRunner < ReplicatingRunner
+  def initialize(@stop_launcher : Proc(Nil))
   end
 
-  def run(& : LavinMQ::Clustering::Replication::Replicator? -> _)
-    super do
-      yield LavinMQ::Clustering::Replication::Server.new(@config, StaleCoordinator.new, 1)
-    end
+  def run(service : LavinMQ::Service) : Nil
+    @stop_launcher.call
+    super
   end
 end
 
@@ -90,24 +104,21 @@ private class EarlyReturnRunner < LavinMQ::Runner
   getter? stopped = false
   getter started = Channel(Nil).new
   @stopping = Channel(Nil).new
+  @service : LavinMQ::Service?
 
-  def run(& : LavinMQ::Clustering::Replication::Replicator? -> _)
-    yield nil
+  def run(service : LavinMQ::Service) : Nil
+    @service = service
+    service.start(nil)
+    service.accept_clients
     @started.close
     @stopping.receive?
   end
 
-  def shutdown(& : -> _) : Nil
+  def shutdown : Nil
     @stopping.close
-    yield
+    @service.try &.close
     sleep 200.milliseconds
     @stopped = true
-  end
-
-  def on_demote(&_block : Proc(Nil)? -> Bool) : Nil
-  end
-
-  def broker_started : Nil
   end
 
   def write_metrics(writer) : Nil
@@ -119,12 +130,12 @@ describe LavinMQ::Launcher do
     with_datadir do |data_dir|
       config = standalone_config(data_dir)
       launcher = LavinMQ::Launcher.new(config)
-      launcher.runner_for_spec = StoppingRunner.new(config, -> { launcher.stop })
+      launcher.runner_for_spec = StoppingRunner.new(-> { launcher.stop })
       begin
         run_until_stopped(launcher)
-        launcher.@server.should be_nil
+        launcher.@service.server.should be_nil
       ensure
-        launcher.@server.try &.close # before the data dir is removed
+        launcher.@service.server.try &.close # before the data dir is removed
       end
     end
   end
@@ -133,14 +144,19 @@ describe LavinMQ::Launcher do
     with_datadir do |data_dir|
       config = standalone_config(data_dir)
       launcher = LavinMQ::Launcher.new(config)
-      launcher.runner_for_spec = StoppingRunner.new(config, -> { launcher.stop }, during_start: true)
+      # A shutdown arrives in a fiber of its own while the broker loads
+      stop_launcher = -> do
+        spawn(name: "launcher spec stop") { launcher.stop }
+        Fiber.yield
+      end
+      launcher.runner_for_spec = ReplicatingRunner.new(FirstWriteServer.new(config, stop_launcher))
       begin
         run_until_stopped(launcher)
         # The process exits once #run has returned, what's open then is never closed
-        server = launcher.@server.should_not be_nil
+        server = launcher.@service.server.should_not be_nil
         server.closed?.should be_true
       ensure
-        launcher.@server.try &.close # before the data dir is removed
+        launcher.@service.server.try &.close # before the data dir is removed
       end
     end
   end
@@ -252,7 +268,9 @@ describe LavinMQ::Launcher do
     with_datadir do |data_dir|
       config = standalone_config(data_dir)
       launcher = LavinMQ::Launcher.new(config)
-      launcher.runner_for_spec = StaleLeaderRunner.new(config)
+      # As when leadership is lost while the broker loads
+      stale = LavinMQ::Clustering::Replication::Server.new(config, StaleCoordinator.new, 1)
+      launcher.runner_for_spec = ReplicatingRunner.new(stale)
       exited = Channel(Int32?).new(1)
       spawn(name: "launcher spec") do
         launcher.run

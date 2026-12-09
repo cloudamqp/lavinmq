@@ -11,9 +11,14 @@ class LavinMQ::Launcher
     reload_server
   end
 
-  # `start` creates the server, but also binds listeners
-  def server=(@server : LavinMQ::Server)
+  # Starting the service creates the server, but also binds listeners
+  def server=(server : LavinMQ::Server)
+    @service.server = server
   end
+end
+
+class LavinMQ::BrokerService
+  setter server : LavinMQ::Server?
 end
 
 # Counts the data dir syncs a reload does, see Config#sync_data_dir_after_enabled

@@ -1,12 +1,9 @@
 require "log"
 require "file"
 require "systemd"
-require "./server"
 require "../stdlib/io_buffered"
 require "../stdlib/fiber"
-require "./amqp/server"
-require "./mqtt/server"
-require "./http/http_server"
+require "./broker_service"
 require "./http/metrics_server"
 require "./http/control_socket"
 require "./client_listeners"
@@ -14,7 +11,6 @@ require "./data_dir_lock"
 require "./pidfile"
 require "./clustering/runner"
 require "./standalone_runner"
-require "./definitions"
 require "../stdlib/openssl_on_server_name"
 
 module LavinMQ
@@ -28,17 +24,12 @@ module LavinMQ
     # Closed once #run has returned
     @run_done = Channel(Nil).new
     @data_dir_lock : DataDirLock?
-    @closed = false
-    # While #start runs, #stop leaves what it opens to it, see #start
-    @starting = false
+    # Set when #stop starts, from the shutdown fiber, read by #run
+    @closed = Atomic(Bool).new(false)
     # Closed when #stop is done
     @stopped = Channel(Nil).new
     @runner : Runner
-    # Serializes starting and stopping to serve as the leader with a shutdown
-    @role_lock = Mutex.new
-    @server : LavinMQ::Server?
-    @amqp_server : LavinMQ::AMQP::Server?
-    @mqtt_server : LavinMQ::MQTT::Server?
+    @service : BrokerService
     @metrics_server : LavinMQ::HTTP::MetricsServer?
     # The lavinmqctl socket, bound once for the process: the broker's API
     # while this node serves, a follower's 503 otherwise
@@ -66,9 +57,9 @@ module LavinMQ
                 else
                   StandaloneRunner.new
                 end
-      @runner.on_demote { |hand_over| demote(hand_over) }
       @metrics_server = LavinMQ::HTTP::MetricsServer.new(@runner) unless @config.metrics_http_port == -1
       @control_socket = HTTP::ControlSocket.new(@config.control_unix_path)
+      @service = BrokerService.new(@config, @runner, listeners, @control_socket, @metrics_server)
 
       if @config.tls_configured?
         @amqp_tls_context = create_tls_context
@@ -79,40 +70,6 @@ module LavinMQ
       setup_sni_callbacks
       setup_signal_traps
       GCPauseRecorder.install
-    end
-
-    private def start(replicator : Clustering::Replication::Replicator?) : self
-      # #stop may have run since the runner decided to serve, e.g. while the
-      # runner checked the ISR: nothing started from here on would be
-      # closed. A #stop from now on leaves the broker to this startup,
-      # closing it under it would fail what's still to come, e.g. loading
-      # definitions exits 1, and #run closes it once the runner returns.
-      return self unless @role_lock.synchronize { @starting = !@closed }
-      started_at = Time.instant
-      @control_socket.starting
-      @server = server = new_server(replicator)
-      load_definitions(server)
-      server.start_log_exchange
-      @amqp_server = amqp_server = LavinMQ::AMQP::Server.new(server, @config)
-      @mqtt_server = mqtt_server = LavinMQ::MQTT::Server.new(server, @config)
-      @http_server = http_server = LavinMQ::HTTP::Server.new(server, amqp_server, mqtt_server, @runner,
-        @control_socket.path)
-      @runner.broker_started
-      @client_listeners.serve(ClientListeners::Brokers.new(amqp_server, mqtt_server, http_server))
-      # If it couldn't be bound when the process started, e.g. while another
-      # node on this machine had it
-      @control_socket.bind
-      @control_socket.api = http_server.handler
-      @metrics_server.try &.broker = server
-      SystemD.notify_ready
-      Fiber.yield # Yield to let listeners spawn before logging startup time
-      Log.info { "Finished startup in #{(Time.instant - started_at).total_seconds}s" }
-      self
-    rescue ex : Socket::BindError
-      stop
-      abort "Error: #{ex.message}"
-    ensure
-      @role_lock.synchronize { @starting = false }
     end
 
     def run
@@ -126,15 +83,16 @@ module LavinMQ
       # A standalone node accepts when it serves, until then connections
       # wait. A clustered one forwards them to the leader meanwhile.
       @client_listeners.listen if @config.clustering?
-      @runner.run do |replicator|
-        start(replicator)
+      begin
+        @runner.run(@service)
+      rescue ex : Socket::BindError # from the service's startup
+        stop
+        abort "Error: #{ex.message}"
       end
       # The runner returns once a shutdown has started, e.g. when its lease
       # expires meanwhile, and the broker may still be closing, so the data
       # dir stays locked until the shutdown is done
-      @stopped.receive? if @role_lock.synchronize { @closed }
-      # What a startup that #stop raced with opened, see #start
-      @role_lock.synchronize { stop_serving rescue nil }
+      @stopped.receive? if @closed.get
       @client_listeners.close
       @control_socket.close
       @data_dir_lock.try &.release
@@ -142,61 +100,18 @@ module LavinMQ
       @run_done.close
     end
 
-    # Stops serving as the leader, without exiting: the runner makes this
-    # node follow the new leader, and the next time it's elected #start
-    # serves again. When leadership was lost (no *hand_over*) the runner has
-    # disconnected the followers, so nothing more can be confirmed. When it's
-    # handed over the clients are disconnected first, and leadership is
-    # handed over once the followers have acked everything and before
-    # they're disconnected, so the target is still in the ISR.
-    # False if a shutdown under way got there first, it closes the broker
-    private def demote(hand_over : Proc(Nil)?) : Bool
-      @role_lock.synchronize do
-        return false if @closed
-        # Scrapes would get the closed broker's metrics until it's done
-        @metrics_server.try &.broker = nil
-        # The broker keeps the replicator's checksums, which the replication
-        # client reuses when it starts following
-        stop_serving
-        hand_over.try &.call
-        @http_server = nil
-        @amqp_server = nil
-        @mqtt_server = nil
-        @server = nil
-        true
-      end
-    end
-
-    # Closes the listeners, then the broker. Raises if the broker didn't close,
-    # it may still write to the data directory, which a demotion hands over.
-    private def stop_serving : Nil
-      @control_socket.api = nil
-      @client_listeners.serve(nil)
-      @http_server.try &.close rescue nil
-      @amqp_server.try &.close rescue nil
-      @mqtt_server.try &.close rescue nil
-      @server.try &.close
-    end
-
     def stop
-      stopping = @role_lock.synchronize do
-        next false if @closed
-        @closed = true
+      return if @closed.swap(true)
+      begin
+        Log.warn { "Stopping" }
+        SystemD.notify_stopping
+        @runner.shutdown
+        @client_listeners.close
+        @control_socket.close
+        @metrics_server.try &.close rescue nil
+      ensure
+        @stopped.close
       end
-      return unless stopping
-      Log.warn { "Stopping" }
-      SystemD.notify_stopping
-      @runner.shutdown do
-        @role_lock.synchronize do
-          # A startup that's running closes what it opens once it's done, see #start
-          (stop_serving unless @starting) rescue nil
-          @client_listeners.close
-          @control_socket.close
-          @metrics_server.try &.close rescue nil
-        end
-      end
-    ensure
-      @stopped.close if stopping
     end
 
     # Exits if another process holds the lock, before the server or the
@@ -272,35 +187,6 @@ module LavinMQ
     rescue ex : File::Error | ArgumentError
       Log.debug { "Could not read data directory read ahead: #{ex.message}" }
       nil
-    end
-
-    # Replicated writes in it fail once leadership is lost, but what it opened
-    # before that wouldn't be closed when stopping to serve, so it exits
-    private def new_server(replicator : Clustering::Replication::Replicator?) : LavinMQ::Server
-      LavinMQ::Server.new(@config, replicator)
-    rescue ex : Clustering::Coordinator::StaleLeadership
-      Log.fatal { "Lost leadership while loading the broker, exiting: #{ex.message}" }
-      exit 3
-    end
-
-    private def load_definitions(amqp_server)
-      path = @config.load_definitions
-      return if path.empty?
-      GlobalDefinitions.import_from_file(path, amqp_server)
-    rescue File::NotFoundError
-      Log.error { "Failed to load definitions: file '#{path}' does not exist" }
-      exit 1
-    rescue File::AccessDeniedError
-      Log.error { "Failed to load definitions: cannot read '#{path}': permission denied" }
-      exit 1
-    rescue ex : JSON::ParseException
-      Log.error { "Failed to load definitions: invalid JSON in '#{path}': #{ex.message}" }
-      exit 1
-    rescue ex : Clustering::Coordinator::StaleLeadership
-      raise ex # lost leadership, the runner stops serving
-    rescue ex
-      Log.error(exception: ex) { "Failed to load definitions from '#{path}'" }
-      exit 1
     end
 
     # Bound once, before the node knows its role, and kept until shutdown so
@@ -398,7 +284,7 @@ module LavinMQ
     end
 
     private def reload_authenticator
-      @server.try &.authenticator.reload(@config)
+      @service.server.try &.authenticator.reload(@config)
     rescue ex
       Log.error(exception: ex) { "Could not apply authentication changes on reload, a restart is required: #{ex.message}" }
     end
