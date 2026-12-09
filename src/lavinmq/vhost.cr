@@ -300,7 +300,9 @@ module LavinMQ
         when closed.when_true.receive?
           return
         end
-        each_connection do |c|
+        # A copy, as a timed out channel is closed by writing to its socket,
+        # which can block
+        connections.each do |c|
           c.each_channel do |ch|
             ch.check_consumer_timeout
           end
