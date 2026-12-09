@@ -654,7 +654,7 @@ describe "LavinMQ::HTTP::PrometheusController counter monotonicity" do
 end
 
 describe "LavinMQ::HTTP::PrometheusController without a broker" do
-  it "reports the broker's metrics once the node serves" do
+  it "reports the broker's metrics while the node serves" do
     with_amqp_server do |s|
       metrics = LavinMQ::HTTP::MetricsServer.new(LavinMQ::StandaloneRunner.new)
       addr = metrics.bind_tcp("127.0.0.1", 0)
@@ -664,6 +664,9 @@ describe "LavinMQ::HTTP::PrometheusController without a broker" do
         # What the Launcher does once this node serves
         metrics.broker = s
         HTTP::Client.get("http://#{addr}/metrics").body.should contain "lavinmq_uptime"
+        # What the Launcher does once this node stopped serving
+        metrics.broker = nil
+        HTTP::Client.get("http://#{addr}/metrics").body.should_not contain "lavinmq_uptime"
       ensure
         metrics.close
       end
