@@ -17,7 +17,7 @@ module LavinMQ
 
       def initialize(runner : LavinMQ::Runner, broker : LavinMQ::Server? = nil)
         @closed = false
-        @controller = PrometheusController.new(broker, require_authentication: false, runner: runner)
+        @controller = PrometheusController.new(runner, broker, require_authentication: false)
         handlers = [
           ApiErrorHandler.new,
           ApiDefaultsHandler.new,
