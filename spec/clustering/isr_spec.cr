@@ -1,6 +1,6 @@
 require "../spec_helper"
-require "../../src/lavinmq/clustering/server"
-require "../../src/lavinmq/clustering/client"
+require "../../src/lavinmq/clustering/replication/server"
+require "../../src/lavinmq/clustering/replication/client"
 require "lz4"
 
 # Records the ISR sets the Server writes, so specs can assert ISR membership
@@ -73,13 +73,13 @@ private def sync_follower(server, port, id : Int32) : TCPSocket
   io
 end
 
-describe LavinMQ::Clustering::Server do
+describe LavinMQ::Clustering::Replication::Server do
   describe "ISR maintenance on follower disconnect" do
     it "removes a follower that was behind from the ISR immediately, before the next write" do
       data_dir = LavinMQ::Config.instance.data_dir
       Dir.mkdir_p(data_dir)
       coordinator = SpyCoordinator.new
-      server = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, coordinator, 0)
+      server = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, coordinator, 0)
       tcp_server = TCPServer.new("localhost", 0)
       spawn(server.listen(tcp_server), name: "isr behind spec")
 
@@ -108,7 +108,7 @@ describe LavinMQ::Clustering::Server do
       data_dir = LavinMQ::Config.instance.data_dir
       Dir.mkdir_p(data_dir)
       coordinator = SpyCoordinator.new
-      server = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, coordinator, 0)
+      server = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, coordinator, 0)
       tcp_server = TCPServer.new("localhost", 0)
       spawn(server.listen(tcp_server), name: "isr caught-up spec")
 
@@ -140,7 +140,7 @@ describe LavinMQ::Clustering::Server do
       Dir.mkdir_p(data_dir)
       coordinator = SpyCoordinator.new
       coordinator.stale = true
-      server = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, coordinator, 0)
+      server = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, coordinator, 0)
       path = File.join(data_dir, "file")
       File.write(path, "x")
       # A new server's ISR is dirty, so a replicated write commits it first
@@ -161,7 +161,7 @@ describe LavinMQ::Clustering::Server do
       data_dir = LavinMQ::Config.instance.data_dir
       Dir.mkdir_p(data_dir)
       coordinator = SpyCoordinator.new
-      replicator = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, coordinator, 0)
+      replicator = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, coordinator, 0)
       tcp_server = TCPServer.new("localhost", 0)
       spawn(replicator.listen(tcp_server), name: "isr close spec")
       broker = LavinMQ::Server.new(LavinMQ::Config.instance, replicator)
@@ -196,7 +196,7 @@ describe LavinMQ::Clustering::Server do
       data_dir = LavinMQ::Config.instance.data_dir
       Dir.mkdir_p(data_dir)
       coordinator = SpyCoordinator.new
-      replicator = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, coordinator, 0)
+      replicator = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, coordinator, 0)
       tcp_server = TCPServer.new("localhost", 0)
       spawn(replicator.listen(tcp_server), name: "isr close spec")
       broker = LavinMQ::Server.new(LavinMQ::Config.instance, replicator)
@@ -233,7 +233,7 @@ describe LavinMQ::Clustering::Server do
       data_dir = LavinMQ::Config.instance.data_dir
       Dir.mkdir_p(data_dir)
       coordinator = SpyCoordinator.new
-      server = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, coordinator, 0)
+      server = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, coordinator, 0)
       tcp_server = TCPServer.new("localhost", 0)
       spawn(server.listen(tcp_server), name: "isr closed spec")
       follower_id = 7
@@ -266,7 +266,7 @@ describe LavinMQ::Clustering::Server do
       data_dir = LavinMQ::Config.instance.data_dir
       Dir.mkdir_p(data_dir)
       coordinator = SpyCoordinator.new
-      server = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, coordinator, 0)
+      server = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, coordinator, 0)
       tcp_server = TCPServer.new("localhost", 0)
       spawn(server.listen(tcp_server), name: "isr join failure spec")
 
@@ -304,7 +304,7 @@ describe LavinMQ::Clustering::Server do
       data_dir = LavinMQ::Config.instance.data_dir
       Dir.mkdir_p(data_dir)
       coordinator = SpyCoordinator.new
-      server = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, coordinator, 0)
+      server = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, coordinator, 0)
       tcp_server = TCPServer.new("localhost", 0)
       spawn(server.listen(tcp_server), name: "isr durable op spec")
 
@@ -338,7 +338,7 @@ describe LavinMQ::Clustering::Server do
       data_dir = LavinMQ::Config.instance.data_dir
       Dir.mkdir_p(data_dir)
       coordinator = SpyCoordinator.new
-      server = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, coordinator, 0)
+      server = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, coordinator, 0)
       tcp_server = TCPServer.new("localhost", 0)
       spawn(server.listen(tcp_server), name: "isr declare fence spec")
 
@@ -389,7 +389,7 @@ describe LavinMQ::Clustering::Server do
       Dir.mkdir_p(data_dir)
       coordinator = SpyCoordinator.new
       # Shorter than the production ack deadline, to evict the follower sooner
-      server = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, coordinator, 0,
+      server = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, coordinator, 0,
         ack_timeout: 500.milliseconds)
       tcp_server = TCPServer.new("localhost", 0)
       spawn(server.listen(tcp_server), name: "isr declare evict spec")
@@ -437,7 +437,7 @@ describe LavinMQ::Clustering::Server do
       data_dir = LavinMQ::Config.instance.data_dir
       Dir.mkdir_p(data_dir)
       coordinator = SpyCoordinator.new
-      server = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, coordinator, 0)
+      server = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, coordinator, 0)
       tcp_server = TCPServer.new("localhost", 0)
       spawn(server.listen(tcp_server), name: "isr confirm flush spec")
 
@@ -473,7 +473,7 @@ describe LavinMQ::Clustering::Server do
       data_dir = LavinMQ::Config.instance.data_dir
       Dir.mkdir_p(data_dir)
       coordinator = SpyCoordinator.new
-      server = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, coordinator, 0)
+      server = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, coordinator, 0)
       tcp_server = TCPServer.new("localhost", 0)
       spawn(server.listen(tcp_server), name: "isr no-sync confirm flush spec")
 
@@ -506,7 +506,7 @@ describe LavinMQ::Clustering::Server do
       data_dir = LavinMQ::Config.instance.data_dir
       Dir.mkdir_p(data_dir)
       coordinator = SpyCoordinator.new
-      server = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, coordinator, 0)
+      server = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, coordinator, 0)
       tcp_server = TCPServer.new("localhost", 0)
       spawn(server.listen(tcp_server), name: "isr no-sync confirm ack spec")
 
@@ -556,7 +556,7 @@ describe LavinMQ::Clustering::Server do
       data_dir = LavinMQ::Config.instance.data_dir
       Dir.mkdir_p(data_dir)
       coordinator = SpyCoordinator.new
-      server = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, coordinator, 0,
+      server = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, coordinator, 0,
         isr_retry_interval: 20.milliseconds)
       tcp_server = TCPServer.new("localhost", 0)
       spawn(server.listen(tcp_server), name: "isr confirm stall spec")

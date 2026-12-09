@@ -386,10 +386,10 @@ def with_amqp_server(tls = false, replicator = nil,
   end
 end
 
-# Every method a Clustering::Replicator must answer, doing nothing. Specs that
+# Every method a Clustering::Replication::Replicator must answer, doing nothing. Specs that
 # need one behaviour subclass this and override that single method.
 class NoOpReplicator
-  include LavinMQ::Clustering::Replicator
+  include LavinMQ::Clustering::Replication::Replicator
 
   def register_file(path : String)
   end
@@ -421,16 +421,16 @@ class NoOpReplicator
   def delete_dir(path : String)
   end
 
-  def followers : Array(LavinMQ::Clustering::Follower)
-    Array(LavinMQ::Clustering::Follower).new
+  def followers : Array(LavinMQ::Clustering::Replication::Follower)
+    Array(LavinMQ::Clustering::Replication::Follower).new
   end
 
-  def syncing_followers : Array(LavinMQ::Clustering::Follower)
-    Array(LavinMQ::Clustering::Follower).new
+  def syncing_followers : Array(LavinMQ::Clustering::Replication::Follower)
+    Array(LavinMQ::Clustering::Replication::Follower).new
   end
 
-  def all_followers : Array(LavinMQ::Clustering::Follower)
-    Array(LavinMQ::Clustering::Follower).new
+  def all_followers : Array(LavinMQ::Clustering::Replication::Follower)
+    Array(LavinMQ::Clustering::Replication::Follower).new
   end
 
   def isr_dirty? : Bool
@@ -516,10 +516,10 @@ end
 
 # A runner with only the replication client's metrics
 private class ClientMetricsRunner < LavinMQ::Runner
-  def initialize(@client : LavinMQ::Clustering::Client)
+  def initialize(@client : LavinMQ::Clustering::Replication::Client)
   end
 
-  def run(& : LavinMQ::Clustering::Replicator? -> _)
+  def run(& : LavinMQ::Clustering::Replication::Replicator? -> _)
   end
 
   private def stop

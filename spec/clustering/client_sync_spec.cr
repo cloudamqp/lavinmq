@@ -130,9 +130,9 @@ module ClientSyncSpec
     end
   end
 
-  alias Entry = LavinMQ::Clustering::Checksums::Entry
+  alias Entry = LavinMQ::Clustering::Replication::Checksums::Entry
 
-  describe LavinMQ::Clustering::Client do
+  describe LavinMQ::Clustering::Replication::Client do
     describe "stream_changes" do
       # Regression: a single large action must be acked incrementally as its
       # payload is written, not just once when the whole action completes.
@@ -148,7 +148,7 @@ module ClientSyncSpec
             Compress::LZ4::CompressOptions.new(auto_flush: true, block_mode_linked: true))
 
           filename = "stream_file"
-          buffer_size = LavinMQ::Clustering::Client::BUFFER_SIZE
+          buffer_size = LavinMQ::Clustering::Replication::Client::BUFFER_SIZE
           chunk = Bytes.new(buffer_size, 0xAB_u8)
           rest = Bytes.new(buffer_size * 2, 0xCD_u8) # full payload spans 3 chunks
           payload_size = (chunk.size + rest.size).to_i64
@@ -661,7 +661,7 @@ module ClientSyncSpec
           client = make_client(data_dir)
           client.hash_local_files_public
           logs = ::Log::MemoryBackend.new
-          ::Log.builder.bind("lmq.clustering.client", :info, logs)
+          ::Log.builder.bind("lmq.clustering.replication.client", :info, logs)
           ran_while_comparing = false
           stop = false
           spawn do
@@ -677,7 +677,7 @@ module ClientSyncSpec
           stop = true
           ran_while_comparing.should be_true
         ensure
-          ::Log.builder.unbind("lmq.clustering.client", :info, logs) if logs
+          ::Log.builder.unbind("lmq.clustering.replication.client", :info, logs) if logs
         end
       end
     end
@@ -1371,7 +1371,7 @@ module ClientSyncSpec
             leader_io.write_byte 0u8
             leader_io.write Bytes.new(LavinMQ::Clustering::RESPONSE_SIZE)
           end
-          expect_raises(LavinMQ::Clustering::Client::AuthenticationError, /doesn't know the clustering password/) do
+          expect_raises(LavinMQ::Clustering::Replication::Client::AuthenticationError, /doesn't know the clustering password/) do
             client.authenticate_public(client_socket)
           end
           client_socket.close

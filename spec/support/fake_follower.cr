@@ -1,11 +1,11 @@
 require "socket"
 require "digest/sha1"
-require "../../src/lavinmq/clustering/file_index"
+require "../../src/lavinmq/clustering/replication/file_index"
 
 # Shared test doubles for clustering follower specs.
 
 class FakeFileIndex
-  include LavinMQ::Clustering::FileIndex
+  include LavinMQ::Clustering::Replication::FileIndex
 
   alias FileType = MFile | File
 

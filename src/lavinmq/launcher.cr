@@ -81,7 +81,7 @@ module LavinMQ
       GCPauseRecorder.install
     end
 
-    private def start(replicator : Clustering::Replicator?) : self
+    private def start(replicator : Clustering::Replication::Replicator?) : self
       # #stop may have run since the runner decided to serve, e.g. while the
       # runner checked the ISR: nothing started from here on would be
       # closed. A #stop from now on leaves the broker to this startup,
@@ -276,7 +276,7 @@ module LavinMQ
 
     # Replicated writes in it fail once leadership is lost, but what it opened
     # before that wouldn't be closed when stopping to serve, so it exits
-    private def new_server(replicator : Clustering::Replicator?) : LavinMQ::Server
+    private def new_server(replicator : Clustering::Replication::Replicator?) : LavinMQ::Server
       LavinMQ::Server.new(@config, replicator)
     rescue ex : Clustering::Coordinator::StaleLeadership
       Log.fatal { "Lost leadership while loading the broker, exiting: #{ex.message}" }

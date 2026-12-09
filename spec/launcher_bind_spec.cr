@@ -21,7 +21,7 @@ end
 
 # Calls *on_write* at the broker's first replicated write, which loading a
 # new data dir makes
-private class FirstWriteServer < LavinMQ::Clustering::Server
+private class FirstWriteServer < LavinMQ::Clustering::Replication::Server
   def initialize(config : LavinMQ::Config, @on_write : Proc(Nil))
     super(config, NullCoordinator.new, 1)
   end
@@ -43,7 +43,7 @@ private class StoppingRunner < LavinMQ::StandaloneRunner
   def initialize(@config : LavinMQ::Config, @stop_launcher : Proc(Nil), @during_start = false)
   end
 
-  def run(& : LavinMQ::Clustering::Replicator? -> _)
+  def run(& : LavinMQ::Clustering::Replication::Replicator? -> _)
     @stop_launcher.call unless @during_start
     replicator = @replicator = FirstWriteServer.new(@config, @stop_launcher) if @during_start
     super do
@@ -62,9 +62,9 @@ private class StaleLeaderRunner < LavinMQ::StandaloneRunner
   def initialize(@config : LavinMQ::Config)
   end
 
-  def run(& : LavinMQ::Clustering::Replicator? -> _)
+  def run(& : LavinMQ::Clustering::Replication::Replicator? -> _)
     super do
-      yield LavinMQ::Clustering::Server.new(@config, StaleCoordinator.new, 1)
+      yield LavinMQ::Clustering::Replication::Server.new(@config, StaleCoordinator.new, 1)
     end
   end
 end
@@ -91,7 +91,7 @@ private class EarlyReturnRunner < LavinMQ::Runner
   getter started = Channel(Nil).new
   @stopping = Channel(Nil).new
 
-  def run(& : LavinMQ::Clustering::Replicator? -> _)
+  def run(& : LavinMQ::Clustering::Replication::Replicator? -> _)
     yield nil
     @started.close
     @stopping.receive?

@@ -1,7 +1,7 @@
 require "./spec_helper"
 require "../src/lavinmq/client_listeners"
 
-private alias Leader = LavinMQ::Clustering::Client::Leader
+private alias Leader = LavinMQ::Clustering::Replication::Client::Leader
 
 # A leader on this host, which can't use this node's ports, so it advertises
 # its own, as a leader does in its URI (see Clustering::Runner.advertised_uri)
@@ -11,7 +11,7 @@ end
 
 # The ports it would forward to on *leader*, one per listener
 private class PortListeners < LavinMQ::ClientListeners
-  def leader_ports(leader : LavinMQ::Clustering::Client::Leader) : Array(Int32?)
+  def leader_ports(leader : LavinMQ::Clustering::Replication::Client::Leader) : Array(Int32?)
     @listeners.map { |l| leader_port(l, leader) }
   end
 end

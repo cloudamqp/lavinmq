@@ -1,5 +1,5 @@
 module LavinMQ::Clustering
-  # What Clustering::Server uses to write ISR and read/write the shared
+  # What Clustering::Replication::Server uses to write ISR and read/write the shared
   # replication secret.
   #
   # All methods are safe to call from any thread.
