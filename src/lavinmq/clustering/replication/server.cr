@@ -220,7 +220,7 @@ module LavinMQ
         end
       end
 
-      def nr_of_files
+      def nr_of_files : Int32
         @file_index.shared { |files, _checksums| files.size }
       end
 
