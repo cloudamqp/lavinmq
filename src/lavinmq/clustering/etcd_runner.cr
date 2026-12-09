@@ -14,7 +14,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   def self.new(config : Config, client_listeners : ClientListeners)
     Log.warn do
       "The etcd clustering backend is deprecated and will be removed in LavinMQ 3.0. Migrate the cluster " \
-      "to the raft backend, see \"Migrating from etcd to raft\" in docs/clustering.md"
+      "to the builtin backend, see \"Migrating from etcd to the builtin backend\" in docs/clustering.md"
     end
     etcd = Etcd.new(config.clustering_etcd_endpoints)
     new(config, etcd, EtcdCoordinator.new(config, etcd), client_listeners)
