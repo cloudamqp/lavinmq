@@ -29,7 +29,7 @@ private class LeaderRecordingListeners < LavinMQ::ClientListeners
     @told_no_leader.get
   end
 
-  def leader=(leader : LavinMQ::Clustering::Client::Leader?) : Nil
+  def leader=(leader : LavinMQ::Clustering::Replication::Client::Leader?) : Nil
     @told_no_leader.set(true) if leader.nil?
     super
   end
@@ -41,7 +41,7 @@ private class SelfLeaderRunner < LavinMQ::Clustering::EtcdRunner
     follow_leader { follow_leader_changes(elected) }
   end
 
-  def repli_client : LavinMQ::Clustering::Client?
+  def repli_client : LavinMQ::Clustering::Replication::Client?
     @repli_client.get
   end
 end
@@ -92,11 +92,11 @@ end
 # No follower monitor: a replication client set with #following_for_spec is
 # left to #run, as when this node is elected before the monitor sees it
 private class UnmonitoredRunner < LavinMQ::Clustering::EtcdRunner
-  def following_for_spec(client : LavinMQ::Clustering::Client) : Nil
+  def following_for_spec(client : LavinMQ::Clustering::Replication::Client) : Nil
     @repli_client.set(client)
   end
 
-  def start_serving_public(lost : Channel(Nil), & : LavinMQ::Clustering::Server -> _)
+  def start_serving_public(lost : Channel(Nil), & : LavinMQ::Clustering::Replication::Server -> _)
     start_serving(lost) { |r| yield r }
   end
 
@@ -149,9 +149,9 @@ end
 private class HangingReplicatorRunner < ExitRecordingRunner
   getter making = Channel(Nil).new(1)
 
-  private def new_replicator : LavinMQ::Clustering::Server
+  private def new_replicator : LavinMQ::Clustering::Replication::Server
     @making.send nil
-    Channel(LavinMQ::Clustering::Server).new.receive # never sent
+    Channel(LavinMQ::Clustering::Replication::Server).new.receive # never sent
   end
 end
 
@@ -234,7 +234,7 @@ describe LavinMQ::Clustering::EtcdRunner do
       uri = config.clustering_advertised_uri.to_s
       etcd = SelfLeaderEtcd.new(uri)
       runner = SelfLeaderRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_listeners)
-      client = LavinMQ::Clustering::Client.new(config, runner.id, "secret")
+      client = LavinMQ::Clustering::Replication::Client.new(config, runner.id, "secret")
       client.@follow_claimed.set(true)
       runner.@repli_client.set(client)
       elected = BoolChannel.new(false)
@@ -495,9 +495,9 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       runner = UnmonitoredRunner.new(config, etcd, coordinator, no_listeners)
       demoted = Channel(Nil).new(1)
       runner.on_demote { demoted.send nil; true }
-      served = Channel(LavinMQ::Clustering::Server).new(1)
+      served = Channel(LavinMQ::Clustering::Replication::Server).new(1)
       spawn(name: "fenced runner") do
-        runner.run { |replicator| served.send replicator.as(LavinMQ::Clustering::Server) }
+        runner.run { |replicator| served.send replicator.as(LavinMQ::Clustering::Replication::Server) }
       rescue SpecExit
       end
       replicator = select
@@ -530,9 +530,9 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       runner = UnmonitoredRunner.new(config, etcd, coordinator, no_listeners)
       demoted = Channel(Nil).new(1)
       runner.on_demote { demoted.send nil; false } # the broker wasn't closed
-      served = Channel(LavinMQ::Clustering::Server).new(1)
+      served = Channel(LavinMQ::Clustering::Replication::Server).new(1)
       spawn(name: "fenced runner") do
-        runner.run { |replicator| served.send replicator.as(LavinMQ::Clustering::Server) }
+        runner.run { |replicator| served.send replicator.as(LavinMQ::Clustering::Replication::Server) }
       rescue SpecExit
       end
       replicator = select
@@ -691,7 +691,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.clustering_advertised_uri = "tcp://localhost:5686"
       etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
       runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_listeners)
-      client = LavinMQ::Clustering::Client.new(config, runner.id, "secret")
+      client = LavinMQ::Clustering::Replication::Client.new(config, runner.id, "secret")
       runner.following_for_spec(client)
       metrics = Channel(String).new(1)
       spawn(name: "promoted runner") do
@@ -724,7 +724,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
       listeners = LeaderRecordingListeners.new(config)
       runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), listeners)
-      client = LavinMQ::Clustering::Client.new(config, runner.id, "secret")
+      client = LavinMQ::Clustering::Replication::Client.new(config, runner.id, "secret")
       runner.following_for_spec(client)
       # follow was never called, satisfy close's follower-done handshake
       spawn(name: "follower done feeder") { client.@follower_done.send(nil) }
@@ -780,7 +780,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       spawn(name: "promoted runner") do
         runner.run do |replicator|
           runner.broker_started
-          password = replicator.as(LavinMQ::Clustering::Server).password
+          password = replicator.as(LavinMQ::Clustering::Replication::Server).password
           socket = TCPSocket.new("127.0.0.1", config.clustering_port)
           socket.read_timeout = 5.seconds
           socket.write LavinMQ::Clustering::StartV2
@@ -958,11 +958,11 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       with_datadir do |data_dir|
         runner = ExitRecordingRunner.new(lease_spec_config(data_dir, 5692, ttl: 3), no_listeners)
         runner.on_demote { true }
-        started = Channel(LavinMQ::Clustering::Server).new(1)
+        started = Channel(LavinMQ::Clustering::Replication::Server).new(1)
         proceed = Channel(Nil).new
         spawn(name: "fenced startup runner") do
           runner.run do |replicator|
-            started.send replicator.as(LavinMQ::Clustering::Server)
+            started.send replicator.as(LavinMQ::Clustering::Replication::Server)
             proceed.receive?
           end
         end

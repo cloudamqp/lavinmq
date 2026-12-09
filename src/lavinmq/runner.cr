@@ -1,4 +1,4 @@
-require "./clustering/replicator"
+require "./clustering/replication/replicator"
 
 module LavinMQ
   # Decides when this node serves clients: StandaloneRunner right away, a
@@ -8,7 +8,7 @@ module LavinMQ
   abstract class Runner
     # Yields whenever this node is to start serving, with what the broker
     # replicates through, nil without clustering. Blocks until #shutdown.
-    abstract def run(& : Clustering::Replicator? -> _)
+    abstract def run(& : Clustering::Replication::Replicator? -> _)
 
     # Shuts down gracefully. The block closes what serves clients, e.g. the
     # listeners and the broker, while this node still has its role, so what

@@ -15,7 +15,7 @@ module LavinMQ
 
       alias IndexTree = TopicTree(String)
 
-      def initialize(@dir : String, @replicator : Clustering::Replicator?, @index = IndexTree.new, @persister : Persister? = nil)
+      def initialize(@dir : String, @replicator : Clustering::Replication::Replicator?, @index = IndexTree.new, @persister : Persister? = nil)
         FileSystem.mkdir_p @dir
         @index_file_name = File.join(@dir, INDEX_FILE_NAME)
         @index_file = File.new(@index_file_name, "a+")
