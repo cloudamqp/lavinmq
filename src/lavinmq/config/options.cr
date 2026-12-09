@@ -331,13 +331,14 @@ module LavinMQ
       @[IniOpt(section: "main")]
       property tcp_send_timeout : Int32 = 15 # seconds
 
-      # A systemd memory pressure event collects and unmaps the GC heap at most
-      # this often, and only when this percentage of the heap is reclaimable
+      # A systemd memory pressure event collects and unmaps the GC heap only
+      # while these collections stop the world for at most this percent of the
+      # time (0 turns them off), and only when this much is reclaimable
       @[IniOpt(section: "main")]
-      property memory_pressure_gc_interval : Int32 = 30 # seconds
+      property memory_pressure_gc_max_pause : Int32 = 5 # percent of time
 
       @[IniOpt(section: "main")]
-      property memory_pressure_gc_min_reclaim : Int32 = 10 # percent of heap
+      property memory_pressure_gc_min_reclaim : Int64 = 64_i64 * 1024**2 # bytes
 
       # Not in the config file. How long an HTTP API close waits for the Close frame to reach the client
       property http_api_force_close_timeout : Time::Span = 5.seconds

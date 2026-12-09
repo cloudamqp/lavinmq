@@ -133,11 +133,11 @@ module LavinMQ
       unless @clustering_etcd_lease_ttl.positive?
         raise Error.new("clustering etcd_lease_ttl must be positive (got #{@clustering_etcd_lease_ttl})")
       end
-      if @memory_pressure_gc_interval.negative?
-        raise Error.new("memory_pressure_gc_interval can't be negative (got #{@memory_pressure_gc_interval})")
+      unless 0 <= @memory_pressure_gc_max_pause <= 100
+        raise Error.new("memory_pressure_gc_max_pause must be between 0 and 100 (got #{@memory_pressure_gc_max_pause})")
       end
-      unless 0 <= @memory_pressure_gc_min_reclaim <= 100
-        raise Error.new("memory_pressure_gc_min_reclaim must be between 0 and 100 (got #{@memory_pressure_gc_min_reclaim})")
+      if @memory_pressure_gc_min_reclaim.negative?
+        raise Error.new("memory_pressure_gc_min_reclaim can't be negative (got #{@memory_pressure_gc_min_reclaim})")
       end
       validate_sni_tls!
     end
