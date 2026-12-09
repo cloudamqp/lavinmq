@@ -514,9 +514,6 @@ private class ClientMetricsRunner < LavinMQ::Runner
     yield
   end
 
-  def close : Nil
-  end
-
   def write_metrics(writer) : Nil
     @client.write_metrics(writer)
   end

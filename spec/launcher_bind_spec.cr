@@ -30,9 +30,6 @@ private class EarlyReturnRunner < LavinMQ::Runner
     @stopped = true
   end
 
-  def close : Nil
-  end
-
   def write_metrics(writer) : Nil
   end
 end

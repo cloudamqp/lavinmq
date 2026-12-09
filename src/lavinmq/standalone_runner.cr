@@ -15,9 +15,6 @@ module LavinMQ
       @stopped.close
     end
 
-    def close : Nil
-    end
-
     def write_metrics(writer) : Nil
     end
   end
