@@ -15,40 +15,21 @@ module LavinMQ
     class MetricsServer
       Log = LavinMQ::Log.for "metrics.server"
 
-      # Hands requests to the broker's controller once there is one
-      private class Source
-        include ::HTTP::Handler
-        # Set from the fiber that starts the broker, read by request fibers
-        @leader = Atomic(PrometheusController?).new(nil)
-
-        def leader=(controller : PrometheusController) : Nil
-          @leader.set(controller)
-        end
-
-        def initialize(@follower : FollowerPrometheusController)
-        end
-
-        def call(context)
-          (@leader.get || @follower).call(context)
-        end
-      end
-
-      def initialize(@runner : LavinMQ::Runner, broker : LavinMQ::Server? = nil)
+      def initialize(runner : LavinMQ::Runner, broker : LavinMQ::Server? = nil)
         @closed = false
-        @source = Source.new(FollowerPrometheusController.new(@runner))
+        @controller = PrometheusController.new(broker, require_authentication: false, runner: runner)
         handlers = [
           ApiErrorHandler.new,
           ApiDefaultsHandler.new,
-          @source,
+          @controller,
         ] of ::HTTP::Handler
         handlers.unshift(::HTTP::LogHandler.new(log: Log)) if Log.level == ::Log::Severity::Debug
         @http = ::HTTP::Server.new(handlers)
-        broker.try { |s| self.broker = s }
       end
 
       # Reports the broker's metrics from now on
       def broker=(server : LavinMQ::Server) : Nil
-        @source.leader = PrometheusController.new(server, require_authentication: false, runner: @runner)
+        @controller.server = server
       end
 
       def bind_tcp(address, port)
