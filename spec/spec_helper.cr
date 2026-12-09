@@ -517,9 +517,6 @@ private class ClientMetricsRunner < LavinMQ::Runner
   def broker_started : Nil
   end
 
-  def close : Nil
-  end
-
   def write_metrics(writer) : Nil
     @client.write_metrics(writer)
   end

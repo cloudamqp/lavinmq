@@ -37,11 +37,11 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   abstract def coordinator : Coordinator
 
   # The replication server of the term this node leads, from #run's fiber
-  # until it's closed, see #close
+  # until it's closed, see #close_replicator
   @replicator = Atomic(Replication::Server?).new(nil)
 
   # The replication server for a term this node leads, which #run yields to
-  # the broker. See #close.
+  # the broker. See #close_replicator.
   private def new_replicator : Replication::Server
     Replication::Server.new(@config, coordinator, @id).tap { |r| @replicator.set(r) }
   end
@@ -83,7 +83,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
 
   # Disconnects the followers and stores the checksums, after the broker's
   # last writes
-  def close : Nil
+  private def close_replicator : Nil
     @replicator.swap(nil).try &.close
   end
 
@@ -117,6 +117,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
       yield
     ensure
       stop
+      close_replicator
     end
   end
 
