@@ -1,11 +1,11 @@
 require "./spec_helper"
 require "../src/lavinmq/launcher"
-require "../src/lavinmq/clustering/client"
+require "../src/lavinmq/clustering/replication/client"
 require "../src/lavinmq/proxy_protocol"
 require "mqtt-protocol"
 
 # Create a custom slow clustering server for testing
-class SlowClusteringServer < LavinMQ::Clustering::Server
+class SlowClusteringServer < LavinMQ::Clustering::Replication::Server
   # Override files_with_hash to add delays during sync to simulate slow network
   def files_with_hash(caps : Hash(String, Int64)? = nil, & : Tuple(String, Bytes) -> Nil)
     super(caps) do |tuple|
@@ -48,7 +48,7 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
         begin
           follower_config = leader_config.dup.tap &.data_dir = follower_data_dir
           follower_config.metrics_http_port = -1
-          follower_client = LavinMQ::Clustering::Client.new(follower_config, 2, slow_replicator.password, proxy: false)
+          follower_client = LavinMQ::Clustering::Replication::Client.new(follower_config, 2, slow_replicator.password, proxy: false)
 
           spawn(name: "slow follower sync") do
             follower_client.follow("localhost", leader_tcp_server.local_address.port)

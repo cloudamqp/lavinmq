@@ -1,7 +1,7 @@
 require "log/spec"
 require "./spec_helper"
 require "../src/lavinmq/launcher"
-require "../src/lavinmq/clustering/client"
+require "../src/lavinmq/clustering/replication/client"
 require "../src/lavinmq/clustering/runner"
 
 alias IndexTree = LavinMQ::MQTT::TopicTree(String)
@@ -113,7 +113,7 @@ describe LavinMQ::Clustering::Runner do
   end
 end
 
-describe LavinMQ::Clustering::Client do
+describe LavinMQ::Clustering::Replication::Client do
   # On promotion both the leader watcher and the runner close the client.
   # The runner binds the listeners right after its close returns, so that
   # close must not return while the other one still holds the proxy ports.
@@ -126,7 +126,7 @@ describe LavinMQ::Clustering::Client do
       config.amqp_port = free_port.call
       config.http_port = free_port.call
       config.mqtt_port = free_port.call
-      client = LavinMQ::Clustering::Client.new(config, 1, "secret")
+      client = LavinMQ::Clustering::Replication::Client.new(config, 1, "secret")
       spawn client.follow("127.0.0.1", free_port.call) # no leader there, keeps retrying
       Fiber.yield                                      # let the proxies start accepting
       ports = {config.amqp_port, config.http_port, config.mqtt_port}
@@ -148,7 +148,7 @@ describe LavinMQ::Clustering::Client do
 
   describe "Leader" do
     it "reads the client ports a leader advertises" do
-      leader = LavinMQ::Clustering::Client::Leader.parse(URI.parse("tcp://leader:5680?amqp=5682&https=15681&foo=1&mqtt=x&http=0"))
+      leader = LavinMQ::Clustering::Replication::Client::Leader.parse(URI.parse("tcp://leader:5680?amqp=5682&https=15681&foo=1&mqtt=x&http=0"))
       leader.host.should eq "leader"
       leader.port.should eq 5680
       leader.forward_port("amqp", 5672).should eq 5682
@@ -159,7 +159,7 @@ describe LavinMQ::Clustering::Client do
     end
 
     it "forwards to the follower's own ports for a leader that doesn't advertise them" do
-      leader = LavinMQ::Clustering::Client::Leader.parse(URI.parse("tcp://leader"))
+      leader = LavinMQ::Clustering::Replication::Client::Leader.parse(URI.parse("tcp://leader"))
       leader.port.should eq 5679
       leader.forward_port("amqp", 5672).should eq 5672
     end
@@ -169,7 +169,7 @@ describe LavinMQ::Clustering::Client do
     with_datadir do |data_dir|
       config = LavinMQ::Config.new
       config.data_dir = data_dir
-      client = LavinMQ::Clustering::Client.new(config, 1, "secret", proxy: false)
+      client = LavinMQ::Clustering::Replication::Client.new(config, 1, "secret", proxy: false)
       spawn client.follow("tcp://127.0.0.1:1?amqp=5682") # no leader there, keeps retrying
       # The follow fiber may not have run yet, e.g. on another thread
       wait_for { client.follows?("tcp://127.0.0.1:1?amqp=5682") }
@@ -182,7 +182,7 @@ describe LavinMQ::Clustering::Client do
   end
 end
 
-describe LavinMQ::Clustering::Client, tags: "slow" do
+describe LavinMQ::Clustering::Replication::Client, tags: "slow" do
   it "can stream changes" do
     with_clustering do |cluster|
       with_amqp_server(replicator: cluster.replicator) do |s|
@@ -258,7 +258,7 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
     # to them. The confirm must not stall waiting for an ack from a follower that
     # flips to synced before the persister drains.
     Dir.mkdir_p LavinMQ::Config.instance.data_dir
-    replicator = LavinMQ::Clustering::Server.new(
+    replicator = LavinMQ::Clustering::Replication::Server.new(
       LavinMQ::Config.instance, NullCoordinator.new, 0)
     tcp_server = TCPServer.new("localhost", 0)
     spawn(replicator.listen(tcp_server), name: "repli server spec")
@@ -315,7 +315,7 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
     node_id = 0
 
     begin
-      replicator = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, coordinator, node_id)
+      replicator = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, coordinator, node_id)
       msg_store = LavinMQ::MessageStore.new(msg_dir, replicator)
       segment_size = LavinMQ::Config.instance.segment_size
       msg_size = 1000_u64
@@ -330,7 +330,7 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
       replicator.close
 
       # Re-open the message store and verify the same files are registered
-      replicator = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, coordinator, node_id + 1)
+      replicator = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, coordinator, node_id + 1)
       msg_store = LavinMQ::MessageStore.new(msg_dir, replicator)
       msg_store.close
       files_after = replicator.@file_index.shared { |files, _| files.keys }.sort!
@@ -416,7 +416,7 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
   end
 
   it "won't deadlock under high load when a follower disconnects [#926]" do
-    replicator = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, NullCoordinator.new, 0)
+    replicator = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, NullCoordinator.new, 0)
     tcp_server = TCPServer.new("localhost", 0)
     spawn(replicator.listen(tcp_server), name: "repli server spec")
 
@@ -592,7 +592,7 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
     it "succeeds when message store is already closed before sync" do
       msg_dir = File.join(LavinMQ::Config.instance.data_dir, "sync_after_close_test")
       FileUtils.mkdir_p(msg_dir)
-      replicator = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, NullCoordinator.new, 0)
+      replicator = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, NullCoordinator.new, 0)
       msg_store = LavinMQ::MessageStore.new(msg_dir, replicator)
       populate_msg_store(msg_store)
 
@@ -612,7 +612,7 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
     it "is not aborted when message store is closed concurrently" do
       msg_dir = File.join(LavinMQ::Config.instance.data_dir, "sync_close_concurrent_test")
       FileUtils.mkdir_p(msg_dir)
-      replicator = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, NullCoordinator.new, 0)
+      replicator = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, NullCoordinator.new, 0)
       msg_store = LavinMQ::MessageStore.new(msg_dir, replicator)
       populate_msg_store(msg_store)
 
@@ -834,7 +834,7 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
   # An in-place upgrade: the queue and the shovel were paused by a version that
   # didn't replicate the paused files, and left the queue's one empty
   it "replicates paused files that exist when the leader starts" do
-    replicator = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, NullCoordinator.new, 0)
+    replicator = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, NullCoordinator.new, 0)
     follower_config = LavinMQ::Config.instance.dup.tap &.data_dir = File.tempname
     tcp_server = TCPServer.new("localhost", 0)
     client = nil
@@ -853,7 +853,7 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
         wait_for { s.vhosts["/"].shovels["paused_before_upgrade"]?.try &.state.paused? }
 
         spawn(replicator.listen(tcp_server), name: "repli server spec")
-        client = follower = LavinMQ::Clustering::Client.new(follower_config, 1, replicator.password, proxy: false)
+        client = follower = LavinMQ::Clustering::Replication::Client.new(follower_config, 1, replicator.password, proxy: false)
         spawn(name: "follow spec") { follower.follow("localhost", tcp_server.local_address.port) }
         wait_for { replicator.followers.first?.try &.synced? }
 

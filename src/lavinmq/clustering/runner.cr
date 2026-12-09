@@ -1,8 +1,8 @@
 require "systemd"
 require "../filesystem"
-require "./client"
+require "./replication/client"
 require "./coordinator"
-require "./server"
+require "./replication/server"
 require "../runner"
 
 # Elects the leader and makes the other nodes follow it. Subclasses do the
@@ -16,7 +16,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
 
   getter id : Int32
 
-  @repli_client = Atomic(Client?).new(nil)
+  @repli_client = Atomic(Replication::Client?).new(nil)
   # Set by #stopping and #stop from the shutdown fiber, read by #run's and
   # the HTTP API's fibers
   @stopping = Atomic(Bool).new(false)
@@ -32,12 +32,12 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
 
   # The replication server of the term this node leads, from #run's fiber
   # until it's closed, see #close
-  @replicator = Atomic(Server?).new(nil)
+  @replicator = Atomic(Replication::Server?).new(nil)
 
   # The replication server for a term this node leads, which #run yields to
   # the broker. See #close.
-  private def new_replicator : Server
-    Server.new(@config, coordinator, @id).tap { |r| @replicator.set(r) }
+  private def new_replicator : Replication::Server
+    Replication::Server.new(@config, coordinator, @id).tap { |r| @replicator.set(r) }
   end
 
   private def bind_listener : TCPServer?
@@ -81,7 +81,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # The block will be yielded when the runner's prerequisites for a leader
   # to start are met, i.e when the current node has been elected leader.
   # The method is blocking.
-  abstract def run(& : Replicator? -> _)
+  abstract def run(& : Replication::Replicator? -> _)
 
   # A graceful shutdown starts, before client connections are closed, see
   # #shutdown.

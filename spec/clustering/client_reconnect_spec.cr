@@ -86,7 +86,7 @@ module ClientReconnectSpec
     getter gate = Channel(Nil).new
     property? hold_before_bind = true
 
-    private def follow_loop(leader : LavinMQ::Clustering::Client::Leader)
+    private def follow_loop(leader : LavinMQ::Clustering::Replication::Client::Leader)
       @gate.receive if hold_before_bind?
       super
     end
@@ -144,7 +144,7 @@ module ClientReconnectSpec
     (sizeof(Int32) + filename.bytesize + sizeof(Int64)).to_i64
   end
 
-  describe LavinMQ::Clustering::Client do
+  describe LavinMQ::Clustering::Replication::Client do
     # A file is appended to (open handle in @files), the connection drops, and
     # the resync replaces the file on disk because its content diverged. The
     # handle in @files still points to the deleted inode, so appends on the

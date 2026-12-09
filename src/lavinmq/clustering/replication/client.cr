@@ -1,16 +1,16 @@
-require "../clustering"
-require "../rate_limiter"
-require "../filesystem"
+require "../../clustering"
+require "../../rate_limiter"
+require "../../filesystem"
 require "./checksums"
-require "./proxy"
+require "../proxy"
 require "lz4"
 require "http/server"
 require "wait_group"
 
 module LavinMQ
-  module Clustering
+  module Clustering::Replication
     class Client
-      Log = LavinMQ::Log.for "clustering.client"
+      Log = LavinMQ::Log.for "clustering.replication.client"
 
       # Buffer used when streaming replicated file changes to disk. Matches
       # LZ4::Reader's internal 64 KiB buffer.

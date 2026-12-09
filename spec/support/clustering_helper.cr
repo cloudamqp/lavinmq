@@ -1,11 +1,11 @@
 require "lz4"
-require "../../src/lavinmq/clustering/client"
-require "../../src/lavinmq/clustering/server"
+require "../../src/lavinmq/clustering/replication/client"
+require "../../src/lavinmq/clustering/replication/server"
 require "../../src/lavinmq/clustering/etcd_coordinator"
 
 # Shared by the clustering client specs; `extend` it in the spec module.
 module ClusteringSpecHelper
-  class TestClient < LavinMQ::Clustering::Client
+  class TestClient < LavinMQ::Clustering::Replication::Client
     def sync_files_public(socket, lz4)
       sync_files(socket, lz4)
     end
@@ -140,11 +140,11 @@ class SpecClustering
   @stopped = false
 
   def initialize(@config : LavinMQ::Config, follower_data_dir : String)
-    @replicator = LavinMQ::Clustering::Server.new(config, NullCoordinator.new, 0)
+    @replicator = LavinMQ::Clustering::Replication::Server.new(config, NullCoordinator.new, 0)
     tcp_server = TCPServer.new("localhost", 0)
 
     @follower_config = @config.dup.tap &.data_dir = follower_data_dir
-    @repli = LavinMQ::Clustering::Client.new(@follower_config, 1, replicator.password, proxy: false)
+    @repli = LavinMQ::Clustering::Replication::Client.new(@follower_config, 1, replicator.password, proxy: false)
 
     spawn(replicator.listen(tcp_server), name: "repli server spec")
     spawn(name: "follow spec") do

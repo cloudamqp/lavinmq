@@ -63,7 +63,7 @@ end
 # No follower monitor: a replication client set with #following_for_spec is
 # left to #run, as when this node is elected before the monitor sees it
 private class UnmonitoredRunner < LavinMQ::Clustering::EtcdRunner
-  def following_for_spec(client : LavinMQ::Clustering::Client) : Nil
+  def following_for_spec(client : LavinMQ::Clustering::Replication::Client) : Nil
     @repli_client.set(client)
   end
 
@@ -180,7 +180,7 @@ describe LavinMQ::Clustering::EtcdRunner do
       uri = config.clustering_advertised_uri.to_s
       etcd = SelfLeaderEtcd.new(uri)
       runner = SelfLeaderRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd))
-      client = LavinMQ::Clustering::Client.new(config, runner.id, "secret", proxy: false)
+      client = LavinMQ::Clustering::Replication::Client.new(config, runner.id, "secret", proxy: false)
       client.@follow_claimed.set(true)
       runner.@repli_client.set(client)
       runner.mark_elected_for_spec
@@ -529,7 +529,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.clustering_advertised_uri = "tcp://localhost:5686"
       etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
       runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd))
-      client = LavinMQ::Clustering::Client.new(config, runner.id, "secret", proxy: false)
+      client = LavinMQ::Clustering::Replication::Client.new(config, runner.id, "secret", proxy: false)
       runner.following_for_spec(client)
       metrics = Channel(String).new(1)
       spawn(name: "promoted runner") do

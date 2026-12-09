@@ -1,7 +1,9 @@
+require "../../clustering"
+
 module LavinMQ
-  module Clustering
+  module Clustering::Replication
     class Checksums
-      Log = LavinMQ::Log.for "clustering.checksums"
+      Log = LavinMQ::Log.for "clustering.replication.checksums"
 
       # `size` is the number of bytes the hash covers.
       record Entry, hash : Bytes, size : Int64

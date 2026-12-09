@@ -1,7 +1,7 @@
 require "./spec_helper"
-require "../src/lavinmq/clustering/client"
+require "../src/lavinmq/clustering/replication/client"
 
-class LavinMQ::Clustering::Client
+class LavinMQ::Clustering::Replication::Client
   def local_leader_host_for_spec?(host : String)
     local_leader_host?(host)
   end
@@ -188,7 +188,7 @@ describe "control socket" do
         with_datadir do |data_dir|
           config.data_dir = data_dir
           begin
-            client = LavinMQ::Clustering::Client.new(config, 1, "secret", proxy: false)
+            client = LavinMQ::Clustering::Replication::Client.new(config, 1, "secret", proxy: false)
             File.exists?(socket_path).should be_false
           ensure
             client.try &.close
@@ -201,7 +201,7 @@ describe "control socket" do
     end
 
     it "recognizes loopback leader hosts as local" do
-      client = LavinMQ::Clustering::Client.allocate
+      client = LavinMQ::Clustering::Replication::Client.allocate
       {"localhost", "LOCALHOST", "127.0.0.1", "127.1", "::1", "[::1]", System.hostname}.each do |host|
         client.local_leader_host_for_spec?(host).should be_true
       end

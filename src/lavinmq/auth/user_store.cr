@@ -15,7 +15,7 @@ module LavinMQ
 
       @save_lock = Mutex.new
 
-      def initialize(@data_dir : String, @replicator : Clustering::Replicator?)
+      def initialize(@data_dir : String, @replicator : Clustering::Replication::Replicator?)
         @users = Hash(String, User).new
         load!
       end

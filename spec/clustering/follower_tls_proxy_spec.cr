@@ -1,6 +1,6 @@
 require "log/spec"
 require "../spec_helper"
-require "../../src/lavinmq/clustering/client"
+require "../../src/lavinmq/clustering/replication/client"
 
 # The URI a leader advertises, with its replication port and client ports
 private def leader_uri(host, port, query)
@@ -8,11 +8,11 @@ private def leader_uri(host, port, query)
   URI.new("tcp", host, port, query: query)
 end
 
-describe LavinMQ::Clustering::Client do
+describe LavinMQ::Clustering::Replication::Client do
   it "proxies AMQPS from the follower to the leader, keeping the client's address" do
     config = LavinMQ::Config.instance
     config.clustering = true
-    replicator = LavinMQ::Clustering::Server.new(config, NullCoordinator.new, 0)
+    replicator = LavinMQ::Clustering::Replication::Server.new(config, NullCoordinator.new, 0)
     follower_data_dir = File.tempname
     Dir.mkdir follower_data_dir
     begin
@@ -35,7 +35,7 @@ describe LavinMQ::Clustering::Client do
         follower_config.https_port = follower_config.mqtts_port = 0
         follower_config.amqps_port = follower_amqps_port
         follower_config.tls_cert_path = "spec/resources/server_certificate.pem"
-        repli = LavinMQ::Clustering::Client.new(follower_config, 1, replicator.password)
+        repli = LavinMQ::Clustering::Replication::Client.new(follower_config, 1, replicator.password)
         follower_stopped = WaitGroup.new(1)
         spawn(name: "follow spec") do
           # The follower and the leader listen on different ports on one host,
@@ -81,7 +81,7 @@ describe LavinMQ::Clustering::Client do
   it "forwards AMQP to the port the leader advertises" do
     config = LavinMQ::Config.instance
     config.clustering = true
-    replicator = LavinMQ::Clustering::Server.new(config, NullCoordinator.new, 0)
+    replicator = LavinMQ::Clustering::Replication::Server.new(config, NullCoordinator.new, 0)
     follower_data_dir = File.tempname
     Dir.mkdir follower_data_dir
     begin
@@ -101,7 +101,7 @@ describe LavinMQ::Clustering::Client do
         follower_config.amqp_port = follower_amqp_port
         follower_config.http_port = follower_config.mqtt_port = 0
         follower_config.tls_cert_path = ""
-        repli = LavinMQ::Clustering::Client.new(follower_config, 1, replicator.password)
+        repli = LavinMQ::Clustering::Replication::Client.new(follower_config, 1, replicator.password)
         follower_stopped = WaitGroup.new(1)
         spawn(name: "follow spec") do
           # Forwarding to its own port instead would loop back into the follower
