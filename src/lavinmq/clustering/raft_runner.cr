@@ -19,6 +19,9 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   @stop_signal = Channel(Nil).new
   # Set once, by the first #stop
   @stopped = Atomic(Bool).new(false)
+  # Whether this node took its broker data over from the etcd backend, so it
+  # retires the etcd backend's ISR once it leads, see #retire_etcd_isr
+  @retire_etcd_isr = Atomic(Bool).new(false)
   # Closed by the follower monitor once this node is a serving leader, so
   # only that fiber decides between replicating and promoting.
   @promoted = Channel(Nil).new
@@ -47,6 +50,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     no_log = state.snapshot_index == 0 && state.entries.empty?
     etcd_id = self.class.stored_clustering_id(config) if has_data && no_log
     super(config, state.node_id, client_listeners)
+    @retire_etcd_isr.set(true) if etcd_id
     @node = Raft::Node.new(@config.clustering_coordination_address, @config.clustering_seed_addresses,
       @advertised_uri, storage,
       @config.clustering_election_timeout.milliseconds, @config.clustering_heartbeat_interval.milliseconds,
@@ -200,6 +204,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     # trusted to have what it's about to confirm. They rejoin the ISR as they
     # finish syncing.
     update_isr(Set{@id})
+    retire_etcd_isr
     # Replicated writes fail once leadership is lost, which ends a startup
     # that waits for them, but exit if it hangs on something else
     start_serving(@node.serving.when_false) { |replicator| yield replicator }
@@ -223,6 +228,41 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     # Lost while starting to serve, replicated writes during startup fail
     # with it, also when a fenced replicator or the Persister raises it
     nil
+  end
+
+  # Overwrites the etcd backend's ISR with MIGRATED_ETCD_ISR, so the etcd
+  # backend refuses to start instead of trusting the ISR from before the
+  # migration, as the cluster's ISR is kept here from now on. Done by the
+  # first leader after a migration, once its own ISR is committed, and
+  # retried while etcd doesn't answer, as until then a node started with the
+  # etcd backend could lead with out of date data.
+  private def retire_etcd_isr : Nil
+    return unless @retire_etcd_isr.swap(false)
+    spawn(name: "Retire the etcd ISR") do
+      key = "#{@config.clustering_etcd_prefix}/isr"
+      etcd = Etcd.new(@config.clustering_etcd_endpoints)
+      warned = false
+      loop do
+        etcd.put_once(key, MIGRATED_ETCD_ISR)
+        Log.info { "Marked the etcd backend's ISR (#{key}) as migrated, the etcd backend won't start with it" }
+        break
+      rescue ex : Etcd::Error
+        unless warned
+          Log.warn do
+            "Can't mark the etcd backend's ISR (#{key}) as migrated: #{ex.message}. Retrying, until then a node " \
+            "started with the etcd backend could trust the ISR from before the migration"
+          end
+          warned = true
+        end
+        select
+        when @stop_signal.receive?
+          break
+        when timeout(5.seconds)
+        end
+      end
+    rescue ex : ArgumentError # invalid etcd_endpoints, won't get better
+      Log.warn { "Can't mark the etcd backend's ISR as migrated: #{ex.message}" }
+    end
   end
 
   # A transfer whose request raced with losing leadership can reach a later

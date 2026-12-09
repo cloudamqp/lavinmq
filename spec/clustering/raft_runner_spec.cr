@@ -548,6 +548,19 @@ describe LavinMQ::Clustering::RaftRunner do
     end
   end
 
+  # The etcd backend refuses to start with it then
+  it "retires the etcd backend's ISR once the first leader after a migration leads", tags: %w[etcd slow] do
+    with_etcd do
+      etcd = LavinMQ::Etcd.new("127.0.0.1:12379")
+      etcd.put("lavinmq/isr", 200.to_s(36))
+      with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300]) do |cluster|
+        cluster.start_all
+        cluster.next_leader.should eq cluster.runners[1]
+        wait_for { etcd.get("lavinmq/isr") == LavinMQ::Clustering::MIGRATED_ETCD_ISR }
+      end
+    end
+  end
+
   # Its raft state has its clustering id by then, but no log
   it "elects the node in the etcd backend's ISR also when the nodes restarted before the first leader",
     tags: %w[etcd slow] do

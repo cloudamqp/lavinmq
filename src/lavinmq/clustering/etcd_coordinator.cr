@@ -57,7 +57,15 @@ module LavinMQ::Clustering
       end
     end
 
+    # Whether the builtin backend has taken the cluster over, see
+    # MIGRATED_ETCD_ISR
+    def migrated? : Bool
+      @etcd.get(isr_key) == MIGRATED_ETCD_ISR
+    end
+
+    # MIGRATED_ETCD_ISR has no nodes in it
     private def parse_isr(raw : String) : Set(Int32)
+      return Set(Int32).new if raw == MIGRATED_ETCD_ISR
       # Sized to the id count (commas + 1) to avoid rehashing; split's block
       # form and adding straight to the set skip the intermediate arrays the
       # split + map + to_set chain would allocate.
