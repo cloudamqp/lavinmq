@@ -20,7 +20,7 @@ module LavinMQ
     # it out of the definitions file.
     getter mqtt_exchange : MQTT::Exchange
 
-    def initialize(@vhost : VHost, @data_dir : String, @replicator : Clustering::Replicator?, @log : Logger)
+    def initialize(@vhost : VHost, @data_dir : String, @replicator : Clustering::Replication::Replicator?, @log : Logger)
       @exchanges = Hash(String, Exchange).new
       @queues = Hash(String, AMQP::Queue).new
       @sessions = Hash(String, MQTT::Session).new
@@ -29,7 +29,7 @@ module LavinMQ
       @definitions_lock = Mutex.new(:reentrant)
       @definitions_file_path = File.join(@data_dir, "definitions.amqp")
       # Unbuffered (sync) writes: replication offsets (store_definition) and a
-      # joining follower's cut + full_sync (Clustering::Server#snapshot_sizes,
+      # joining follower's cut + full_sync (Clustering::Replication::Server#snapshot_sizes,
       # #files_with_hash) read this file's size and content through separate
       # fds, so a frame must never sit in a user-space write buffer where they
       # can't see it — a follower joining in that window would be marked

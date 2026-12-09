@@ -25,13 +25,13 @@ module FollowerSpec
   # FakeFileIndex and FakeSocket live in spec/support/fake_follower.cr so the
   # clustering server spec can reuse them.
 
-  describe LavinMQ::Clustering::Follower do
+  describe LavinMQ::Clustering::Replication::Follower do
     describe "#authenticate!" do
       it "should raise InvalidStartHeaderError on invalid start header" do
         with_datadir do |data_dir|
           follower_socket, client_socket = FakeSocket.pair
           file_index = FakeFileIndex.new(data_dir)
-          follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+          follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
 
           invalid_start = Bytes[0, 1, 2, 3, 4, 5, 6, 7]
           client_socket.write invalid_start
@@ -49,7 +49,7 @@ module FollowerSpec
         with_datadir do |data_dir|
           follower_socket, client_socket = FakeSocket.pair
           file_index = FakeFileIndex.new(data_dir)
-          follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+          follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
 
           password = "foo"
           client_socket.write LavinMQ::Clustering::Start
@@ -72,7 +72,7 @@ module FollowerSpec
         with_datadir do |data_dir|
           follower_socket, client_socket = FakeSocket.pair
           file_index = FakeFileIndex.new(data_dir)
-          follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+          follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
 
           password = "foo"
           client_socket.write LavinMQ::Clustering::Start
@@ -103,7 +103,7 @@ module FollowerSpec
         follower_socket, client_socket = FakeSocket.pair
         client_lz4 = Compress::LZ4::Reader.new(client_socket)
         file_index = FakeFileIndex.new(data_dir)
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
 
         spawn { follower.full_sync }
 
@@ -145,7 +145,7 @@ module FollowerSpec
         follower_socket, client_socket = FakeSocket.pair
         client_lz4 = Compress::LZ4::Reader.new(client_socket)
         file_index = FakeFileIndex.new(data_dir)
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
         follower_socket.write_timeout.should eq 3.seconds # initialize default
 
         done = Channel(Nil).new
@@ -169,15 +169,15 @@ module FollowerSpec
         when timeout(2.seconds)
           fail "full_sync did not complete"
         end
-        follower_socket.write_timeout.should eq LavinMQ::Clustering::Follower::SYNC_WRITE_TIMEOUT
+        follower_socket.write_timeout.should eq LavinMQ::Clustering::Replication::Follower::SYNC_WRITE_TIMEOUT
 
         spawn { follower.ack_loop }
         # ack_loop tightens the write timeout to ACK_TIMEOUT when it starts.
         10.times do
-          break if follower_socket.write_timeout == LavinMQ::Clustering::Follower::ACK_TIMEOUT
+          break if follower_socket.write_timeout == LavinMQ::Clustering::Replication::Follower::ACK_TIMEOUT
           sleep 20.milliseconds
         end
-        follower_socket.write_timeout.should eq LavinMQ::Clustering::Follower::ACK_TIMEOUT
+        follower_socket.write_timeout.should eq LavinMQ::Clustering::Replication::Follower::ACK_TIMEOUT
       ensure
         follower_socket.try &.close
         client_socket.try &.close
@@ -190,7 +190,7 @@ module FollowerSpec
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
         file_index = FakeFileIndex.new(data_dir)
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
 
         # Fiber to drain client socket so follower doesn't block on write/flush
         spawn do
@@ -238,7 +238,7 @@ module FollowerSpec
 
         follower_socket, client_socket = FakeSocket.pair
         file_index = FakeFileIndex.new(data_dir)
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
 
         # close no longer flushes buffered data, so drive the flush via ack_loop
         # + request_flush (see the #request_flush test) to read it off the wire.
@@ -267,7 +267,7 @@ module FollowerSpec
 
         follower_socket, client_socket = FakeSocket.pair
         file_index = FakeFileIndex.new(data_dir)
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
 
         # Drain the client side so the synchronous replace doesn't block on LZ4 writes
         spawn do
@@ -292,7 +292,7 @@ module FollowerSpec
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
         file_index = FakeFileIndex.new(data_dir)
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
 
         spawn { follower.ack_loop }
         lag = follower.append("bar", "foo".to_slice)
@@ -317,7 +317,7 @@ module FollowerSpec
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
         file_index = FakeFileIndex.new(data_dir)
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
 
         spawn { follower.ack_loop }
         lag = follower.append("file1", 123i32)
@@ -339,7 +339,7 @@ module FollowerSpec
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
         file_index = FakeFileIndex.new(data_dir)
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
 
         spawn { follower.ack_loop }
         lag = follower.append("file1", 123u32)
@@ -363,7 +363,7 @@ module FollowerSpec
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
         file_index = FakeFileIndex.new(data_dir)
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
 
         # Drain the client side so synchronous appends don't block on LZ4 writes
         client_lz4 = Compress::LZ4::Reader.new(client_socket)
@@ -409,7 +409,7 @@ module FollowerSpec
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
         file_index = FakeFileIndex.new(data_dir)
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
 
         # Drain the client side so synchronous appends don't block on LZ4 writes
         spawn do
@@ -448,7 +448,7 @@ module FollowerSpec
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
         file_index = FakeFileIndex.new(data_dir)
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
 
         # Drain the client side so the flush doesn't block, but never send an ack
         spawn do
@@ -483,7 +483,7 @@ module FollowerSpec
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
         file_index = FakeFileIndex.new(data_dir)
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
         spawn { follower.ack_loop(50.milliseconds) }
         sleep 250.milliseconds # a couple of read timeouts
         follower.dead?.should be_false
@@ -497,7 +497,7 @@ module FollowerSpec
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
         file_index = FakeFileIndex.new(data_dir)
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
 
         spawn do
           buf = uninitialized UInt8[4096]
@@ -545,7 +545,7 @@ module FollowerSpec
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
         file_index = FakeFileIndex.new(data_dir)
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
 
         # Outstanding data pending inside the LZ4 writer (well below its
         # block size, so the append itself doesn't touch the socket); any
@@ -597,7 +597,7 @@ module FollowerSpec
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
         file_index = FakeFileIndex.new(data_dir)
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
 
         spawn do
           buf = uninitialized UInt8[4096]
@@ -637,7 +637,7 @@ module FollowerSpec
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
         file_index = FakeFileIndex.new(data_dir)
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
 
         # A fallback flush far out, so bytes arriving at all prove flush_loop sent them
         spawn { follower.ack_loop(fallback_flush_interval: 1.minute) }
@@ -681,7 +681,7 @@ module FollowerSpec
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
         file_index = FakeFileIndex.new(data_dir)
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
 
         # Drain the client side so close's final flush doesn't block
         spawn do
@@ -720,7 +720,7 @@ module FollowerSpec
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
         file_index = FakeFileIndex.new(data_dir)
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
         # Fail a blocked write fast instead of after the production timeout.
         follower_socket.write_timeout = 200.milliseconds
 
@@ -749,7 +749,7 @@ module FollowerSpec
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
         file_index = FakeFileIndex.new(data_dir)
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
 
         follower.capture_synced_baseline({"file1" => 10i64})
         follower.already_synced("file1", 0i64, 5i64).should eq 5
@@ -766,7 +766,7 @@ module FollowerSpec
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
         file_index = FakeFileIndex.new(data_dir)
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
 
         # The cut landed mid-record: full_sync delivered bytes [0, 10), the
         # record spans [6, 14) — the follower already has its first 4 bytes.
@@ -787,7 +787,7 @@ module FollowerSpec
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
         file_index = FakeFileIndex.new(data_dir)
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
 
         follower.capture_synced_baseline({"file1" => 10i64, "file2" => 20i64})
         # Caught up with file1: nothing already synced, and the entry is dropped
@@ -804,7 +804,7 @@ module FollowerSpec
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
         file_index = FakeFileIndex.new(data_dir)
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
 
         baseline = {"file1" => 10i64}
         follower.capture_synced_baseline(baseline)
@@ -823,7 +823,7 @@ module FollowerSpec
     it "negotiates version 2 from a version 2 header" do
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, FakeFileIndex.new(data_dir))
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, FakeFileIndex.new(data_dir))
         negotiate(follower, client_socket, LavinMQ::Clustering::StartV2)
         follower.protocol_version.should eq 2
       ensure
@@ -835,7 +835,7 @@ module FollowerSpec
     it "accepts a version 1 header" do
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, FakeFileIndex.new(data_dir))
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, FakeFileIndex.new(data_dir))
         negotiate(follower, client_socket, LavinMQ::Clustering::Start)
         follower.protocol_version.should eq 1
       ensure
@@ -847,7 +847,7 @@ module FollowerSpec
     it "replies with its own header to an unknown one" do
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, FakeFileIndex.new(data_dir))
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, FakeFileIndex.new(data_dir))
         client_socket.write Bytes['R'.ord, 'E'.ord, 'P'.ord, 'L'.ord, 'I'.ord, 3, 0, 0]
         expect_raises(LavinMQ::Clustering::InvalidStartHeaderError) do
           follower.authenticate!("foo")
@@ -866,7 +866,7 @@ module FollowerSpec
     it "writes fsync request records, counted as sent bytes" do
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, FakeFileIndex.new(data_dir))
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, FakeFileIndex.new(data_dir))
         negotiate(follower, client_socket, LavinMQ::Clustering::StartV2)
         spawn { follower.ack_loop }
 
@@ -896,7 +896,7 @@ module FollowerSpec
     it "writes a pending request ahead of records sent after it" do
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, FakeFileIndex.new(data_dir))
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, FakeFileIndex.new(data_dir))
         negotiate(follower, client_socket, LavinMQ::Clustering::StartV2)
 
         follower.request_fsync({"file"})
@@ -917,7 +917,7 @@ module FollowerSpec
     it "sends nothing to a version 1 follower, which syncs before every ack" do
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, FakeFileIndex.new(data_dir))
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, FakeFileIndex.new(data_dir))
         negotiate(follower, client_socket, LavinMQ::Clustering::Start)
 
         follower.request_fsync({"file"})
@@ -941,7 +941,7 @@ module FollowerSpec
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
         file_index = FakeFileIndex.new(data_dir)
-        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
 
         spawn { follower.ack_loop }
         lag = follower.delete("file1")

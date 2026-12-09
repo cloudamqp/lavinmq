@@ -2,8 +2,8 @@ require "./config"
 require "./logger"
 require "./mfile"
 require "./filesystem"
-require "./clustering/replicator"
-require "./clustering/follower"
+require "./clustering/replication/replicator"
+require "./clustering/replication/follower"
 require "sync/exclusive"
 require "../stdlib/isolated_wait_for"
 
@@ -36,7 +36,7 @@ module LavinMQ
     private class Batch
       # Confirm acks, by target, accumulated since the last drain. The
       # follower set is decided at drain time against the in-sync set as it
-      # exists then (see Clustering::Server#wait_for_followers), which is safe
+      # exists then (see Clustering::Replication::Server#wait_for_followers), which is safe
       # because a follower only reaches the in-sync set after a full_sync that
       # includes every prior write.
       getter acks = Hash(ConfirmTarget, UInt64).new
@@ -107,7 +107,7 @@ module LavinMQ
     # every file marked before the acks it confirms
     @pending = Sync::Exclusive(Batch).new(Batch.new, :unchecked)
 
-    def initialize(@data_dir : String, @replicator : Clustering::Replicator? = nil)
+    def initialize(@data_dir : String, @replicator : Clustering::Replication::Replicator? = nil)
       @data_dir_fd = LibC.open(data_dir.check_no_null_byte, LibC::O_RDONLY)
       raise IO::Error.from_errno("Failed to open #{data_dir}") if @data_dir_fd < 0
       # Run on a dedicated thread so the blocking syscalls only stall this

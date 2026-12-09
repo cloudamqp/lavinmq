@@ -1,5 +1,5 @@
 require "../spec_helper"
-require "../../src/lavinmq/clustering/server"
+require "../../src/lavinmq/clustering/replication/server"
 require "lz4"
 
 # Drives the clustering handshake + the two full-sync passes (requesting no
@@ -28,13 +28,13 @@ private def sync_fake_follower(server, port, id : Int32) : {TCPSocket, Compress:
   {io, lz4}
 end
 
-describe LavinMQ::Clustering::Server do
+describe LavinMQ::Clustering::Replication::Server do
   describe "#files_with_hash" do
     describe "for MFile" do
       it "should hash only the real (data) size, not the sparse capacity" do
         data_dir = LavinMQ::Config.instance.data_dir
         Dir.mkdir_p(data_dir)
-        server = LavinMQ::Clustering::Server.new(
+        server = LavinMQ::Clustering::Replication::Server.new(
           LavinMQ::Config.instance,
           NullCoordinator.new,
           0)
@@ -54,7 +54,7 @@ describe LavinMQ::Clustering::Server do
       it "should open and read file calculating hash", tags: "slow" do
         data_dir = LavinMQ::Config.instance.data_dir
         Dir.mkdir_p(data_dir)
-        server = LavinMQ::Clustering::Server.new(
+        server = LavinMQ::Clustering::Replication::Server.new(
           LavinMQ::Config.instance,
           NullCoordinator.new,
           0)
@@ -76,7 +76,7 @@ describe LavinMQ::Clustering::Server do
       it "reuses the cached hash when it covers exactly the cap" do
         data_dir = LavinMQ::Config.instance.data_dir
         Dir.mkdir_p(data_dir)
-        server = LavinMQ::Clustering::Server.new(
+        server = LavinMQ::Clustering::Replication::Server.new(
           LavinMQ::Config.instance,
           NullCoordinator.new,
           0)
@@ -100,7 +100,7 @@ describe LavinMQ::Clustering::Server do
       it "recomputes when the cap does not match the cached hash's size" do
         data_dir = LavinMQ::Config.instance.data_dir
         Dir.mkdir_p(data_dir)
-        server = LavinMQ::Clustering::Server.new(
+        server = LavinMQ::Clustering::Replication::Server.new(
           LavinMQ::Config.instance,
           NullCoordinator.new,
           0)
@@ -132,7 +132,7 @@ describe LavinMQ::Clustering::Server do
         stale_hash = Digest::SHA1.digest("stale")
         File.write checksums_path, "#{stale_hash.hexstring} *sizeless_heal_test\n"
 
-        server = LavinMQ::Clustering::Server.new(
+        server = LavinMQ::Clustering::Replication::Server.new(
           LavinMQ::Config.instance,
           NullCoordinator.new,
           0)
@@ -165,15 +165,15 @@ describe LavinMQ::Clustering::Server do
     it "returns only synced followers" do
       data_dir = LavinMQ::Config.instance.data_dir
       Dir.mkdir_p(data_dir)
-      server = LavinMQ::Clustering::Server.new(
+      server = LavinMQ::Clustering::Replication::Server.new(
         LavinMQ::Config.instance,
         NullCoordinator.new,
         0)
       fi = FakeFileIndex.new(data_dir)
       sock_a, client_a = FakeSocket.pair
       sock_b, client_b = FakeSocket.pair
-      synced = LavinMQ::Clustering::Follower.new(sock_a, data_dir, fi)
-      syncing = LavinMQ::Clustering::Follower.new(sock_b, data_dir, fi)
+      synced = LavinMQ::Clustering::Replication::Follower.new(sock_a, data_dir, fi)
+      syncing = LavinMQ::Clustering::Replication::Follower.new(sock_b, data_dir, fi)
       synced.mark_synced!
       server.@followers << synced << syncing # syncing left in Syncing state
 
@@ -191,13 +191,13 @@ describe LavinMQ::Clustering::Server do
     it "removes a synced follower whose dispatch raises a socket error" do
       data_dir = LavinMQ::Config.instance.data_dir
       Dir.mkdir_p(data_dir)
-      server = LavinMQ::Clustering::Server.new(
+      server = LavinMQ::Clustering::Replication::Server.new(
         LavinMQ::Config.instance,
         NullCoordinator.new,
         0)
       fi = FakeFileIndex.new(data_dir)
       sock, client = FakeSocket.pair
-      follower = LavinMQ::Clustering::Follower.new(sock, data_dir, fi)
+      follower = LavinMQ::Clustering::Replication::Follower.new(sock, data_dir, fi)
       follower.mark_synced!
       server.@followers << follower
 
@@ -224,7 +224,7 @@ describe LavinMQ::Clustering::Server do
     it "raises ArgumentError when no MFile is registered for the path" do
       data_dir = LavinMQ::Config.instance.data_dir
       Dir.mkdir_p(data_dir)
-      server = LavinMQ::Clustering::Server.new(
+      server = LavinMQ::Clustering::Replication::Server.new(
         LavinMQ::Config.instance,
         NullCoordinator.new,
         0)
@@ -244,7 +244,7 @@ describe LavinMQ::Clustering::Server do
     it "streams only the unsynced tail of a record that straddles the cut" do
       data_dir = LavinMQ::Config.instance.data_dir
       Dir.mkdir_p(data_dir)
-      server = LavinMQ::Clustering::Server.new(
+      server = LavinMQ::Clustering::Replication::Server.new(
         LavinMQ::Config.instance,
         NullCoordinator.new,
         0)
@@ -302,7 +302,7 @@ describe LavinMQ::Clustering::Server do
     it "concurrent files_with_hash and mutations don't crash", tags: "slow" do
       data_dir = LavinMQ::Config.instance.data_dir
       Dir.mkdir_p(data_dir)
-      server = LavinMQ::Clustering::Server.new(
+      server = LavinMQ::Clustering::Replication::Server.new(
         LavinMQ::Config.instance,
         NullCoordinator.new,
         0)
@@ -352,7 +352,7 @@ describe LavinMQ::Clustering::Server do
     it "concurrent with_file and mutations don't crash", tags: "slow" do
       data_dir = LavinMQ::Config.instance.data_dir
       Dir.mkdir_p(data_dir)
-      server = LavinMQ::Clustering::Server.new(
+      server = LavinMQ::Clustering::Replication::Server.new(
         LavinMQ::Config.instance,
         NullCoordinator.new,
         0)
@@ -399,14 +399,14 @@ describe LavinMQ::Clustering::Server do
   end
 end
 
-describe LavinMQ::Clustering::Server do
+describe LavinMQ::Clustering::Replication::Server do
   # The runner closes it once the broker is closed, which can be before the
   # fiber listening on the clustering port runs
   it "closes a listener it starts listening on once closed" do
     with_datadir do |data_dir|
       config = LavinMQ::Config.new
       config.data_dir = data_dir
-      server = LavinMQ::Clustering::Server.new(config, NullCoordinator.new, 0)
+      server = LavinMQ::Clustering::Replication::Server.new(config, NullCoordinator.new, 0)
       listener = TCPServer.new("127.0.0.1", 0)
       server.close
       server.listen(listener)

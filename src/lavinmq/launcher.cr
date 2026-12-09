@@ -77,7 +77,7 @@ module LavinMQ
       GCPauseRecorder.install
     end
 
-    private def start(replicator : Clustering::Replicator?) : self
+    private def start(replicator : Clustering::Replication::Replicator?) : self
       started_at = Time.instant
       @control_socket.starting
       @server = server = LavinMQ::Server.new(@config, replicator)

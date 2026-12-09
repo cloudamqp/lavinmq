@@ -1,7 +1,8 @@
-require "../mfile"
+require "../../clustering"
+require "../../mfile"
 
 module LavinMQ
-  module Clustering
+  module Clustering::Replication
     module Replicator
       abstract def register_file(path : String)
       abstract def register_file(file : File)

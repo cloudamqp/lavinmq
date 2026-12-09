@@ -33,7 +33,7 @@ module LavinMQ
       @flow.get(:acquire)
     end
 
-    @replicator : Clustering::Replicator?
+    @replicator : Clustering::Replication::Replicator?
     @log_exchange_channel : Channel(::Log::Entry)?
     Log = LavinMQ::Log.for "server"
 
@@ -63,15 +63,15 @@ module LavinMQ
     getter persister : Persister
 
     def followers
-      @replicator.try(&.followers) || Array(Clustering::Follower).new
+      @replicator.try(&.followers) || Array(Clustering::Replication::Follower).new
     end
 
     def syncing_followers
-      @replicator.try(&.syncing_followers) || Array(Clustering::Follower).new
+      @replicator.try(&.syncing_followers) || Array(Clustering::Replication::Follower).new
     end
 
     def all_followers
-      @replicator.try(&.all_followers) || Array(Clustering::Follower).new
+      @replicator.try(&.all_followers) || Array(Clustering::Replication::Follower).new
     end
 
     def follower_address?(address : String) : Bool

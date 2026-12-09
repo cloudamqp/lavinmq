@@ -1,7 +1,7 @@
 require "../spec_helper"
 require "../../src/lavinmq/launcher"
-require "../../src/lavinmq/clustering/client"
-require "../../src/lavinmq/clustering/server"
+require "../../src/lavinmq/clustering/replication/client"
+require "../../src/lavinmq/clustering/replication/server"
 
 # Investigation: does a follower that joins (full_sync + mark_synced) while the
 # leader is actively publishing end up consistent with the leader, or does the
@@ -13,7 +13,7 @@ describe "clustering join-during-publish race" do
     follower_dir = File.tempname
     Dir.mkdir follower_dir
     config = LavinMQ::Config.instance # leader uses the example's data dir
-    replicator = LavinMQ::Clustering::Server.new(config, NullCoordinator.new, 0)
+    replicator = LavinMQ::Clustering::Replication::Server.new(config, NullCoordinator.new, 0)
     tcp_server = TCPServer.new("localhost", 0)
     port = tcp_server.local_address.port
     spawn(replicator.listen(tcp_server), name: "repli server spec")
@@ -50,7 +50,7 @@ describe "clustering join-during-publish race" do
       # Follower joins WHILE publishing is in flight.
       follower_config = config.dup.tap &.data_dir = follower_dir
       follower_config.metrics_http_port = -1 # no metrics server needed
-      repli = LavinMQ::Clustering::Client.new(follower_config, 1, replicator.password)
+      repli = LavinMQ::Clustering::Replication::Client.new(follower_config, 1, replicator.password)
       follower_done = WaitGroup.new(1)
       spawn(name: "follower spec") do
         repli.follow("localhost", port)
@@ -98,7 +98,7 @@ describe "clustering join-during-publish race" do
     follower_dir = File.tempname
     Dir.mkdir follower_dir
     config = LavinMQ::Config.instance
-    replicator = LavinMQ::Clustering::Server.new(config, NullCoordinator.new, 0)
+    replicator = LavinMQ::Clustering::Replication::Server.new(config, NullCoordinator.new, 0)
     tcp_server = TCPServer.new("localhost", 0)
     port = tcp_server.local_address.port
     spawn(replicator.listen(tcp_server), name: "repli server spec")
@@ -108,7 +108,7 @@ describe "clustering join-during-publish race" do
     with_amqp_server(replicator: replicator) do |s|
       follower_config = config.dup.tap &.data_dir = follower_dir
       follower_config.metrics_http_port = -1 # no metrics server needed
-      repli = LavinMQ::Clustering::Client.new(follower_config, 1, replicator.password)
+      repli = LavinMQ::Clustering::Replication::Client.new(follower_config, 1, replicator.password)
       follower_done = WaitGroup.new(1)
       spawn(name: "follower spec") do
         repli.follow("localhost", port)
