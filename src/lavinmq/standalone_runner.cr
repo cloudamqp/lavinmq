@@ -2,16 +2,26 @@ require "./runner"
 
 module LavinMQ
   class StandaloneRunner < Runner
-    # Yields to the block immediately, then blocks until #shutdown.
+    @stopped = Channel(Nil).new
+
     def run(& : Clustering::Replication::Replicator? -> _)
       yield nil
-      @stop_channel.receive?
+      @stopped.receive?
     end
 
-    private def stop
-      @stop_channel.close
+    def shutdown(& : -> _) : Nil
+      yield
+    ensure
+      @stopped.close
     end
 
-    @stop_channel = Channel(Nil).new
+    def broker_started : Nil
+    end
+
+    def close : Nil
+    end
+
+    def write_metrics(writer) : Nil
+    end
   end
 end

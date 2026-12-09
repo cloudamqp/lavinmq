@@ -22,7 +22,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # connections are forwarded. Once elected or stopped, the follower monitor
   # makes no replication client.
   @follow_lock = Mutex.new
-  # Set by #stopping and #stop from the shutdown fiber, read by #run's and
+  # Set by #shutdown and #stop from the shutdown fiber, read by #run's and
   # the HTTP API's fibers
   @stopping = Atomic(Bool).new(false)
 
@@ -111,17 +111,17 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     uri.to_s
   end
 
-  # This method is called by the Launcher#run.
-  # The block will be yielded when the runner's prerequisites for a leader
-  # to start are met, i.e when the current node has been elected leader.
-  # The method is blocking.
-  abstract def run(& : Replication::Replicator? -> _)
-
-  # A graceful shutdown starts, before client connections are closed, see
-  # #shutdown.
-  private def stopping : Nil
+  def shutdown(& : -> _) : Nil
     @stopping.set(true)
+    begin
+      yield
+    ensure
+      stop
+    end
   end
+
+  # Gives up the node's role, so #run returns, see #shutdown
+  private abstract def stop
 
   # Two nodes advertising the same replication address are the same node, even
   # if they advertise different client ports
