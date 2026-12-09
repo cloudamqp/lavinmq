@@ -185,9 +185,7 @@ private def with_leader_and_candidate(name : String, candidate_ttl = 10, &)
         yield leader, candidate, etcd
       ensure
         leader.shutdown { } rescue nil
-        leader.close
         candidate.shutdown { } rescue nil
-        candidate.close
       end
     end
   end
@@ -276,7 +274,6 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       when timeout(5.seconds)
         fail "runner did not return after revoke failed"
       end
-      runner.close
     end
   end
 
@@ -293,8 +290,6 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       ensure
         runner.shutdown { }
       end
-    ensure
-      runner.try &.close
     end
   end
 
@@ -339,25 +334,19 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     case leader
     when .try &.starts_with?(config1.clustering_advertised_uri.to_s)
       runner1.shutdown { }
-      runner1.close
       listen.receive.to_s.should start_with config2.clustering_advertised_uri.to_s
       sleep 0.1.seconds
       runner2.shutdown { }
-      runner2.close
     when .try &.starts_with?(config2.clustering_advertised_uri.to_s)
       runner2.shutdown { }
-      runner2.close
       listen.receive.to_s.should start_with config1.clustering_advertised_uri.to_s
       sleep 0.1.seconds
       runner1.shutdown { }
-      runner1.close
     else fail("no leader elected")
     end
   ensure
     runner1.try { |r| r.shutdown { } } rescue nil
-    runner1.try &.close
     runner2.try { |r| r.shutdown { } } rescue nil
-    runner2.try &.close
   end
 
   it "steps down if it wins the election while not in the ISR" do
@@ -408,7 +397,6 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     # candidacy stays queued; the leader then dies.
     etcd.put("lavinmq/isr", runner1.id.to_s(36))
     runner1.shutdown { }
-    runner1.close
 
     # Winning the election out of the ISR means it lacks confirmed data:
     # it must step down instead of serving.
@@ -421,7 +409,6 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     served2.should be_false
   ensure
     runner2.try { |r| r.shutdown { } } rescue nil # closes the replication client, its lease is gone
-    runner2.try &.close
     FileUtils.rm_rf "/tmp/isr-stepdown1"
     FileUtils.rm_rf "/tmp/isr-stepdown2"
   end
@@ -475,7 +462,6 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         fail "wasn't elected again"
       end
       runner.shutdown { }
-      runner.close
       select
       when code = done.receive
         code.should be_nil
@@ -515,11 +501,10 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       end
     ensure
       runner.try { |o| o.shutdown { } }
-      runner.try &.close
     end
   end
 
-  # A shutdown under way closes the broker, after which #close stores the
+  # A shutdown under way closes the broker, after which it stores the
   # checksums: the broker still writes files until then
   it "keeps its replication server open when a shutdown under way closes the broker" do
     with_datadir do |data_dir|
@@ -550,12 +535,11 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       end
       sleep 100.milliseconds # the demotion returns
       runner.@replicator.get.should eq replicator
-      runner.close
+      etcd.gate.close
+      runner.shutdown { runner.@replicator.get.should eq replicator }
       runner.@replicator.get.should be_nil
     ensure
       etcd.try &.gate.close
-      runner.try { |o| o.shutdown { } }
-      runner.try &.close
     end
   end
 
@@ -607,7 +591,6 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       end
       sleep 0.5.seconds # waiting to be in sync
       runner.shutdown { }
-      runner.close
       select
       when code = done.receive
         code.should be_nil
@@ -637,7 +620,6 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       end
       sleep 0.5.seconds # campaigning
       runner.shutdown { }
-      runner.close
       select
       when code = done.receive
         code.should be_nil
@@ -678,7 +660,6 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         when timeout(5.seconds)
         end
         runner.shutdown { }
-        runner.close
       end
     end
   end
@@ -709,7 +690,6 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         end
       ensure
         runner.shutdown { }
-        runner.close
       end
     end
   end
@@ -742,7 +722,6 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         end
       ensure
         runner.shutdown { }
-        runner.close
       end
     end
   end
@@ -800,7 +779,6 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         end
       ensure
         runner.shutdown { }
-        runner.close
       end
     end
   end
@@ -929,7 +907,6 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
           exit_code(runner, within: 5.seconds).should eq 3
         ensure
           runner.shutdown { } rescue nil
-          runner.close
         end
       end
     end
@@ -949,7 +926,6 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
           exit_code(runner, within: 5.seconds).should eq 3
         ensure
           runner.shutdown { } rescue nil
-          runner.close
         end
       end
     end
@@ -979,7 +955,6 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         ensure
           proceed.close
           runner.shutdown { } rescue nil
-          runner.close
         end
       end
     end
@@ -1035,7 +1010,6 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       etcd.leaders.send "tcp://127.0.0.1:1"
       etcd.watching.receive
       runner.shutdown { }
-      runner.close
       etcd.secret.send "secret"
       select
       when ex = done.receive
@@ -1174,7 +1148,6 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         etcd.lease_ttl(lease_id).should be > 10
       ensure
         runner.shutdown { }
-        runner.close
       end
     end
   end
@@ -1225,7 +1198,6 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         end
       ensure
         runner.shutdown { }
-        runner.close
       end
     end
   end

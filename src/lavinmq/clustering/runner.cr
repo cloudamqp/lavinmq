@@ -27,7 +27,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # connections are forwarded. Once elected or stopped, the follower monitor
   # makes no replication client.
   @follow_lock = Mutex.new
-  # Set by #stopping and #stop from the shutdown fiber, read by #run's and
+  # Set by #shutdown and #stop from the shutdown fiber, read by #run's and
   # the HTTP API's fibers
   @stopping = Atomic(Bool).new(false)
   # Stops serving as the leader, see #on_demote
@@ -50,11 +50,11 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   abstract def coordinator : Coordinator
 
   # The replication server of the term this node leads, from #run's fiber
-  # until it's closed, see #close
+  # until it's closed, see #close_replicator
   @replicator = Atomic(Replication::Server?).new(nil)
 
   # The replication server for a term this node leads, which #run yields to
-  # the broker. See #close.
+  # the broker. See #close_replicator.
   private def new_replicator : Replication::Server
     Replication::Server.new(@config, coordinator, @id).tap { |r| @replicator.set(r) }
   end
@@ -108,7 +108,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
 
   # Disconnects the followers and stores the checksums, after the broker's
   # last writes
-  def close : Nil
+  private def close_replicator : Nil
     @replicator.swap(nil).try &.close
   end
 
@@ -135,17 +135,18 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     uri.to_s
   end
 
-  # This method is called by the Launcher#run.
-  # The block will be yielded when the runner's prerequisites for a leader
-  # to start are met, i.e when the current node has been elected leader.
-  # The method is blocking.
-  abstract def run(& : Replication::Replicator? -> _)
-
-  # A graceful shutdown starts, before client connections are closed, see
-  # #shutdown.
-  private def stopping : Nil
+  def shutdown(& : -> _) : Nil
     @stopping.set(true)
+    begin
+      yield
+    ensure
+      stop
+      close_replicator
+    end
   end
+
+  # Gives up the node's role, so #run returns, see #shutdown
+  private abstract def stop
 
   # Registers how the Launcher stops serving when this node stops being the
   # leader, without exiting: this node then follows the new leader. When
@@ -153,7 +154,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # clients are disconnected, while the followers are still connected (the
   # target has to stay in the ISR). When it was lost, it gets nil. It
   # returns whether it closed the broker: a shutdown under way closes it
-  # instead, see #close.
+  # instead, see #shutdown.
   def on_demote(&block : Proc(Nil)? -> Bool) : Nil
     @demote = block
   end
@@ -192,8 +193,8 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
                         hand_over.try &.call
                         true
                       end
-      # Else stored by #close, after the shutdown closed the broker
-      close if broker_closed
+      # Else stored by #shutdown, once it has closed the broker
+      close_replicator if broker_closed
     rescue ex
       Log.fatal(exception: ex) { "Failed to stop serving, exiting" }
       exit 3
