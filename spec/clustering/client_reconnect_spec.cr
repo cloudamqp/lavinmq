@@ -107,8 +107,12 @@ module ClientReconnectSpec
     client = GatedClient.new(config, 1, "password", proxy: false)
     client.hold_before_bind = hold_before_bind
     spawn { client.follow("192.0.2.1", closed_port) }
-    Fiber.yield # the loop runs up to the gate
-    File.exists?(socket_path).should eq !hold_before_bind
+    if hold_before_bind
+      Fiber.yield # the loop runs up to the gate
+      File.exists?(socket_path).should be_false
+    else
+      wait_for { File.exists?(socket_path) }
+    end
     closed = Channel(Exception?).new
     spawn do
       client.close
