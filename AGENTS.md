@@ -18,6 +18,10 @@ LavinMQ: message queue and streaming server (AMQP 0-9-1, MQTT 3.1.1) in Crystal.
 - Message data is mmap'd segments exposed as raw Pointers; reading after the mmap closes segfaults rather than raising.
 - New code and refactors must be thread safe: avoid unprotected shared mutable state. Do not copy the single-thread assumptions that some existing code still has.
 
+## Code style
+- Lead with the happy path: write `do_this_thing || return false`, not `return false unless do_this_thing`.
+- Keep dependencies one-way. A class must not call back into its owner, and two classes must not depend on each other. Avoid callbacks and procs for this; return a value and let the caller act on it.
+
 ## Specs
 - Add specs for behavior that could plausibly break (protocol semantics, persistence/recovery, concurrency, edge cases); bug fixes get a regression spec that fails before the fix.
 - Skip trivial code (getters, covered refactors, config plumbing); extend existing spec files rather than adding new ones.
