@@ -5,6 +5,7 @@ require "../binding_helpers"
 require "../../../stdlib/io_buffered"
 require "../../gc_pause"
 require "../../runner"
+require "../../server"
 
 module LavinMQ
   module HTTP
