@@ -522,7 +522,17 @@ private class ClientMetricsRunner < LavinMQ::Runner
   def run(& : LavinMQ::Clustering::Replication::Replicator? -> _)
   end
 
-  private def stop
+  def shutdown(& : -> _) : Nil
+    yield
+  end
+
+  def on_demote(&_block : Proc(Nil)? -> Bool) : Nil
+  end
+
+  def broker_started : Nil
+  end
+
+  def close : Nil
   end
 
   def write_metrics(writer) : Nil
