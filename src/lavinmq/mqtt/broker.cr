@@ -69,24 +69,32 @@ module LavinMQ
           packet.clean_session?,
           packet.keepalive,
           packet.will)
-        if client.clean_session?
-          sessions[client.client_id]?.try &.delete
-        else
-          # If an existing session exists, reuse it. If no session exists
-          # it will be created on first subscribe
-          if session = sessions[client.client_id]?
-            session.client = client
-          end
-        end
         @clients[packet.client_id] = client
         @vhost.add_connection client
         client
       end
 
+      # Runs after `add_client`, as it can wait for the disk and the
+      # followers: a client connecting meanwhile with the same id must find
+      # this one registered, to replace it.
+      private def open_session(client : Client) : Nil
+        if client.clean_session?
+          sessions[client.client_id]?.try &.delete
+        elsif session = sessions[client.client_id]?
+          session.client = client
+        else
+          # The session exists from CONNECT on, even if empty [MQTT-3.1.2-4].
+          # If it can't be created now, the first SUBSCRIBE tries again.
+          sessions.declare(client)
+        end
+      end
+
       def run_client(io, connection_info, user, packet) : Client
         client = add_client(io, connection_info, user, packet)
         begin
-          client.run
+          # Inside `run`: a failure must end the client like a read error does,
+          # or `Client#close` would wait for a read loop that never runs
+          client.run { open_session(client) }
         ensure
           remove_client(client)
         end
