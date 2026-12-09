@@ -130,13 +130,13 @@ module LavinMQ
         start(replicator)
       end
       # The runner returns once a shutdown has started, e.g. when its lease
-      # expires meanwhile, and the broker may still be closing
+      # expires meanwhile, and the broker may still be closing, so the data
+      # dir stays locked until the shutdown is done
       @stopped.receive? if @role_lock.synchronize { @closed }
       # What a startup that #stop raced with opened, see #start
       @role_lock.synchronize { stop_serving rescue nil }
       @client_listeners.close
       @control_socket.close
-      @runner.close
       @data_dir_lock.try &.release
     ensure
       @run_done.close

@@ -44,11 +44,11 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   abstract def coordinator : Coordinator
 
   # The replication server of the term this node leads, from #run's fiber
-  # until it's closed, see #close
+  # until it's closed, see #close_replicator
   @replicator = Atomic(Replication::Server?).new(nil)
 
   # The replication server for a term this node leads, which #run yields to
-  # the broker. See #close.
+  # the broker. See #close_replicator.
   private def new_replicator : Replication::Server
     Replication::Server.new(@config, coordinator, @id).tap { |r| @replicator.set(r) }
   end
@@ -96,7 +96,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
 
   # Disconnects the followers and stores the checksums, after the broker's
   # last writes
-  def close : Nil
+  private def close_replicator : Nil
     @replicator.swap(nil).try &.close
   end
 
@@ -130,6 +130,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
       yield
     ensure
       stop
+      close_replicator
     end
   end
 
@@ -142,7 +143,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # clients are disconnected, while the followers are still connected (the
   # target has to stay in the ISR). When it was lost, it gets nil. It
   # returns whether it closed the broker: a shutdown under way closes it
-  # instead, see #close.
+  # instead, see #shutdown.
   def on_demote(&block : Proc(Nil)? -> Bool) : Nil
     @demote = block
   end
@@ -181,8 +182,8 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
                         hand_over.try &.call
                         true
                       end
-      # Else stored by #close, after the shutdown closed the broker
-      close if broker_closed
+      # Else stored by #shutdown, once it has closed the broker
+      close_replicator if broker_closed
     rescue ex
       Log.fatal(exception: ex) { "Failed to stop serving, exiting" }
       exit 3
