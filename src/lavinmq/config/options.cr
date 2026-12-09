@@ -9,7 +9,7 @@ module LavinMQ
   # Where the cluster elects its leader and keeps the in-sync replica set
   enum ClusteringBackend
     Etcd
-    Raft
+    Builtin
   end
 
   class Config
@@ -122,9 +122,9 @@ module LavinMQ
     # organized in one place, while config.cr contains the parsing and validation logic.
     # Config class includes this module to inherit all annotated properties.
     module Options
-      DEFAULT_LOG_LEVEL            = ::Log::Severity::Info
-      DEFAULT_PASSWORD_HASH        = Auth::Password::SHA256Password.new("+pHuxkR9fCyrrwXjOD4BP4XbzO3l8LJr8YkThMgJ0yVHFRE+") # Hash of 'guest'
-      DEFAULT_CLUSTERING_RAFT_PORT = 5680
+      DEFAULT_LOG_LEVEL                    = ::Log::Severity::Info
+      DEFAULT_PASSWORD_HASH                = Auth::Password::SHA256Password.new("+pHuxkR9fCyrrwXjOD4BP4XbzO3l8LJr8YkThMgJ0yVHFRE+") # Hash of 'guest'
+      DEFAULT_CLUSTERING_COORDINATION_PORT = 5680
 
       @[CliOpt("-c CONFIG", "--config=CONFIG", "Path to config file", section: "options")]
       property config_file = ""
@@ -440,40 +440,40 @@ module LavinMQ
       @[EnvOpt("LAVINMQ_CLUSTERING_BIND")]
       property clustering_bind = "127.0.0.1"
 
-      @[CliOpt("", "--clustering-backend=BACKEND", "Leader election backend, etcd or raft (default: raft when seeds are set, else etcd)", ->parse_clustering_backend(String), section: "clustering")]
+      @[CliOpt("", "--clustering-backend=BACKEND", "Leader election backend, etcd or builtin (default: builtin when seeds are set, else etcd)", ->parse_clustering_backend(String), section: "clustering")]
       @[IniOpt(ini_name: backend, section: "clustering", transform: ->parse_clustering_backend(String), reloadable: false)]
       @[EnvOpt("LAVINMQ_CLUSTERING_BACKEND", ->parse_clustering_backend(String))]
       # Nil when not configured, see Config#clustering_backend
       property clustering_backend : ClusteringBackend? = nil
 
-      @[CliOpt("", "--clustering-seeds=ADDRESSES", "Comma separated raft addresses (port defaults to 5680) to form or join a cluster with: all nodes of a new cluster, or any member when joining, raft backend only", section: "clustering")]
+      @[CliOpt("", "--clustering-seeds=ADDRESSES", "Comma separated coordination addresses (port defaults to 5680) to form or join a cluster with: all nodes of a new cluster, or any member when joining, builtin backend only", section: "clustering")]
       @[IniOpt(ini_name: seeds, section: "clustering", reloadable: false)]
       @[EnvOpt("LAVINMQ_CLUSTERING_SEEDS")]
       property clustering_seeds = ""
 
-      @[CliOpt("", "--clustering-raft-port=PORT", "Listen for leader election traffic on this port, raft backend only (default: 5680)", section: "clustering")]
-      @[IniOpt(ini_name: raft_port, section: "clustering", reloadable: false)]
-      @[EnvOpt("LAVINMQ_CLUSTERING_RAFT_PORT")]
-      property clustering_raft_port = DEFAULT_CLUSTERING_RAFT_PORT
+      @[CliOpt("", "--clustering-coordination-port=PORT", "Listen for leader election traffic on this port, builtin backend only (default: 5680)", section: "clustering")]
+      @[IniOpt(ini_name: coordination_port, section: "clustering", reloadable: false)]
+      @[EnvOpt("LAVINMQ_CLUSTERING_COORDINATION_PORT")]
+      property clustering_coordination_port = DEFAULT_CLUSTERING_COORDINATION_PORT
 
-      @[CliOpt("", "--clustering-election-timeout=MS", "Leader election timeout in milliseconds, raft backend only (default: 1500)", section: "clustering")]
+      @[CliOpt("", "--clustering-election-timeout=MS", "Leader election timeout in milliseconds, builtin backend only (default: 1500)", section: "clustering")]
       @[IniOpt(ini_name: election_timeout, section: "clustering", reloadable: false)]
       @[EnvOpt("LAVINMQ_CLUSTERING_ELECTION_TIMEOUT")]
       property clustering_election_timeout = 1500
 
-      @[CliOpt("", "--clustering-heartbeat-interval=MS", "Leader heartbeat interval in milliseconds, raft backend only (default: 250)", section: "clustering")]
+      @[CliOpt("", "--clustering-heartbeat-interval=MS", "Leader heartbeat interval in milliseconds, builtin backend only (default: 250)", section: "clustering")]
       @[IniOpt(ini_name: heartbeat_interval, section: "clustering", reloadable: false)]
       @[EnvOpt("LAVINMQ_CLUSTERING_HEARTBEAT_INTERVAL")]
       property clustering_heartbeat_interval = 250
 
       # Password shared by all nodes, authenticating election and replication.
       # A configured password_file overrides this value.
-      @[CliOpt("", "--clustering-password=PASSWORD", "Clustering password shared by all nodes, raft backend only", section: "clustering")]
+      @[CliOpt("", "--clustering-password=PASSWORD", "Clustering password shared by all nodes, builtin backend only", section: "clustering")]
       @[IniOpt(ini_name: password, section: "clustering", reloadable: false)]
       @[EnvOpt("LAVINMQ_CLUSTERING_PASSWORD")]
       property clustering_secret = ""
 
-      @[CliOpt("", "--clustering-password-file=PATH", "File with the clustering password shared by all nodes (mode 0600 recommended), overrides password, raft backend only", section: "clustering")]
+      @[CliOpt("", "--clustering-password-file=PATH", "File with the clustering password shared by all nodes (mode 0600 recommended), overrides password, builtin backend only", section: "clustering")]
       @[IniOpt(ini_name: password_file, section: "clustering", reloadable: false)]
       @[EnvOpt("LAVINMQ_CLUSTERING_PASSWORD_FILE")]
       property clustering_password_file = ""

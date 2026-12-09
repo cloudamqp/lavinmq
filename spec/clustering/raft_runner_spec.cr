@@ -91,7 +91,7 @@ private def should_not_have_exited(cluster) : Nil
   end
 end
 
-# Runners of a cluster, each with its own data dir and raft port. The
+# Runners of a cluster, each with its own data dir and coordination port. The
 # block given to run is recorded so specs can see who's serving.
 private class RunnerCluster
   getter runners = Array(LavinMQ::Clustering::RaftRunner).new
@@ -102,7 +102,7 @@ private class RunnerCluster
   getter dirs = Array(String).new
   getter configs = Array(LavinMQ::Config).new
   # Replication ports of the nodes that haven't started, by config index,
-  # held bound until they do, like the raft ports
+  # held bound until they do, like the coordination ports
   @replication_listeners = Hash(Int32, TCPServer).new
   # Raft ports picked for nodes that haven't started, held bound until they
   # do so a listener bound meanwhile, e.g. a replication listener, can't get one
@@ -128,7 +128,7 @@ private class RunnerCluster
     end
   end
 
-  # A free port, kept bound until a node using it as its raft port starts
+  # A free port, kept bound until a node using it as its coordination port starts
   def reserve_port : Int32
     listener = TCPServer.new("127.0.0.1", 0)
     port = listener.local_address.port
@@ -149,14 +149,14 @@ private class RunnerCluster
     config.data_dir = dir
     config.clustering = true
     config.clustering_bind = "127.0.0.1"
-    config.clustering_raft_port = port
+    config.clustering_coordination_port = port
     config.clustering_seeds = seeds
     config.clustering_secret = @password
     config.clustering_election_timeout = @election_timeout
     config.clustering_heartbeat_interval = @election_timeout // 6
     # Bound now and kept until the node leads: a port picked and bound only
     # after the election could be taken by then, e.g. as the source port of
-    # one of the nodes' raft connections
+    # one of the nodes' coordination connections
     replication_listener = TCPServer.new("127.0.0.1", 0)
     @replication_listeners[@configs.size - 1] = replication_listener
     config.clustering_port = replication_listener.local_address.port
@@ -181,7 +181,7 @@ private class RunnerCluster
   end
 
   def address(runner : LavinMQ::Clustering::RaftRunner) : String
-    @configs[@runners.index!(runner)].clustering_raft_address
+    @configs[@runners.index!(runner)].clustering_coordination_address
   end
 
   # Starts a new runner with the config of a stopped one, like a
@@ -197,7 +197,7 @@ private class RunnerCluster
   # *startup* runs as the leader's startup, after it's reported as serving.
   def start(runner, startup : Proc(Nil) = -> { })
     config = @configs[@runners.index!(runner)]
-    @reserved_ports.delete(config.clustering_raft_port).try &.close
+    @reserved_ports.delete(config.clustering_coordination_port).try &.close
     # The runner binds it before its broker starts, once it leads
     @replication_listeners.delete(@configs.index!(config)).try &.close
     spawn(name: "runner spec #{runner.id}") do
@@ -593,11 +593,11 @@ describe LavinMQ::Clustering::RaftRunner do
       with_metrics_of(cluster.runners[0]) do |scrape|
         cluster.start_all
         peer = cluster.runners[1].id.to_s(36)
-        wait_for { scrape.call.includes? %(lavinmq_raft_peer_connected{peer="#{peer}"} 1) }
+        wait_for { scrape.call.includes? %(lavinmq_clustering_peer_connected{peer="#{peer}"} 1) }
         body = scrape.call
-        body.should contain "lavinmq_raft_has_leader 0"
-        body.should contain "lavinmq_raft_is_leader 0"
-        body.should_not contain "lavinmq_raft_leader_last_contact_seconds"
+        body.should contain "lavinmq_clustering_has_leader 0"
+        body.should contain "lavinmq_clustering_is_leader 0"
+        body.should_not contain "lavinmq_clustering_leader_last_contact_seconds"
         body.should_not contain "lavinmq_cluster_received_bytes_total"
       end
     end
@@ -608,15 +608,15 @@ describe LavinMQ::Clustering::RaftRunner do
         # Along with the replication client's
         wait_for { scrape.call.includes? "lavinmq_cluster_received_bytes_total" }
         body = scrape.call
-        body.should contain "lavinmq_raft_has_leader 1"
-        body.should contain "lavinmq_raft_is_leader 0"
-        body.should contain "lavinmq_raft_leader_changes_seen_total 1"
-        body.should contain "lavinmq_raft_leader_last_contact_seconds"
-        body.should contain "# TYPE lavinmq_raft_storage_save_duration_seconds histogram"
-        body.should match /^lavinmq_raft_storage_save_duration_seconds_bucket\{le="0.001"\} \d+$/m
-        body.should match /^lavinmq_raft_storage_save_duration_seconds_bucket\{le="\+Inf"\} [1-9]\d*$/m
-        body.should match /^lavinmq_raft_storage_save_duration_seconds_count [1-9]\d*$/m
-        body.should match /^lavinmq_raft_storage_save_duration_seconds_sum \d/m
+        body.should contain "lavinmq_clustering_has_leader 1"
+        body.should contain "lavinmq_clustering_is_leader 0"
+        body.should contain "lavinmq_clustering_leader_changes_seen_total 1"
+        body.should contain "lavinmq_clustering_leader_last_contact_seconds"
+        body.should contain "# TYPE lavinmq_clustering_storage_save_duration_seconds histogram"
+        body.should match /^lavinmq_clustering_storage_save_duration_seconds_bucket\{le="0.001"\} \d+$/m
+        body.should match /^lavinmq_clustering_storage_save_duration_seconds_bucket\{le="\+Inf"\} [1-9]\d*$/m
+        body.should match /^lavinmq_clustering_storage_save_duration_seconds_count [1-9]\d*$/m
+        body.should match /^lavinmq_clustering_storage_save_duration_seconds_sum \d/m
       end
     end
   end
@@ -823,7 +823,7 @@ describe LavinMQ::Clustering::RaftRunner do
     end
   end
 
-  it "takes a follower back at a new raft address with its data dir", tags: "slow" do
+  it "takes a follower back at a new coordination address with its data dir", tags: "slow" do
     with_runners do |cluster|
       cluster.start_all
       a = cluster.next_leader
@@ -832,7 +832,7 @@ describe LavinMQ::Clustering::RaftRunner do
       b.shutdown { }
       port = cluster.reserve_port
       config = cluster.configs[cluster.runners.index!(b)]
-      config.clustering_raft_port = port
+      config.clustering_coordination_port = port
       cluster.restart(b)
       wait_for(10.seconds) do
         m = a.node.membership

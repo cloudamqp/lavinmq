@@ -374,7 +374,7 @@ tags:
   - name: mqtt
     description: Manage MQTT topic permission groups.
   - name: cluster
-    description: Manage the members and the leader of a raft cluster.
+    description: Manage the members and the leader of a cluster with the builtin clustering backend.
   - name: nodes
     description: Get node statistics.
   - name: parameters

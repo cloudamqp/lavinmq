@@ -139,10 +139,10 @@ module LavinMQ
         raise Error.new("clustering etcd_lease_ttl must be positive (got #{@clustering_etcd_lease_ttl})")
       end
       validate_sni_tls!
-      validate_raft_clustering! if @clustering && clustering_backend.raft?
+      validate_builtin_clustering! if @clustering && clustering_backend.builtin?
     end
 
-    private def validate_raft_clustering! : Nil
+    private def validate_builtin_clustering! : Nil
       load_clustering_password_file
       if @clustering_secret.empty?
         raise Error.new("clustering requires a password shared by all nodes, set password or password_file in [clustering]")
@@ -159,11 +159,11 @@ module LavinMQ
       # Without it a node would silently form a cluster of its own, e.g. when
       # it's left out of one node's config
       if @clustering_seeds.strip.empty?
-        raise Error.new("clustering seeds is required with the raft backend: the raft addresses of the nodes to form " \
-                        "or join a cluster with (#{clustering_raft_address} alone for a single node cluster)")
+        raise Error.new("clustering seeds is required with the builtin backend: the coordination addresses of the nodes to form " \
+                        "or join a cluster with (#{clustering_coordination_address} alone for a single node cluster)")
       end
       clustering_seed_addresses.each do |seed|
-        Config.raft_address_error(seed).try { |e| raise Error.new("clustering seed '#{seed}' #{e}") }
+        Config.coordination_address_error(seed).try { |e| raise Error.new("clustering seed '#{seed}' #{e}") }
       end
       validate_clustering_bind_reachable!
     end
@@ -183,18 +183,18 @@ module LavinMQ
       Socket::IPAddress.valid?(host) && Socket::IPAddress.new(host, 0).loopback?
     end
 
-    # A raft address as given in seeds or when adding a cluster member: an
-    # omitted port defaults to 5680, whatever this node's raft_port is
-    def self.raft_address(address : String) : String
+    # A coordination address as given in seeds or when adding a cluster member: an
+    # omitted port defaults to 5680, whatever this node's coordination_port is
+    def self.coordination_address(address : String) : String
       if !address.includes?(':') || address.ends_with?(']')
-        "#{address}:#{DEFAULT_CLUSTERING_RAFT_PORT}"
+        "#{address}:#{DEFAULT_CLUSTERING_COORDINATION_PORT}"
       else
         address
       end
     end
 
-    # Why *address* (see .raft_address) isn't a valid raft address, nil when it is
-    def self.raft_address_error(address : String) : String?
+    # Why *address* (see .coordination_address) isn't a valid coordination address, nil when it is
+    def self.coordination_address_error(address : String) : String?
       host, sep, port = address.rpartition(':')
       return "must be host:port" if sep.empty? || host.empty? || port.to_u16?.nil?
       # "::1" would be taken for host ":" and port 1
@@ -216,10 +216,10 @@ module LavinMQ
       raise Error.new("Cannot read clustering password_file: #{ex.message}")
     end
 
-    # The configured backend, or raft when `seeds` are set, as they're required
-    # with raft and ignored by etcd, so `backend` rarely needs to be set.
+    # The configured backend, or builtin when `seeds` are set, as they're required
+    # with builtin and ignored by etcd, so `backend` rarely needs to be set.
     def clustering_backend : ClusteringBackend
-      @clustering_backend || (@clustering_seeds.strip.empty? ? ClusteringBackend::Etcd : ClusteringBackend::Raft)
+      @clustering_backend || (@clustering_seeds.strip.empty? ? ClusteringBackend::Etcd : ClusteringBackend::Builtin)
     end
 
     # The URI followers replicate from, and forward clients to. Defaults to
@@ -228,11 +228,11 @@ module LavinMQ
       @clustering_advertised_uri || "tcp://#{bracket_ipv6(default_clustering_host)}:#{@clustering_port}"
     end
 
-    # This node's raft address as it appears in the peer list: the host of
-    # the advertised URI with the raft port.
-    def clustering_raft_address : String
+    # This node's coordination address as it appears in the peer list: the host of
+    # the advertised URI with the coordination port.
+    def clustering_coordination_address : String
       host = URI.parse(clustering_advertised_uri_or_default).hostname.presence || default_clustering_host
-      "#{bracket_ipv6(host)}:#{@clustering_raft_port}"
+      "#{bracket_ipv6(host)}:#{@clustering_coordination_port}"
     end
 
     private def default_clustering_host : String
@@ -246,15 +246,15 @@ module LavinMQ
       host.includes?(':') && !host.starts_with?('[') ? "[#{host}]" : host
     end
 
-    # Raft addresses to form or join a cluster with. A new cluster's first
+    # Coordination addresses to form or join a cluster with. A new cluster's first
     # leader makes them its voters, a joining node finds the cluster through
     # them. Once there's a membership in the raft log it's used instead.
-    # Required with the raft backend, see validate_raft_clustering!.
-    # Omitted ports default to 5680, independently of this node's raft_port.
+    # Required with the builtin backend, see validate_builtin_clustering!.
+    # Omitted ports default to 5680, independently of this node's coordination_port.
     def clustering_seed_addresses : Array(String)
       seeds = @clustering_seeds.split(',').map(&.strip).reject(&.empty?)
-      seeds.map! { |seed| Config.raft_address(seed) }
-      seeds.empty? ? [clustering_raft_address] : seeds.uniq
+      seeds.map! { |seed| Config.coordination_address(seed) }
+      seeds.empty? ? [clustering_coordination_address] : seeds.uniq
     end
 
     # Builds every SNI host's TLS contexts, so an unreadable certificate or
@@ -529,7 +529,7 @@ module LavinMQ
     end
 
     private def parse_clustering_backend(value : String) : ClusteringBackend
-      ClusteringBackend.parse?(value) || raise Error.new("clustering backend must be etcd or raft, got '#{value}'")
+      ClusteringBackend.parse?(value) || raise Error.new("clustering backend must be etcd or builtin, got '#{value}'")
     end
 
     # Rebuild the config the way #parse built it, starting from the defaults,

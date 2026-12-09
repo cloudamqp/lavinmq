@@ -47,7 +47,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     no_log = state.snapshot_index == 0 && state.entries.empty?
     etcd_id = self.class.stored_clustering_id(config) if has_data && no_log
     super(config, state.node_id, client_listeners)
-    @node = Raft::Node.new(@config.clustering_raft_address, @config.clustering_seed_addresses,
+    @node = Raft::Node.new(@config.clustering_coordination_address, @config.clustering_seed_addresses,
       @advertised_uri, storage,
       @config.clustering_election_timeout.milliseconds, @config.clustering_heartbeat_interval.milliseconds,
       has_data: has_data, etcd_id: etcd_id, etcd_isr: -> { self.class.etcd_isr(config) },
@@ -74,7 +74,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     Set(Int32).new
   end
 
-  # Checks that `target` (a clustering id or raft address, or without one any
+  # Checks that `target` (a clustering id or coordination address, or without one any
   # in-sync voter, preferably caught up) can take over right now, see
   # Raft::Core#transfer_check, or the leader would stop serving for a
   # handover that can't happen. Returns the accepted transfer, or why not. An
@@ -283,7 +283,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   end
 
   private def start_node : Nil
-    @node.run(TCPServer.new(@config.clustering_bind, @config.clustering_raft_port), @config.clustering_secret)
+    @node.run(TCPServer.new(@config.clustering_bind, @config.clustering_coordination_port), @config.clustering_secret)
   rescue ex : Socket::BindError
     abort "Error: #{ex.message}"
   end

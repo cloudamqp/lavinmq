@@ -277,7 +277,7 @@ Table.renderTable('followers', followersTableOpts, (tr, item, firstRender) => {
 
 let followersById = {}
 
-// Cluster members, only with the raft clustering backend. The cluster API
+// Cluster members, only with the builtin clustering backend. The cluster API
 // answers 400/404 otherwise, so use fetch directly instead of HTTP.request
 // to not alert about that.
 const clusterDataSource = new StaticDataSource()
@@ -331,7 +331,7 @@ Table.renderTable('cluster-members', clusterTableOpts, (tr, item, firstRender) =
   Table.renderCell(tr, 7, buttons, 'right')
 })
 
-// The cluster members table already covers the followers with the raft backend
+// The cluster members table already covers the followers with the builtin backend
 function updateFollowersVisibility () {
   const hasFollowers = (followersDataSource.items || []).length > 0
   document.getElementById('followers-section').hidden = !hasFollowers || !document.getElementById('cluster-section').hidden

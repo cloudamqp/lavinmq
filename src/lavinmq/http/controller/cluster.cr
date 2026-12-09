@@ -29,11 +29,12 @@ module LavinMQ
           body = parse_body(context)
           address = body["address"]?.try(&.as_s?).presence || bad_request(context, "Field 'address' is required")
           # Like a seed's, the port defaults to 5680
-          address = Config.raft_address(address)
-          if error = Config.raft_address_error(address)
+          address = Config.coordination_address(address)
+          if error = Config.coordination_address_error(address)
             bad_request(context, "address '#{address}' #{error}")
           end
           change(context, cluster.add_learner(address), 201, address)
+          context
         end
 
         post "/api/cluster/members/:member/promote" do |context, params|
@@ -42,6 +43,7 @@ module LavinMQ
           member = params["member"]
           id = require_member(context, cluster, member)
           change(context, cluster.promote(id), 200, member)
+          context
         end
 
         delete "/api/cluster/members/:member" do |context, params|
@@ -50,6 +52,7 @@ module LavinMQ
           member = params["member"]
           id = require_member(context, cluster, member)
           change(context, cluster.remove_member(id), 204, member)
+          context
         end
 
         post "/api/cluster/transfer-leadership" do |context, _params|
@@ -59,7 +62,7 @@ module LavinMQ
           # Absent or null is any caught up voter, anything else must name one
           target = nil
           if (t = body["target"]?) && !t.raw.nil?
-            target = t.as_s?.presence || bad_request(context, "target must be a raft address or clustering id")
+            target = t.as_s?.presence || bad_request(context, "target must be a coordination address or clustering id")
           end
           case plan = cluster.request_transfer(target)
           in Clustering::ClusterAdmin::Transfer
@@ -86,7 +89,7 @@ module LavinMQ
           return cluster
         end
         if Config.instance.clustering?
-          bad_request(context, "Requires the raft clustering backend")
+          bad_request(context, "Requires the builtin clustering backend")
         else
           not_found(context, "Clustering is not enabled")
         end
@@ -94,19 +97,19 @@ module LavinMQ
 
       private def require_status(context, cluster : Clustering::ClusterAdmin) : Clustering::Raft::Status
         status = cluster.status ||
-                 halt(context, 503, {error: "service_unavailable", reason: "The raft node didn't answer in time, try again"})
+                 halt(context, 503, {error: "service_unavailable", reason: "The cluster didn't answer in time, try again"})
         conflict(context, "This node is not the leader") unless status.role.leader?
         status
       end
 
-      # The clustering id of the member `ref` (a clustering id or raft address)
+      # The clustering id of the member `ref` (a clustering id or coordination address)
       # refers to.
       private def require_member(context, cluster : Clustering::ClusterAdmin, ref : String) : Int32
         status = require_status(context, cluster)
         status.resolve(ref) || not_found(context, "#{ref} is not a member of the cluster")
       end
 
-      private def change(context, error : Clustering::Raft::MembershipError?, success : Int32, member : String)
+      private def change(context, error : Clustering::Raft::MembershipError?, success : Int32, member : String) : Nil
         if error
           case error
           in .unknown_member?
@@ -121,7 +124,6 @@ module LavinMQ
           end
         end
         context.response.status_code = success
-        context
       end
     end
   end
