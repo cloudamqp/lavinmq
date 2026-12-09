@@ -18,7 +18,6 @@ module LavinMQ
   module AMQP
     class Client < LavinMQ::Client
       include Stats
-      include SortableJSON
       getter vhost, log, name
       getter user
       getter max_frame_size : UInt32
@@ -695,7 +694,7 @@ module LavinMQ
       end
 
       def send_not_implemented(frame, text = nil)
-        @log.error { "#{frame.inspect}, not implemented reason=\"#{text}\"" }
+        @log.error { "Not implemented frame=#{frame.class} channel=#{frame.channel} reason=\"#{text}\"" }
         send_channel_close(frame, ChannelReplyCode::NOT_IMPLEMENTED, text)
       end
 
