@@ -22,6 +22,8 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # connections are forwarded. Once elected or stopped, the follower monitor
   # makes no replication client.
   @follow_lock = Mutex.new
+  # What #run starts once this node leads, closed by #shutdown
+  @service = Atomic(Service?).new(nil)
   # Set by #shutdown and #stop from the shutdown fiber, read by #run's and
   # the HTTP API's fibers
   @stopping = Atomic(Bool).new(false)
@@ -40,24 +42,27 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # until it's closed, see #close_replicator
   @replicator = Atomic(Replication::Server?).new(nil)
 
-  # The replication server for a term this node leads, which #run yields to
-  # the broker. See #close_replicator.
+  # The replication server for a term this node leads, which #run starts the
+  # service with. See #close_replicator.
   private def new_replicator : Replication::Server
     Replication::Server.new(@config, coordinator, @id).tap { |r| @replicator.set(r) }
   end
 
-  # Bound while the broker of a term this node leads starts, accepted on by
-  # #broker_started
-  @listener = Atomic(TCPServer?).new(nil)
-
-  # Yields the term's replication server to the broker's startup, see #run
-  private def start_serving(& : Replication::Server -> _) : Replication::Server
+  # Starts *service* with the term's replication server, see #run. Accepts
+  # followers before clients, so that the leader trusts the PROXY headers of
+  # the connections they forward as soon as possible.
+  private def start_serving(service : Service) : Replication::Server
     replicator = new_replicator
-    @listener.set(bind_listener)
+    listener = bind_listener
     begin
-      yield replicator
+      service.start(replicator)
+      if (socket = listener) && !@stopping.get
+        spawn(name: "Replication listener") { replicator.listen(socket) }
+        listener = nil # the listener fiber owns the socket
+      end
+      service.accept_clients
     ensure
-      @listener.swap(nil).try &.close # #broker_started didn't take it
+      listener.try &.close
     end
     replicator
   end
@@ -67,18 +72,6 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     TCPServer.new(bind, @config.clustering_port)
   rescue ex : Socket::BindError
     abort "Error: #{ex.message}"
-  end
-
-  # Accepts followers before clients, so that the leader trusts the PROXY
-  # headers of the connections they forward as soon as possible
-  def broker_started : Nil
-    socket = @listener.swap(nil) || return
-    replicator = @replicator.get
-    if replicator.nil? || @stopping.get
-      socket.close
-    else
-      spawn(name: "Replication listener") { replicator.listen(socket) }
-    end
   end
 
   # Disconnects the followers and stores the checksums, after the broker's
@@ -111,10 +104,10 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     uri.to_s
   end
 
-  def shutdown(& : -> _) : Nil
+  def shutdown : Nil
     @stopping.set(true)
     begin
-      yield
+      @service.get.try &.close
     ensure
       stop
       close_replicator

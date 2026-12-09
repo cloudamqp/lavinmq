@@ -24,21 +24,21 @@ private class EarlyReturnRunner < LavinMQ::Runner
   getter? stopped = false
   getter started = Channel(Nil).new
   @stopping = Channel(Nil).new
+  @service : LavinMQ::Service?
 
-  def run(& : LavinMQ::Clustering::Replication::Replicator? -> _)
-    yield nil
+  def run(service : LavinMQ::Service) : Nil
+    @service = service
+    service.start(nil)
+    service.accept_clients
     @started.close
     @stopping.receive?
   end
 
-  def shutdown(& : -> _) : Nil
+  def shutdown : Nil
     @stopping.close
-    yield
+    @service.try &.close
     sleep 200.milliseconds
     @stopped = true
-  end
-
-  def broker_started : Nil
   end
 
   def write_metrics(writer) : Nil
