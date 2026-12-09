@@ -112,13 +112,26 @@ private class EarlyReturnRunner < LavinMQ::Runner
     @stopping.receive?
   end
 
-  private def stopping : Nil
+  def shutdown(& : -> _) : Nil
     @stopping.close
-  end
-
-  private def stop
+    yield
     sleep 200.milliseconds
     @stopped = true
+  end
+
+  def on_demote(&_block : Proc(Nil)? -> Bool) : Nil
+  end
+
+  def broker_started : Nil
+  end
+
+  def cluster_admin : LavinMQ::Clustering::ClusterAdmin?
+  end
+
+  def cluster_status : String?
+  end
+
+  def write_metrics(writer) : Nil
   end
 end
 

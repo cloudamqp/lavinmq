@@ -140,6 +140,14 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   # doesn't take that for a lost lease
   @stepping_down = Atomic(Bool).new(false)
 
+  # Membership is etcd's, and /api/cluster is the builtin backend's
+  def cluster_admin : ClusterAdmin?
+  end
+
+  # Answers as a follower
+  def cluster_status : String?
+  end
+
   private def stop
     @follow_lock.synchronize { @stopping.set(true) }
     @stopped.close

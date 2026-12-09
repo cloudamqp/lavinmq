@@ -244,7 +244,6 @@ private class RunnerCluster
     @reserved_ports.each_value &.close
     @replication_listeners.each_value &.close
     @runners.each { |r| r.shutdown { } }
-    @runners.each &.close
     @dirs.each { |d| FileUtils.rm_rf d }
   end
 end
