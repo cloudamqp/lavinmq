@@ -262,7 +262,12 @@ module LavinMQ
       end
 
       def vhosts(user : Auth::BaseUser) : Array(VHost)
-        @server.vhosts.values.select do |v|
+        Controller.vhosts(@server, user)
+      end
+
+      # The vhosts *user* may view
+      def self.vhosts(server : LavinMQ::Server, user : Auth::BaseUser) : Array(VHost)
+        server.vhosts.values.select do |v|
           full_view_vhosts_access = user.tags.any? { |t| t.administrator? || t.monitoring? }
           amqp_access = user.permissions.has_key?(v.name)
           full_view_vhosts_access || (amqp_access && !user.tags.empty?)
