@@ -251,7 +251,7 @@ module LavinMQ
       # Set by the fiber that starts or stops the broker, read by request fibers
       @server = Atomic(LavinMQ::Server?).new(nil)
 
-      def initialize(server : LavinMQ::Server?, *, @require_authentication : Bool, @runner : LavinMQ::Runner)
+      def initialize(@runner : LavinMQ::Runner, server : LavinMQ::Server?, *, @require_authentication : Bool)
         @server.set(server)
         register_routes
       end
