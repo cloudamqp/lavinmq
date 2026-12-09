@@ -19,6 +19,12 @@ module LavinMQ
       }
     {% end %}
 
+    # Listen backlog for client and clustering listeners. The stdlib default,
+    # Socket::SOMAXCONN, is 128, which overflows when thousands of clients
+    # reconnect at once, e.g. after a restart or failover. The kernel caps it
+    # at net.core.somaxconn, 4096 by default since Linux 5.4.
+    BACKLOG = 4096
+
     RETRY_DELAY     = 10.milliseconds
     RETRY_DELAY_MAX = 1.second
 
