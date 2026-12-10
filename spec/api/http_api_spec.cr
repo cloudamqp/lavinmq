@@ -42,6 +42,20 @@ describe LavinMQ::HTTP::Server do
   end
 
   describe "GET /api/overview" do
+    it "states the clustering backend in effect" do
+      with_http_server do |http, _|
+        config = LavinMQ::Config.instance
+        JSON.parse(http.get("/api/overview").body)["clustering"].should eq JSON.parse(%({"enabled":false,"backend":null}))
+        config.clustering = true
+        config.clustering_seeds = "localhost:5680"
+        JSON.parse(http.get("/api/overview").body)["clustering"].should eq JSON.parse(%({"enabled":true,"backend":"builtin"}))
+        config.clustering_seeds = ""
+        JSON.parse(http.get("/api/overview").body)["clustering"].should eq JSON.parse(%({"enabled":true,"backend":"etcd"}))
+      ensure
+        config.try &.clustering = false
+      end
+    end
+
     it "is sent with Content-Length instead of chunked" do
       with_http_server do |http, _|
         response = http.get("/api/overview")

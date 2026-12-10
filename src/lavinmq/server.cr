@@ -33,7 +33,7 @@ module LavinMQ
       @flow.get(:acquire)
     end
 
-    @replicator : Clustering::Replicator?
+    @replicator : Clustering::Replication::Replicator?
     @log_exchange_channel : Channel(::Log::Entry)?
     Log = LavinMQ::Log.for "server"
 
@@ -63,25 +63,19 @@ module LavinMQ
     getter persister : Persister
 
     def followers
-      @replicator.try(&.followers) || Array(Clustering::Follower).new
+      @replicator.try(&.followers) || Array(Clustering::Replication::Follower).new
     end
 
     def syncing_followers
-      @replicator.try(&.syncing_followers) || Array(Clustering::Follower).new
+      @replicator.try(&.syncing_followers) || Array(Clustering::Replication::Follower).new
     end
 
     def all_followers
-      @replicator.try(&.all_followers) || Array(Clustering::Follower).new
+      @replicator.try(&.all_followers) || Array(Clustering::Replication::Follower).new
     end
 
-    def stop
-      return if @closed.swap(true)
-      close_log_exchange
-      @persister.close
-      @vhosts.close
-      @replicator.try &.clear
-      @authenticator.try &.cleanup
-      Fiber.yield
+    def follower_address?(address : String) : Bool
+      @replicator.try(&.follower_address?(address)) || false
     end
 
     def connections : Array(Client)
@@ -117,10 +111,19 @@ module LavinMQ
 
     def close
       return if @closed.swap(true)
+      # Can lose leadership while closing, e.g. while handing it over
+      @replicator.try &.broker_closing
       close_log_exchange
       @persister.close
       Log.debug { "Closing vhosts" }
       @vhosts.close
+      @authenticator.cleanup
+      # Closing writes files too. Unless the followers have acked them, a
+      # leadership transfer target counts as behind once it disconnects to
+      # campaign, and is taken out of the ISR before it gets this node's vote.
+      # Nothing is acknowledged from here on, so the ISR isn't written: that
+      # would wait for a coordinator that may be unreachable.
+      @replicator.try &.wait_for_acks(5.seconds)
     end
 
     private def close_log_exchange

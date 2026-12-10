@@ -5,11 +5,13 @@ require "random/secure"
 require "sync/exclusive"
 
 module LavinMQ::Clustering
-  class EtcdCoordinator < Coordinator
+  class EtcdCoordinator
+    include Coordinator
+
     Log = LavinMQ::Log.for "clustering.etcd_coordinator"
 
     # Reads happen on every update_isr (cold path: follower join/leave) but are
-    # already serialized by Clustering::Server's @lock; the write happens once
+    # already serialized by Clustering::Replication::Server's @lock; the write happens once
     # per leadership term. No concurrent readers to parallelize, so Exclusive
     # (Mutex) over Shared (RWLock). Keeps ElectionLeader a struct: the value is
     # an immutable record, so get returns a safe value-copy.
@@ -28,12 +30,16 @@ module LavinMQ::Clustering
       leader
     end
 
+    # Raises StaleLeadership once the election this node won is gone, e.g.
+    # its lease expired
     def update_isr(synced_node_ids : Set(Int32)) : Nil
       leader = @election_leader.get
-      raise Etcd::StaleLeadership.new(leader_key) unless leader && leader.election == leader_key
+      raise StaleLeadership.new("Not the leader for election #{leader_key}") unless leader && leader.election == leader_key
 
       ids = synced_node_ids.map(&.to_s(36)).join(",")
       @etcd.put_if_election_leader(isr_key, ids, leader)
+    rescue ex : Etcd::StaleLeadership
+      raise StaleLeadership.new(ex.message, cause: ex)
     end
 
     # The current in-sync replica set, or nil if none has been recorded yet (a
@@ -43,7 +49,7 @@ module LavinMQ::Clustering
     end
 
     # Yield the parsed ISR set on every change to the ISR key (nil when the key
-    # is deleted), until the block breaks. Used by the Controller to wait for
+    # is deleted), until the block breaks. Used by the Runner to wait for
     # this node to (re)appear in the ISR before serving as leader.
     def watch_isr(&)
       @etcd.watch(isr_key) do |value|
@@ -51,7 +57,15 @@ module LavinMQ::Clustering
       end
     end
 
+    # Whether the builtin backend has taken the cluster over, see
+    # MIGRATED_ETCD_ISR
+    def migrated? : Bool
+      @etcd.get(isr_key) == MIGRATED_ETCD_ISR
+    end
+
+    # MIGRATED_ETCD_ISR has no nodes in it
     private def parse_isr(raw : String) : Set(Int32)
+      return Set(Int32).new if raw == MIGRATED_ETCD_ISR
       # Sized to the id count (commas + 1) to avoid rehashing; split's block
       # form and adding straight to the set skip the intermediate arrays the
       # split + map + to_set chain would allocate.

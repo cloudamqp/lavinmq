@@ -1,15 +1,36 @@
+require "./runner"
+
 module LavinMQ
-  class StandaloneRunner
-    # Yields to the block immediately, then blocks until stop is called.
-    def run(&)
-      yield
-      @stop_channel.receive?
+  class StandaloneRunner < Runner
+    @service = Atomic(Service?).new(nil)
+    # Set before #shutdown reads the service, which #run stores before it
+    # reads this, so the service is either not started or closed
+    @shutting_down = Atomic(Bool).new(false)
+    @stopped = Channel(Nil).new
+
+    def run(service : Service) : Nil
+      @service.set(service)
+      unless @shutting_down.get
+        service.start(nil)
+        service.accept_clients
+      end
+      @stopped.receive?
     end
 
-    def stop
-      @stop_channel.close
+    def shutdown : Nil
+      @shutting_down.set(true)
+      @service.get.try &.close
+    ensure
+      @stopped.close
     end
 
-    @stop_channel = Channel(Nil).new
+    def cluster_admin : Clustering::ClusterAdmin?
+    end
+
+    def cluster_status : String?
+    end
+
+    def write_metrics(writer) : Nil
+    end
   end
 end

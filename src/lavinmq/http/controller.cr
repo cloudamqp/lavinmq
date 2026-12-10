@@ -226,6 +226,10 @@ module LavinMQ
         halt(context, 403, {error: "forbidden", reason: message})
       end
 
+      private def conflict(context, message)
+        halt(context, 409, {error: "conflict", reason: message})
+      end
+
       private def precondition_failed(context, message = "Precondition failed")
         halt(context, 412, {error: "precondition_failed", reason: message})
       end
@@ -262,7 +266,12 @@ module LavinMQ
       end
 
       def vhosts(user : Auth::BaseUser) : Array(VHost)
-        @server.vhosts.values.select do |v|
+        Controller.vhosts(@server, user)
+      end
+
+      # The vhosts *user* may view
+      def self.vhosts(server : LavinMQ::Server, user : Auth::BaseUser) : Array(VHost)
+        server.vhosts.values.select do |v|
           full_view_vhosts_access = user.tags.any? { |t| t.administrator? || t.monitoring? }
           amqp_access = user.permissions.has_key?(v.name)
           full_view_vhosts_access || (amqp_access && !user.tags.empty?)

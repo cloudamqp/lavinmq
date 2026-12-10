@@ -1,38 +1,29 @@
 require "log"
 require "file"
 require "systemd"
-require "./server"
 require "../stdlib/io_buffered"
 require "../stdlib/fiber"
-require "./amqp/server"
-require "./mqtt/server"
-require "./http/http_server"
-require "./http/metrics_server"
+require "./broker_service"
+require "./client_listeners"
 require "./data_dir_lock"
 require "./pidfile"
-require "./etcd"
-require "./clustering/controller"
-require "./clustering/etcd_coordinator"
+require "./clustering/runner"
 require "./standalone_runner"
-require "./definitions"
-require "../stdlib/openssl_on_server_name"
 
 module LavinMQ
   class Launcher
     Log              = LavinMQ::Log.for "launcher"
     SHUTDOWN_TIMEOUT = 10.seconds
-    @amqp_tls_context : OpenSSL::SSL::Context::Server?
-    @mqtt_tls_context : OpenSSL::SSL::Context::Server?
-    @http_tls_context : OpenSSL::SSL::Context::Server?
     @first_shutdown_attempt = true
+    # Closed once #run has returned
     @run_done = Channel(Nil).new
     @data_dir_lock : DataDirLock?
-    @closed = false
-    @replicator : Clustering::Server?
-    @server : LavinMQ::Server?
-    @amqp_server : LavinMQ::AMQP::Server?
-    @mqtt_server : LavinMQ::MQTT::Server?
-    @metrics_server : LavinMQ::HTTP::MetricsServer?
+    # Set when #stop starts, from the shutdown fiber, read by #run
+    @closed = Atomic(Bool).new(false)
+    # Closed when #stop is done
+    @stopped = Channel(Nil).new
+    @runner : Runner
+    @service : BrokerService
 
     def initialize(@config : Config)
       print_environment_info
@@ -47,69 +38,50 @@ module LavinMQ
       acquire_data_dir_lock if @config.data_dir_lock?
       print_data_dir_read_ahead
 
-      @metrics_server = LavinMQ::HTTP::MetricsServer.new unless @config.metrics_http_port == -1
-
-      if @config.clustering?
-        etcd = Etcd.new(@config.clustering_etcd_endpoints)
-        coordinator = Clustering::EtcdCoordinator.new(@config, etcd)
-        @runner = controller = Clustering::Controller.new(@config, etcd, coordinator, @metrics_server)
-        @replicator = Clustering::Server.new(@config, coordinator, controller.id)
-      else
-        @runner = StandaloneRunner.new
-      end
-
-      if @config.tls_configured?
-        @amqp_tls_context = create_tls_context
-        @mqtt_tls_context = create_tls_context
-        @http_tls_context = create_tls_context
-        warn_if_ktls_unavailable if @config.tls_ktls?
-      end
-      setup_sni_callbacks
+      listeners = ClientListeners.new(@config)
+      @runner = if @config.clustering?
+                  Clustering::Runner.create(@config, listeners)
+                else
+                  StandaloneRunner.new
+                end
+      @service = BrokerService.new(@config, @runner, listeners)
       setup_signal_traps
       GCPauseRecorder.install
     end
 
-    private def start : self
-      started_at = Time.instant
-      @server = server = LavinMQ::Server.new(@config, @replicator)
-      load_definitions(server)
-      server.start_log_exchange
-      @amqp_server = amqp_server = LavinMQ::AMQP::Server.new(server, @config)
-      @mqtt_server = mqtt_server = LavinMQ::MQTT::Server.new(server, @config)
-      @http_server = http_server = LavinMQ::HTTP::Server.new(server, amqp_server, mqtt_server)
-      start_listeners(amqp_server, mqtt_server, http_server)
-      @metrics_server.try &.leader = server
-      SystemD.notify_ready
-      Fiber.yield # Yield to let listeners spawn before logging startup time
-      Log.info { "Finished startup in #{(Time.instant - started_at).total_seconds}s" }
-      self
-    rescue ex : Socket::BindError | HTTP::ControlSocketError
-      stop
-      abort "Error: #{ex.message}"
-    end
-
     def run
-      start_metrics_server
-      @runner.run do
-        start
+      begin
+        @service.bind
+      rescue ex
+        @service.close
+        abort "Error: #{ex.message}"
       end
-      @replicator.try &.close
+      begin
+        @runner.run(@service)
+      rescue ex : Socket::BindError # from the service's startup
+        stop
+        abort "Error: #{ex.message}"
+      end
+      # The runner returns once a shutdown has started, e.g. when its lease
+      # expires meanwhile, and the broker may still be closing, so the data
+      # dir stays locked until the shutdown is done
+      @stopped.receive? if @closed.get
+      @service.close
       @data_dir_lock.try &.release
     ensure
       @run_done.close
     end
 
     def stop
-      return if @closed
-      @closed = true
-      Log.warn { "Stopping" }
-      SystemD.notify_stopping
-      @http_server.try &.close rescue nil
-      @amqp_server.try &.close rescue nil
-      @mqtt_server.try &.close rescue nil
-      @server.try &.close rescue nil
-      @metrics_server.try &.close rescue nil
-      @runner.stop
+      return if @closed.swap(true)
+      begin
+        Log.warn { "Stopping" }
+        SystemD.notify_stopping
+        @runner.shutdown
+        @service.close # if the runner didn't have it yet
+      ensure
+        @stopped.close
+      end
     end
 
     # Exits if another process holds the lock, before the server or the
@@ -187,81 +159,6 @@ module LavinMQ
       nil
     end
 
-    private def load_definitions(amqp_server)
-      path = @config.load_definitions
-      return if path.empty?
-      GlobalDefinitions.import_from_file(path, amqp_server)
-    rescue File::NotFoundError
-      Log.error { "Failed to load definitions: file '#{path}' does not exist" }
-      exit 1
-    rescue File::AccessDeniedError
-      Log.error { "Failed to load definitions: cannot read '#{path}': permission denied" }
-      exit 1
-    rescue ex : JSON::ParseException
-      Log.error { "Failed to load definitions: invalid JSON in '#{path}': #{ex.message}" }
-      exit 1
-    rescue ex
-      Log.error(exception: ex) { "Failed to load definitions from '#{path}'" }
-      exit 1
-    end
-
-    # Bound once, before the node knows its role, and kept until shutdown so
-    # that the port isn't rebound when a follower becomes leader
-    private def start_metrics_server
-      return unless metrics_server = @metrics_server
-      metrics_server.bind_tcp(@config.metrics_http_bind, @config.metrics_http_port)
-      spawn(name: "HTTP metrics listener") do
-        metrics_server.listen
-      end
-    rescue ex : Socket::BindError
-      stop
-      abort "Error: #{ex.message}"
-    end
-
-    private def start_listeners(amqp_server, mqtt_server, http_server)
-      bind_listeners(amqp_server, @config.amqp_bind, @config.amqp_port, @config.amqps_port, @amqp_tls_context, @config.unix_path)
-      bind_listeners(mqtt_server, @config.mqtt_bind, @config.mqtt_port, @config.mqtts_port, @mqtt_tls_context, @config.mqtt_unix_path)
-      bind_listeners(http_server, @config.http_bind, @config.http_port, @config.https_port, @http_tls_context, @config.http_unix_path)
-      http_server.bind_internal_unix
-
-      unless amqp_server.listeners.empty?
-        spawn(name: "AMQP listener") do
-          amqp_server.listen
-        end
-      end
-      unless mqtt_server.listeners.empty?
-        spawn(name: "MQTT listener") do
-          mqtt_server.listen
-        end
-      end
-      if clustering_bind = @config.clustering_bind
-        if replicator = @replicator
-          clustering_server = bind_clustering_listener(clustering_bind, @config.clustering_port)
-          spawn(name: "Clustering listener") { replicator.listen(clustering_server) }
-        end
-      end
-      spawn(name: "HTTP listener") do
-        http_server.listen
-      end
-    end
-
-    private def bind_clustering_listener(bind, port)
-      TCPServer.new(bind, port)
-    rescue ex : Socket::BindError
-      abort "Error: #{ex.message}"
-    end
-
-    # Binds the plain TCP, TLS and unix listeners a server is configured for.
-    # Works for any server exposing bind_tcp/bind_tls/bind_unix (the protocol
-    # servers and the HTTP server).
-    private def bind_listeners(server, bind, port, tls_port, tls_context, unix_path)
-      server.bind_tcp(bind, port) if port > 0
-      if tls_port > 0 && (ctx = tls_context)
-        server.bind_tls(bind, tls_port, ctx)
-      end
-      server.bind_unix(unix_path) unless unix_path.empty?
-    end
-
     private def dump_debug_info
       puts "GC"
       ps = GC.prof_stats
@@ -321,48 +218,29 @@ module LavinMQ
     rescue ex : Config::Error
       Log.warn { "Invalid configuration, keeping the running configuration: #{ex.message}" }
     else
-      reload_tls
-      reload_authenticator
-    end
-
-    private def reload_tls
-      reload_tls_context
-    rescue ex
-      Log.error { "Could not apply TLS changes on reload, a restart is required: #{ex.message}" }
-    end
-
-    private def reload_authenticator
-      @server.try &.authenticator.reload(@config)
-    rescue ex
-      Log.error(exception: ex) { "Could not apply authentication changes on reload, a restart is required: #{ex.message}" }
+      @service.reload
     end
 
     private def shutdown_server
       if @first_shutdown_attempt
         @first_shutdown_attempt = false
         stop
+        # The process exits once #run has returned. Exiting from here
+        # instead closes the log while #run, or this, could still log.
+        select
+        when @run_done.receive?
+          return
+        when timeout(SHUTDOWN_TIMEOUT)
+          Log.warn { "Shutdown didn't finish in #{SHUTDOWN_TIMEOUT.total_seconds}s, exiting" }
+        end
         Log.info { "Fibers: " }
         Fiber.list { |f| Log.info { f.inspect } }
-        # A started node closes the replicator when #run returns, then the main
-        # fiber exits. Exiting from here before that closes the log backend
-        # while it may still be logging. A follower has nothing to close.
-        return if @server && run_finished?
         Fiber.yield
         exit 0
       else
         Log.info { "Fibers: " }
         Fiber.list { |f| Log.info { f.inspect } }
         exit 1
-      end
-    end
-
-    private def run_finished? : Bool
-      select
-      when @run_done.receive?
-        true
-      when timeout(SHUTDOWN_TIMEOUT)
-        Log.warn { "Shutdown didn't finish in #{SHUTDOWN_TIMEOUT.total_seconds}s, exiting" }
-        false
       end
     end
 
@@ -373,108 +251,6 @@ module LavinMQ
       Signal::INT.trap { shutdown_server }
       Signal::TERM.trap { shutdown_server }
       Signal::SEGV.reset # Let the OS generate a coredump
-    end
-
-    private def create_tls_context
-      ctx = OpenSSL::SSL::Context::Server.new
-      configure_tls_context(ctx)
-      ctx
-    rescue e : OpenSSL::Error
-      Log.error { "Failed to initiate the OpenSSL context: #{e.message}" }
-      exit 1
-    end
-
-    private def warn_if_ktls_unavailable
-      {% if flag?(:linux) && compare_versions(LibSSL::OPENSSL_VERSION, "3.0.0") >= 0 %}
-        unless File.exists?("/sys/module/tls")
-          Log.warn { "Kernel TLS module not loaded, kTLS will not be available (run: modprobe tls)" }
-        end
-      {% end %}
-    end
-
-    private def reload_tls_context
-      if @config.tls_configured? && @amqp_tls_context.nil?
-        Log.warn { "Enabling TLS requires a restart to take effect" }
-        return
-      end
-      if !@config.tls_configured? && @amqp_tls_context
-        Log.warn { "Disabling TLS requires a restart to take effect" }
-        return
-      end
-      {@amqp_tls_context, @mqtt_tls_context, @http_tls_context}.each do |ctx|
-        next if ctx.nil?
-        configure_tls_context(ctx)
-      end
-    rescue e : OpenSSL::Error
-      Log.error { "Failed to reload the OpenSSL context, keeping previous configuration: #{e.message}" }
-    end
-
-    private def configure_tls_context(ctx : OpenSSL::SSL::Context::Server)
-      case @config.tls_min_version
-      when "1.0"
-        ctx.remove_options(OpenSSL::SSL::Options::NO_TLS_V1_2 |
-                           OpenSSL::SSL::Options::NO_TLS_V1_1 |
-                           OpenSSL::SSL::Options::NO_TLS_V1)
-      when "1.1"
-        ctx.remove_options(OpenSSL::SSL::Options::NO_TLS_V1_2 | OpenSSL::SSL::Options::NO_TLS_V1_1)
-        ctx.add_options(OpenSSL::SSL::Options::NO_TLS_V1)
-      when "1.2", ""
-        ctx.remove_options(OpenSSL::SSL::Options::NO_TLS_V1_2)
-        ctx.add_options(OpenSSL::SSL::Options::NO_TLS_V1_1 | OpenSSL::SSL::Options::NO_TLS_V1)
-      when "1.3"
-        ctx.add_options(OpenSSL::SSL::Options::NO_TLS_V1_2)
-      else
-        Log.warn { "Unrecognized @config value for tls_min_version: '#{@config.tls_min_version}'" }
-      end
-      ctx.certificate_chain = @config.tls_cert_path
-      ctx.private_key = @config.tls_key_path.empty? ? @config.tls_cert_path : @config.tls_key_path
-      ctx.ciphers = @config.tls_ciphers unless @config.tls_ciphers.empty?
-      ctx.cipher_suites = @config.tls_ciphersuites unless @config.tls_ciphersuites.empty?
-      if @config.tls_prefer_server_ciphers?
-        ctx.add_options(OpenSSL::SSL::Options::CIPHER_SERVER_PREFERENCE)
-      else
-        ctx.remove_options(OpenSSL::SSL::Options::CIPHER_SERVER_PREFERENCE)
-      end
-      if @config.tls_ktls?
-        {% if OpenSSL::SSL::Options.has_constant?(:ENABLE_KTLS) %}
-          ctx.add_options(OpenSSL::SSL::Options::ENABLE_KTLS)
-        {% end %}
-      end
-      reload_ssl_keylog(ctx)
-    end
-
-    private def reload_ssl_keylog(ctx)
-      keylog_file = @config.tls_keylog_file
-      keylog_file = ENV.fetch("SSLKEYLOGFILE", "") if keylog_file.empty?
-      if keylog_file.empty?
-        ctx.keylog_file = nil
-      else
-        ctx.keylog_file = keylog_file
-        Log.info { "SSL keylog enabled, writing to #{keylog_file}" }
-      end
-    end
-
-    private def setup_sni_callbacks
-      setup_sni_callbacks_for(@amqp_tls_context, :amqp, "AMQP")
-      setup_sni_callbacks_for(@mqtt_tls_context, :mqtt, "MQTT")
-      setup_sni_callbacks_for(@http_tls_context, :http, "HTTP")
-    end
-
-    # The servername callback swaps in the SNI host's context, which carries
-    # the certificate and mTLS settings. The TLS version comes from the
-    # listener, and the listener's cipher settings are set when Config builds
-    # the SNI contexts, so the listener's TLS settings apply to every SNI host.
-    private def setup_sni_callbacks_for(ctx : OpenSSL::SSL::Context::Server?, protocol : Symbol, label : String) : Nil
-      return unless ctx
-      ctx.on_server_name do |hostname|
-        if sni_host = @config.sni_manager.get_host(hostname)
-          Log.debug { "SNI (#{label}): Using certificate for hostname '#{hostname}'" }
-          sni_host.tls_context(protocol)
-        else
-          Log.debug { "SNI (#{label}): No specific certificate for '#{hostname}', using default" }
-          nil
-        end
-      end
     end
   end
 end
