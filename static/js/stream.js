@@ -75,7 +75,10 @@ loadMoreConsumersBtn.addEventListener('click', (e) => {
 })
 
 function handleQueueState (state, pausedReason) {
-  document.getElementById('q-state').textContent = state
+  const badge = document.createElement('span')
+  badge.className = `state-badge state-badge-${state}`
+  badge.textContent = state
+  document.getElementById('q-state').replaceChildren(badge)
   Helpers.showStateReason(state, pausedReason)
   switch (state) {
     case 'paused':
@@ -118,11 +121,11 @@ function updateQueue (all, signal) {
       }
       if (all || !detailsRendered) {
         detailsRendered = true
-        let features = ''
-        features += item.durable ? ' <span title="Durable">D</span>' : ''
-        features += item.auto_delete ? ' <span title="Auto delete">AD</span>' : ''
-        features += item.exclusive ? ' <span title="Exclusive">E</span>' : ''
-        document.getElementById('q-features').innerHTML = features
+        const features = []
+        if (item.durable) features.push('Durable')
+        if (item.auto_delete) features.push('Auto delete')
+        if (item.exclusive) features.push('Exclusive')
+        document.getElementById('q-features').innerText = features.join(', ')
         document.querySelector('#pagename-label').textContent = queue + ' in virtual host ' + item.vhost
         document.querySelector('.queue').textContent = queue
         if (item.policy) {

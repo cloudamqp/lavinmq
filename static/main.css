@@ -1881,6 +1881,11 @@ th.group.last {
   grid-template-columns: repeat(3, 1fr);
 }
 
+/* For actions that come and go: the boxes share the row between them */
+.actionbar-grid.actionbar-grid-auto {
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+}
+
 .actionbar-box {
   display: flex;
   flex-direction: column;
