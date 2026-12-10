@@ -22,7 +22,6 @@ module LavinMQ
     @amqp_server : LavinMQ::AMQP::Server?
     @mqtt_server : LavinMQ::MQTT::Server?
     @http_server : LavinMQ::HTTP::Server?
-    @brokers : ClientListeners::Brokers?
     # The broker's API while this node serves, a follower's 503 otherwise
     @control_socket : HTTP::ControlSocket
     @metrics_server : HTTP::MetricsServer?
@@ -74,19 +73,20 @@ module LavinMQ
       server.start_log_exchange
       @amqp_server = amqp_server = LavinMQ::AMQP::Server.new(server, @config)
       @mqtt_server = mqtt_server = LavinMQ::MQTT::Server.new(server, @config)
-      @http_server = http_server = LavinMQ::HTTP::Server.new(server, amqp_server, mqtt_server, @runner,
+      @http_server = LavinMQ::HTTP::Server.new(server, amqp_server, mqtt_server, @runner,
         @control_socket.path)
-      @brokers = ClientListeners::Brokers.new(amqp_server, mqtt_server, http_server)
     end
 
     def accept_clients : Nil
       server = @server || return
-      brokers = @brokers || return
-      @client_listeners.serve(brokers)
+      amqp_server = @amqp_server || return
+      mqtt_server = @mqtt_server || return
+      http_server = @http_server || return
+      @client_listeners.serve(amqp_server, mqtt_server, http_server)
       # If it couldn't be bound when the process started, e.g. while another
       # node on this machine had it
       @control_socket.bind
-      @control_socket.api = brokers.http.handler
+      @control_socket.api = http_server.handler
       @metrics_server.try &.broker = server
       SystemD.notify_ready
       Fiber.yield # Yield to let listeners spawn before logging startup time
@@ -102,7 +102,7 @@ module LavinMQ
     def close : Nil
       return if @closed.swap(true)
       @control_socket.api = nil
-      @client_listeners.serve(nil)
+      @client_listeners.stop_serving
       @http_server.try &.close rescue nil
       @amqp_server.try &.close rescue nil
       @mqtt_server.try &.close rescue nil
