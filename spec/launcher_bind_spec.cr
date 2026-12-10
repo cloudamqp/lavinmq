@@ -46,7 +46,7 @@ private class EarlyReturnRunner < LavinMQ::Runner
 end
 
 describe LavinMQ::Launcher do
-  it "aborts startup when the AMQP listener can not bind" do
+  it "aborts startup when the AMQP listener can not bind, closing what it bound" do
     blocker = TCPServer.new("127.0.0.1", 0)
     with_datadir do |data_dir|
       launcher : LavinMQ::Launcher? = nil
@@ -67,6 +67,7 @@ describe LavinMQ::Launcher do
       expect_raises(SpecExit, /Exiting with code 1/) do
         launcher.run
       end
+      File.exists?(config.control_unix_path).should be_false
     ensure
       launcher.try &.stop
     end
