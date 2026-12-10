@@ -76,31 +76,53 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     when lost.receive? then replicator.fence
     else
     end
-    listener = bind_listener
     begin
       service.start(replicator)
-      if (socket = listener) && !@stopping.get
-        spawn(name: "Replication listener") { replicator.listen(socket) }
-        listener = nil # the listener fiber owns the socket
-      end
+      @accepting_followers.set(true) unless @stopping.get
       service.accept_clients
     ensure
       started.close
-      listener.try &.close
     end
     replicator
   end
 
-  private def bind_listener : TCPServer?
-    bind = @config.clustering_bind || return
-    TCPServer.new(bind, @config.clustering_port)
-  rescue ex : Socket::BindError
-    abort "Error: #{ex.message}"
+  # Bound once, followers connect to it whenever this node leads
+  @replication_listener = Atomic(TCPServer?).new(nil)
+  # Open while this node leads and its broker has started, followers wait in
+  # the listen backlog until then
+  @accepting_followers = BoolChannel.new(false)
+
+  # Binds the replication listener, unless #run did already
+  def bind : Nil
+    return if @replication_listener.get
+    server = TCPServer.new(@config.clustering_bind, @config.clustering_port)
+    unless @replication_listener.compare_and_set(nil, server)[1]
+      server.close
+      return
+    end
+    Log.info { "Bound replication to #{server.local_address}" }
+    spawn(name: "Replication listener") { accept_followers(server) }
+  end
+
+  private def accept_followers(server : TCPServer) : Nil
+    AcceptLoop.each(server, "Replication listener", @accepting_followers) do |socket|
+      if replicator = @replicator.get
+        replicator.accept(socket)
+      else
+        socket.close
+      end
+    end
+  end
+
+  private def close_replication_listener : Nil
+    @replication_listener.swap(nil).try &.close
+    @accepting_followers.set(true) # so its accept loop sees it closed
   end
 
   # Disconnects the followers and stores the checksums, after the broker's
   # last writes
   private def close_replicator : Nil
+    @accepting_followers.set(false)
     @replicator.swap(nil).try &.close
   end
 
@@ -134,6 +156,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     ensure
       stop
       close_replicator
+      close_replication_listener
     end
   end
 

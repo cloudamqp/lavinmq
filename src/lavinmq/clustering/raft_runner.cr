@@ -129,6 +129,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   # Returns once the node is stopped.
   def run(service : Service) : Nil
     @service.set(service)
+    bind
     start_node
     loop do
       await_promotion || break
@@ -147,6 +148,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     hand_over_leadership
     @stop_signal.close
     @node.close
+    @coordination_listener.get.try &.close # if the node never ran
   end
 
   def cluster_status : String?
@@ -329,10 +331,23 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     @node.member?(node_id)
   end
 
+  # Bound with the replication listener, served by the raft node
+  @coordination_listener = Atomic(TCPServer?).new(nil)
+
+  # Binds the raft port too, unless #run did already
+  def bind : Nil
+    super
+    return if @coordination_listener.get
+    server = TCPServer.new(@config.clustering_bind, @config.clustering_coordination_port)
+    server.close unless @coordination_listener.compare_and_set(nil, server)[1]
+  rescue ex
+    close_replication_listener
+    raise ex
+  end
+
   private def start_node : Nil
-    @node.run(TCPServer.new(@config.clustering_bind, @config.clustering_coordination_port), @config.clustering_secret)
-  rescue ex : Socket::BindError
-    abort "Error: #{ex.message}"
+    server = @coordination_listener.get || raise "Raft port not bound"
+    @node.run(server, @config.clustering_secret)
   end
 
   # Switch leader to replicate from whenever the leader changes, until this

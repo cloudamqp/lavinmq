@@ -52,6 +52,7 @@ module LavinMQ
     def run
       begin
         @service.bind
+        @runner.bind
       rescue ex
         @service.close
         abort "Error: #{ex.message}"

@@ -8,6 +8,11 @@ module LavinMQ
   #
   # The Launcher calls #run in one fiber and #shutdown from another.
   abstract class Runner
+    # Binds the ports the runner listens on itself, at startup, so that a
+    # port in use stops the process before it joins a cluster
+    def bind : Nil
+    end
+
     # Starts *service* whenever this node is to serve, and stops it when it
     # stops leading. Returns once #shutdown has started, at the latest when
     # it gives up the node's role.

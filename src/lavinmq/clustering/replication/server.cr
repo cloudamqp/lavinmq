@@ -367,8 +367,14 @@ module LavinMQ
         Log.info { "Listening on #{server.local_address}" }
 
         AcceptLoop.each(server, "Replication listener") do |socket|
-          spawn(name: "Replication follower") { handle_socket(socket) }
+          accept(socket)
         end
+      end
+
+      # Serves a follower that connected to the runner's replication listener
+      def accept(socket : TCPSocket) : Nil
+        return socket.close if fenced?
+        spawn(name: "Replication follower") { handle_socket(socket) }
       end
 
       private def handle_socket(socket : TCPSocket)

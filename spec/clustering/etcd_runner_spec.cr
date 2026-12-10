@@ -355,6 +355,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     config1.data_dir = "/tmp/isr-stepdown1"
     config1.clustering_etcd_endpoints = "localhost:12379"
     config1.clustering_advertised_uri = "tcp://localhost:5683"
+    config1.clustering_port = 0
     # A follower's proxies would bind the default ports, and forward to the
     # leader's, the same ones on this host, until out of file descriptors
     config1.amqp_port = config1.mqtt_port = config1.http_port = 0
@@ -365,6 +366,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     config2.data_dir = "/tmp/isr-stepdown2"
     config2.clustering_etcd_endpoints = "localhost:12379"
     config2.clustering_advertised_uri = "tcp://localhost:5684"
+    config2.clustering_port = 0
     config2.amqp_port = config2.mqtt_port = config2.http_port = 0
     FileUtils.rm_rf config2.data_dir
     runner2 = LavinMQ::Clustering::EtcdRunner.new(config2, no_route)
@@ -543,6 +545,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.data_dir = data_dir
       config.clustering_etcd_endpoints = "localhost:12379"
       config.clustering_advertised_uri = "tcp://localhost:5685"
+      config.clustering_port = 0
       runner = LavinMQ::Clustering::EtcdRunner.new(config, no_route)
       LavinMQ::Etcd.new("localhost:12379").put("lavinmq/isr", (runner.id + 1).to_s(36))
       done = Channel(Int32?).new(1)
@@ -573,6 +576,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.data_dir = data_dir
       config.clustering_etcd_endpoints = "localhost:12379"
       config.clustering_advertised_uri = "tcp://localhost:5698"
+      config.clustering_port = 0
       runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_route)
       done = Channel(Int32?).new(1)
       spawn(name: "campaigning runner") do
@@ -606,6 +610,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.data_dir = data_dir
       config.clustering_etcd_endpoints = "localhost:12379"
       config.clustering_advertised_uri = "tcp://localhost:5697"
+      config.clustering_port = 0
       runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_route)
       served = Channel(Nil).new(1)
       spawn(name: "campaigning runner") do
@@ -633,6 +638,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.data_dir = data_dir
       config.clustering_etcd_endpoints = "localhost:12379"
       config.clustering_advertised_uri = "tcp://localhost:5686"
+      config.clustering_port = 0
       etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
       runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_route)
       client = LavinMQ::Clustering::Replication::Client.new(config, runner.id, "secret")
@@ -664,6 +670,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.data_dir = data_dir
       config.clustering_etcd_endpoints = "localhost:12379"
       config.clustering_advertised_uri = "tcp://localhost:5687"
+      config.clustering_port = 0
       etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
       route = RecordingRoute.new
       runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), route)
@@ -696,6 +703,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.data_dir = data_dir
       config.clustering_etcd_endpoints = "localhost:12379"
       config.clustering_advertised_uri = "tcp://localhost:5689"
+      config.clustering_port = 0
       etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
       runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_route)
       lost = Channel(Nil).new
@@ -754,6 +762,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config = LavinMQ::Config.new
       config.data_dir = data_dir
       config.clustering_advertised_uri = "tcp://localhost:5685"
+      config.clustering_port = 0
       etcd = SelfLeaderEtcd.new(config.clustering_advertised_uri.not_nil!("advertised URI not set"))
       coordinator = LavinMQ::Clustering::EtcdCoordinator.new(config, etcd)
       runner = SelfLeaderRunner.new(config, etcd, coordinator, no_route)
@@ -786,6 +795,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config = LavinMQ::Config.new
       config.data_dir = data_dir
       own_uri = config.clustering_advertised_uri = "tcp://localhost:5688"
+      config.clustering_port = 0
       etcd = ScriptedEtcd.new
       runner = SelfLeaderRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_route)
       elected = BoolChannel.new(false)
@@ -933,6 +943,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config = LavinMQ::Config.new
       config.data_dir = data_dir
       config.clustering_advertised_uri = "tcp://localhost:5689"
+      config.clustering_port = 0
       checksums = File.join(data_dir, "checksums.sha1")
       File.write(checksums, "#{Digest::SHA1.digest("a").hexstring} 1 *a\n")
       etcd = SecretlessEtcd.new
@@ -965,6 +976,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config = LavinMQ::Config.new
       config.data_dir = data_dir
       config.clustering_advertised_uri = "tcp://localhost:5689"
+      config.clustering_port = 0
       etcd = SecretlessEtcd.new
       runner = SelfLeaderRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_route)
       done = Channel(Exception?).new(1)
@@ -1092,6 +1104,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.data_dir = data_dir
       config.clustering_etcd_endpoints = "localhost:12379"
       config.clustering_advertised_uri = "tcp://localhost:5681"
+      config.clustering_port = 0
       config.clustering_etcd_lease_ttl = 30
       runner = LavinMQ::Clustering::EtcdRunner.new(config, no_route)
       lease_id = File.read(File.join(data_dir, ".clustering_id")).to_i(36)
@@ -1125,6 +1138,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.data_dir = data_dir
       config.clustering_etcd_endpoints = "localhost:12379"
       config.clustering_advertised_uri = "tcp://localhost:5681"
+      config.clustering_port = 0
       config.clustering_etcd_prefix = "migrated-#{Random::Secure.hex(4)}"
       LavinMQ::Etcd.new(config.clustering_etcd_endpoints).put("#{config.clustering_etcd_prefix}/isr", LavinMQ::Clustering::MIGRATED_ETCD_ISR)
       runner = LavinMQ::Clustering::EtcdRunner.new(config, no_route)
@@ -1138,6 +1152,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.data_dir = data_dir
       config.clustering_etcd_endpoints = "localhost:12379"
       config.clustering_advertised_uri = "tcp://localhost:5681"
+      config.clustering_port = 0
       storage = LavinMQ::Clustering::Raft::Storage.new(data_dir)
       storage.save(storage.load_or_create.copy_with(term: 2i64, snapshot_index: 5i64, snapshot_term: 2i64, snapshot_isr: Set{1}))
       runner = LavinMQ::Clustering::EtcdRunner.new(config, no_route)
@@ -1151,6 +1166,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.data_dir = data_dir
       config.clustering_etcd_endpoints = "localhost:12379"
       config.clustering_advertised_uri = "tcp://localhost:5681"
+      config.clustering_port = 0
       LavinMQ::Clustering::Raft::Storage.new(data_dir).load_or_create
       runner = LavinMQ::Clustering::EtcdRunner.new(config, no_route)
       led = Channel(Nil).new

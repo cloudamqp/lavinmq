@@ -155,9 +155,9 @@ private class RunnerCluster
     config.clustering_secret = @password
     config.clustering_election_timeout = @election_timeout
     config.clustering_heartbeat_interval = @election_timeout // 6
-    # Bound now and kept until the node leads: a port picked and bound only
-    # after the election could be taken by then, e.g. as the source port of
-    # one of the nodes' coordination connections
+    # Bound now and kept until the node starts: a port picked and bound only
+    # later could be taken by then, e.g. as the source port of one of the
+    # nodes' coordination connections
     replication_listener = TCPServer.new("127.0.0.1", 0)
     @replication_listeners[@configs.size - 1] = replication_listener
     config.clustering_port = replication_listener.local_address.port
@@ -188,7 +188,7 @@ private class RunnerCluster
   def start(runner, startup : Proc(Nil) = -> { })
     config = @configs[@runners.index!(runner)]
     @reserved_ports.delete(config.clustering_coordination_port).try &.close
-    # The runner binds it before its broker starts, once it leads
+    # The runner binds it as it starts
     @replication_listeners.delete(@configs.index!(config)).try &.close
     service = SpecService.new do
       @serving.send runner
@@ -459,6 +459,50 @@ describe LavinMQ::Clustering::RaftRunner do
   # A node that lost its raft state can't tell which terms it voted in, so
   # it mustn't vote again under the id it had: its identity and its votes
   # are kept in the same file, and lost together
+  it "refuses to start when the replication port is in use, before joining raft" do
+    with_datadir do |data_dir|
+      blocker = TCPServer.new("127.0.0.1", 0)
+      config = raft_config(data_dir)
+      config.clustering_port = blocker.local_address.port
+      config.clustering_coordination_port = free_port
+      runner = LavinMQ::Clustering::RaftRunner.new(config, no_route)
+      expect_raises(Socket::BindError) { runner.bind }
+      # Not bound, so not joined
+      TCPServer.new("127.0.0.1", config.clustering_coordination_port).close
+    ensure
+      blocker.try &.close
+    end
+  end
+
+  it "binds its ports once, and leads with them", tags: "slow" do
+    with_datadir do |data_dir|
+      config = raft_config(data_dir)
+      config.clustering_port = free_port
+      config.clustering_coordination_port = free_port
+      config.clustering_seeds = "127.0.0.1:#{config.clustering_coordination_port}"
+      config.clustering_advertised_uri = "tcp://127.0.0.1:#{config.clustering_port}"
+      runner = LavinMQ::Clustering::RaftRunner.new(config, no_route)
+      runner.bind
+      expect_raises(Socket::BindError) { TCPServer.new("127.0.0.1", config.clustering_port).close }
+      expect_raises(Socket::BindError) { TCPServer.new("127.0.0.1", config.clustering_coordination_port).close }
+      served = Channel(Nil).new
+      done = Channel(Nil).new
+      spawn do
+        runner.run(SpecService.new { served.close })
+      ensure
+        done.close
+      end
+      select
+      when served.receive?
+      when timeout(10.seconds) then fail "didn't lead"
+      end
+      runner.shutdown
+      done.receive?
+      TCPServer.new("127.0.0.1", config.clustering_port).close
+      TCPServer.new("127.0.0.1", config.clustering_coordination_port).close
+    end
+  end
+
   it "keeps its clustering id in its raft state, and starts as a new node without it" do
     with_datadir do |data_dir|
       config = raft_config(data_dir)
