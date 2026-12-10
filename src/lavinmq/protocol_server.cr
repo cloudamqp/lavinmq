@@ -38,7 +38,7 @@ module LavinMQ
     end
 
     def bind_tcp(bind : String, port : Int)
-      bind_tcp(TCPServer.new(bind, port))
+      bind_tcp(TCPServer.new(bind, port, backlog: AcceptLoop::BACKLOG))
     rescue ex : Socket::BindError
       abort "Error: #{ex.message}"
     end
@@ -52,14 +52,14 @@ module LavinMQ
     end
 
     def bind_tls(bind : String, port : Int, context : OpenSSL::SSL::Context::Server)
-      bind_tls(TCPServer.new(bind, port), context)
+      bind_tls(TCPServer.new(bind, port, backlog: AcceptLoop::BACKLOG), context)
     rescue ex : Socket::BindError
       abort "Error: #{ex.message}"
     end
 
     def bind_unix(path : String)
       File.delete?(path)
-      s = UNIXServer.new(path)
+      s = UNIXServer.new(path, backlog: AcceptLoop::BACKLOG)
       File.chmod(path, 0o666)
       bind(s)
       addr = s.local_address
