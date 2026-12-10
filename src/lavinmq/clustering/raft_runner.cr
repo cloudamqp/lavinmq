@@ -121,17 +121,18 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     end
   end
 
-  # Follows the leader, and yields to start serving whenever this node
-  # becomes the leader. When it stops being the leader (leadership lost, or
-  # handed over) the broker is stopped (see #on_demote) and this node
+  # Follows the leader, and starts *service* whenever this node becomes the
+  # leader. When it stops being the leader (leadership lost, or handed over)
+  # the service is stopped (see #step_down_as_leader) and this node
   # follows again, all in this process: the raft node keeps running, so a
   # node that hands over leadership still counts for the new leader's quorum.
   # Returns once the node is stopped.
-  def run(& : Replication::Replicator? -> _)
+  def run(service : Service) : Nil
+    @service.set(service)
     start_node
     loop do
       await_promotion || break
-      transfer = lead { |replicator| yield replicator }
+      transfer = lead(service)
       break if @stopping.get
       step_down_as_leader(transfer)
     end
@@ -196,7 +197,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
 
   # Serves as the leader until leadership is lost, a transfer is requested,
   # or the node stops. Returns the requested transfer, if that's why.
-  private def lead(& : Replication::Server -> _) : Transfer?
+  private def lead(service : Service) : Transfer?
     term = @node.term
     ensure_in_isr!
     stop_following
@@ -207,7 +208,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     retire_etcd_isr
     # Replicated writes fail once leadership is lost, which ends a startup
     # that waits for them, but exit if it hangs on something else
-    start_serving(@node.serving.when_false) { |replicator| yield replicator }
+    start_serving(@node.serving.when_false, service)
     # Leadership lost and won again while starting isn't seen below, as the
     # node serves again, but the replicator of the lost term stays fenced
     if (now = @node.term) != term
@@ -277,7 +278,13 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   private def step_down_as_leader(transfer : Transfer?) : Nil
     Log.warn { transfer ? "Stepping down, handing over leadership to #{transfer.address}" : "Lost leadership, continuing as a follower" }
     execute_shell_command(@config.clustering_on_leader_lost, "leader_lost")
-    demote(transfer ? ->hand_over_leadership : nil)
+    if transfer
+      # Once the clients are disconnected, and the followers have acked
+      # everything and are still connected, so the target is still in the ISR
+      stop_serving { hand_over_leadership }
+    else
+      demote
+    end
     Log.warn { "Leadership wasn't handed over to #{transfer.address}, serving again" } if transfer && leader?
     # A transfer requested as leadership was lost is void, it mustn't be done
     # in a later term or block the next one

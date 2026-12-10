@@ -27,11 +27,11 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # connections are forwarded. Once elected or stopped, the follower monitor
   # makes no replication client.
   @follow_lock = Mutex.new
+  # What #run starts once this node leads, closed by #shutdown
+  @service = Atomic(Service?).new(nil)
   # Set by #shutdown and #stop from the shutdown fiber, read by #run's and
   # the HTTP API's fibers
   @stopping = Atomic(Bool).new(false)
-  # Stops serving as the leader, see #on_demote
-  @demote : (Proc(Nil)? -> Bool)? = nil
 
   # How long stopping to serve, or a startup that lost leadership, may take
   # before the process exits instead, so a node that isn't the leader anymore
@@ -53,20 +53,19 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # until it's closed, see #close_replicator
   @replicator = Atomic(Replication::Server?).new(nil)
 
-  # The replication server for a term this node leads, which #run yields to
-  # the broker. See #close_replicator.
+  # The replication server for a term this node leads, which #run starts the
+  # service with. See #close_replicator.
   private def new_replicator : Replication::Server
     Replication::Server.new(@config, coordinator, @id).tap { |r| @replicator.set(r) }
   end
 
-  # Bound while the broker of a term this node leads starts, accepted on by
-  # #broker_started
-  @listener = Atomic(TCPServer?).new(nil)
-
-  # Makes this term's replication server and yields it to the broker's
-  # startup. Exits if *lost* fires and the startup doesn't stop. Fenced from
-  # the start if *lost* fired before it was stored, as nothing fenced it then.
-  private def start_serving(lost : Channel, & : Replication::Server -> _) : Replication::Server
+  # Makes this term's replication server and starts *service* with it, see
+  # #run. Accepts followers before clients, so that the leader trusts the
+  # PROXY headers of the connections they forward as soon as possible. Exits
+  # if *lost* fires and the startup doesn't stop. The replication server is
+  # fenced from the start if *lost* fired before it was stored, as nothing
+  # fenced it then.
+  private def start_serving(lost : Channel, service : Service) : Replication::Server
     started = Channel(Nil).new
     spawn(watchdog(started, "Lost leadership while starting to serve, and the startup didn't stop, exiting",
       armed: lost), name: "Startup watchdog")
@@ -77,12 +76,17 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     when lost.receive? then replicator.fence
     else
     end
-    @listener.set(bind_listener)
+    listener = bind_listener
     begin
-      yield replicator
+      service.start(replicator)
+      if (socket = listener) && !@stopping.get
+        spawn(name: "Replication listener") { replicator.listen(socket) }
+        listener = nil # the listener fiber owns the socket
+      end
+      service.accept_clients
     ensure
       started.close
-      @listener.swap(nil).try &.close # #broker_started didn't take it
+      listener.try &.close
     end
     replicator
   end
@@ -92,18 +96,6 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     TCPServer.new(bind, @config.clustering_port)
   rescue ex : Socket::BindError
     abort "Error: #{ex.message}"
-  end
-
-  # Accepts followers before clients, so that the leader trusts the PROXY
-  # headers of the connections they forward as soon as possible
-  def broker_started : Nil
-    socket = @listener.swap(nil) || return
-    replicator = @replicator.get
-    if replicator.nil? || @stopping.get
-      socket.close
-    else
-      spawn(name: "Replication listener") { replicator.listen(socket) }
-    end
   end
 
   # Disconnects the followers and stores the checksums, after the broker's
@@ -135,10 +127,10 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     uri.to_s
   end
 
-  def shutdown(& : -> _) : Nil
+  def shutdown : Nil
     @stopping.set(true)
     begin
-      yield
+      @service.get.try &.close
     ensure
       stop
       close_replicator
@@ -147,17 +139,6 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
 
   # Gives up the node's role, so #run returns, see #shutdown
   private abstract def stop
-
-  # Registers how the Launcher stops serving when this node stops being the
-  # leader, without exiting: this node then follows the new leader. When
-  # leadership is handed over the block gets the handover to call once
-  # clients are disconnected, while the followers are still connected (the
-  # target has to stay in the ISR). When it was lost, it gets nil. It
-  # returns whether it closed the broker: a shutdown under way closes it
-  # instead, see #shutdown.
-  def on_demote(&block : Proc(Nil)? -> Bool) : Nil
-    @demote = block
-  end
 
   # Exits unless *done* is closed within the demotion timeout, counted from
   # when *armed* fires, or right away without it: a node that isn't the
@@ -178,23 +159,27 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     end
   end
 
-  # Stops serving, see #on_demote. Exits if that fails or hangs.
-  private def demote(hand_over : Proc(Nil)?) : Nil
+  # Stops the service once leadership was lost, without exiting: this node
+  # then follows the new leader, and the service starts again the next time
+  # it's elected
+  private def demote : Nil
+    # Nothing more is confirmed. Closed once the broker is, it writes files
+    # until then.
+    @replicator.get.try &.fence
+    stop_serving { }
+  end
+
+  # Stops the service, and yields while the followers are still connected,
+  # e.g. to hand over leadership, before disconnecting them. Exits if that
+  # fails or hangs.
+  private def stop_serving(&) : Nil
     done = Channel(Nil).new
     spawn(watchdog(done, "Stopping to serve took longer than #{@demotion_timeout.total_seconds.to_i}s, exiting"),
       name: "Demotion watchdog")
     begin
-      # Nothing more is confirmed. Closed once the broker is, it writes files
-      # until then.
-      @replicator.get.try &.fence unless hand_over
-      broker_closed = if demote = @demote
-                        demote.call(hand_over)
-                      else
-                        hand_over.try &.call
-                        true
-                      end
-      # Else stored by #shutdown, once it has closed the broker
-      close_replicator if broker_closed
+      @service.get.try &.stop
+      yield
+      close_replicator
     rescue ex
       Log.fatal(exception: ex) { "Failed to stop serving, exiting" }
       exit 3
