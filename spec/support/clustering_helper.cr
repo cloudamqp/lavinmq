@@ -2,12 +2,23 @@ require "lz4"
 require "../../src/lavinmq/clustering/replication/client"
 require "../../src/lavinmq/clustering/replication/server"
 
-# A TCP port that was free a moment ago
+FREE_PORTS_HANDED_OUT = Set(Int32).new
+FREE_PORTS_LOCK       = Mutex.new
+
+# A TCP port that was free a moment ago, for something that binds it later.
+# Below the ephemeral port ranges (from 10000 on FreeBSD, 32768 on Linux,
+# 49152 on macOS), where the kernel picks ports for port 0 listeners and
+# outgoing connections, so that none of those takes it meanwhile.
 def free_port : Int32
-  s = TCPServer.new("127.0.0.1", 0)
-  s.local_address.port
-ensure
-  s.try &.close
+  loop do
+    port = Random.rand(2000..9999)
+    next unless FREE_PORTS_LOCK.synchronize { FREE_PORTS_HANDED_OUT.add?(port) }
+    begin
+      TCPServer.new("127.0.0.1", port).close
+      return port
+    rescue Socket::BindError
+    end
+  end
 end
 
 # Shared by the clustering client specs; `extend` it in the spec module.
