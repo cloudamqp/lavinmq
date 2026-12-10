@@ -37,8 +37,8 @@ module LavinMQ
     @http_tls_context : OpenSSL::SSL::Context::Server?
 
     # *runner* is for the HTTP API and the metrics. *client_listeners* hand
-    # connections to the brokers while this node serves, and to their
-    # forwarder otherwise.
+    # connections to the brokers while this node serves, and to the leader
+    # otherwise.
     def initialize(@config : Config, @runner : Runner, @client_listeners : ClientListeners)
       @control_socket = HTTP::ControlSocket.new(@config.control_unix_path)
       @metrics_server = HTTP::MetricsServer.new(@runner) unless @config.metrics_http_port == -1
