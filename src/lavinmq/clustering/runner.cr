@@ -4,15 +4,15 @@ require "./replication/client"
 require "./coordinator"
 require "./replication/server"
 require "../runner"
-require "../client_listeners"
+require "../forwarder"
 
 # Elects the leader and makes the other nodes follow it. Subclasses do the
 # leader election and ISR storage, e.g. with an etcd cluster (EtcdRunner).
 abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   Log = LavinMQ::Log.for "clustering.runner"
 
-  def self.create(config : Config, client_listeners : ClientListeners) : Runner
-    EtcdRunner.new(config, client_listeners)
+  def self.create(config : Config, forwarder : Forwarder) : Runner
+    EtcdRunner.new(config, forwarder)
   end
 
   getter id : Int32
@@ -29,9 +29,9 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   @stopping = Atomic(Bool).new(false)
 
   # *id*: this node's unique id, for tracking the ISR, e.g. the one in
-  # .clustering_id, see .clustering_id. *client_listeners* are told the
-  # leader to forward client connections to.
-  def initialize(@config : Config, @id : Int32, @client_listeners : ClientListeners)
+  # .clustering_id, see .clustering_id. *forwarder* is started with the
+  # leader to forward client connections to while this node follows.
+  def initialize(@config : Config, @id : Int32, @forwarder : Forwarder)
     @advertised_uri = Runner.advertised_uri(@config)
     Log.info { "ID: #{@id.to_s(36)}" }
   end
@@ -161,7 +161,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # that waits for it to stop writing files.
   private def stop_following : Nil
     client = @follow_lock.synchronize do
-      @client_listeners.leader = nil
+      @forwarder.stop
       @repli_client.get
     end || return
     client.close
