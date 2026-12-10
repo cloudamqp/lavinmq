@@ -3,6 +3,8 @@ require "./core"
 require "./storage"
 require "./transport"
 require "../../bool_channel"
+require "../../latest_value"
+require "../election"
 require "../../logger"
 require "../../../stdlib/channel"
 
@@ -155,6 +157,8 @@ module LavinMQ::Clustering::Raft
     getter serving = BoolChannel.new(false)
     # Notified (non-blocking, coalesced) whenever `leader_uri` changes.
     getter leader_changed = Channel(Nil).new(1)
+    # Lead once serving, Follow while another node leads, else NoLeader
+    getter role : LatestValue(Election::Role)
 
     EVENT_QUEUE_SIZE = 256
     ETCD_ISR_RETRY   = 5.seconds
@@ -207,6 +211,7 @@ module LavinMQ::Clustering::Raft
       @core.etcd_isr = Set(Int32).new unless @etcd_isr
       @seeds = seeds.to_set << @address
       @term = @core.term
+      @role = LatestValue(Election::Role).new(Election::NoLeader.new(@term))
       @committed_isr = @core.committed_isr
       @membership = @core.latest_membership
       @committed_membership = @core.committed_membership
@@ -413,6 +418,7 @@ module LavinMQ::Clustering::Raft
       @pending.each &.done.call(false)
       @pending.clear
       @serving.set(false)
+      @role.set(Election::NoLeader.new(@core.term))
       @stopped.close
     end
 
@@ -617,6 +623,17 @@ module LavinMQ::Clustering::Raft
         callback.try { |cb| Fiber::ExecutionContext.default.spawn(name: "raft member removed") { cb.call(id) } }
       end
       @serving.swap(@core.serving_leader?)
+      @role.set(current_role(leader, uri, term))
+    end
+
+    private def current_role(leader : Bool, uri : String?, term : Int64) : Election::Role
+      if leader
+        @core.serving_leader? ? Election::Lead.new(term) : Election::NoLeader.new(term)
+      elsif uri
+        Election::Follow.new(uri, term)
+      else
+        Election::NoLeader.new(term)
+      end
     end
 
     # Voters at other addresses than the membership lists are only counted

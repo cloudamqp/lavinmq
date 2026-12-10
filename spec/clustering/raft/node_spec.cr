@@ -203,6 +203,30 @@ describe Raft::Node do
     end
   end
 
+  it "publishes its role: the serving leader leads, the others follow it, in its term" do
+    with_raft_cluster do |c|
+      leader = c.wait_for_leader
+      leader_addr = c.nodes.key_for(leader)
+      wait_for(5.seconds) do
+        term = leader.term
+        leader.role.get == LavinMQ::Clustering::Election::Lead.new(term) &&
+          c.nodes.each_value.all? do |n|
+            n == leader || n.role.get == LavinMQ::Clustering::Election::Follow.new("tcp://#{leader_addr}", term)
+          end
+      end
+      follower = c.nodes.each_value.find! { |n| n != leader }
+      follower.role.changed.try_receive? # seen
+      c.stop(leader_addr)
+      # Its next role, whichever it is, notifies it
+      select
+      when follower.role.changed.receive?
+      when timeout(5.seconds) then fail "follower's role didn't change"
+      end
+      follower.role.get.should_not eq LavinMQ::Clustering::Election::Follow.new("tcp://#{leader_addr}", leader.term)
+      leader.role.get.should be_a LavinMQ::Clustering::Election::NoLeader # stopped
+    end
+  end
+
   it "reports metrics" do
     with_raft_cluster do |c|
       leader = c.propose_isr(Set{1, 2, 3})
