@@ -4,8 +4,6 @@ require "systemd"
 require "../stdlib/io_buffered"
 require "../stdlib/fiber"
 require "./broker_service"
-require "./http/metrics_server"
-require "./http/control_socket"
 require "./client_listeners"
 require "./data_dir_lock"
 require "./pidfile"
@@ -30,13 +28,6 @@ module LavinMQ
     @stopped = Channel(Nil).new
     @runner : Runner
     @service : BrokerService
-    @metrics_server : LavinMQ::HTTP::MetricsServer?
-    # The lavinmqctl socket, bound once for the process: the broker's API
-    # while this node serves, a follower's 503 otherwise
-    @control_socket : HTTP::ControlSocket
-    # The client ports, bound once for the process: the broker's while this
-    # node serves, forwarded to the leader otherwise
-    @client_listeners : ClientListeners
 
     def initialize(@config : Config)
       print_environment_info
@@ -51,15 +42,13 @@ module LavinMQ
       acquire_data_dir_lock if @config.data_dir_lock?
       print_data_dir_read_ahead
 
-      @client_listeners = listeners = ClientListeners.new(@config)
+      listeners = ClientListeners.new(@config)
       @runner = if @config.clustering?
                   Clustering::Runner.create(@config, listeners.forwarder)
                 else
                   StandaloneRunner.new
                 end
-      @metrics_server = LavinMQ::HTTP::MetricsServer.new(@runner) unless @config.metrics_http_port == -1
-      @control_socket = HTTP::ControlSocket.new(@config.control_unix_path)
-      @service = BrokerService.new(@config, @runner, listeners, @control_socket, @metrics_server)
+      @service = BrokerService.new(@config, @runner, listeners)
 
       if @config.tls_configured?
         @amqp_tls_context = create_tls_context
@@ -73,16 +62,12 @@ module LavinMQ
     end
 
     def run
-      start_metrics_server
-      bind_control_socket
       begin
-        @client_listeners.bind(@amqp_tls_context, @mqtt_tls_context, @http_tls_context)
-      rescue ex : Socket::BindError
+        @service.bind(@amqp_tls_context, @mqtt_tls_context, @http_tls_context)
+      rescue ex
+        @service.close
         abort "Error: #{ex.message}"
       end
-      # A standalone node accepts when it serves, until then connections
-      # wait. A clustered one forwards them to the leader meanwhile.
-      @client_listeners.listen if @config.clustering?
       begin
         @runner.run(@service)
       rescue ex : Socket::BindError # from the service's startup
@@ -93,8 +78,7 @@ module LavinMQ
       # expires meanwhile, and the broker may still be closing, so the data
       # dir stays locked until the shutdown is done
       @stopped.receive? if @closed.get
-      @client_listeners.close
-      @control_socket.close
+      @service.close
       @data_dir_lock.try &.release
     ensure
       @run_done.close
@@ -106,9 +90,7 @@ module LavinMQ
         Log.warn { "Stopping" }
         SystemD.notify_stopping
         @runner.shutdown
-        @client_listeners.close
-        @control_socket.close
-        @metrics_server.try &.close rescue nil
+        @service.close # if the runner didn't have it yet
       ensure
         @stopped.close
       end
@@ -187,31 +169,6 @@ module LavinMQ
     rescue ex : File::Error | ArgumentError
       Log.debug { "Could not read data directory read ahead: #{ex.message}" }
       nil
-    end
-
-    # Bound once, before the node knows its role, and kept until shutdown so
-    # that the port isn't rebound when a follower becomes leader
-    private def start_metrics_server
-      return unless metrics_server = @metrics_server
-      metrics_server.bind_tcp(@config.metrics_http_bind, @config.metrics_http_port)
-      spawn(name: "HTTP metrics listener") do
-        metrics_server.listen
-      end
-    rescue ex : Socket::BindError
-      stop
-      abort "Error: #{ex.message}"
-    end
-
-    # A clustered node may share the machine with another node serving the
-    # socket, a standalone one shouldn't run then
-    private def bind_control_socket : Nil
-      if @config.clustering?
-        @control_socket.bind
-      else
-        @control_socket.bind!
-      end
-    rescue ex
-      abort "Error: #{ex.message}"
     end
 
     private def dump_debug_info
