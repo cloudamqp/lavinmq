@@ -365,8 +365,9 @@ module LavinMQ
         begin
           File.write(tmp, {name: @name, client_id: @client_id, username: username}.to_json.to_slice)
           File.rename(tmp, @metadata_file)
-        ensure
+        rescue ex
           File.delete?(tmp)
+          raise ex
         end
         return unless durable?
         @replicator.try &.replace_file(@metadata_file)
