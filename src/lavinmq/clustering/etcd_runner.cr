@@ -12,17 +12,17 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   @lease = Atomic(Etcd::Lease?).new(nil)
   @releasing_lease = Atomic(Bool).new(false)
 
-  def self.new(config : Config, forwarder : Forwarder)
+  def self.new(config : Config, follower : Follower)
     Log.warn do
       "The etcd clustering backend is deprecated and will be removed in LavinMQ 3.0. Migrate the cluster " \
       "to the builtin backend, see \"Migrating from etcd to the builtin backend\" in docs/clustering.md"
     end
     etcd = Etcd.new(config.clustering_etcd_endpoints)
-    new(config, etcd, EtcdCoordinator.new(config, etcd), forwarder)
+    new(config, etcd, EtcdCoordinator.new(config, etcd), follower)
   end
 
-  def initialize(config : Config, @etcd : Etcd, @coordinator : EtcdCoordinator, forwarder : Forwarder)
-    super(config, Runner.clustering_id(config), forwarder)
+  def initialize(config : Config, @etcd : Etcd, @coordinator : EtcdCoordinator, follower : Follower)
+    super(config, Runner.clustering_id(config), follower)
     # Closed by #stop
     @stopped = Channel(Nil).new
   end
@@ -242,7 +242,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     # checksums.sha1
     r = @follow_lock.synchronize do
       next if elected.value || @stopping.get
-      @forwarder.start(Clustering::Replication::Client::Leader.parse(URI.parse(uri)))
+      @follower.follow(Clustering::Replication::Client::Leader.parse(URI.parse(uri)))
       @repli_client.set(Clustering::Replication::Client.new(@config, @id, secret))
     end
     return false unless r

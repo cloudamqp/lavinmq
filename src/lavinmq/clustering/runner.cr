@@ -4,7 +4,7 @@ require "./replication/client"
 require "./coordinator"
 require "./replication/server"
 require "../runner"
-require "../forwarder"
+require "../follower"
 
 # Elects the leader and makes the other nodes follow it. The leader election
 # and ISR storage are done by an etcd cluster (EtcdRunner) or by the nodes
@@ -12,11 +12,11 @@ require "../forwarder"
 abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   Log = LavinMQ::Log.for "clustering.runner"
 
-  def self.create(config : Config, forwarder : Forwarder) : Runner
+  def self.create(config : Config, follower : Follower) : Runner
     Log.info { "Clustering backend: #{config.clustering_backend_name}" }
     case config.clustering_backend
-    in .etcd?    then EtcdRunner.new(config, forwarder)
-    in .builtin? then RaftRunner.new(config, forwarder)
+    in .etcd?    then EtcdRunner.new(config, follower)
+    in .builtin? then RaftRunner.new(config, follower)
     end
   end
 
@@ -40,9 +40,9 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
 
   # *id*: this node's unique id, for tracking the ISR. The etcd backend keeps
   # it in .clustering_id, see .clustering_id, the builtin backend in its raft
-  # state, see RaftRunner. *forwarder* is started with the leader to forward
-  # client connections to while this node follows.
-  def initialize(@config : Config, @id : Int32, @forwarder : Forwarder)
+  # state, see RaftRunner. *follower* follows the leader, forwarding client
+  # connections to it, while this node follows.
+  def initialize(@config : Config, @id : Int32, @follower : Follower)
     @advertised_uri = Runner.advertised_uri(@config)
     Log.info { "ID: #{@id.to_s(36)}" }
   end
@@ -231,7 +231,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # that waits for it to stop writing files.
   private def stop_following : Nil
     client = @follow_lock.synchronize do
-      @forwarder.stop
+      @follower.stop_following
       @repli_client.get
     end || return
     client.close
