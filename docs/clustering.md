@@ -41,7 +41,6 @@ password = replace-with-your-shared-secret
   chown lavinmq: /etc/lavinmq/clustering_password && chmod 600 /etc/lavinmq/clustering_password
   ```
 - The coordination listener binds to the same address as `bind`. Since that defaults to `127.0.0.1`, set `bind` to `0.0.0.0`, `::` or an address the other nodes can reach: startup is refused when `bind` is a loopback address and a seed is on another host.
-- Every node binds the replication port (`port`) and the coordination port when it starts, with the client ports, and keeps them bound: startup fails if one of them is in use. A node only accepts replication connections while it leads; until then followers wait in the listen backlog.
 - A new cluster elects its first leader once every node in `seeds` is up, see [Forming a cluster](#forming-a-cluster).
 
 ### etcd backend
@@ -59,6 +58,8 @@ etcd_prefix = lavinmq
 The builtin backend's options (`seeds`, `password`, `password_file`, `election_timeout`, ...) are ignored with the etcd backend.
 
 See [Configuration](configuration.md) for all clustering options.
+
+With either backend, every node binds the replication port (`port`), and with the builtin backend the coordination port, when it starts, and keeps them bound through leadership changes: startup fails if one of them is in use. A node accepts replication connections only while it leads, until then followers wait in the listen backlog.
 
 ## Replication
 
