@@ -2,13 +2,12 @@ require "socket"
 require "openssl"
 require "./config"
 require "./proxy_protocol"
-require "./forwarder"
 
 module LavinMQ
   # Forwards what the client ports accept to the leader while this node
-  # follows, see ClientListeners. This node terminates TLS itself, with its
+  # follows, for ClientListeners. This node terminates TLS itself, with its
   # own certificate, and forwards the plaintext to the leader's plain port.
-  class ClientForwarder < Forwarder
+  class ClientForwarder
     Log = LavinMQ::Log.for "listeners"
 
     CONNECT_TIMEOUT = 5.seconds
@@ -21,8 +20,7 @@ module LavinMQ
     @closed = false
     @lock = Mutex.new
 
-    # *on_change* is called when what's forwarded to changes
-    def initialize(@config : Config, @on_change : Proc(Nil))
+    def initialize(@config : Config)
     end
 
     # Set as soon as the runner knows the leader, not once the replication
@@ -32,14 +30,8 @@ module LavinMQ
     # MQTT connections: while the follower hashes its files on startup, after
     # a replication reconnect, or for as long as replication can't
     # authenticate.
-    def start(leader : Clustering::Replication::Client::Leader) : Nil
+    def leader=(leader : Clustering::Replication::Client::Leader?) : Nil
       @lock.synchronize { @leader = leader }
-      @on_change.call
-    end
-
-    def stop : Nil
-      @lock.synchronize { @leader = nil }
-      @on_change.call
     end
 
     # Whether there's a leader to forward to

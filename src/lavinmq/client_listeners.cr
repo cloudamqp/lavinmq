@@ -2,6 +2,7 @@ require "socket"
 require "openssl"
 require "./config"
 require "./client_forwarder"
+require "./follower"
 require "./amqp/server"
 require "./mqtt/server"
 require "./http/http_server"
@@ -11,10 +12,10 @@ require "./clustering/replication/client"
 module LavinMQ
   # The client ports (AMQP, MQTT and HTTP, with TLS and on unix sockets),
   # bound once for the process. While this node serves, what they accept is
-  # handed to the broker (#serve). While it follows, the forwarder hands it
-  # to the leader (#forwarder), so a client can connect to any node, and the
-  # ports stay open through leadership changes. Otherwise it waits.
-  class ClientListeners
+  # handed to the broker (#serve). While it follows, it's forwarded to the
+  # leader (#follow), so a client can connect to any node, and the ports stay
+  # open through leadership changes. Otherwise it waits.
+  class ClientListeners < Follower
     Log = LavinMQ::Log.for "listeners"
 
     enum Kind
@@ -49,11 +50,10 @@ module LavinMQ
     # to see that.
     @accepting = BoolChannel.new(false)
 
-    # What a clustering runner starts while this node follows, see Forwarder
-    getter forwarder : ClientForwarder
+    @forwarder : ClientForwarder
 
     def initialize(@config : Config)
-      @forwarder = ClientForwarder.new(@config, ->update_accepting)
+      @forwarder = ClientForwarder.new(@config)
     end
 
     # Raises Socket::BindError if a port is in use
@@ -128,7 +128,17 @@ module LavinMQ
       end
     end
 
-    # Hands what's accepted to the forwarder from now on
+    def follow(leader : Clustering::Replication::Client::Leader) : Nil
+      @forwarder.leader = leader
+      update_accepting
+    end
+
+    def stop_following : Nil
+      @forwarder.leader = nil
+      update_accepting
+    end
+
+    # Hands what's accepted to the leader from now on, while following
     def stop_serving : Nil
       @forwarder.serving = false
       @lock.synchronize { @brokers = nil }
