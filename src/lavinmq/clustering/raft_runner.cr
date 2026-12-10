@@ -22,20 +22,6 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   # retires the etcd backend's ISR once it leads, see #retire_etcd_isr
   @retire_etcd_isr = Atomic(Bool).new(false)
 
-  # Raft (the node's event loop and the transport's connections) runs in an
-  # execution context of its own, a thread the broker's fibers don't run on.
-  # Otherwise a busy default context could delay heartbeats past the election
-  # timeout: followers would start elections and the leader would step down on
-  # losing its quorum, while it's only busy. The work in it is small, so one
-  # thread is enough. One for the process, it can't be stopped: a node runs
-  # one runner, but specs run many.
-  @@raft_context : Fiber::ExecutionContext::Concurrent? = nil
-  @@raft_context_lock = Mutex.new
-
-  private def raft_context : Fiber::ExecutionContext::Concurrent
-    @@raft_context_lock.synchronize { @@raft_context ||= Fiber::ExecutionContext::Concurrent.new("Raft") }
-  end
-
   def initialize(config : Config, clients : ClientRoute)
     FileSystem.mkdir_p config.data_dir
     storage = Raft::Storage.new(config.data_dir)
@@ -47,11 +33,10 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     etcd_id = self.class.stored_clustering_id(config) if has_data && no_log
     super(config, state.node_id, clients)
     @retire_etcd_isr.set(true) if etcd_id
-    @node = Raft::Node.new(@config.clustering_coordination_address, @config.clustering_seed_addresses,
-      @advertised_uri, storage,
+    @node = Raft::Node.new(storage, @config.clustering_coordination_address, @advertised_uri,
+      @config.clustering_seed_addresses,
       @config.clustering_election_timeout.milliseconds, @config.clustering_heartbeat_interval.milliseconds,
-      has_data: has_data, etcd_id: etcd_id, etcd_isr: -> { self.class.etcd_isr(config) },
-      execution_context: raft_context)
+      has_data: has_data, etcd_id: etcd_id, etcd_isr: -> { self.class.etcd_isr(config) })
     # The replication server of a term this node leads disconnects it
     @node.on_member_removed { |id| @replicator.get.try &.drop_follower(id) }
   end

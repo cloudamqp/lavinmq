@@ -127,9 +127,7 @@ module LavinMQ::Clustering::Raft
   # Runs a Core in a single fiber: every message and request goes through
   # @events, and the Core is ticked after each and at its next deadline, so
   # it needs no locking. State is persisted before any message produced
-  # alongside it leaves the node (see Core#dirty?). The fiber runs in
-  # *execution_context*; RaftRunner gives it a context of its own, so that
-  # a busy broker can't delay heartbeats and votes.
+  # alongside it leaves the node (see Core#dirty?).
   class Node
     Log = LavinMQ::Log.for "clustering.raft"
 
@@ -197,13 +195,28 @@ module LavinMQ::Clustering::Raft
     @save_count = 0_u64
     @save_sum = 0.0
 
-    # The id is the one in `storage`, see Storage#load_or_create.
-    # *etcd_id* and *etcd_isr* are for the first leader after a migration
-    # from etcd, see Core#etcd_isr=.
-    def initialize(@address : String, seeds : Enumerable(String), uri : String,
-                   @storage : Storage, @election_timeout : Time::Span, heartbeat_interval : Time::Span,
-                   has_data = false, etcd_id : Int32? = nil, @etcd_isr : (-> Set(Int32)?)? = nil,
-                   @execution_context : Fiber::ExecutionContext = Fiber::ExecutionContext.current)
+    # Raft (the event loop and the transport's connections) runs in an
+    # execution context of its own, a thread the broker's fibers don't run on.
+    # Otherwise a busy default context could delay heartbeats past the election
+    # timeout: followers would start elections and the leader would step down
+    # on losing its quorum, while it's only busy. The work in it is small, so
+    # one thread is enough. One for the process, as it can't be stopped: a
+    # node runs one per process, but specs run many.
+    @@execution_context : Fiber::ExecutionContext::Concurrent? = nil
+    @@execution_context_lock = Mutex.new
+
+    private def execution_context : Fiber::ExecutionContext::Concurrent
+      @@execution_context_lock.synchronize { @@execution_context ||= Fiber::ExecutionContext::Concurrent.new("Raft") }
+    end
+
+    # *storage* has this node's id and raft state, see
+    # Storage#load_or_create. Other nodes reach it at *address*, followers
+    # replicate from *uri* while it leads, and *seeds* are the nodes to form
+    # or join a cluster with. *etcd_id* and *etcd_isr* are for the first
+    # leader after a migration from etcd, see Core#etcd_isr=.
+    def initialize(@storage : Storage, @address : String, uri : String, seeds : Enumerable(String),
+                   @election_timeout : Time::Span, heartbeat_interval : Time::Span,
+                   has_data = false, etcd_id : Int32? = nil, @etcd_isr : (-> Set(Int32)?)? = nil)
       state = storage.load || raise ArgumentError.new("No raft state in #{storage.path}")
       @id = state.node_id
       @core = Core.new(@id, @address, seeds, uri, election_timeout, heartbeat_interval,
@@ -220,13 +233,13 @@ module LavinMQ::Clustering::Raft
     # Serves raft on *server*, and connects to the peers, with a TCPTransport
     def run(server : TCPServer, password : String) : Nil
       transport = TCPTransport.new(password, @id, @address, ->deliver(TransportEvent))
-      @execution_context.spawn(name: "Raft listener") { transport.listen(server) }
+      execution_context.spawn(name: "Raft listener") { transport.listen(server) }
       run(transport)
     end
 
     def run(transport : Transport) : Nil
       @transport = transport
-      @execution_context.spawn(name: "raft node") { event_loop }
+      execution_context.spawn(name: "raft node") { event_loop }
     end
 
     # Called by the transport for every received message and connection change.
