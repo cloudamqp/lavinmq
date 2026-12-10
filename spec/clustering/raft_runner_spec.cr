@@ -166,17 +166,7 @@ private class RunnerCluster
     config.amqp_port = config.http_port = config.mqtt_port = 0
     config.unix_path = config.http_unix_path = config.mqtt_unix_path = ""
     ExitRecordingRunner.new(config, @exits, @listeners).tap do |c|
-      register(c)
       @runners << c
-    end
-  end
-
-  # Stops serving replication when a leader steps down, as the Launcher does
-  private def register(runner : LavinMQ::Clustering::RaftRunner) : Nil
-    runner.on_demote do |hand_over|
-      hand_over.try &.call
-      @demotions.send({runner, hand_over.nil?})
-      true
     end
   end
 
@@ -189,7 +179,6 @@ private class RunnerCluster
   def restart(runner : LavinMQ::Clustering::RaftRunner) : LavinMQ::Clustering::RaftRunner
     index = @runners.index!(runner)
     @runners[index] = fresh = ExitRecordingRunner.new(@configs[index], @exits, @listeners)
-    register(fresh)
     start(fresh)
     fresh
   end
@@ -200,12 +189,17 @@ private class RunnerCluster
     @reserved_ports.delete(config.clustering_coordination_port).try &.close
     # The runner binds it before its broker starts, once it leads
     @replication_listeners.delete(@configs.index!(config)).try &.close
+    service = SpecService.new do
+      @serving.send runner
+      startup.call
+    end
+    service.on_stop = -> do
+      # Fenced first when leadership was lost, not when it's handed over
+      lost = runner.@replicator.get.try(&.fenced?) || false
+      @demotions.send({runner, lost})
+    end
     spawn(name: "runner spec #{runner.id}") do
-      runner.run do
-        @serving.send runner
-        startup.call
-        runner.broker_started # after the broker's startup, as the Launcher does
-      end
+      runner.run(service)
     rescue ex : SpecExit
       @exits.send({runner, ex.code})
     rescue ex
@@ -243,7 +237,7 @@ private class RunnerCluster
     @closed.close
     @reserved_ports.each_value &.close
     @replication_listeners.each_value &.close
-    @runners.each { |r| r.shutdown { } }
+    @runners.each &.shutdown
     @dirs.each { |d| FileUtils.rm_rf d }
   end
 end
@@ -318,7 +312,7 @@ describe LavinMQ::Clustering::RaftRunner do
         runner.node.leader_changed.send nil
         wait_for { logs.check(:warn, "No leader available") rescue nil }
       end
-      runner.shutdown { }
+      runner.shutdown
       returned.receive?
     end
   end
@@ -356,7 +350,7 @@ describe LavinMQ::Clustering::RaftRunner do
       cluster.start_all
       first = cluster.next_leader
       first.coordinator.update_isr(cluster.runners.map(&.id).to_set)
-      first.shutdown { }
+      first.shutdown
       second = cluster.next_leader
       second.should_not eq first
       select
@@ -411,7 +405,7 @@ describe LavinMQ::Clustering::RaftRunner do
       first = cluster.next_leader
       first.coordinator.update_isr(cluster.runners.map(&.id).to_set)
       started = Time.instant
-      spawn { first.shutdown { } }
+      spawn { first.shutdown }
       cluster.next_leader(timeout: 2.seconds)
       (Time.instant - started).should be < 1.second
     end
@@ -425,7 +419,7 @@ describe LavinMQ::Clustering::RaftRunner do
       others = cluster.runners.reject(first)
       in_sync = others.first
       first.coordinator.update_isr(Set{first.id, in_sync.id})
-      first.shutdown { }
+      first.shutdown
       cluster.next_leader.should eq in_sync
     end
   end
@@ -434,7 +428,7 @@ describe LavinMQ::Clustering::RaftRunner do
     with_runners do |cluster|
       cluster.start_all
       first = cluster.next_leader
-      first.shutdown { }
+      first.shutdown
       select
       when c = cluster.serving.receive
         fail "#{c.id} was elected without being in the ISR"
@@ -485,7 +479,7 @@ describe LavinMQ::Clustering::RaftRunner do
       wait_for { leader.node.membership.try(&.voters.size) == 3 }
       follower = cluster.runners.find! { |c| c != leader }
       old_id = follower.id
-      follower.shutdown { }
+      follower.shutdown
       File.delete(File.join(cluster.dirs[cluster.runners.index!(follower)], ".raft_state"))
       fresh = cluster.restart(follower)
       fresh.id.should_not eq old_id
@@ -639,13 +633,15 @@ describe LavinMQ::Clustering::RaftRunner do
       first = cluster.next_leader
       first.coordinator.update_isr(cluster.runners.map(&.id).to_set)
       # Its peers shut down while it closes its broker
-      first.shutdown do
-        cluster.runners.reject(first).each { |r| r.shutdown { } }
+      first.@service.get.as(SpecService).on_close = -> do
+        cluster.runners.reject(first).each &.shutdown
         if demotion = receive_within(cluster.demotions, 2.seconds)
           fail "stepped down to follow during a graceful shutdown (lost: #{demotion[1]})"
         end
         should_not_have_exited(cluster)
+        nil
       end
+      first.shutdown
     end
   end
 
@@ -658,7 +654,7 @@ describe LavinMQ::Clustering::RaftRunner do
       })
       first = cluster.next_leader
       first.coordinator.update_isr(cluster.runners.map(&.id).to_set)
-      cluster.runners.reject(first).each { |r| r.shutdown { } }
+      cluster.runners.reject(first).each &.shutdown
       receive_within(cluster.demotions, 5.seconds).should eq({first, true})
       should_not_have_exited(cluster)
     end
@@ -673,7 +669,7 @@ describe LavinMQ::Clustering::RaftRunner do
           # ISR, so once they're back it's elected again, in a later term.
           leader = cluster.runners.find!(&.node.leader?)
           others = cluster.runners.reject(leader)
-          others.each { |r| r.shutdown { } }
+          others.each &.shutdown
           wait_for(5.seconds) { !leader.node.serving.value }
           others.each { |c| cluster.restart(c) }
           wait_for(10.seconds) { leader.node.serving.value }
@@ -693,7 +689,7 @@ describe LavinMQ::Clustering::RaftRunner do
       cluster.start_all(-> { cluster.hang })
       first = cluster.next_leader
       first.coordinator.update_isr(cluster.runners.map(&.id).to_set)
-      cluster.runners.reject(first).each { |r| r.shutdown { } }
+      cluster.runners.reject(first).each &.shutdown
       # Only the leader's exit counts, another node could have failed to bind
       # its reserved port
       deadline = Time.instant + 5.seconds
@@ -714,7 +710,7 @@ describe LavinMQ::Clustering::RaftRunner do
       first.coordinator.update_isr(cluster.runners.map(&.id).to_set)
       # Cut the leader off from its peers: it has to step down on its own
       others = cluster.runners.reject(first)
-      others.each { |r| r.shutdown { } }
+      others.each &.shutdown
       receive_within(cluster.demotions, 5.seconds).should eq({first, true})
       should_not_have_exited(cluster)
       first.node.leader?.should be_false
@@ -827,7 +823,7 @@ describe LavinMQ::Clustering::RaftRunner do
       leader = cluster.next_leader
       wait_for(10.seconds) { leader.node.committed_isr == cluster.runners.map(&.id).to_set }
       gone, other = cluster.runners.reject(leader)
-      gone.shutdown { }
+      gone.shutdown
       sleep 500.milliseconds # longer than the election timeout
       leader.request_transfer(cluster.address(gone)).as(String).should contain "answered"
       plan = leader.request_transfer.as(LavinMQ::Clustering::RaftRunner::Transfer)
@@ -841,7 +837,7 @@ describe LavinMQ::Clustering::RaftRunner do
       a = cluster.next_leader
       wait_for(10.seconds) { a.node.committed_isr == cluster.runners.map(&.id).to_set }
       b = cluster.runners.find! { |c| c != a }
-      b.shutdown { }
+      b.shutdown
       port = cluster.reserve_port
       config = cluster.configs[cluster.runners.index!(b)]
       config.clustering_coordination_port = port

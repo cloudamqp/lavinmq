@@ -2,23 +2,26 @@ require "./runner"
 
 module LavinMQ
   class StandaloneRunner < Runner
+    @service = Atomic(Service?).new(nil)
+    # Set before #shutdown reads the service, which #run stores before it
+    # reads this, so the service is either not started or closed
+    @shutting_down = Atomic(Bool).new(false)
     @stopped = Channel(Nil).new
 
-    def run(& : Clustering::Replication::Replicator? -> _)
-      yield nil
+    def run(service : Service) : Nil
+      @service.set(service)
+      unless @shutting_down.get
+        service.start(nil)
+        service.accept_clients
+      end
       @stopped.receive?
     end
 
-    def shutdown(& : -> _) : Nil
-      yield
+    def shutdown : Nil
+      @shutting_down.set(true)
+      @service.get.try &.close
     ensure
       @stopped.close
-    end
-
-    def on_demote(&_block : Proc(Nil)? -> Bool) : Nil
-    end
-
-    def broker_started : Nil
     end
 
     def cluster_admin : Clustering::ClusterAdmin?

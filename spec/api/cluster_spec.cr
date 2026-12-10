@@ -36,7 +36,7 @@ private def with_cluster_api(&)
         h.close
       end
     ensure
-      runner.shutdown { }
+      runner.shutdown
     end
   end
 end
