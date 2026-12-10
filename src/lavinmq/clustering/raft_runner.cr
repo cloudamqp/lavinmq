@@ -40,7 +40,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     @@raft_context_lock.synchronize { @@raft_context ||= Fiber::ExecutionContext::Concurrent.new("Raft") }
   end
 
-  def initialize(config : Config, client_listeners : ClientListeners)
+  def initialize(config : Config, forwarder : Forwarder)
     FileSystem.mkdir_p config.data_dir
     storage = Raft::Storage.new(config.data_dir)
     state = storage.load_or_create
@@ -49,7 +49,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     # cluster has a first leader
     no_log = state.snapshot_index == 0 && state.entries.empty?
     etcd_id = self.class.stored_clustering_id(config) if has_data && no_log
-    super(config, state.node_id, client_listeners)
+    super(config, state.node_id, forwarder)
     @retire_etcd_isr.set(true) if etcd_id
     @node = Raft::Node.new(@config.clustering_coordination_address, @config.clustering_seed_addresses,
       @advertised_uri, storage,
@@ -381,7 +381,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     end
     r = @follow_lock.synchronize do
       next if @stopping.get
-      @client_listeners.leader = Clustering::Replication::Client::Leader.parse(URI.parse(uri))
+      @forwarder.start(Clustering::Replication::Client::Leader.parse(URI.parse(uri)))
       Clustering::Replication::Client.new(@config, @id, password).tap do |c|
         c.member_check = -> { @node.self_member? }
         c.downgrade_allowed = false # raft clusters have no older nodes

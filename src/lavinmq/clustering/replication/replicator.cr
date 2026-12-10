@@ -48,7 +48,7 @@ module LavinMQ
       abstract def all_followers : Array(Follower)
 
       # Whether a follower that has authenticated is connected from *address*,
-      # registered or not yet. Its PROXY headers are trusted, see ClientListeners.
+      # registered or not yet. Its PROXY headers are trusted, see ClientForwarder.
       def follower_address?(address : String) : Bool
         address = Replicator.plain_address(address)
         all_followers.any? { |f| Replicator.plain_address(f.remote_address.address) == address }

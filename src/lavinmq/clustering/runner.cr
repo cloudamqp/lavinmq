@@ -4,7 +4,7 @@ require "./replication/client"
 require "./coordinator"
 require "./replication/server"
 require "../runner"
-require "../client_listeners"
+require "../forwarder"
 
 # Elects the leader and makes the other nodes follow it. The leader election
 # and ISR storage are done by an etcd cluster (EtcdRunner) or by the nodes
@@ -12,11 +12,11 @@ require "../client_listeners"
 abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   Log = LavinMQ::Log.for "clustering.runner"
 
-  def self.create(config : Config, client_listeners : ClientListeners) : Runner
+  def self.create(config : Config, forwarder : Forwarder) : Runner
     Log.info { "Clustering backend: #{config.clustering_backend_name}" }
     case config.clustering_backend
-    in .etcd?    then EtcdRunner.new(config, client_listeners)
-    in .builtin? then RaftRunner.new(config, client_listeners)
+    in .etcd?    then EtcdRunner.new(config, forwarder)
+    in .builtin? then RaftRunner.new(config, forwarder)
     end
   end
 
@@ -40,9 +40,9 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
 
   # *id*: this node's unique id, for tracking the ISR. The etcd backend keeps
   # it in .clustering_id, see .clustering_id, the builtin backend in its raft
-  # state, see RaftRunner. *client_listeners* are told the leader to forward
-  # client connections to.
-  def initialize(@config : Config, @id : Int32, @client_listeners : ClientListeners)
+  # state, see RaftRunner. *forwarder* is started with the leader to forward
+  # client connections to while this node follows.
+  def initialize(@config : Config, @id : Int32, @forwarder : Forwarder)
     @advertised_uri = Runner.advertised_uri(@config)
     Log.info { "ID: #{@id.to_s(36)}" }
   end
@@ -231,7 +231,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # that waits for it to stop writing files.
   private def stop_following : Nil
     client = @follow_lock.synchronize do
-      @client_listeners.leader = nil
+      @forwarder.stop
       @repli_client.get
     end || return
     client.close

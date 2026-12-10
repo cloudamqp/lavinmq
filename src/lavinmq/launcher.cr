@@ -53,7 +53,7 @@ module LavinMQ
 
       @client_listeners = listeners = ClientListeners.new(@config)
       @runner = if @config.clustering?
-                  Clustering::Runner.create(@config, listeners)
+                  Clustering::Runner.create(@config, listeners.forwarder)
                 else
                   StandaloneRunner.new
                 end
