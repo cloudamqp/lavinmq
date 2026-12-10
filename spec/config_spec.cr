@@ -1313,7 +1313,7 @@ describe LavinMQ::Launcher do
         tls_cert = spec/resources/foobar_localhost_certificate.pem
         tls_key = spec/resources/foobar_localhost_key.pem
         INI
-        amqp_ctx = launcher.@amqp_tls_context.not_nil!("AMQP TLS context not set")
+        amqp_ctx = launcher.@service.@amqp_tls_context.not_nil!("AMQP TLS context not set")
         served_cn(amqp_ctx, "foobar.localhost").should eq "foobar.localhost"
         served_cn(amqp_ctx, "other.example.com").should eq "anders" # default cert
 
@@ -1338,7 +1338,7 @@ describe LavinMQ::Launcher do
         tls_cert = spec/resources/server_certificate.pem
         tls_key = spec/resources/server_key.pem
         INI
-        amqp_ctx = launcher.@amqp_tls_context.not_nil!("AMQP TLS context not set")
+        amqp_ctx = launcher.@service.@amqp_tls_context.not_nil!("AMQP TLS context not set")
         served_cn(amqp_ctx, "foobar.localhost").should eq "anders" # default cert, no SNI host yet
 
         # Add an SNI host and reload, as a SIGHUP would.
@@ -1363,7 +1363,7 @@ describe LavinMQ::Launcher do
         tls_key = spec/resources/server_key.pem
         tls_prefer_server_ciphers = true
         INI
-        amqp_ctx = launcher.@amqp_tls_context.not_nil!("AMQP TLS context not set")
+        amqp_ctx = launcher.@service.@amqp_tls_context.not_nil!("AMQP TLS context not set")
         amqp_ctx.options.includes?(OpenSSL::SSL::Options::CIPHER_SERVER_PREFERENCE).should be_true
 
         File.write(config_file.path, <<-INI)
@@ -1385,7 +1385,7 @@ describe LavinMQ::Launcher do
         tls_min_version = 1.3
         tls_ciphersuites = TLS_AES_128_GCM_SHA256
         INI
-        amqp_ctx = launcher.@amqp_tls_context.not_nil!("AMQP TLS context not set")
+        amqp_ctx = launcher.@service.@amqp_tls_context.not_nil!("AMQP TLS context not set")
         negotiated_cipher(amqp_ctx).should eq "TLS_AES_128_GCM_SHA256"
 
         File.write(config_file.path, <<-INI)
@@ -1447,7 +1447,7 @@ describe LavinMQ::Launcher do
         tls_cert = spec/resources/foobar_localhost_certificate.pem
         tls_key = spec/resources/foobar_localhost_key.pem
         INI
-        amqp_ctx = launcher.@amqp_tls_context.not_nil!("AMQP TLS context not set")
+        amqp_ctx = launcher.@service.@amqp_tls_context.not_nil!("AMQP TLS context not set")
         # The host gets its own certificate, the listener's cipher settings
         served_cn(amqp_ctx, "foobar.localhost").should eq "foobar.localhost"
         negotiated_cipher(amqp_ctx, "foobar.localhost").should eq "TLS_AES_256_GCM_SHA384"
@@ -1470,7 +1470,7 @@ describe LavinMQ::Launcher do
         mqtt_tls_key =
         http_tls_key =
         INI
-        amqp_ctx = launcher.@amqp_tls_context.not_nil!("AMQP TLS context not set")
+        amqp_ctx = launcher.@service.@amqp_tls_context.not_nil!("AMQP TLS context not set")
         # The empty overrides keep the host's tls_key out of the contexts, so
         # the key is read from the combined certificate file.
         served_cn(amqp_ctx, "foobar.localhost").should eq "foobar.localhost"
@@ -1502,7 +1502,7 @@ describe LavinMQ::Launcher do
         tls_cert = spec/resources/foobar_localhost_certificate.pem
         tls_key = spec/resources/foobar_localhost_key.pem
         INI
-        amqp_ctx = launcher.@amqp_tls_context.not_nil!("AMQP TLS context not set")
+        amqp_ctx = launcher.@service.@amqp_tls_context.not_nil!("AMQP TLS context not set")
         served_cn(amqp_ctx, "foobar.localhost").should eq "foobar.localhost"
 
         File.write(config_file.path, <<-INI)
@@ -1521,7 +1521,7 @@ describe LavinMQ::Launcher do
 
     it "warns that enabling TLS requires a restart" do
       with_launcher("[main]\nstats_interval = 5000\n") do |launcher, _config, config_file|
-        launcher.@amqp_tls_context.should be_nil
+        launcher.@service.@amqp_tls_context.should be_nil
         File.write(config_file.path, <<-INI)
           [main]
           tls_cert = spec/resources/server_certificate.pem
@@ -1531,7 +1531,7 @@ describe LavinMQ::Launcher do
           launcher.reload!
           logs.check(:warn, /Enabling TLS requires a restart/)
         end
-        launcher.@amqp_tls_context.should be_nil
+        launcher.@service.@amqp_tls_context.should be_nil
       end
     end
 
@@ -1541,7 +1541,7 @@ describe LavinMQ::Launcher do
         tls_cert = spec/resources/server_certificate.pem
         tls_key = spec/resources/server_key.pem
         INI
-        launcher.@amqp_tls_context.should_not be_nil
+        launcher.@service.@amqp_tls_context.should_not be_nil
         File.write(config_file.path, "[main]\ntls_cert =\n")
         Log.capture("lmq.launcher", :warn) do |logs|
           launcher.reload!
