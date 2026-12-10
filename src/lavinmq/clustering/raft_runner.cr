@@ -16,15 +16,11 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   @step_down_requested = Channel(Transfer).new(1)
   @transfer_target : Int32? = nil
   @transfer_lock = Mutex.new
-  @stop_signal = Channel(Nil).new
   # Set once, by the first #stop
   @stopped = Atomic(Bool).new(false)
   # Whether this node took its broker data over from the etcd backend, so it
   # retires the etcd backend's ISR once it leads, see #retire_etcd_isr
   @retire_etcd_isr = Atomic(Bool).new(false)
-  # Closed by the follower monitor once this node is a serving leader, so
-  # only that fiber decides between replicating and promoting.
-  @promoted = Channel(Nil).new
 
   # Raft (the node's event loop and the transport's connections) runs in an
   # execution context of its own, a thread the broker's fibers don't run on.
@@ -123,27 +119,19 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
 
   # Follows the leader, and starts *service* whenever this node becomes the
   # leader. When it stops being the leader (leadership lost, or handed over)
-  # the service is stopped (see #step_down_as_leader) and this node
-  # follows again, all in this process: the raft node keeps running, so a
-  # node that hands over leadership still counts for the new leader's quorum.
-  # Returns once the node is stopped.
+  # the service is stopped and this node follows again, all in this process:
+  # the raft node keeps running, so a node that hands over leadership still
+  # counts for the new leader's quorum. Returns once the node is stopped.
   def run(service : Service) : Nil
     @service.set(service)
     bind
     start_node
-    loop do
-      await_promotion || break
-      transfer = lead(service)
-      break if @stopping.get
-      step_down_as_leader(transfer)
-    end
-    @stop_signal.receive?
+    role_loop(@node.role, service)
   end
 
   private def stop
     return if @stopped.swap(true)
-    @follow_lock.synchronize { @stopping.set(true) }
-    stop_following
+    @stopping.set(true)
     # Before releasing #run, so the process can't exit while handing over
     hand_over_leadership
     @stop_signal.close
@@ -184,42 +172,19 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     @node.metrics.try &.write(writer)
   end
 
-  # Follows the leader until this node is a serving leader. False if the
-  # node is stopped first.
-  private def await_promotion : Bool
-    @promoted = Channel(Nil).new
-    spawn(name: "Follower monitor") { follow_leader { follow_leader_changes } }
-    select
-    when @promoted.receive?
-    when @stop_signal.receive?
-      return false
-    end
-    !@stopping.get
-  end
-
-  # Serves as the leader until leadership is lost, a transfer is requested,
-  # or the node stops. Returns the requested transfer, if that's why.
-  private def lead(service : Service) : Transfer?
-    term = @node.term
+  # No follower is replicating from this node yet, so none of them can be
+  # trusted to have what it's about to confirm. They rejoin the ISR as they
+  # finish syncing.
+  private def leading(term : Int64) : Nil
     ensure_in_isr!
-    stop_following
-    # No follower is replicating from this node yet, so none of them can be
-    # trusted to have what it's about to confirm. They rejoin the ISR as they
-    # finish syncing.
     update_isr(Set{@id})
     retire_etcd_isr
-    # Replicated writes fail once leadership is lost, which ends a startup
-    # that waits for them, but exit if it hangs on something else
-    start_serving(@node.serving.when_false, service)
-    # Leadership lost and won again while starting isn't seen below, as the
-    # node serves again, but the replicator of the lost term stays fenced
-    if (now = @node.term) != term
-      Log.warn { "Leadership was lost while starting to serve (term #{term}, now #{now}), starting over" }
-      return
-    end
+  end
+
+  private def serve_until_lost(lost : Channel(Nil)) : Transfer?
     loop do
       select
-      when @node.serving.when_false.receive
+      when lost.receive?
         return
       when transfer = @step_down_requested.receive
         return transfer unless stale?(transfer)
@@ -227,10 +192,6 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
         return
       end
     end
-  rescue Coordinator::StaleLeadership
-    # Lost while starting to serve, replicated writes during startup fail
-    # with it, also when a fenced replicator or the Persister raises it
-    nil
   end
 
   # Overwrites the etcd backend's ISR with MIGRATED_ETCD_ISR, so the etcd
@@ -277,17 +238,9 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     true
   end
 
-  private def step_down_as_leader(transfer : Transfer?) : Nil
-    Log.warn { transfer ? "Stepping down, handing over leadership to #{transfer.address}" : "Lost leadership, continuing as a follower" }
-    execute_shell_command(@config.clustering_on_leader_lost, "leader_lost")
-    if transfer
-      # Once the clients are disconnected, and the followers have acked
-      # everything and are still connected, so the target is still in the ISR
-      stop_serving { hand_over_leadership }
-    else
-      demote
-    end
-    Log.warn { "Leadership wasn't handed over to #{transfer.address}, serving again" } if transfer && leader?
+  private def step_down_as_leader(role : Election::Lead, roles, transfer : Transfer?) : Bool
+    super
+  ensure
     # A transfer requested as leadership was lost is void, it mustn't be done
     # in a later term or block the next one
     @step_down_requested.try_receive?
@@ -350,72 +303,15 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     @node.run(server, @config.clustering_secret)
   end
 
-  # Switch leader to replicate from whenever the leader changes, until this
-  # node is a serving leader. A leadership lost before it could serve goes
-  # back to following whoever leads next.
-  private def follow_leader_changes
-    loop do
-      if follow(leadership)
-        select
-        when serving.when_true.receive
-          Log.debug { "Elected leader, don't replicate from self" }
-          @promoted.close
-          return
-        when @node.leader_changed.receive
-        when @stop_signal.receive?
-          return
-        end
-      else
-        select
-        when @node.leader_changed.receive
-        when @stop_signal.receive?
-          return
-        end
-      end
+  private def replication_client : Replication::Client
+    Replication::Client.new(@config, @id, password).tap do |c|
+      c.member_check = -> { @node.self_member? }
+      c.downgrade_allowed = false # raft clusters have no older nodes
     end
-  end
-
-  private def serving : BoolChannel
-    @node.serving
-  end
-
-  # True if this node leads, so there's nobody to follow
-  private def follow(leadership : Raft::Node::Leadership) : Bool
-    uri = leadership.uri
-    if repli_client = @repli_client.get # is currently following a leader
-      return false if repli_client.follows? uri
-      stop_following
-    end
-    if uri.nil?
-      Log.warn { "No leader available" }
-      return false
-    end
-    if same_node?(uri, @advertised_uri)
-      return true if leadership.leader
-      raise Error.new("Another node in the cluster is advertising the same URI")
-    end
-    r = @follow_lock.synchronize do
-      next if @stopping.get
-      @clients.forward(Clustering::Replication::Client::Leader.parse(URI.parse(uri)))
-      Clustering::Replication::Client.new(@config, @id, password).tap do |c|
-        c.member_check = -> { @node.self_member? }
-        c.downgrade_allowed = false # raft clusters have no older nodes
-        @repli_client.set(c)
-      end
-    end
-    r || return false
-    Log.info { "Leader: #{uri}" }
-    spawn r.follow(uri), name: "Replication client #{uri}"
-    SystemD.notify_ready
-    false
   end
 
   private def current_leader_uri : String?
     @node.leader_uri
-  end
-
-  private def leadership : Raft::Node::Leadership
-    @node.leadership
   end
 
   private def leader? : Bool

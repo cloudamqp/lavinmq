@@ -2,17 +2,29 @@ require "log/spec"
 require "../spec_helper"
 require "../../src/lavinmq/clustering/runner"
 
-private class SpecRunner < LavinMQ::Clustering::RaftRunner
-  property fake_leader_uri : String? = nil
-  property? fake_leader = false
-  getter fake_serving = BoolChannel.new(false)
+private alias Election = LavinMQ::Clustering::Election
 
-  def follow_leader_public
-    follow_leader { follow_leader_changes }
+# What the runner did with client connections and the service, in order
+private class EventLog
+  @lock = Mutex.new
+  @events = Array(String).new
+
+  def <<(event : String) : Nil
+    @lock.synchronize { @events << event }
   end
 
-  def follow_public : Bool
-    follow(leadership)
+  def to_a : Array(String)
+    @lock.synchronize { @events.dup }
+  end
+end
+
+# Runs the role loop on roles the spec sets, without raft
+private class LoopRunner < LavinMQ::Clustering::RaftRunner
+  getter roles = LatestValue(Election::Role).new(Election::NoLeader.new(0))
+
+  def run(service : LavinMQ::Service) : Nil
+    @service.set(service)
+    role_loop(@roles, service)
   end
 
   def stop_public : Nil
@@ -23,36 +35,48 @@ private class SpecRunner < LavinMQ::Clustering::RaftRunner
     @repli_client.get
   end
 
-  private def serving : BoolChannel
-    @fake_serving
+  private def leading(term : Int64) : Nil
   end
+end
 
-  private def current_leader_uri : String?
-    @fake_leader_uri
-  end
+private def loop_runner_config(data_dir : String) : LavinMQ::Config
+  config = LavinMQ::Config.new
+  config.data_dir = data_dir
+  config.clustering_secret = "secret"
+  config.clustering_advertised_uri = "tcp://localhost:5685"
+  config
+end
 
-  private def leader? : Bool
-    @fake_leader
+# A service that logs what it's told to do, and waits while starting
+# until *startup* returns
+private def logging_service(log : EventLog, &startup : -> Nil) : SpecService
+  service = SpecService.new do
+    log << "start"
+    startup.call
   end
-
-  private def leadership : LavinMQ::Clustering::Raft::Node::Leadership
-    LavinMQ::Clustering::Raft::Node::Leadership.new(@fake_leader_uri, @fake_leader)
-  end
+  service.on_accept_clients = -> { log << "serve"; nil }
+  service.on_stop = -> { log << "stop"; nil }
+  service
 end
 
 # Records whether connections were held, as when there's no leader to forward to
 private class RecordingRoute < LavinMQ::ClientRoute
   @held = Atomic(Bool).new(false)
 
+  def initialize(@log : EventLog? = nil)
+  end
+
   def held? : Bool
     @held.get
   end
 
   def forward(leader : LavinMQ::Clustering::Replication::Client::Leader) : Nil
+    @log.try &.<< "forward"
   end
 
   def hold : Nil
     @held.set(true)
+    @log.try &.<< "hold"
   end
 end
 
@@ -274,74 +298,92 @@ private def raft_config(data_dir : String) : LavinMQ::Config
 end
 
 describe LavinMQ::Clustering::RaftRunner do
-  it "stops following once this node is the leader" do
+  it "follows the leader, and holds connections while there's none" do
     with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      config.clustering_secret = "secret"
-      config.clustering_advertised_uri = "tcp://localhost:5685"
-      runner = SpecRunner.new(config, no_route)
-      runner.fake_leader_uri = config.clustering_advertised_uri
-      runner.fake_leader = true
-      runner.fake_serving.set(true)
-      runner.follow_leader_public # returns instead of blocking or exiting
+      log = EventLog.new
+      runner = LoopRunner.new(loop_runner_config(data_dir), RecordingRoute.new(log))
+      done = Channel(Nil).new
+      spawn do
+        runner.run(logging_service(log) { })
+      ensure
+        done.close
+      end
+      runner.roles.set(Election::Follow.new("tcp://127.0.0.1:1", 1))
+      wait_for { runner.repli_client.try &.follows?("tcp://127.0.0.1:1") }
+      log.to_a.last.should eq "forward"
+      runner.roles.set(Election::NoLeader.new(2))
+      wait_for { runner.repli_client.nil? }
+      log.to_a.last.should eq "hold"
+      runner.shutdown
+      done.receive?
     end
   end
 
-  it "keeps following when leadership is lost before serving" do
+  it "stops serving and holds connections before it forwards them to a new leader" do
     with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      config.clustering_secret = "secret"
-      config.clustering_advertised_uri = "tcp://localhost:5685"
-      runner = SpecRunner.new(config, no_route)
-      runner.fake_leader_uri = config.clustering_advertised_uri
-      runner.fake_leader = true
-      returned = Channel(Nil).new
-      Log.capture("lmq.clustering.runner", :warn) do |logs|
-        spawn do
-          runner.follow_leader_public
-          returned.close
-        end
-        select
-        when returned.receive?
-          fail "stopped following while not serving"
-        when timeout(100.milliseconds)
-        end
-        runner.fake_leader = false
-        runner.fake_leader_uri = nil
-        runner.node.leader_changed.send nil
-        wait_for { logs.check(:warn, "No leader available") rescue nil }
+      log = EventLog.new
+      runner = LoopRunner.new(loop_runner_config(data_dir), RecordingRoute.new(log))
+      done = Channel(Nil).new
+      spawn do
+        runner.run(logging_service(log) { })
+      ensure
+        done.close
       end
+      runner.roles.set(Election::Lead.new(1))
+      wait_for { log.to_a.includes?("serve") }
+      runner.roles.set(Election::Follow.new("tcp://127.0.0.1:1", 2))
+      wait_for { runner.repli_client }
+      # No connection reaches the stopping broker, nor is one forwarded before it stopped
+      events = log.to_a
+      events[events.index!("serve")..].should eq ["serve", "hold", "stop", "forward"]
       runner.shutdown
-      returned.receive?
+      done.receive?
+    end
+  end
+
+  it "ends in the latest role when roles change while it starts to serve" do
+    with_datadir do |data_dir|
+      log = EventLog.new
+      runner = LoopRunner.new(loop_runner_config(data_dir), RecordingRoute.new(log))
+      startups = 0
+      done = Channel(Nil).new
+      spawn do
+        service = logging_service(log) do
+          if (startups += 1) == 1
+            runner.roles.set(Election::Follow.new("tcp://127.0.0.1:1", 2))
+            runner.roles.set(Election::Lead.new(3))
+          end
+        end
+        runner.run(service)
+      ensure
+        done.close
+      end
+      runner.roles.set(Election::Lead.new(1))
+      wait_for { log.to_a.count("serve") == 2 }
+      # The leader of term 2 is never followed
+      log.to_a.should_not contain "forward"
+      runner.repli_client.should be_nil
+      runner.shutdown
+      done.receive?
     end
   end
 
   it "exits when another node advertises the same URI" do
     with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      config.clustering_secret = "secret"
-      config.clustering_advertised_uri = "tcp://localhost:5685"
-      runner = SpecRunner.new(config, no_route)
-      runner.fake_leader_uri = config.clustering_advertised_uri
-      ex = expect_raises(SpecExit) { runner.follow_leader_public }
+      config = loop_runner_config(data_dir)
+      runner = LoopRunner.new(config, no_route)
+      runner.roles.set(Election::Follow.new("tcp://localhost:5685", 1))
+      ex = expect_raises(SpecExit) { runner.run(SpecService.new { }) }
       ex.code.should eq 36
     end
   end
 
   it "makes no replication client once stopping" do
     with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      config.clustering_secret = "secret"
-      config.clustering_advertised_uri = "tcp://localhost:5685"
-      runner = SpecRunner.new(config, no_route)
-      runner.fake_leader_uri = "tcp://127.0.0.1:1"
+      runner = LoopRunner.new(loop_runner_config(data_dir), no_route)
+      runner.roles.set(Election::Follow.new("tcp://127.0.0.1:1", 1))
       runner.stop_public
-      # As the follower monitor would on a leader change while stopping
-      runner.follow_public.should be_false
+      runner.run(SpecService.new { fail "served once stopped" })
       runner.repli_client.should be_nil
     end
   end

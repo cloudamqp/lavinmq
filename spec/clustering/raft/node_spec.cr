@@ -215,11 +215,11 @@ describe Raft::Node do
           end
       end
       follower = c.nodes.each_value.find! { |n| n != leader }
-      follower.role.changed.try_receive? # seen
+      changed = follower.role.subscribe
       c.stop(leader_addr)
       # Its next role, whichever it is, notifies it
       select
-      when follower.role.changed.receive?
+      when changed.receive?
       when timeout(5.seconds) then fail "follower's role didn't change"
       end
       follower.role.get.should_not eq LavinMQ::Clustering::Election::Follow.new("tcp://#{leader_addr}", leader.term)

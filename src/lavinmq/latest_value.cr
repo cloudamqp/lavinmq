@@ -1,8 +1,8 @@
-# Holds a value, and notifies one consumer when it changes. Changes it hasn't
-# seen yet coalesce, so it always acts on the newest value.
+# Holds a value, and notifies subscribers when it changes. Changes a
+# subscriber hasn't seen yet coalesce, so it always acts on the newest value.
 class LatestValue(T)
   @lock = Mutex.new
-  @changed = Channel(Nil).new(1)
+  @subscribers = Array(Channel(Nil)).new
 
   def initialize(@value : T)
   end
@@ -12,20 +12,20 @@ class LatestValue(T)
   end
 
   def set(value : T) : Nil
-    changed = @lock.synchronize do
-      next false if @value == value
+    @lock.synchronize do
+      return if @value == value
       @value = value
-      true
+      @subscribers.each &.try_send?(nil)
     end
-    @changed.try_send?(nil) if changed
   end
 
-  # Receives once the value changed since the last receive, nil once closed
-  def changed : Channel(Nil)
-    @changed
+  # Receives once the value changed since the last receive, see #unsubscribe
+  def subscribe : Channel(Nil)
+    Channel(Nil).new(1).tap { |ch| @lock.synchronize { @subscribers << ch } }
   end
 
-  def close : Nil
-    @changed.close
+  def unsubscribe(channel : Channel(Nil)) : Nil
+    @lock.synchronize { @subscribers.delete(channel) }
+    channel.close
   end
 end
