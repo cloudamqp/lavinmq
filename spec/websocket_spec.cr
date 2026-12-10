@@ -255,9 +255,12 @@ describe "Websocket support" do
     it "writes nothing more after a frame that failed mid-write" do
       with_websocket_io do |io, _, _, socket|
         socket.write_timeout = 50.milliseconds
-        # The peer doesn't read, so the frame is only partly written
-        expect_raises(IO::TimeoutError) { io.write(Bytes.new(8 * 1024 * 1024)) }
-        expect_raises(IO::Error, "Closed stream") { io.write(Bytes.new(8 * 1024 * 1024)) }
+        # The peer doesn't read, so with a small send buffer the frame is only
+        # partly written. A large allocation instead can hang the GC.
+        socket.send_buffer_size = 4096
+        frame = Bytes.new(256 * 1024)
+        expect_raises(IO::TimeoutError) { io.write(frame) }
+        expect_raises(IO::Error, "Closed stream") { io.write(frame) }
       end
     end
 
