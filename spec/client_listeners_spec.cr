@@ -67,7 +67,7 @@ private def forward_through_follower(payload : Bytes, *, tls = false, trusted = 
   config.proxy_protocol_trusted_sources = LavinMQ::IPMatcher.parse_list(trusted) unless trusted.empty?
   configure.call(config)
   leader = TCPServer.new("127.0.0.1", 0)
-  listeners = LavinMQ::ClientListeners.new(config).tap(&.forwarder.start(leader_at("127.0.0.1", {"amqp" => leader.local_address.port})))
+  listeners = LavinMQ::ClientListeners.new(config).tap(&.follow(leader_at("127.0.0.1", {"amqp" => leader.local_address.port})))
   listeners.bind(tls_context, nil, nil)
   listeners.listen
   socket = TCPSocket.new("127.0.0.1", tls ? config.amqps_port : config.amqp_port)
@@ -139,7 +139,7 @@ describe LavinMQ::ClientListeners do
       with_proxy_protocol do # how the leader trusts a follower's PROXY header
         s.@config.default_user_only_loopback = false
         config = listener_config
-        listeners = LavinMQ::ClientListeners.new(config).tap(&.forwarder.start(leader_at("localhost", {"amqp" => amqp_port(s)})))
+        listeners = LavinMQ::ClientListeners.new(config).tap(&.follow(leader_at("localhost", {"amqp" => amqp_port(s)})))
         listeners.bind(tls_context, nil, nil)
         listeners.listen
         begin
@@ -184,7 +184,7 @@ describe LavinMQ::ClientListeners do
         s.@config.default_user_only_loopback = false
         config = listener_config
         config.amqp_port = -1
-        listeners = LavinMQ::ClientListeners.new(config).tap(&.forwarder.start(leader_at("localhost", {"amqps" => amqp_tls_port(s)})))
+        listeners = LavinMQ::ClientListeners.new(config).tap(&.follow(leader_at("localhost", {"amqps" => amqp_tls_port(s)})))
         listeners.bind(tls_context, nil, nil)
         listeners.listen
         begin
@@ -217,7 +217,7 @@ describe LavinMQ::ClientListeners do
       config.tcp_proxy_protocol = true
       config.proxy_protocol_trusted_sources = LavinMQ::IPMatcher.parse_list("10.9.9.9")
       leader = TCPServer.new("127.0.0.1", 0)
-      listeners = LavinMQ::ClientListeners.new(config).tap(&.forwarder.start(leader_at("127.0.0.1", {"amqp" => leader.local_address.port})))
+      listeners = LavinMQ::ClientListeners.new(config).tap(&.follow(leader_at("127.0.0.1", {"amqp" => leader.local_address.port})))
       listeners.bind(tls_context, nil, nil)
       listeners.listen
       {LB_V1_HEADER.to_slice, proxy_v2_header_with_tlvs}.each do |lb_header|
@@ -319,7 +319,7 @@ describe LavinMQ::ClientListeners do
     config.http_bind = "127.0.0.1"
     config.http_port = free_port
     # Knows a leader, so that it accepts
-    listeners = NodelayListeners.new(config).tap(&.forwarder.start(leader_at("127.0.0.1", {} of String => Int32)))
+    listeners = NodelayListeners.new(config).tap(&.follow(leader_at("127.0.0.1", {} of String => Int32)))
     listeners.bind(nil, nil, nil)
     listeners.listen
     TCPSocket.new("127.0.0.1", config.http_port).close
@@ -355,7 +355,7 @@ describe LavinMQ::ClientListeners do
     config.amqps_port = -1
     config.tcp_send_timeout = 1
     leader = TCPServer.new("127.0.0.1", 0)
-    listeners = LavinMQ::ClientListeners.new(config).tap(&.forwarder.start(leader_at("127.0.0.1", {"amqp" => leader.local_address.port})))
+    listeners = LavinMQ::ClientListeners.new(config).tap(&.follow(leader_at("127.0.0.1", {"amqp" => leader.local_address.port})))
     listeners.bind(nil, nil, nil)
     listeners.listen
     client = TCPSocket.new("127.0.0.1", config.amqp_port)
@@ -395,11 +395,11 @@ describe LavinMQ::ClientListeners do
       early.read_timeout = 100.milliseconds
       expect_raises(IO::TimeoutError) { early.read_byte } # not closed
 
-      listeners.forwarder.start(leader_at("127.0.0.1", {"amqp" => leader.local_address.port}))
+      listeners.follow(leader_at("127.0.0.1", {"amqp" => leader.local_address.port}))
       leader.accept.close # forwarded once there's a leader
 
       # The leader is gone, e.g. this node won the election and loads its data
-      listeners.forwarder.stop
+      listeners.stop_following
       promoted = TCPSocket.new("127.0.0.1", config.amqp_port)
       promoted.read_timeout = 100.milliseconds
       expect_raises(IO::TimeoutError) { promoted.read_byte }
