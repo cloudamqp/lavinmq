@@ -12,13 +12,13 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
 
   @releasing_lease = Atomic(Bool).new(false)
 
-  def self.new(config : Config, forwarder : Forwarder)
+  def self.new(config : Config, follower : Follower)
     etcd = Etcd.new(config.clustering_etcd_endpoints)
-    new(config, etcd, EtcdCoordinator.new(config, etcd), forwarder)
+    new(config, etcd, EtcdCoordinator.new(config, etcd), follower)
   end
 
-  def initialize(config : Config, @etcd : Etcd, @coordinator : EtcdCoordinator, forwarder : Forwarder)
-    super(config, Runner.clustering_id(config), forwarder)
+  def initialize(config : Config, @etcd : Etcd, @coordinator : EtcdCoordinator, follower : Follower)
+    super(config, Runner.clustering_id(config), follower)
     @elected_leader = BoolChannel.new(false)
     # Closed by #stop
     @stopped = Channel(Nil).new
@@ -153,7 +153,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
       end
       r = @follow_lock.synchronize do
         next if @elected_leader.value || @stopping.get # e.g. while waiting for the secret
-        @forwarder.start(Clustering::Replication::Client::Leader.parse(URI.parse(uri)))
+        @follower.follow(Clustering::Replication::Client::Leader.parse(URI.parse(uri)))
         @repli_client.set(Clustering::Replication::Client.new(@config, @id, secret))
       end
       return unless r
