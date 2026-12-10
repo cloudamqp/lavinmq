@@ -4,7 +4,7 @@ require "./replication/client"
 require "./coordinator"
 require "./replication/server"
 require "../runner"
-require "../follower"
+require "../client_route"
 
 # Elects the leader and makes the other nodes follow it. The leader election
 # and ISR storage are done by an etcd cluster (EtcdRunner) or by the nodes
@@ -12,11 +12,11 @@ require "../follower"
 abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   Log = LavinMQ::Log.for "clustering.runner"
 
-  def self.create(config : Config, follower : Follower) : Runner
+  def self.create(config : Config, clients : ClientRoute) : Runner
     Log.info { "Clustering backend: #{config.clustering_backend_name}" }
     case config.clustering_backend
-    in .etcd?    then EtcdRunner.new(config, follower)
-    in .builtin? then RaftRunner.new(config, follower)
+    in .etcd?    then EtcdRunner.new(config, clients)
+    in .builtin? then RaftRunner.new(config, clients)
     end
   end
 
@@ -40,9 +40,9 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
 
   # *id*: this node's unique id, for tracking the ISR. The etcd backend keeps
   # it in .clustering_id, see .clustering_id, the builtin backend in its raft
-  # state, see RaftRunner. *follower* follows the leader, forwarding client
-  # connections to it, while this node follows.
-  def initialize(@config : Config, @id : Int32, @follower : Follower)
+  # state, see RaftRunner. *clients* is where client connections go while
+  # this node doesn't serve them: forwarded to the leader, or held.
+  def initialize(@config : Config, @id : Int32, @clients : ClientRoute)
     @advertised_uri = Runner.advertised_uri(@config)
     Log.info { "ID: #{@id.to_s(36)}" }
   end
@@ -177,6 +177,8 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     spawn(watchdog(done, "Stopping to serve took longer than #{@demotion_timeout.total_seconds.to_i}s, exiting"),
       name: "Demotion watchdog")
     begin
+      # New connections wait from now on, not handed to the closing broker
+      @clients.hold
       @service.get.try &.stop
       yield
       close_replicator
@@ -231,7 +233,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # that waits for it to stop writing files.
   private def stop_following : Nil
     client = @follow_lock.synchronize do
-      @follower.stop_following
+      @clients.hold
       @repli_client.get
     end || return
     client.close

@@ -12,56 +12,34 @@ module LavinMQ
 
     CONNECT_TIMEOUT = 5.seconds
 
-    @leader : Clustering::Replication::Client::Leader? = nil
     # Forwarded client connections, closed when this node starts to serve
     @forwarded = Set(IO).new
-    # Set while this node serves, see #serving=
-    @serving = false
     @closed = false
     @lock = Mutex.new
 
     def initialize(@config : Config)
     end
 
-    # Set as soon as the runner knows the leader, not once the replication
-    # client has authenticated with it, so this doesn't depend on
-    # replication. The leader only trusts the PROXY header of an
-    # authenticated follower, so until then it refuses forwarded AMQP and
-    # MQTT connections: while the follower hashes its files on startup, after
-    # a replication reconnect, or for as long as replication can't
-    # authenticate.
-    def leader=(leader : Clustering::Replication::Client::Leader?) : Nil
-      @lock.synchronize { @leader = leader }
-    end
-
-    # Whether there's a leader to forward to
-    def forwarding? : Bool
-      @lock.synchronize { !@closed && !@serving && !@leader.nil? }
-    end
-
-    # While this node serves nothing is forwarded, and the connections
-    # forwarded to the old leader are closed, so their clients reconnect to
-    # this node
-    def serving=(serving : Bool) : Nil
-      forwarded = @lock.synchronize do
-        @serving = serving
-        @forwarded.dup.tap { @forwarded.clear if serving }
-      end
-      forwarded.each { |io| io.close rescue nil } if serving
-    end
-
-    # Forwards *client*, accepted on *l*, to the leader. False if there's no
-    # leader to forward to, while serving or once closed.
-    def forward(l : ClientListeners::Listener, client : Socket) : Bool
-      leader = @lock.synchronize do
-        return false if @closed || @serving
-        current = @leader || return false
+    # Forwards *client*, accepted on *l*, to *leader*, as soon as the runner
+    # knows the leader, not once the replication client has authenticated
+    # with it, so this doesn't depend on replication. The leader only trusts
+    # the PROXY header of an authenticated follower, so until then it refuses
+    # forwarded AMQP and MQTT connections: while the follower hashes its
+    # files on startup, after a replication reconnect, or for as long as
+    # replication can't authenticate.
+    def forward(l : ClientListeners::Listener, client : Socket, leader : Clustering::Replication::Client::Leader) : Nil
+      @lock.synchronize do
+        return client.close if @closed
         # The TCP socket, closing it also ends a TLS session over it
         @forwarded << client
-        current
       end
-      spawn(name: "Forward #{l.kind} to the leader") { forward(l, client, leader) }
-      true
+      spawn(name: "Forward #{l.kind} to the leader") { forward_to(l, client, leader) }
+    end
+
+    # The connections forwarded so far, for the caller to close, as this
+    # node now serves them itself
+    def take_forwarded : Array(IO)
+      @lock.synchronize { @forwarded.to_a.tap { @forwarded.clear } }
     end
 
     def close : Nil
@@ -72,7 +50,7 @@ module LavinMQ
       forwarded.each { |io| io.close rescue nil }
     end
 
-    private def forward(l : ClientListeners::Listener, client : Socket, leader : Clustering::Replication::Client::Leader) : Nil
+    private def forward_to(l : ClientListeners::Listener, client : Socket, leader : Clustering::Replication::Client::Leader) : Nil
       host = leader.host
       unless port = leader_port(l, leader)
         Log.debug { "Closing a #{l.kind} connection to #{l.address}, no port to forward it to" }

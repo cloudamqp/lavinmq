@@ -2,7 +2,7 @@ require "socket"
 require "openssl"
 require "./config"
 require "./client_forwarder"
-require "./follower"
+require "./client_route"
 require "./amqp/server"
 require "./mqtt/server"
 require "./http/http_server"
@@ -11,11 +11,12 @@ require "./clustering/replication/client"
 
 module LavinMQ
   # The client ports (AMQP, MQTT and HTTP, with TLS and on unix sockets),
-  # bound once for the process. While this node serves, what they accept is
-  # handed to the broker (#serve). While it follows, it's forwarded to the
-  # leader (#follow), so a client can connect to any node, and the ports stay
-  # open through leadership changes. Otherwise it waits.
-  class ClientListeners < Follower
+  # bound once for the process. What they accept goes one route at a time:
+  # to this node's brokers while it serves (#serve), to the leader while it
+  # follows (#forward), so a client can connect to any node, and otherwise
+  # it waits in the listen backlog (#hold). Only the runner's role loop
+  # changes the route, directly or through the service it starts and stops.
+  class ClientListeners < ClientRoute
     Log = LavinMQ::Log.for "listeners"
 
     enum Kind
@@ -37,17 +38,16 @@ module LavinMQ
       end
     end
 
+    alias Brokers = {AMQP::Server, MQTT::Server, HTTP::Server}
+
     @listeners = Array(Listener).new
-    # Where connections go while this node serves, swapped as one so that a
-    # connection never sees servers of different brokers
-    @brokers : {AMQP::Server, MQTT::Server, HTTP::Server}? = nil
+    # Where connections go: this node's brokers, the leader, or nowhere yet
+    @route : (Brokers | Clustering::Replication::Client::Leader)? = nil
     @lock = Mutex.new
     @closed = false
-    @listening = Atomic(Bool).new(false)
-    # Open while what's accepted has somewhere to go, see #update_accepting.
-    # The accept loops wait for it, so that meanwhile connections wait in the
-    # listen backlog instead of being closed. Also open once closed, for them
-    # to see that.
+    # Open while what's accepted has somewhere to go. The accept loops wait
+    # for it, so that meanwhile connections wait in the listen backlog
+    # instead of being closed. Also open once closed, for them to see that.
     @accepting = BoolChannel.new(false)
 
     @forwarder : ClientForwarder
@@ -63,6 +63,9 @@ module LavinMQ
       bind(Kind::AMQP, c.amqp_bind, c.amqp_port, c.amqps_port, amqp_tls, c.unix_path)
       bind(Kind::MQTT, c.mqtt_bind, c.mqtt_port, c.mqtts_port, mqtt_tls, c.mqtt_unix_path)
       bind(Kind::HTTP, c.http_bind, c.http_port, c.https_port, http_tls, c.http_unix_path)
+      @listeners.each do |l|
+        spawn(name: "#{l.kind} listener #{l.address}") { accept_loop(l) }
+      end
     end
 
     private def bind(kind, address, port, tls_port, tls, unix_path) : Nil
@@ -100,25 +103,12 @@ module LavinMQ
       @listeners << Listener.new(kind, server, address, tls, target_port, tls_passthrough)
     end
 
-    # Starts accepting, while this node serves or forwards to the leader.
-    # #serve also starts it.
-    def listen : Nil
-      return if @listening.swap(true)
-      update_accepting
-      @listeners.each do |l|
-        spawn(name: "#{l.kind} listener #{l.address}") { accept_loop(l) }
-      end
-    end
-
     # Hands what's accepted to these servers from now on. Connections
     # forwarded to the old leader are closed, so their clients reconnect to
     # this node.
     def serve(amqp : AMQP::Server, mqtt : MQTT::Server, http : HTTP::Server) : Nil
-      # The forwarder refuses connections only once the servers take them
-      @lock.synchronize { @brokers = {amqp, mqtt, http} }
-      @forwarder.serving = true
-      update_accepting
-      listen
+      forwarded = route({amqp, mqtt, http}) { @forwarder.take_forwarded } || return
+      forwarded.each { |io| io.close rescue nil }
       @listeners.each do |l|
         case l.kind
         in .amqp? then amqp.adopt(l.server)
@@ -128,39 +118,33 @@ module LavinMQ
       end
     end
 
-    def follow(leader : Clustering::Replication::Client::Leader) : Nil
-      @forwarder.leader = leader
-      update_accepting
+    def forward(leader : Clustering::Replication::Client::Leader) : Nil
+      route(leader) { }
     end
 
-    def stop_following : Nil
-      @forwarder.leader = nil
-      update_accepting
-    end
-
-    # Hands what's accepted to the leader from now on, while following
-    def stop_serving : Nil
-      @forwarder.serving = false
-      @lock.synchronize { @brokers = nil }
-      update_accepting
+    # Connections already forwarded stay connected
+    def hold : Nil
+      route(nil) { }
     end
 
     def close : Nil
       @lock.synchronize do
         @closed = true
-        @brokers = nil
+        @route = nil
+        @accepting.set(true)
       end
       @forwarder.close
-      update_accepting
       @listeners.each { |l| l.server.close rescue nil }
     end
 
-    # Opens @accepting while what's accepted has somewhere to go, and shuts
-    # it otherwise. Each call reads the state under the lock, so the last
-    # one leaves it right whatever order they ran in.
-    private def update_accepting : Nil
+    # Sets the route, and yields under the same lock, so that no dispatch
+    # sees the old route once the block has run
+    private def route(to, &)
       @lock.synchronize do
-        @accepting.set(@closed || !@brokers.nil? || @forwarder.forwarding?)
+        return if @closed
+        @route = to
+        @accepting.set(!to.nil?)
+        yield
       end
     end
 
@@ -174,24 +158,28 @@ module LavinMQ
 
     private def dispatch(l : Listener, client : Socket) : Nil
       loop do
-        closed, brokers = @lock.synchronize { {@closed, @brokers} }
-        return client.close if closed
-        if brokers # Leader or standalone: this node's brokers serve it
-          amqp, mqtt, http = brokers
-          case l.kind
-          in .amqp? then amqp.accept(client, l.tls)
-          in .mqtt? then mqtt.accept(client, l.tls)
-          in .http? then http.accept(client, l.tls)
+        brokers = @lock.synchronize do
+          return client.close if @closed
+          case route = @route
+          in Brokers then route
+          in Clustering::Replication::Client::Leader
+            # Tracked under the lock, so #serve closes it if it comes next
+            return @forwarder.forward(l, client, route)
+          in Nil then nil
           end
-          return
         end
-        # Follower: to the leader. Unless this node began serving or closed
-        # meanwhile, then it goes where things go now.
-        return if @forwarder.forward(l, client)
-        # Follower with no known leader, e.g. during an election: it waits
-        # like the ones in the backlog
-        update_accepting
-        @accepting.when_true.receive
+        unless brokers
+          # Held since it was accepted: it waits like the ones in the backlog
+          @accepting.when_true.receive
+          next
+        end
+        amqp, mqtt, http = brokers
+        case l.kind
+        in .amqp? then amqp.accept(client, l.tls)
+        in .mqtt? then mqtt.accept(client, l.tls)
+        in .http? then http.accept(client, l.tls)
+        end
+        return
       end
     end
   end

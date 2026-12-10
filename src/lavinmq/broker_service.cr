@@ -69,10 +69,8 @@ module LavinMQ
         else
           @control_socket.bind!
         end
+        # Connections wait in the listen backlog until the runner routes them
         @client_listeners.bind(@amqp_tls_context, @mqtt_tls_context, @http_tls_context)
-        # A standalone node accepts when it serves, until then connections
-        # wait. A clustered one forwards them to the leader meanwhile.
-        @client_listeners.listen if @config.clustering?
       end
     end
 
@@ -112,8 +110,9 @@ module LavinMQ
       end
     end
 
-    # The broker keeps the replicator's checksums, which the replication
-    # client reuses when this node follows
+    # The runner holds new connections first. The broker keeps the
+    # replicator's checksums, which the replication client reuses when this
+    # node follows.
     def stop : Nil
       @lock.synchronize do
         return if @closed
@@ -132,18 +131,17 @@ module LavinMQ
       @lock.synchronize do
         return if @closed
         @closed = true
-        stop_serving rescue nil
         @client_listeners.close
+        stop_serving rescue nil
         @control_socket.close
         @metrics_server.try &.close rescue nil
       end
     end
 
-    # Stops handing connections to the broker before closing it. Raises if
-    # the broker didn't close, it may still write to the data directory.
+    # Raises if the broker didn't close, it may still write to the data
+    # directory
     private def stop_serving : Nil
       @control_socket.api = nil
-      @client_listeners.stop_serving
       @http_server.try &.close rescue nil
       @amqp_server.try &.close rescue nil
       @mqtt_server.try &.close rescue nil

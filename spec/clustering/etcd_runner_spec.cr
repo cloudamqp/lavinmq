@@ -16,24 +16,24 @@ private class SelfLeaderEtcd < LavinMQ::Etcd
   end
 end
 
-# Records whether it stopped following, as when there's no leader to forward to
-private class RecordingFollower < LavinMQ::Follower
-  @stopped = Atomic(Bool).new(false)
+# Records whether connections were held, as when there's no leader to forward to
+private class RecordingRoute < LavinMQ::ClientRoute
+  @held = Atomic(Bool).new(false)
 
-  def stopped? : Bool
-    @stopped.get
+  def held? : Bool
+    @held.get
   end
 
-  def follow(leader : LavinMQ::Clustering::Replication::Client::Leader) : Nil
+  def forward(leader : LavinMQ::Clustering::Replication::Client::Leader) : Nil
   end
 
-  def stop_following : Nil
-    @stopped.set(true)
+  def hold : Nil
+    @held.set(true)
   end
 end
 
-private def no_follower : LavinMQ::Follower
-  RecordingFollower.new
+private def no_route : LavinMQ::ClientRoute
+  RecordingRoute.new
 end
 
 private class SelfLeaderRunner < LavinMQ::Clustering::EtcdRunner
@@ -175,8 +175,8 @@ end
 private def with_leader_and_candidate(name : String, candidate_ttl = 10, &)
   with_datadir do |leader_dir|
     with_datadir do |candidate_dir|
-      leader = ExitRecordingRunner.new(lease_spec_config(leader_dir, 5686), no_follower)
-      candidate = ExitRecordingRunner.new(lease_spec_config(candidate_dir, 5687, ttl: candidate_ttl), no_follower)
+      leader = ExitRecordingRunner.new(lease_spec_config(leader_dir, 5686), no_route)
+      candidate = ExitRecordingRunner.new(lease_spec_config(candidate_dir, 5687, ttl: candidate_ttl), no_route)
       begin
         etcd = LavinMQ::Etcd.new("localhost:12379")
         spawn(name: "#{name} leader") { leader.run { } }
@@ -232,7 +232,7 @@ describe LavinMQ::Clustering::EtcdRunner do
       config = lease_spec_config(data_dir, 5687)
       uri = config.clustering_advertised_uri.to_s
       etcd = SelfLeaderEtcd.new(uri)
-      runner = SelfLeaderRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_follower)
+      runner = SelfLeaderRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_route)
       client = LavinMQ::Clustering::Replication::Client.new(config, runner.id, "secret")
       client.@follow_claimed.set(true)
       runner.@repli_client.set(client)
@@ -261,7 +261,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     with_datadir do |data_dir|
       config = lease_spec_config(data_dir, 5687)
       etcd = FailingRevokeEtcd.new(config.clustering_etcd_endpoints)
-      runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_follower)
+      runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_route)
       etcd.put("lavinmq/isr", (runner.id + 1).to_s(36))
       returned = Channel(Nil).new
       spawn do
@@ -285,7 +285,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       probe = TCPServer.new("127.0.0.1", 0)
       config.clustering_port = probe.local_address.port
       probe.close
-      runner = LavinMQ::Clustering::EtcdRunner.new(config, no_follower)
+      runner = LavinMQ::Clustering::EtcdRunner.new(config, no_route)
       runner.run do
         expect_raises(Socket::BindError) { TCPServer.new("127.0.0.1", config.clustering_port).close }
       ensure
@@ -303,7 +303,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     # A follower's proxies forward to the leader's ports, on this host the
     # follower's own when they're the same, until out of file descriptors
     config1.amqp_port = config1.mqtt_port = config1.http_port = 0
-    runner1 = LavinMQ::Clustering::EtcdRunner.new(config1, no_follower)
+    runner1 = LavinMQ::Clustering::EtcdRunner.new(config1, no_route)
 
     config2 = LavinMQ::Config.new
     config2.data_dir = "/tmp/failover2"
@@ -311,7 +311,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     config2.clustering_advertised_uri = "tcp://localhost:5682"
     config2.clustering_port = 5682
     config2.amqp_port = config2.mqtt_port = config2.http_port = 0
-    runner2 = LavinMQ::Clustering::EtcdRunner.new(config2, no_follower)
+    runner2 = LavinMQ::Clustering::EtcdRunner.new(config2, no_route)
 
     listen = Channel(String?).new
     spawn(name: "etcd elect leader spec") do
@@ -359,7 +359,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     # leader's, the same ones on this host, until out of file descriptors
     config1.amqp_port = config1.mqtt_port = config1.http_port = 0
     FileUtils.rm_rf config1.data_dir
-    runner1 = LavinMQ::Clustering::EtcdRunner.new(config1, no_follower)
+    runner1 = LavinMQ::Clustering::EtcdRunner.new(config1, no_route)
 
     config2 = LavinMQ::Config.new
     config2.data_dir = "/tmp/isr-stepdown2"
@@ -367,7 +367,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     config2.clustering_advertised_uri = "tcp://localhost:5684"
     config2.amqp_port = config2.mqtt_port = config2.http_port = 0
     FileUtils.rm_rf config2.data_dir
-    runner2 = LavinMQ::Clustering::EtcdRunner.new(config2, no_follower)
+    runner2 = LavinMQ::Clustering::EtcdRunner.new(config2, no_route)
 
     etcd = LavinMQ::Etcd.new("localhost:12379")
     leader1 = Channel(Nil).new
@@ -417,7 +417,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
   it "stops serving when its lease expires, and leads again without exiting" do
     with_datadir do |data_dir|
       config = lease_spec_config(data_dir, 5686, ttl: 3) # keepalive every second
-      runner = LavinMQ::Clustering::EtcdRunner.new(config, no_follower)
+      runner = LavinMQ::Clustering::EtcdRunner.new(config, no_route)
       demoted = Channel(Nil).new(1)
       fenced_at_demote = nil
       open_at_demote = false
@@ -478,7 +478,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config = lease_spec_config(data_dir, 5698)
       etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
       coordinator = StaleOnDemandCoordinator.new(config, etcd)
-      runner = UnmonitoredRunner.new(config, etcd, coordinator, no_follower)
+      runner = UnmonitoredRunner.new(config, etcd, coordinator, no_route)
       demoted = Channel(Nil).new(1)
       served = Channel(LavinMQ::Clustering::Replication::Server).new(1)
       service = SpecService.new { |replicator| served.send replicator.as(LavinMQ::Clustering::Replication::Server) }
@@ -511,7 +511,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     with_datadir do |data_dir|
       config = lease_spec_config(data_dir, 5696, ttl: 3) # keepalive every second
       etcd = HangingRevokeEtcd.new("localhost:12379")
-      runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_follower)
+      runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_route)
       demoted = Channel(Nil).new(1)
       served = Channel(Nil).new(2)
       service = SpecService.new { served.send nil }
@@ -543,7 +543,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.data_dir = data_dir
       config.clustering_etcd_endpoints = "localhost:12379"
       config.clustering_advertised_uri = "tcp://localhost:5685"
-      runner = LavinMQ::Clustering::EtcdRunner.new(config, no_follower)
+      runner = LavinMQ::Clustering::EtcdRunner.new(config, no_route)
       LavinMQ::Etcd.new("localhost:12379").put("lavinmq/isr", (runner.id + 1).to_s(36))
       done = Channel(Int32?).new(1)
       spawn(name: "not in sync runner") do
@@ -573,7 +573,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.data_dir = data_dir
       config.clustering_etcd_endpoints = "localhost:12379"
       config.clustering_advertised_uri = "tcp://localhost:5698"
-      runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_follower)
+      runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_route)
       done = Channel(Int32?).new(1)
       spawn(name: "campaigning runner") do
         runner.run { fail "served while another node leads" }
@@ -606,7 +606,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.data_dir = data_dir
       config.clustering_etcd_endpoints = "localhost:12379"
       config.clustering_advertised_uri = "tcp://localhost:5697"
-      runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_follower)
+      runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_route)
       served = Channel(Nil).new(1)
       spawn(name: "campaigning runner") do
         runner.run { served.send nil }
@@ -634,7 +634,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.clustering_etcd_endpoints = "localhost:12379"
       config.clustering_advertised_uri = "tcp://localhost:5686"
       etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
-      runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_follower)
+      runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_route)
       client = LavinMQ::Clustering::Replication::Client.new(config, runner.id, "secret")
       runner.following_for_spec(client)
       metrics = Channel(String).new(1)
@@ -665,15 +665,15 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.clustering_etcd_endpoints = "localhost:12379"
       config.clustering_advertised_uri = "tcp://localhost:5687"
       etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
-      follower = RecordingFollower.new
-      runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), follower)
+      route = RecordingRoute.new
+      runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), route)
       client = LavinMQ::Clustering::Replication::Client.new(config, runner.id, "secret")
       runner.following_for_spec(client)
       # follow was never called, satisfy close's follower-done handshake
       spawn(name: "follower done feeder") { client.@follower_done.send(nil) }
       served = Channel(Bool).new(1)
       spawn(name: "promoted runner") do
-        runner.run { served.send follower.stopped? }
+        runner.run { served.send route.held? }
       rescue SpecExit
       end
       begin
@@ -697,7 +697,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.clustering_etcd_endpoints = "localhost:12379"
       config.clustering_advertised_uri = "tcp://localhost:5689"
       etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
-      runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_follower)
+      runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_route)
       lost = Channel(Nil).new
       lost.close
       fenced = false
@@ -718,7 +718,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.clustering_bind = "127.0.0.1"
       config.clustering_port = free_port
       etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
-      runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_follower)
+      runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_route)
       authenticated = Channel(UInt8?).new(1)
       started = nil
       service = SpecService.new { |replicator| started = replicator }
@@ -756,7 +756,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.clustering_advertised_uri = "tcp://localhost:5685"
       etcd = SelfLeaderEtcd.new(config.clustering_advertised_uri.not_nil!("advertised URI not set"))
       coordinator = LavinMQ::Clustering::EtcdCoordinator.new(config, etcd)
-      runner = SelfLeaderRunner.new(config, etcd, coordinator, no_follower)
+      runner = SelfLeaderRunner.new(config, etcd, coordinator, no_route)
       done = Channel(Exception?).new(1)
       elected = BoolChannel.new(false)
 
@@ -787,7 +787,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.data_dir = data_dir
       own_uri = config.clustering_advertised_uri = "tcp://localhost:5688"
       etcd = ScriptedEtcd.new
-      runner = SelfLeaderRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_follower)
+      runner = SelfLeaderRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_route)
       elected = BoolChannel.new(false)
       elected.set(true) # this node was elected in that term
       [own_uri, "tcp://127.0.0.1:1"].each do |leader|
@@ -856,7 +856,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     # It would stop serving and follow again once the startup stops
     it "exits when its lease expires while its startup hangs" do
       with_datadir do |data_dir|
-        runner = ExitRecordingRunner.new(lease_spec_config(data_dir, 5690, ttl: 3), no_follower)
+        runner = ExitRecordingRunner.new(lease_spec_config(data_dir, 5690, ttl: 3), no_route)
         runner.demotion_timeout = 1.second
         started = Channel(Nil).new
         spawn(name: "lease startup runner") do
@@ -881,7 +881,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
 
     it "exits when its lease expires while it makes its replication server" do
       with_datadir do |data_dir|
-        runner = HangingReplicatorRunner.new(lease_spec_config(data_dir, 5691, ttl: 3), no_follower)
+        runner = HangingReplicatorRunner.new(lease_spec_config(data_dir, 5691, ttl: 3), no_route)
         runner.demotion_timeout = 1.second
         spawn(name: "hanging replicator runner") { runner.run { } }
         begin
@@ -900,7 +900,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
 
     it "fences its replication as soon as its lease expires during its startup" do
       with_datadir do |data_dir|
-        runner = ExitRecordingRunner.new(lease_spec_config(data_dir, 5692, ttl: 3), no_follower)
+        runner = ExitRecordingRunner.new(lease_spec_config(data_dir, 5692, ttl: 3), no_route)
         started = Channel(LavinMQ::Clustering::Replication::Server).new(1)
         proceed = Channel(Nil).new
         spawn(name: "fenced startup runner") do
@@ -936,7 +936,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       checksums = File.join(data_dir, "checksums.sha1")
       File.write(checksums, "#{Digest::SHA1.digest("a").hexstring} 1 *a\n")
       etcd = SecretlessEtcd.new
-      runner = SelfLeaderRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_follower)
+      runner = SelfLeaderRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_route)
       elected = BoolChannel.new(false)
       done = Channel(Exception?).new(1)
       spawn(name: "follower monitor waiting for the secret") do
@@ -966,7 +966,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.data_dir = data_dir
       config.clustering_advertised_uri = "tcp://localhost:5689"
       etcd = SecretlessEtcd.new
-      runner = SelfLeaderRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_follower)
+      runner = SelfLeaderRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(config, etcd), no_route)
       done = Channel(Exception?).new(1)
       spawn(name: "follower monitor waiting for the secret") do
         runner.follow_leader_public(BoolChannel.new(false))
@@ -995,7 +995,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config = lease_spec_config(data_dir, 5687)
       hook_ran = File.join(data_dir, "leader_elected")
       config.clustering_on_leader_elected = "touch #{hook_ran}"
-      runner = LavinMQ::Clustering::EtcdRunner.new(config, no_follower)
+      runner = LavinMQ::Clustering::EtcdRunner.new(config, no_route)
       LavinMQ::Etcd.new(config.clustering_etcd_endpoints).put("lavinmq/isr", (runner.id + 1).to_s(36))
       runner.shutdown
 
@@ -1079,10 +1079,10 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     with_datadir do |data_dir|
       config = LavinMQ::Config.new
       config.data_dir = File.join(data_dir, "new")
-      id = LavinMQ::Clustering::EtcdRunner.new(config, no_follower).id
+      id = LavinMQ::Clustering::EtcdRunner.new(config, no_route).id
       File.read(File.join(config.data_dir, ".clustering_id")).should eq id.to_s(36)
       File.exists?(File.join(config.data_dir, ".clustering_id.tmp")).should be_false
-      LavinMQ::Clustering::EtcdRunner.new(config, no_follower).id.should eq id
+      LavinMQ::Clustering::EtcdRunner.new(config, no_route).id.should eq id
     end
   end
 
@@ -1093,7 +1093,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.clustering_etcd_endpoints = "localhost:12379"
       config.clustering_advertised_uri = "tcp://localhost:5681"
       config.clustering_etcd_lease_ttl = 30
-      runner = LavinMQ::Clustering::EtcdRunner.new(config, no_follower)
+      runner = LavinMQ::Clustering::EtcdRunner.new(config, no_route)
       lease_id = File.read(File.join(data_dir, ".clustering_id")).to_i(36)
 
       elected = Channel(Nil).new
@@ -1127,7 +1127,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.clustering_advertised_uri = "tcp://localhost:5681"
       config.clustering_etcd_prefix = "migrated-#{Random::Secure.hex(4)}"
       LavinMQ::Etcd.new(config.clustering_etcd_endpoints).put("#{config.clustering_etcd_prefix}/isr", LavinMQ::Clustering::MIGRATED_ETCD_ISR)
-      runner = LavinMQ::Clustering::EtcdRunner.new(config, no_follower)
+      runner = LavinMQ::Clustering::EtcdRunner.new(config, no_route)
       expect_raises(SpecExit) { runner.run { fail "led with the ISR from before the migration" } }.code.should eq 1
     end
   end
@@ -1140,7 +1140,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.clustering_advertised_uri = "tcp://localhost:5681"
       storage = LavinMQ::Clustering::Raft::Storage.new(data_dir)
       storage.save(storage.load_or_create.copy_with(term: 2i64, snapshot_index: 5i64, snapshot_term: 2i64, snapshot_isr: Set{1}))
-      runner = LavinMQ::Clustering::EtcdRunner.new(config, no_follower)
+      runner = LavinMQ::Clustering::EtcdRunner.new(config, no_route)
       expect_raises(SpecExit) { runner.run { fail "led with a builtin backend log in the data dir" } }.code.should eq 1
     end
   end
@@ -1152,7 +1152,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       config.clustering_etcd_endpoints = "localhost:12379"
       config.clustering_advertised_uri = "tcp://localhost:5681"
       LavinMQ::Clustering::Raft::Storage.new(data_dir).load_or_create
-      runner = LavinMQ::Clustering::EtcdRunner.new(config, no_follower)
+      runner = LavinMQ::Clustering::EtcdRunner.new(config, no_route)
       led = Channel(Nil).new
       spawn do
         runner.run { led.close }

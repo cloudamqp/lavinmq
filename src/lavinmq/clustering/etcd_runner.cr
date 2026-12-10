@@ -12,13 +12,13 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   @lease = Atomic(Etcd::Lease?).new(nil)
   @releasing_lease = Atomic(Bool).new(false)
 
-  def self.new(config : Config, follower : Follower)
+  def self.new(config : Config, clients : ClientRoute)
     etcd = Etcd.new(config.clustering_etcd_endpoints)
-    new(config, etcd, EtcdCoordinator.new(config, etcd), follower)
+    new(config, etcd, EtcdCoordinator.new(config, etcd), clients)
   end
 
-  def initialize(config : Config, @etcd : Etcd, @coordinator : EtcdCoordinator, follower : Follower)
-    super(config, Runner.clustering_id(config), follower)
+  def initialize(config : Config, @etcd : Etcd, @coordinator : EtcdCoordinator, clients : ClientRoute)
+    super(config, Runner.clustering_id(config), clients)
     # Closed by #stop
     @stopped = Channel(Nil).new
   end
@@ -238,7 +238,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     # checksums.sha1
     r = @follow_lock.synchronize do
       next if elected.value || @stopping.get
-      @follower.follow(Clustering::Replication::Client::Leader.parse(URI.parse(uri)))
+      @clients.forward(Clustering::Replication::Client::Leader.parse(URI.parse(uri)))
       @repli_client.set(Clustering::Replication::Client.new(@config, @id, secret))
     end
     return false unless r
