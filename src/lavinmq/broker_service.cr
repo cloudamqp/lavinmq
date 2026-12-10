@@ -10,6 +10,7 @@ require "./http/control_socket"
 require "./client_listeners"
 require "./definitions"
 require "./runner"
+require "../stdlib/openssl_on_server_name"
 
 module LavinMQ
   # The broker and the AMQP, MQTT and HTTP servers that serve its clients,
@@ -32,6 +33,9 @@ module LavinMQ
     # The broker's API while this node serves, a follower's 503 otherwise
     @control_socket : HTTP::ControlSocket
     @metrics_server : HTTP::MetricsServer?
+    @amqp_tls_context : OpenSSL::SSL::Context::Server?
+    @mqtt_tls_context : OpenSSL::SSL::Context::Server?
+    @http_tls_context : OpenSSL::SSL::Context::Server?
 
     # *runner* is for the HTTP API and the metrics. *client_listeners* hand
     # connections to the brokers while this node serves, and to their
@@ -39,12 +43,18 @@ module LavinMQ
     def initialize(@config : Config, @runner : Runner, @client_listeners : ClientListeners)
       @control_socket = HTTP::ControlSocket.new(@config.control_unix_path)
       @metrics_server = HTTP::MetricsServer.new(@runner) unless @config.metrics_http_port == -1
+      if @config.tls_configured?
+        @amqp_tls_context = create_tls_context
+        @mqtt_tls_context = create_tls_context
+        @http_tls_context = create_tls_context
+        warn_if_ktls_unavailable if @config.tls_ktls?
+      end
+      setup_sni_callbacks
     end
 
     # Binds the ports before the runner knows this node's role, so followers
     # forward clients and are monitored too. Raises if one can't be bound.
-    def bind(amqp_tls : OpenSSL::SSL::Context::Server?, mqtt_tls : OpenSSL::SSL::Context::Server?,
-             http_tls : OpenSSL::SSL::Context::Server?) : Nil
+    def bind : Nil
       @lock.synchronize do
         return if @closed
         if metrics_server = @metrics_server
@@ -58,7 +68,7 @@ module LavinMQ
         else
           @control_socket.bind!
         end
-        @client_listeners.bind(amqp_tls, mqtt_tls, http_tls)
+        @client_listeners.bind(@amqp_tls_context, @mqtt_tls_context, @http_tls_context)
         # A standalone node accepts when it serves, until then connections
         # wait. A clustered one forwards them to the leader meanwhile.
         @client_listeners.listen if @config.clustering?
@@ -146,6 +156,126 @@ module LavinMQ
     rescue ex : Clustering::Coordinator::StaleLeadership
       Log.fatal { "Lost leadership while loading the broker, exiting: #{ex.message}" }
       exit 3
+    end
+
+    # Applies the reloaded config's TLS and authentication settings
+    def reload : Nil
+      reload_tls
+      reload_authenticator
+    end
+
+    private def reload_tls
+      reload_tls_context
+    rescue ex
+      Log.error { "Could not apply TLS changes on reload, a restart is required: #{ex.message}" }
+    end
+
+    private def reload_authenticator
+      @server.try &.authenticator.reload(@config)
+    rescue ex
+      Log.error(exception: ex) { "Could not apply authentication changes on reload, a restart is required: #{ex.message}" }
+    end
+
+    private def create_tls_context
+      ctx = OpenSSL::SSL::Context::Server.new
+      configure_tls_context(ctx)
+      ctx
+    rescue e : OpenSSL::Error
+      Log.error { "Failed to initiate the OpenSSL context: #{e.message}" }
+      exit 1
+    end
+
+    private def warn_if_ktls_unavailable
+      {% if flag?(:linux) && compare_versions(LibSSL::OPENSSL_VERSION, "3.0.0") >= 0 %}
+        unless File.exists?("/sys/module/tls")
+          Log.warn { "Kernel TLS module not loaded, kTLS will not be available (run: modprobe tls)" }
+        end
+      {% end %}
+    end
+
+    private def reload_tls_context
+      if @config.tls_configured? && @amqp_tls_context.nil?
+        Log.warn { "Enabling TLS requires a restart to take effect" }
+        return
+      end
+      if !@config.tls_configured? && @amqp_tls_context
+        Log.warn { "Disabling TLS requires a restart to take effect" }
+        return
+      end
+      {@amqp_tls_context, @mqtt_tls_context, @http_tls_context}.each do |ctx|
+        next if ctx.nil?
+        configure_tls_context(ctx)
+      end
+    rescue e : OpenSSL::Error
+      Log.error { "Failed to reload the OpenSSL context, keeping previous configuration: #{e.message}" }
+    end
+
+    private def configure_tls_context(ctx : OpenSSL::SSL::Context::Server)
+      case @config.tls_min_version
+      when "1.0"
+        ctx.remove_options(OpenSSL::SSL::Options::NO_TLS_V1_2 |
+                           OpenSSL::SSL::Options::NO_TLS_V1_1 |
+                           OpenSSL::SSL::Options::NO_TLS_V1)
+      when "1.1"
+        ctx.remove_options(OpenSSL::SSL::Options::NO_TLS_V1_2 | OpenSSL::SSL::Options::NO_TLS_V1_1)
+        ctx.add_options(OpenSSL::SSL::Options::NO_TLS_V1)
+      when "1.2", ""
+        ctx.remove_options(OpenSSL::SSL::Options::NO_TLS_V1_2)
+        ctx.add_options(OpenSSL::SSL::Options::NO_TLS_V1_1 | OpenSSL::SSL::Options::NO_TLS_V1)
+      when "1.3"
+        ctx.add_options(OpenSSL::SSL::Options::NO_TLS_V1_2)
+      else
+        Log.warn { "Unrecognized @config value for tls_min_version: '#{@config.tls_min_version}'" }
+      end
+      ctx.certificate_chain = @config.tls_cert_path
+      ctx.private_key = @config.tls_key_path.empty? ? @config.tls_cert_path : @config.tls_key_path
+      ctx.ciphers = @config.tls_ciphers unless @config.tls_ciphers.empty?
+      ctx.cipher_suites = @config.tls_ciphersuites unless @config.tls_ciphersuites.empty?
+      if @config.tls_prefer_server_ciphers?
+        ctx.add_options(OpenSSL::SSL::Options::CIPHER_SERVER_PREFERENCE)
+      else
+        ctx.remove_options(OpenSSL::SSL::Options::CIPHER_SERVER_PREFERENCE)
+      end
+      if @config.tls_ktls?
+        {% if OpenSSL::SSL::Options.has_constant?(:ENABLE_KTLS) %}
+          ctx.add_options(OpenSSL::SSL::Options::ENABLE_KTLS)
+        {% end %}
+      end
+      reload_ssl_keylog(ctx)
+    end
+
+    private def reload_ssl_keylog(ctx)
+      keylog_file = @config.tls_keylog_file
+      keylog_file = ENV.fetch("SSLKEYLOGFILE", "") if keylog_file.empty?
+      if keylog_file.empty?
+        ctx.keylog_file = nil
+      else
+        ctx.keylog_file = keylog_file
+        Log.info { "SSL keylog enabled, writing to #{keylog_file}" }
+      end
+    end
+
+    private def setup_sni_callbacks
+      setup_sni_callbacks_for(@amqp_tls_context, :amqp, "AMQP")
+      setup_sni_callbacks_for(@mqtt_tls_context, :mqtt, "MQTT")
+      setup_sni_callbacks_for(@http_tls_context, :http, "HTTP")
+    end
+
+    # The servername callback swaps in the SNI host's context, which carries
+    # the certificate and mTLS settings. The TLS version comes from the
+    # listener, and the listener's cipher settings are set when Config builds
+    # the SNI contexts, so the listener's TLS settings apply to every SNI host.
+    private def setup_sni_callbacks_for(ctx : OpenSSL::SSL::Context::Server?, protocol : Symbol, label : String) : Nil
+      return unless ctx
+      ctx.on_server_name do |hostname|
+        if sni_host = @config.sni_manager.get_host(hostname)
+          Log.debug { "SNI (#{label}): Using certificate for hostname '#{hostname}'" }
+          sni_host.tls_context(protocol)
+        else
+          Log.debug { "SNI (#{label}): No specific certificate for '#{hostname}', using default" }
+          nil
+        end
+      end
     end
 
     private def load_definitions(amqp_server)
