@@ -40,31 +40,32 @@ private class SpecRunner < LavinMQ::Clustering::RaftRunner
   end
 end
 
-# Never bound, only told the leader
-private def no_listeners : LavinMQ::ClientListeners
-  LavinMQ::ClientListeners.new(LavinMQ::Config.new)
+# Records whether it was stopped, as when there's no leader to forward to
+private class RecordingForwarder < LavinMQ::Forwarder
+  @stopped = Atomic(Bool).new(false)
+
+  def stopped? : Bool
+    @stopped.get
+  end
+
+  def start(leader : LavinMQ::Clustering::Replication::Client::Leader) : Nil
+  end
+
+  def stop : Nil
+    @stopped.set(true)
+  end
 end
 
-# Records whether it was told that there's no leader
-private class LeaderRecordingListeners < LavinMQ::ClientListeners
-  @told_no_leader = Atomic(Bool).new(false)
-
-  def told_no_leader? : Bool
-    @told_no_leader.get
-  end
-
-  def leader=(leader : LavinMQ::Clustering::Replication::Client::Leader?) : Nil
-    @told_no_leader.set(true) if leader.nil?
-    super
-  end
+private def no_forwarder : LavinMQ::Forwarder
+  RecordingForwarder.new
 end
 
 private alias RunnerExit = Tuple(LavinMQ::Clustering::RaftRunner, Int32)
 
 # Records the exits of the watchdogs, which run in fibers of their own.
 private class ExitRecordingRunner < LavinMQ::Clustering::RaftRunner
-  def initialize(config : LavinMQ::Config, @exits : Channel(RunnerExit), client_listeners : LavinMQ::ClientListeners)
-    super(config, client_listeners)
+  def initialize(config : LavinMQ::Config, @exits : Channel(RunnerExit), forwarder : LavinMQ::Forwarder)
+    super(config, forwarder)
   end
 
   private def watchdog(done : Channel(Nil), message : String, armed : Channel(Nil)? = nil) : Nil
@@ -109,7 +110,7 @@ private class RunnerCluster
   @reserved_ports = Hash(Int32, TCPServer).new
   @closed = Channel(Nil).new
   # Shared by the runners, never bound
-  getter listeners = LeaderRecordingListeners.new(LavinMQ::Config.new)
+  getter forwarder = RecordingForwarder.new
 
   # `data`: the nodes with broker data, so with one the first leader is
   # known, see Raft::Core#bootstrap_choice. `etcd_endpoints`: where they read
@@ -165,7 +166,7 @@ private class RunnerCluster
     # Followers proxy client ports to the leader, let each pick its own
     config.amqp_port = config.http_port = config.mqtt_port = 0
     config.unix_path = config.http_unix_path = config.mqtt_unix_path = ""
-    ExitRecordingRunner.new(config, @exits, @listeners).tap do |c|
+    ExitRecordingRunner.new(config, @exits, @forwarder).tap do |c|
       @runners << c
     end
   end
@@ -178,7 +179,7 @@ private class RunnerCluster
   # supervisor restarting the process.
   def restart(runner : LavinMQ::Clustering::RaftRunner) : LavinMQ::Clustering::RaftRunner
     index = @runners.index!(runner)
-    @runners[index] = fresh = ExitRecordingRunner.new(@configs[index], @exits, @listeners)
+    @runners[index] = fresh = ExitRecordingRunner.new(@configs[index], @exits, @forwarder)
     start(fresh)
     fresh
   end
@@ -279,7 +280,7 @@ describe LavinMQ::Clustering::RaftRunner do
       config.data_dir = data_dir
       config.clustering_secret = "secret"
       config.clustering_advertised_uri = "tcp://localhost:5685"
-      runner = SpecRunner.new(config, no_listeners)
+      runner = SpecRunner.new(config, no_forwarder)
       runner.fake_leader_uri = config.clustering_advertised_uri
       runner.fake_leader = true
       runner.fake_serving.set(true)
@@ -293,7 +294,7 @@ describe LavinMQ::Clustering::RaftRunner do
       config.data_dir = data_dir
       config.clustering_secret = "secret"
       config.clustering_advertised_uri = "tcp://localhost:5685"
-      runner = SpecRunner.new(config, no_listeners)
+      runner = SpecRunner.new(config, no_forwarder)
       runner.fake_leader_uri = config.clustering_advertised_uri
       runner.fake_leader = true
       returned = Channel(Nil).new
@@ -323,7 +324,7 @@ describe LavinMQ::Clustering::RaftRunner do
       config.data_dir = data_dir
       config.clustering_secret = "secret"
       config.clustering_advertised_uri = "tcp://localhost:5685"
-      runner = SpecRunner.new(config, no_listeners)
+      runner = SpecRunner.new(config, no_forwarder)
       runner.fake_leader_uri = config.clustering_advertised_uri
       ex = expect_raises(SpecExit) { runner.follow_leader_public }
       ex.code.should eq 36
@@ -336,7 +337,7 @@ describe LavinMQ::Clustering::RaftRunner do
       config.data_dir = data_dir
       config.clustering_secret = "secret"
       config.clustering_advertised_uri = "tcp://localhost:5685"
-      runner = SpecRunner.new(config, no_listeners)
+      runner = SpecRunner.new(config, no_forwarder)
       runner.fake_leader_uri = "tcp://127.0.0.1:1"
       runner.stop_public
       # As the follower monitor would on a leader change while stopping
@@ -461,14 +462,14 @@ describe LavinMQ::Clustering::RaftRunner do
   it "keeps its clustering id in its raft state, and starts as a new node without it" do
     with_datadir do |data_dir|
       config = raft_config(data_dir)
-      id = LavinMQ::Clustering::RaftRunner.new(config, no_listeners).id
+      id = LavinMQ::Clustering::RaftRunner.new(config, no_forwarder).id
       LavinMQ::Clustering::Raft::Storage.new(data_dir).load.should_not(be_nil).node_id.should eq id
       File.exists?(File.join(data_dir, ".clustering_id")).should be_false
-      LavinMQ::Clustering::RaftRunner.new(config, no_listeners).id.should eq id
+      LavinMQ::Clustering::RaftRunner.new(config, no_forwarder).id.should eq id
       File.delete(File.join(data_dir, ".raft_state"))
       # Not even the etcd backend's id, kept from before a migration
       File.write(File.join(data_dir, ".clustering_id"), id.to_s(36))
-      LavinMQ::Clustering::RaftRunner.new(config, no_listeners).id.should_not eq id
+      LavinMQ::Clustering::RaftRunner.new(config, no_forwarder).id.should_not eq id
     end
   end
 
@@ -507,11 +508,11 @@ describe LavinMQ::Clustering::RaftRunner do
   end
 
   # Client connections then wait for this node to serve, see ClientListeners
-  it "tells that there's no leader host before it serves", tags: "slow" do
+  it "stops forwarding before it serves", tags: "slow" do
     with_runners(size: 1) do |cluster|
       runner = cluster.runners.first
       told = Channel(Bool).new(1)
-      cluster.start(runner, -> { told.send cluster.listeners.told_no_leader? })
+      cluster.start(runner, -> { told.send cluster.forwarder.stopped? })
       cluster.next_leader
       told.receive.should be_true
     end
