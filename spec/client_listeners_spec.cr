@@ -154,7 +154,7 @@ describe LavinMQ::ClientListeners do
           tls_connections(s).first.should start_with "TLSv1."
 
           # Now this node serves, on the same ports
-          listeners.serve(LavinMQ::ClientListeners::Brokers.new(s.amqp_server, s.mqtt_server, s.http_server))
+          listeners.serve(s.amqp_server, s.mqtt_server, s.http_server)
           wait_for { plain.closed? && tls.closed? } # were forwarded to the old leader
           local = AMQP::Client.new(host: "127.0.0.1", port: config.amqp_port).connect
           local.channel.queue("through-follower").publish_confirm("m").should be_true
@@ -303,7 +303,7 @@ describe LavinMQ::ClientListeners do
       listeners = LavinMQ::ClientListeners.new(config)
       listeners.bind(nil, nil, nil)
       listeners.listen
-      listeners.serve(LavinMQ::ClientListeners::Brokers.new(s.amqp_server, s.mqtt_server, s.http_server))
+      listeners.serve(s.amqp_server, s.mqtt_server, s.http_server)
       # The default user may only log in from loopback
       response = HTTP::Client.new("127.0.0.1", config.http_port).get("/api/whoami",
         headers: HTTP::Headers{"Authorization" => "Basic #{Base64.strict_encode("guest:guest")}"})
@@ -337,7 +337,7 @@ describe LavinMQ::ClientListeners do
       connected = Channel(AMQP::Client::Connection).new(1)
       spawn { connected.send AMQP::Client.new(host: "127.0.0.1", port: config.amqp_port).connect }
       sleep 50.milliseconds # in the listen backlog, not closed
-      listeners.serve(LavinMQ::ClientListeners::Brokers.new(s.amqp_server, s.mqtt_server, s.http_server))
+      listeners.serve(s.amqp_server, s.mqtt_server, s.http_server)
       select
       when conn = connected.receive
         conn.channel.queue("waited").publish_confirm("m").should be_true
@@ -404,7 +404,7 @@ describe LavinMQ::ClientListeners do
       promoted.read_timeout = 100.milliseconds
       expect_raises(IO::TimeoutError) { promoted.read_byte }
 
-      listeners.serve(LavinMQ::ClientListeners::Brokers.new(s.amqp_server, s.mqtt_server, s.http_server))
+      listeners.serve(s.amqp_server, s.mqtt_server, s.http_server)
       promoted.read_timeout = 5.seconds
       promoted.write "AMQP\u0000\u0000\u0009\u0001".to_slice
       promoted.read_byte.should eq 1 # a method frame, Connection.Start

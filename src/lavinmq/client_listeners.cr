@@ -36,11 +36,10 @@ module LavinMQ
       end
     end
 
-    # Where connections go while this node serves
-    record Brokers, amqp : AMQP::Server, mqtt : MQTT::Server, http : HTTP::Server
-
     @listeners = Array(Listener).new
-    @brokers : Brokers? = nil
+    # Where connections go while this node serves, swapped as one so that a
+    # connection never sees servers of different brokers
+    @brokers : {AMQP::Server, MQTT::Server, HTTP::Server}? = nil
     @lock = Mutex.new
     @closed = false
     @listening = Atomic(Bool).new(false)
@@ -111,25 +110,29 @@ module LavinMQ
       end
     end
 
-    # Hands what's accepted to *brokers* from now on, or with nil to the
-    # forwarder. Connections forwarded to the old leader are closed when this
-    # node starts to serve, so their clients reconnect to it.
-    def serve(brokers : Brokers?) : Nil
-      # Ordered so that the forwarder refuses connections only while there
-      # are brokers to take them
-      @forwarder.serving = false unless brokers
-      @lock.synchronize { @brokers = brokers }
-      @forwarder.serving = true if brokers
+    # Hands what's accepted to these servers from now on. Connections
+    # forwarded to the old leader are closed, so their clients reconnect to
+    # this node.
+    def serve(amqp : AMQP::Server, mqtt : MQTT::Server, http : HTTP::Server) : Nil
+      # The forwarder refuses connections only once the servers take them
+      @lock.synchronize { @brokers = {amqp, mqtt, http} }
+      @forwarder.serving = true
       update_accepting
-      return unless brokers
       listen
       @listeners.each do |l|
         case l.kind
-        in .amqp? then brokers.amqp.adopt(l.server)
-        in .mqtt? then brokers.mqtt.adopt(l.server)
+        in .amqp? then amqp.adopt(l.server)
+        in .mqtt? then mqtt.adopt(l.server)
         in .http?
         end
       end
+    end
+
+    # Hands what's accepted to the forwarder from now on
+    def stop_serving : Nil
+      @forwarder.serving = false
+      @lock.synchronize { @brokers = nil }
+      update_accepting
     end
 
     def close : Nil
@@ -164,10 +167,11 @@ module LavinMQ
         closed, brokers = @lock.synchronize { {@closed, @brokers} }
         return client.close if closed
         if brokers # Leader or standalone: this node's brokers serve it
+          amqp, mqtt, http = brokers
           case l.kind
-          in .amqp? then brokers.amqp.accept(client, l.tls)
-          in .mqtt? then brokers.mqtt.accept(client, l.tls)
-          in .http? then brokers.http.accept(client, l.tls)
+          in .amqp? then amqp.accept(client, l.tls)
+          in .mqtt? then mqtt.accept(client, l.tls)
+          in .http? then http.accept(client, l.tls)
           end
           return
         end
