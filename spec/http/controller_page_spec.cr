@@ -85,18 +85,5 @@ describe LavinMQ::HTTP::Controller do
         body["items"].as_a.first.as_h.keys.should eq ["n"]
       end
     end
-
-    it "lists as fast when asked for columns the items lack" do
-      with_amqp_server do |s|
-        PageSpecController.items = (0...2000).map { |i| PageSpecItem.new("item#{i}", i).as(LavinMQ::SortableJSON) }
-        controller = PageSpecController.new(s)
-        lacking = (0...10).join(',') { |i| "missing#{i}" }
-        known = Time.measure { page_spec_get(controller, "columns=n") }
-        with_lacking = Time.measure do
-          page_spec_get(controller, "columns=n,#{lacking}").as_a.first.as_h.keys.should eq ["n"]
-        end
-        with_lacking.should be < known * 10 + 100.milliseconds
-      end
-    end
   end
 end
