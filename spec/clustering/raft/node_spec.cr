@@ -371,8 +371,10 @@ describe Raft::Node do
         follower = c.nodes.values.find! { |n| n != leader }
         status = leader.status
         follower_status = follower.status
+        # A leader that was just elected knows its followers have caught up
+        # once they have acked an entry of its term
         status && follower_status && status.role.leader? && follower_status.role.follower? &&
-          follower_status.leader == status.id
+          follower_status.leader == status.id && status.caught_up.size == 2
       end
       status = status.should_not(be_nil)
       follower_status = follower_status.should_not(be_nil)
