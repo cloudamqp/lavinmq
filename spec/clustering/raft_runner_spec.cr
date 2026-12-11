@@ -301,12 +301,17 @@ private class RunnerCluster
   end
 end
 
+# A failure has the clustering logs of the example, to say why
 private def with_runners(size = 3, data = [0], election_timeout = 300,
                          etcd_endpoints = "localhost:1", ids = [] of Int32, &)
-  cluster = RunnerCluster.new(size, data, election_timeout, etcd_endpoints, ids)
-  yield cluster
-ensure
-  cluster.try &.close
+  with_logs("lmq.clustering.*", :debug) do |logs|
+    cluster = RunnerCluster.new(size, data, election_timeout, etcd_endpoints, ids)
+    yield cluster
+  rescue ex : Spec::AssertionFailed
+    raise Spec::AssertionFailed.new("#{ex.message}, logs:\n#{logs}", ex.file, ex.line)
+  ensure
+    cluster.try &.close
+  end
 end
 
 # Serves *runner*'s metrics as the Launcher sets it up, yields a scrape
@@ -476,24 +481,16 @@ describe LavinMQ::Clustering::RaftRunner do
   end
 
   it "hands over leadership on shutdown faster than an election timeout", tags: "slow" do
-    # The clustering logs say why, if it fails
-    with_logs("lmq.clustering.*", :debug) do |logs|
-      # Generous, the handover takes several fsyncs that can be slow on CI
-      with_runners(election_timeout: 1000) do |cluster|
-        cluster.start_all
-        first = cluster.next_leader
-        first.coordinator.update_isr(cluster.runners.map(&.id).to_set)
-        SpecLog.info { "Shutting down the leader, #{cluster.address(first)}" }
-        started = Time.instant
-        spawn { first.shutdown }
-        begin
-          cluster.next_leader(timeout: 2.seconds)
-        rescue ex : Spec::AssertionFailed
-          fail "#{ex.message}, logs:\n#{logs}"
-        end
-        took = Time.instant - started
-        fail "The handover took #{took.total_milliseconds.round}ms, logs:\n#{logs}" unless took < 1.second
-      end
+    # Generous, the handover takes several fsyncs that can be slow on CI
+    with_runners(election_timeout: 1000) do |cluster|
+      cluster.start_all
+      first = cluster.next_leader
+      first.coordinator.update_isr(cluster.runners.map(&.id).to_set)
+      SpecLog.info { "Shutting down the leader, #{cluster.address(first)}" }
+      started = Time.instant
+      spawn { first.shutdown }
+      cluster.next_leader(timeout: 2.seconds)
+      (Time.instant - started).should be < 1.second
     end
   end
 
@@ -941,6 +938,7 @@ describe LavinMQ::Clustering::RaftRunner do
       plan = leader.request_transfer(cluster.address(other))
       plan.should be_a(LavinMQ::Clustering::RaftRunner::Transfer)
       plan = plan.as(LavinMQ::Clustering::RaftRunner::Transfer)
+      SpecLog.info { "Handing over leadership to #{plan.address}" }
       leader.step_down(plan)
       receive_within(cluster.demotions, 5.seconds).should eq({leader, false})
       cluster.next_leader.should eq other
