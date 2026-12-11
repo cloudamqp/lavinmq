@@ -1182,6 +1182,21 @@ describe Raft::Core, "membership" do
     core.last_index.should eq 2
   end
 
+  it "cancels a pending pre-vote when catching up as a learner" do
+    now = Time.instant
+    state = Raft::HardState.new(1, nil, 1, 1, nil, [] of Raft::Entry, three_voters, node_id: 1)
+    core = Raft::Core.new(1, "n1", ["n1", "n2", "n3"], "u1", SimCluster::ELECTION, SimCluster::HEARTBEAT,
+      now, state, Random.new(1))
+    now += 1.second
+    core.tick(now)
+    membership = Raft::Membership.new(Set{2, 3}, Set{1}, {1 => "n1", 2 => "n2", 3 => "n3"})
+    core.step(Raft::CatchUp.new(2, 1, 2, 1, nil, [] of Raft::Entry, membership), now)
+    core.latest_membership.should eq membership
+    core.step(Raft::VoteResponse.new(2, 2, true, pre_vote: true), now)
+    core.term.should eq 1
+    core.role.follower?.should be_true
+  end
+
   it "steps down as a candidate when it catches up on a voter's log" do
     now = Time.instant
     state = Raft::HardState.new(1, nil, 1, 1, nil, [] of Raft::Entry, three_voters, node_id: 1)

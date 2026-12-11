@@ -79,6 +79,7 @@ module LavinMQ
       downstream = terminate_tls(l, client)
       target = TCPSocket.new(host, port, connect_timeout: CONNECT_TIMEOUT)
       set_socket_options(target)
+      target.write_timeout = @config.tcp_send_timeout.seconds
       if tcp_client
         target.write_bytes proxy_header(tcp_client, inbound, downstream), IO::ByteFormat::NetworkEndian
       end

@@ -857,8 +857,7 @@ module LavinMQ::Clustering::Raft
     # Adopts a voter's log when it's more up to date than ours. That never
     # drops a committed entry: a log with a later last term holds every entry
     # committed before that term, one with the same last term extends ours.
-    # A candidate that was behind gives up its election: the votes it asked
-    # for were refused for that, it campaigns again with the log it has now.
+    # Cancel any election or pre-vote started under the previous log and membership.
     private def handle_catch_up(msg : CatchUp, now : Time::Instant) : Nil
       become_follower(msg.term, nil) if msg.term > @term
       return unless @voters.includes?(msg.from)
@@ -868,7 +867,7 @@ module LavinMQ::Clustering::Raft
       return unless last_term > self.last_term || (last_term == self.last_term && last > last_index)
       install_snapshot(msg.snapshot_index, msg.snapshot_term, msg.snapshot_isr, msg.snapshot_membership)
       merge_entries(msg.snapshot_index, msg.entries)
-      become_follower(@term, nil) if @role.candidate?
+      become_follower(@term, nil) if @role.candidate? || @pre_voting
     end
 
     private def install_snapshot(index : Int64, term : Int64, isr : Set(Int32)?, membership : Membership?) : Nil
@@ -960,7 +959,6 @@ module LavinMQ::Clustering::Raft
 
     private def handle_timeout_now(msg : TimeoutNow, now : Time::Instant) : Nil
       return unless msg.term == @term && msg.from == @leader
-      return unless may_campaign?
       start_election(now, transfer: true)
     end
 
@@ -1011,8 +1009,9 @@ module LavinMQ::Clustering::Raft
     end
 
     private def start_election(now : Time::Instant, transfer : Bool) : Nil
-      changed
       @pre_voting = false
+      return unless may_campaign?
+      changed
       @role = Role::Candidate
       @term += 1
       @voted_for = @id
