@@ -165,6 +165,8 @@ module LavinMQ::Clustering::Raft
 
     @events = Channel(Event).new(EVENT_QUEUE_SIZE)
     @pending = Array(Pending).new
+    # Proposals held back while leadership is being transferred
+    @deferred = Array(Propose).new
     @leader_uri : String? = nil
     @term = 0i64
     @leader = false
@@ -420,6 +422,7 @@ module LavinMQ::Clustering::Raft
         end
         handle_queued || break
         @core.tick(Time.instant)
+        propose_deferred
         flush
       end
     rescue ex
@@ -430,6 +433,8 @@ module LavinMQ::Clustering::Raft
     ensure
       @pending.each &.done.call(false)
       @pending.clear
+      @deferred.each &.reply.send(false)
+      @deferred.clear
       @serving.set(false)
       @role.set(Election::NoLeader.new(@core.term))
       @stopped.close
@@ -464,11 +469,7 @@ module LavinMQ::Clustering::Raft
       in Identified
         @core.identified(event.address, event.id)
       in Propose
-        if index = @core.propose(event.isr, Time.instant)
-          @pending << pending(index, event.reply)
-        else
-          event.reply.send false
-        end
+        propose(event)
       in ChangeMembership
         case result = @core.propose_membership(event.change, event.id, Time.instant, event.address)
         in Int64
@@ -488,6 +489,26 @@ module LavinMQ::Clustering::Raft
       in EtcdIsr
         @core.etcd_isr = event.isr
       end
+    end
+
+    private def propose(event : Propose) : Nil
+      now = Time.instant
+      if @core.transferring?(now)
+        @deferred << event
+      elsif index = @core.propose(event.isr, now)
+        @pending << pending(index, event.reply)
+      else
+        event.reply.send false
+      end
+    end
+
+    # Once the transfer has succeeded they're refused, as this node no longer
+    # leads, otherwise proposed
+    private def propose_deferred : Nil
+      return if @deferred.empty? || @core.transferring?(Time.instant)
+      deferred = @deferred
+      @deferred = Array(Propose).new
+      deferred.each { |event| propose(event) }
     end
 
     private def build_status : Status

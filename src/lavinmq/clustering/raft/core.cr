@@ -236,6 +236,9 @@ module LavinMQ::Clustering::Raft
     # A leadership transfer under way, to *peer*, given up at *deadline*
     private record PendingTransfer, peer : Int32, deadline : Time::Instant
     @transfer_target : PendingTransfer? = nil
+    # Until when the target of a TimeoutNow may be campaigning. An entry
+    # appended meanwhile leaves its log behind, so the others refuse it.
+    @timeout_now_until : Time::Instant? = nil
     # Nodes this leader removed that haven't acked the removal yet. Without
     # that they'd never find out and keep waiting for a leader.
     @departing = Hash(Int32, Departing).new
@@ -559,6 +562,9 @@ module LavinMQ::Clustering::Raft
       if (t = @transfer_target) && now >= t.deadline
         @transfer_target = nil
       end
+      if (t = @timeout_now_until) && now >= t
+        @timeout_now_until = nil
+      end
       expire_departing(now) unless @departing.empty?
       if @role.leader?
         if lost_quorum?(now)
@@ -604,6 +610,7 @@ module LavinMQ::Clustering::Raft
         end
       end
       @transfer_target.try { |t| deadline = {deadline, t.deadline}.min }
+      @timeout_now_until.try { |t| deadline = {deadline, t}.min }
       @departing.each_value { |d| deadline = {deadline, d.deadline}.min }
       deadline
     end
@@ -618,7 +625,7 @@ module LavinMQ::Clustering::Raft
       in Int32
         if match_index(peer) == last_index
           @transfer_target = nil
-          send peer, TimeoutNow.new(@id, @term)
+          send_timeout_now(peer)
           TransferResult::Sent
         else
           @transfer_target = PendingTransfer.new(peer, @now + @election_timeout)
@@ -642,6 +649,22 @@ module LavinMQ::Clustering::Raft
           @peers.find { |p| transfer_refusal(p).nil? } ||
           TransferRefusal::NoEligibleVoter
       end
+    end
+
+    # True while a proposal would hold back the target of a transfer, see
+    # #propose. Leaders stop taking proposals then, until the transfer is
+    # given up an election timeout later.
+    def transferring?(now : Time::Instant) : Bool
+      if t = @timeout_now_until
+        @role.leader? && now < t
+      else
+        false
+      end
+    end
+
+    private def send_timeout_now(peer : Int32) : Nil
+      @timeout_now_until = @now + @election_timeout
+      send peer, TimeoutNow.new(@id, @term)
     end
 
     private def transfer_refusal(peer : Int32) : TransferRefusal?
@@ -927,7 +950,7 @@ module LavinMQ::Clustering::Raft
         end
         if (t = @transfer_target) && t.peer == msg.from && msg.match_index == last_index
           @transfer_target = nil
-          send msg.from, TimeoutNow.new(@id, @term)
+          send_timeout_now(msg.from)
         end
       else
         progress.next_index = Math.max(1i64, Math.min(progress.next_index - 1, msg.match_index + 1))
@@ -1019,6 +1042,7 @@ module LavinMQ::Clustering::Raft
       @role = Role::Follower
       @pre_voting = false
       @transfer_target = nil
+      @timeout_now_until = nil
       @departing.clear
       @leader = leader
       @leader_uri = nil if leader.nil?
@@ -1030,6 +1054,7 @@ module LavinMQ::Clustering::Raft
       @leader = @id
       @leader_uri = @uri
       @transfer_target = nil
+      @timeout_now_until = nil
       @departing.clear
       @progress.clear
       @peers.each { |p| @progress[p] = Progress.new(last_index + 1, now) }

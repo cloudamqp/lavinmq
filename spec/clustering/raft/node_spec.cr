@@ -338,6 +338,26 @@ describe Raft::Node do
     end
   end
 
+  it "hands over leadership when an ISR change is proposed right after the transfer" do
+    with_raft_cluster do |c|
+      leader = c.propose_isr(Set{1, 2, 3})
+      wait_for { c.nodes.values.all? { |n| n.committed_isr == Set{1, 2, 3} } }
+      term = 0i64
+      proposed = Channel(Bool).new(1)
+      wait_for do
+        leader = c.wait_for_leader
+        term = leader.status.should_not(be_nil).term
+        leader.transfer_leadership.sent?
+      end
+      # Appended after TimeoutNow, the target would campaign with a log
+      # that's behind, and the others would refuse it
+      spawn { proposed.send leader.propose_isr(Set{1, 2, 3}) }
+      new_leader = c.wait_for_leader(except: leader)
+      new_leader.status.should_not(be_nil).term.should eq term + 1
+      proposed.receive.should be_false
+    end
+  end
+
   it "reports the seeded membership and refuses changes on a follower" do
     with_raft_cluster do |c|
       c.propose_isr(Set{1, 2, 3})
