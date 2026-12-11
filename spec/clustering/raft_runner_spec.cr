@@ -4,6 +4,39 @@ require "../../src/lavinmq/clustering/runner"
 
 private alias Election = LavinMQ::Clustering::Election
 
+private SpecLog = LavinMQ::Log.for "clustering.spec"
+
+# Collects log entries from every thread, raft logs from its own
+private class LockedLogBackend < Log::Backend
+  @lock = Mutex.new
+  @lines = Array(String).new
+
+  def initialize
+    super(:direct)
+  end
+
+  def write(entry : Log::Entry) : Nil
+    line = "#{entry.timestamp.to_s("%H:%M:%S.%6N")} #{entry.severity.label} #{entry.source}: #{entry.message}"
+    entry.exception.try { |ex| line += " (#{ex.class}: #{ex.message})" }
+    @lock.synchronize { @lines << line }
+  end
+
+  def to_s(io : IO) : Nil
+    @lock.synchronize { @lines.join(io, '\n') }
+  end
+end
+
+# Yields the entries logged under *source* at *level* and above meanwhile
+private def with_logs(source : String, level : Log::Severity, &)
+  backend = LockedLogBackend.new
+  Log.builder.bind(source, level, backend)
+  begin
+    yield backend
+  ensure
+    Log.builder.unbind(source, level, backend)
+  end
+end
+
 # What the runner did with client connections and the service, in order
 private class EventLog
   @lock = Mutex.new
@@ -443,15 +476,24 @@ describe LavinMQ::Clustering::RaftRunner do
   end
 
   it "hands over leadership on shutdown faster than an election timeout", tags: "slow" do
-    # Generous, the handover takes several fsyncs that can be slow on CI
-    with_runners(election_timeout: 1000) do |cluster|
-      cluster.start_all
-      first = cluster.next_leader
-      first.coordinator.update_isr(cluster.runners.map(&.id).to_set)
-      started = Time.instant
-      spawn { first.shutdown }
-      cluster.next_leader(timeout: 2.seconds)
-      (Time.instant - started).should be < 1.second
+    # The clustering logs say why, if it fails
+    with_logs("lmq.clustering.*", :debug) do |logs|
+      # Generous, the handover takes several fsyncs that can be slow on CI
+      with_runners(election_timeout: 1000) do |cluster|
+        cluster.start_all
+        first = cluster.next_leader
+        first.coordinator.update_isr(cluster.runners.map(&.id).to_set)
+        SpecLog.info { "Shutting down the leader, #{cluster.address(first)}" }
+        started = Time.instant
+        spawn { first.shutdown }
+        begin
+          cluster.next_leader(timeout: 2.seconds)
+        rescue ex : Spec::AssertionFailed
+          fail "#{ex.message}, logs:\n#{logs}"
+        end
+        took = Time.instant - started
+        fail "The handover took #{took.total_milliseconds.round}ms, logs:\n#{logs}" unless took < 1.second
+      end
     end
   end
 
