@@ -241,7 +241,7 @@ module LavinMQ::Clustering::Raft
 
     def run(transport : Transport) : Nil
       @transport = transport
-      execution_context.spawn(name: "raft node") { event_loop }
+      execution_context.spawn(name: "raft node #{@id.to_s(36)}") { event_loop }
     end
 
     # Called by the transport for every received message and connection change.
@@ -461,12 +461,17 @@ module LavinMQ::Clustering::Raft
       case event
       in Message
         @core.step(event, Time.instant)
+        if event.is_a?(SeedInfo)
+          Log.debug { "Seed #{event.from.to_s(36)} has data: #{event.has_data}, log: #{event.last_index > 0}, knows every seed: #{!event.seeds.nil?}" }
+          log_bootstrap_wait
+        end
       in Connected
         Log.debug { "#{event.address} (#{event.id.to_s(36)}) connected" }
         @core.connected(event.id, event.address, Time.instant)
       in Disconnected
         @core.disconnected(event.id, event.address)
       in Identified
+        Log.debug { "#{event.address} is #{event.id.to_s(36)}" }
         @core.identified(event.address, event.id)
       in Propose
         propose(event)
@@ -558,6 +563,7 @@ module LavinMQ::Clustering::Raft
       sync_transport if publish
       if transport = @transport
         @core.take_outbox.each do |(to, msg)|
+          log_election(to, msg)
           @core.address_of(to).try { |address| transport.send(address, msg) }
         end
       end
@@ -717,11 +723,35 @@ module LavinMQ::Clustering::Raft
 
     # Why a new cluster hasn't elected its first leader, see
     # Core#bootstrap_choice, logged when it changes
+    # The votes asked for and answered, which elect the leader, and what the
+    # seeds tell each other to agree on the first one
+    private def log_election(to : Int32, msg : Message) : Nil
+      case msg
+      when RequestVote
+        Log.debug { "Asking #{to.to_s(36)} for a #{vote_kind(msg.pre_vote, msg.transfer)} in term #{msg.term}" }
+      when VoteResponse
+        Log.debug do
+          "#{msg.granted ? "Granted" : "Refused"} #{to.to_s(36)} a #{vote_kind(msg.pre_vote, false)} in term " \
+          "#{msg.term}, with log index #{@core.last_index}, ISR #{@core.latest_isr.try &.map(&.to_s(36))}, " \
+          "first leader #{@core.bootstrap_choice.try(&.to_s(36)) || "not agreed"}"
+        end
+      when SeedInfo
+        Log.debug { "Telling seed #{to.to_s(36)} this node's data and log, knowing every seed: #{!msg.seeds.nil?}" }
+      end
+    end
+
+    private def vote_kind(pre_vote : Bool, transfer : Bool) : String
+      pre_vote ? "pre-vote" : (transfer ? "vote for a transfer" : "vote")
+    end
+
     private def log_bootstrap_wait : Nil
       wait = @core.bootstrap_wait
       return if wait == @logged_bootstrap_wait
       @logged_bootstrap_wait = wait
-      return unless wait
+      unless wait
+        @core.bootstrap_choice.try { |id| Log.debug { "First leader agreed: #{id.to_s(36)}" } }
+        return
+      end
       if wait.seeds_differ?
         Log.warn do
           "No first leader: #{wait.message}. Give every node the same seeds, see \"Forming a cluster\" in " \

@@ -16,7 +16,9 @@ private class LockedLogBackend < Log::Backend
   end
 
   def write(entry : Log::Entry) : Nil
-    line = "#{entry.timestamp.to_s("%H:%M:%S.%6N")} #{entry.severity.label} #{entry.source}: #{entry.message}"
+    # Written by the fiber that logs, its name tells the nodes apart
+    line = "#{entry.timestamp.to_s("%H:%M:%S.%6N")} #{entry.severity.label} #{entry.source} " \
+           "[#{Fiber.current.name}]: #{entry.message}"
     entry.exception.try { |ex| line += " (#{ex.class}: #{ex.message})" }
     @lock.synchronize { @lines << line }
   end
