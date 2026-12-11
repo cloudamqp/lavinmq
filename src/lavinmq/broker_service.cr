@@ -74,9 +74,10 @@ module LavinMQ
       end
     end
 
-    # Starts serving clients, with what the broker replicates through, nil
-    # without clustering
-    def start(replicator : Clustering::Replication::Replicator?) : Nil
+    # Starts the broker, with what it replicates through, nil without
+    # clustering. Returns the servers that the runner hands client
+    # connections to, nil once closed.
+    def start(replicator : Clustering::Replication::Replicator?) : ClientListeners::Brokers?
       @lock.synchronize do
         return if @closed
         @started_at = Time.instant
@@ -86,20 +87,19 @@ module LavinMQ
         server.start_log_exchange
         @amqp_server = amqp_server = LavinMQ::AMQP::Server.new(server, @config)
         @mqtt_server = mqtt_server = LavinMQ::MQTT::Server.new(server, @config)
-        @http_server = LavinMQ::HTTP::Server.new(server, amqp_server, mqtt_server, @runner,
+        @http_server = http_server = LavinMQ::HTTP::Server.new(server, amqp_server, mqtt_server, @runner,
           @control_socket.path)
+        {amqp_server, mqtt_server, http_server}
       end
     end
 
-    # Hands client connections to the started broker
-    def accept_clients : Nil
+    # Serves the broker's API over the lavinmqctl socket and its metrics,
+    # once the runner hands client connections to it
+    def finish_startup : Nil
       @lock.synchronize do
         return if @closed
         server = @server || return
-        amqp_server = @amqp_server || return
-        mqtt_server = @mqtt_server || return
         http_server = @http_server || return
-        @client_listeners.serve(amqp_server, mqtt_server, http_server)
         # If it couldn't be bound when the process started, e.g. while another
         # node on this machine had it
         @control_socket.bind

@@ -42,7 +42,7 @@ module LavinMQ
       @runner = if @config.clustering?
                   Clustering::Runner.create(@config, listeners)
                 else
-                  StandaloneRunner.new
+                  StandaloneRunner.new(listeners)
                 end
       @service = BrokerService.new(@config, @runner, listeners)
       setup_signal_traps

@@ -666,7 +666,7 @@ end
 describe "LavinMQ::HTTP::PrometheusController without a broker" do
   it "reports the broker's metrics while the node serves" do
     with_amqp_server do |s|
-      metrics = LavinMQ::HTTP::MetricsServer.new(LavinMQ::StandaloneRunner.new)
+      metrics = LavinMQ::HTTP::MetricsServer.new(spec_runner)
       addr = metrics.bind_tcp("127.0.0.1", 0)
       spawn metrics.listen
       begin

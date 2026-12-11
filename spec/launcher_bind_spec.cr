@@ -44,12 +44,12 @@ private class ReplicatingService < LavinMQ::BrokerService
     super(*spec_service_args)
   end
 
-  def start(replicator : LavinMQ::Clustering::Replication::Replicator?) : Nil
+  def start(replicator : LavinMQ::Clustering::Replication::Replicator?) : LavinMQ::ClientListeners::Brokers?
     @service.start(@replicator)
   end
 
-  def accept_clients : Nil
-    @service.accept_clients
+  def finish_startup : Nil
+    @service.finish_startup
   end
 
   def stop : Nil
@@ -64,6 +64,7 @@ end
 # Serves with *replicator*, as a clustering runner does
 private class ReplicatingRunner < LavinMQ::StandaloneRunner
   def initialize(@replicator : LavinMQ::Clustering::Replication::Server? = nil)
+    super(LavinMQ::ClientListeners.new(LavinMQ::Config.new))
   end
 
   def run(service : LavinMQ::BrokerService) : Nil
@@ -81,6 +82,7 @@ end
 # with a clustering runner's election
 private class StoppingRunner < ReplicatingRunner
   def initialize(@stop_launcher : Proc(Nil))
+    super()
   end
 
   def run(service : LavinMQ::BrokerService) : Nil
@@ -96,6 +98,7 @@ private class StoppingMidStartRunner < LavinMQ::StandaloneRunner
   getter closed_under_startup : Bool? = nil
 
   def initialize(@launcher : LavinMQ::Launcher)
+    super(LavinMQ::ClientListeners.new(LavinMQ::Config.new))
   end
 
   def cluster_admin : LavinMQ::Clustering::ClusterAdmin?
@@ -132,7 +135,7 @@ private class EarlyReturnRunner < LavinMQ::Runner
   def run(service : LavinMQ::BrokerService) : Nil
     @service = service
     service.start(nil)
-    service.accept_clients
+    service.finish_startup
     @started.close
     @stopping.receive?
   end

@@ -81,9 +81,10 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     else
     end
     begin
-      service.start(replicator)
+      servers = service.start(replicator)
       @accepting_followers.set(true) unless @stopping.get
-      service.accept_clients
+      servers.try { |s| @clients.serve(*s) }
+      service.finish_startup
     ensure
       started.close
     end

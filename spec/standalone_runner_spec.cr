@@ -9,11 +9,12 @@ private class RecordingService < LavinMQ::BrokerService
     super(*spec_service_args)
   end
 
-  def start(replicator : LavinMQ::Clustering::Replication::Replicator?) : Nil
+  def start(replicator : LavinMQ::Clustering::Replication::Replicator?) : LavinMQ::ClientListeners::Brokers?
     @started = true
+    nil
   end
 
-  def accept_clients : Nil
+  def finish_startup : Nil
   end
 
   def stop : Nil
@@ -26,7 +27,7 @@ end
 
 describe LavinMQ::StandaloneRunner do
   it "starts the service immediately" do
-    runner = LavinMQ::StandaloneRunner.new
+    runner = spec_runner
     service = RecordingService.new
     spawn { runner.run(service) }
     Fiber.yield
@@ -35,7 +36,7 @@ describe LavinMQ::StandaloneRunner do
   end
 
   it "closes the service and returns from run on shutdown" do
-    runner = LavinMQ::StandaloneRunner.new
+    runner = spec_runner
     service = RecordingService.new
     stopped = false
     spawn do

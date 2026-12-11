@@ -87,7 +87,7 @@ private def logging_service(log : EventLog, &startup : -> Nil) : SpecService
     log << "start"
     startup.call
   end
-  service.on_accept_clients = -> { log << "serve"; nil }
+  service.on_finish_startup = -> { log << "started"; nil }
   service.on_stop = -> { log << "stop"; nil }
   service
 end
@@ -364,12 +364,12 @@ describe LavinMQ::Clustering::RaftRunner do
         done.close
       end
       runner.roles.set(Election::Lead.new(1))
-      wait_for { log.to_a.includes?("serve") }
+      wait_for { log.to_a.includes?("started") }
       runner.roles.set(Election::Follow.new("tcp://127.0.0.1:1", 2))
       wait_for { runner.repli_client }
       # No connection reaches the stopping broker, nor is one forwarded before it stopped
       events = log.to_a
-      events[events.index!("serve")..].should eq ["serve", "hold", "stop", "forward"]
+      events[events.index!("started")..].should eq ["started", "hold", "stop", "forward"]
       runner.shutdown
       done.receive?
     end
@@ -393,7 +393,7 @@ describe LavinMQ::Clustering::RaftRunner do
         done.close
       end
       runner.roles.set(Election::Lead.new(1))
-      wait_for { log.to_a.count("serve") == 2 }
+      wait_for { log.to_a.count("started") == 2 }
       # The leader of term 2 is never followed
       log.to_a.should_not contain "forward"
       runner.repli_client.should be_nil

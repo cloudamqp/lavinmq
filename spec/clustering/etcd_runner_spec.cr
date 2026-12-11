@@ -734,7 +734,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       authenticated = Channel(UInt8?).new(1)
       started = nil
       service = SpecService.new { |replicator| started = replicator }
-      service.on_accept_clients = -> do
+      service.on_finish_startup = -> do
         password = started.as(LavinMQ::Clustering::Replication::Server).password
         socket = TCPSocket.new("127.0.0.1", config.clustering_port)
         socket.read_timeout = 5.seconds

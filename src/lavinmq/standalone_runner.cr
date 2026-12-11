@@ -8,11 +8,17 @@ module LavinMQ
     @shutting_down = Atomic(Bool).new(false)
     @stopped = Channel(Nil).new
 
+    # *clients* are handed to the broker once it has started
+    def initialize(@clients : ClientListeners)
+    end
+
     def run(service : BrokerService) : Nil
       @service.set(service)
       unless @shutting_down.get
-        service.start(nil)
-        service.accept_clients
+        if servers = service.start(nil)
+          @clients.serve(*servers)
+        end
+        service.finish_startup
       end
       @stopped.receive?
     end
