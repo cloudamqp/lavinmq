@@ -253,6 +253,28 @@ describe LavinMQ::Etcd, tags: "etcd" do
     end
   end
 
+  it "rejects a fenced write from an earlier process that campaigns again on the same lease id" do
+    cluster = EtcdCluster.new(1)
+    cluster.run do
+      etcd = LavinMQ::Etcd.new(cluster.endpoints)
+      key = "test/#{rand}"
+      id = rand(Int32::MAX)
+
+      old = etcd.election_campaign(key, "node-a", etcd.lease_grant(10, id).id)
+      etcd.lease_revoke(id)
+      current = etcd.election_campaign(key, "node-b", etcd.lease_grant(10).id)
+      etcd.lease_grant(10, id)
+      spawn { etcd.election_campaign(key, "node-a", id) rescue nil }
+      sleep 0.5.seconds
+      etcd.put_if_election_leader("#{key}/isr", "1,2", current)
+
+      expect_raises(LavinMQ::Etcd::StaleLeadership) do
+        etcd.put_if_election_leader("#{key}/isr", "1", old)
+      end
+      etcd.get("#{key}/isr").should eq "1,2"
+    end
+  end
+
   pending "learns new cluster endpoints" do
     cluster = EtcdCluster.new
     cluster.run do
