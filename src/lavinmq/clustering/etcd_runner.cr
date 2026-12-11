@@ -32,6 +32,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   # node grants itself a new lease and follows again, all in this process.
   # Returns once stopped.
   def run(service : BrokerService) : Nil
+    return if @stopping.get
     refuse_builtin_backend_state
     bind
     @service.set(service)
