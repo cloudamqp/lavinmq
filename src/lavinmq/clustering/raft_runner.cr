@@ -34,7 +34,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     # Its raft state has its id from the first start, but no log until the
     # cluster has a first leader
     no_log = state.snapshot_index == 0 && state.entries.empty?
-    etcd_id = self.class.stored_clustering_id(config) if has_data && no_log
+    etcd_id = EtcdRunner.stored_clustering_id(config) if has_data && no_log
     super(config, state.node_id, clients)
     @retire_etcd_isr.set(true) if etcd_id
     @node = Raft::Node.new(storage, @config.clustering_coordination_address, @advertised_uri,

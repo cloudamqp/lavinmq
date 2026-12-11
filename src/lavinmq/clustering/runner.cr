@@ -23,10 +23,6 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   getter id : Int32
 
   @repli_client = Atomic(Replication::Client?).new(nil)
-  # Serializes changes of the replication client, and of where client
-  # connections are forwarded. Once elected or stopped, the follower monitor
-  # makes no replication client.
-  @follow_lock = Mutex.new
   # What #run starts once this node leads, closed by #shutdown
   @service = Atomic(BrokerService?).new(nil)
   # Set by #shutdown and #stop from the shutdown fiber, read by #run's and
@@ -39,8 +35,8 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   property demotion_timeout : Time::Span = 60.seconds
 
   # *id*: this node's unique id, for tracking the ISR. The etcd backend keeps
-  # it in .clustering_id, see .clustering_id, the builtin backend in its raft
-  # state, see RaftRunner. *clients* is where client connections go while
+  # it in .clustering_id, see EtcdRunner.clustering_id, the builtin backend in
+  # its raft state, see RaftRunner. *clients* is where client connections go while
   # this node doesn't serve them: forwarded to the leader, or held.
   def initialize(@config : Config, @id : Int32, @clients : ClientListeners)
     @advertised_uri = Runner.advertised_uri(@config)
@@ -222,24 +218,6 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     a.hostname == b.hostname && (a.port || 5679) == (b.port || 5679)
   end
 
-  # The id in .clustering_id, generated if there's none
-  protected def self.clustering_id(config : Config) : Int32
-    stored_clustering_id(config) || begin
-      id = rand(Int32::MAX)
-      FileSystem.mkdir_p config.data_dir
-      FileSystem.replace(File.join(config.data_dir, ".clustering_id"), &.print(id.to_s(36)))
-      Log.info { "Generated new clustering ID" }
-      id
-    end
-  end
-
-  # The id in .clustering_id, nil if there's none
-  protected def self.stored_clustering_id(config : Config) : Int32?
-    File.read(File.join(config.data_dir, ".clustering_id")).to_i(36)
-  rescue File::NotFoundError
-    nil
-  end
-
   # Runs a follower monitor, which replicates from the leader until this node
   # becomes the leader itself
   private def follow_leader(&)
@@ -256,10 +234,8 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # The replication client stays visible to a promotion until it's closed, as
   # that waits for it to stop writing files.
   private def stop_following : Nil
-    client = @follow_lock.synchronize do
-      @clients.hold
-      @repli_client.get
-    end || return
+    @clients.hold
+    client = @repli_client.get || return
     client.close
     @repli_client.compare_and_set(client, nil)
   end

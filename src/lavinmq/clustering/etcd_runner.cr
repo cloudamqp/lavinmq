@@ -11,6 +11,10 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   # Granted by #run for each term, released by #stop from the shutdown fiber
   @lease = Atomic(Etcd::Lease?).new(nil)
   @releasing_lease = Atomic(Bool).new(false)
+  # Serializes changes of the replication client, and of where client
+  # connections are forwarded, between #run and the follower monitor. Once
+  # elected or stopped, the follower monitor makes no replication client.
+  @follow_lock = Mutex.new
 
   def self.new(config : Config, clients : ClientListeners)
     etcd = Etcd.new(config.clustering_etcd_endpoints)
@@ -18,7 +22,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   end
 
   def initialize(config : Config, @etcd : Etcd, @coordinator : EtcdCoordinator, clients : ClientListeners)
-    super(config, Runner.clustering_id(config), clients)
+    super(config, EtcdRunner.clustering_id(config), clients)
     # Closed by #stop
     @stopped = Channel(Nil).new
   end
@@ -186,6 +190,36 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
       lease_released.wait
       false
     end
+  end
+
+  # The id in .clustering_id, generated if there's none
+  protected def self.clustering_id(config : Config) : Int32
+    stored_clustering_id(config) || begin
+      id = rand(Int32::MAX)
+      FileSystem.mkdir_p config.data_dir
+      FileSystem.replace(File.join(config.data_dir, ".clustering_id"), &.print(id.to_s(36)))
+      Log.info { "Generated new clustering ID" }
+      id
+    end
+  end
+
+  # The id in .clustering_id, nil if there's none
+  protected def self.stored_clustering_id(config : Config) : Int32?
+    File.read(File.join(config.data_dir, ".clustering_id")).to_i(36)
+  rescue File::NotFoundError
+    nil
+  end
+
+  # Client connections wait until there's a leader to forward them to again.
+  # The replication client stays visible to a promotion until it's closed, as
+  # that waits for it to stop writing files.
+  private def stop_following : Nil
+    client = @follow_lock.synchronize do
+      @clients.hold
+      @repli_client.get
+    end || return
+    client.close
+    @repli_client.compare_and_set(client, nil)
   end
 
   # This node was elected in the term of *elected*: its follower monitor
