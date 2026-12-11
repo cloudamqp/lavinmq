@@ -22,7 +22,7 @@ end
 private class LoopRunner < LavinMQ::Clustering::RaftRunner
   getter roles = LatestValue(Election::Role).new(Election::NoLeader.new(0))
 
-  def run(service : LavinMQ::Service) : Nil
+  def run(service : LavinMQ::BrokerService) : Nil
     @service.set(service)
     role_loop(@roles, service)
   end
@@ -60,10 +60,11 @@ private def logging_service(log : EventLog, &startup : -> Nil) : SpecService
 end
 
 # Records whether connections were held, as when there's no leader to forward to
-private class RecordingRoute < LavinMQ::ClientRoute
+private class RecordingRoute < LavinMQ::ClientListeners
   @held = Atomic(Bool).new(false)
 
   def initialize(@log : EventLog? = nil)
+    super(LavinMQ::Config.new)
   end
 
   def held? : Bool
@@ -80,7 +81,7 @@ private class RecordingRoute < LavinMQ::ClientRoute
   end
 end
 
-private def no_route : LavinMQ::ClientRoute
+private def no_route : LavinMQ::ClientListeners
   RecordingRoute.new
 end
 
@@ -88,7 +89,7 @@ private alias RunnerExit = Tuple(LavinMQ::Clustering::RaftRunner, Int32)
 
 # Records the exits of the watchdogs, which run in fibers of their own.
 private class ExitRecordingRunner < LavinMQ::Clustering::RaftRunner
-  def initialize(config : LavinMQ::Config, @exits : Channel(RunnerExit), route : LavinMQ::ClientRoute)
+  def initialize(config : LavinMQ::Config, @exits : Channel(RunnerExit), route : LavinMQ::ClientListeners)
     super(config, route)
   end
 

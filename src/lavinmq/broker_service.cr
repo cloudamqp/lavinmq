@@ -1,5 +1,5 @@
 require "systemd"
-require "./service"
+require "./clustering/replication/replicator"
 require "./clustering/coordinator"
 require "./server"
 require "./amqp/server"
@@ -16,7 +16,7 @@ module LavinMQ
   # The broker and the AMQP, MQTT and HTTP servers that serve its clients,
   # through the client ports, the lavinmqctl socket and the metrics port,
   # which it binds once for the life of the process
-  class BrokerService < Service
+  class BrokerService
     Log = LavinMQ::Log.for "launcher"
 
     getter server : LavinMQ::Server?
@@ -74,6 +74,8 @@ module LavinMQ
       end
     end
 
+    # Starts serving clients, with what the broker replicates through, nil
+    # without clustering
     def start(replicator : Clustering::Replication::Replicator?) : Nil
       @lock.synchronize do
         return if @closed
@@ -89,6 +91,7 @@ module LavinMQ
       end
     end
 
+    # Hands client connections to the started broker
     def accept_clients : Nil
       @lock.synchronize do
         return if @closed
@@ -110,6 +113,8 @@ module LavinMQ
       end
     end
 
+    # Stops serving clients and closes the broker, which can be started
+    # again. Raises if the broker didn't close. Does nothing once closed.
     # The runner holds new connections first. The broker keeps the
     # replicator's checksums, which the replication client reuses when this
     # node follows.
@@ -126,7 +131,8 @@ module LavinMQ
       end
     end
 
-    # Stops serving for good and closes the ports
+    # Stops serving for good and closes the ports, once a startup under way
+    # is done. It doesn't start again.
     def close : Nil
       @lock.synchronize do
         return if @closed

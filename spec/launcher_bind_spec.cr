@@ -39,8 +39,9 @@ private class FirstWriteServer < LavinMQ::Clustering::Replication::Server
 end
 
 # Starts *service* with *replicator*
-private class ReplicatingService < LavinMQ::Service
-  def initialize(@service : LavinMQ::Service, @replicator : LavinMQ::Clustering::Replication::Server?)
+private class ReplicatingService < LavinMQ::BrokerService
+  def initialize(@service : LavinMQ::BrokerService, @replicator : LavinMQ::Clustering::Replication::Server?)
+    super(*spec_service_args)
   end
 
   def start(replicator : LavinMQ::Clustering::Replication::Replicator?) : Nil
@@ -65,7 +66,7 @@ private class ReplicatingRunner < LavinMQ::StandaloneRunner
   def initialize(@replicator : LavinMQ::Clustering::Replication::Server? = nil)
   end
 
-  def run(service : LavinMQ::Service) : Nil
+  def run(service : LavinMQ::BrokerService) : Nil
     super(ReplicatingService.new(service, @replicator))
   end
 
@@ -82,7 +83,7 @@ private class StoppingRunner < ReplicatingRunner
   def initialize(@stop_launcher : Proc(Nil))
   end
 
-  def run(service : LavinMQ::Service) : Nil
+  def run(service : LavinMQ::BrokerService) : Nil
     @stop_launcher.call
     super
   end
@@ -126,9 +127,9 @@ private class EarlyReturnRunner < LavinMQ::Runner
   getter? stopped = false
   getter started = Channel(Nil).new
   @stopping = Channel(Nil).new
-  @service : LavinMQ::Service?
+  @service : LavinMQ::BrokerService?
 
-  def run(service : LavinMQ::Service) : Nil
+  def run(service : LavinMQ::BrokerService) : Nil
     @service = service
     service.start(nil)
     service.accept_clients

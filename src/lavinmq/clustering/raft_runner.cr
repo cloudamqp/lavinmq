@@ -22,7 +22,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   # retires the etcd backend's ISR once it leads, see #retire_etcd_isr
   @retire_etcd_isr = Atomic(Bool).new(false)
 
-  def initialize(config : Config, clients : ClientRoute)
+  def initialize(config : Config, clients : ClientListeners)
     FileSystem.mkdir_p config.data_dir
     storage = Raft::Storage.new(config.data_dir)
     state = storage.load_or_create
@@ -107,7 +107,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   # the service is stopped and this node follows again, all in this process:
   # the raft node keeps running, so a node that hands over leadership still
   # counts for the new leader's quorum. Returns once the node is stopped.
-  def run(service : Service) : Nil
+  def run(service : BrokerService) : Nil
     @service.set(service)
     bind
     start_node

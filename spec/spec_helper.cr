@@ -514,14 +514,21 @@ def with_follower_metrics_server(&)
   end
 end
 
+# What a BrokerService that a spec stands in for is made with: it's never bound
+def spec_service_args : {LavinMQ::Config, LavinMQ::Runner, LavinMQ::ClientListeners}
+  config = LavinMQ::Config.new
+  {config, LavinMQ::StandaloneRunner.new, LavinMQ::ClientListeners.new(config)}
+end
+
 # A service that runs a block when started, *on_accept_clients* when told
 # to accept clients, *on_stop* when stopped and *on_close* when closed
-class SpecService < LavinMQ::Service
+class SpecService < LavinMQ::BrokerService
   property on_accept_clients : Proc(Nil)? = nil
   property on_stop : Proc(Nil)? = nil
   property on_close : Proc(Nil)? = nil
 
   def initialize(&@on_start : LavinMQ::Clustering::Replication::Replicator? -> Nil)
+    super(*spec_service_args)
   end
 
   def start(replicator : LavinMQ::Clustering::Replication::Replicator?) : Nil
@@ -553,7 +560,7 @@ private class ClientMetricsRunner < LavinMQ::Runner
   def initialize(@client : LavinMQ::Clustering::Replication::Client)
   end
 
-  def run(service : LavinMQ::Service) : Nil
+  def run(service : LavinMQ::BrokerService) : Nil
   end
 
   def shutdown : Nil

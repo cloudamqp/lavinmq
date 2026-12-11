@@ -1,8 +1,8 @@
-require "./service"
+require "./broker_service"
 require "./clustering/cluster_admin"
 
 module LavinMQ
-  # Decides when this node serves clients, and starts and closes the Service
+  # Decides when this node serves clients, and starts and closes the BrokerService
   # that does: StandaloneRunner right away, a clustering runner
   # (Clustering::Runner) once it leads.
   #
@@ -16,7 +16,7 @@ module LavinMQ
     # Starts *service* whenever this node is to serve, and stops it when it
     # stops leading. Returns once #shutdown has started, at the latest when
     # it gives up the node's role.
-    abstract def run(service : Service) : Nil
+    abstract def run(service : BrokerService) : Nil
 
     # Shuts down gracefully, at most once: closes the service while this
     # node still has its role, so what closing writes is still replicated.

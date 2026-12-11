@@ -12,12 +12,12 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   @lease = Atomic(Etcd::Lease?).new(nil)
   @releasing_lease = Atomic(Bool).new(false)
 
-  def self.new(config : Config, clients : ClientRoute)
+  def self.new(config : Config, clients : ClientListeners)
     etcd = Etcd.new(config.clustering_etcd_endpoints)
     new(config, etcd, EtcdCoordinator.new(etcd, config.clustering_etcd_prefix), clients)
   end
 
-  def initialize(config : Config, @etcd : Etcd, @coordinator : EtcdCoordinator, clients : ClientRoute)
+  def initialize(config : Config, @etcd : Etcd, @coordinator : EtcdCoordinator, clients : ClientListeners)
     super(config, Runner.clustering_id(config), clients)
     # Closed by #stop
     @stopped = Channel(Nil).new
@@ -27,7 +27,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   # When its lease expires the service is stopped (see #demote), and this
   # node grants itself a new lease and follows again, all in this process.
   # Returns once stopped.
-  def run(service : Service) : Nil
+  def run(service : BrokerService) : Nil
     refuse_builtin_backend_state
     bind
     @service.set(service)
@@ -98,7 +98,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   # Also stops serving when the coordinator says this node isn't the leader
   # anymore while the lease lives, e.g. if its election key was deleted:
   # nothing can be confirmed then. The lease is revoked after, see #run.
-  private def lead(lost : Channel(Nil), service : Service) : Nil
+  private def lead(lost : Channel(Nil), service : BrokerService) : Nil
     replicator = start_serving(lost, service)
     select
     when lost.receive?

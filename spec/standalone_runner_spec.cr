@@ -1,9 +1,13 @@
-require "spec"
+require "./spec_helper"
 require "../src/lavinmq/standalone_runner"
 
-private class RecordingService < LavinMQ::Service
+private class RecordingService < LavinMQ::BrokerService
   getter? started = false
   getter? closed = false
+
+  def initialize
+    super(*spec_service_args)
+  end
 
   def start(replicator : LavinMQ::Clustering::Replication::Replicator?) : Nil
     @started = true

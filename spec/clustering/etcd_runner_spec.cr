@@ -17,8 +17,12 @@ private class SelfLeaderEtcd < LavinMQ::Etcd
 end
 
 # Records whether connections were held, as when there's no leader to forward to
-private class RecordingRoute < LavinMQ::ClientRoute
+private class RecordingRoute < LavinMQ::ClientListeners
   @held = Atomic(Bool).new(false)
+
+  def initialize
+    super(LavinMQ::Config.new)
+  end
 
   def held? : Bool
     @held.get
@@ -32,7 +36,7 @@ private class RecordingRoute < LavinMQ::ClientRoute
   end
 end
 
-private def no_route : LavinMQ::ClientRoute
+private def no_route : LavinMQ::ClientListeners
   RecordingRoute.new
 end
 
@@ -97,7 +101,7 @@ private class UnmonitoredRunner < LavinMQ::Clustering::EtcdRunner
     @repli_client.set(client)
   end
 
-  def start_serving_public(lost : Channel(Nil), service : LavinMQ::Service)
+  def start_serving_public(lost : Channel(Nil), service : LavinMQ::BrokerService)
     start_serving(lost, service)
   end
 

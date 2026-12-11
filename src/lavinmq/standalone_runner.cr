@@ -2,13 +2,13 @@ require "./runner"
 
 module LavinMQ
   class StandaloneRunner < Runner
-    @service = Atomic(Service?).new(nil)
+    @service = Atomic(BrokerService?).new(nil)
     # Set before #shutdown reads the service, which #run stores before it
     # reads this, so the service is either not started or closed
     @shutting_down = Atomic(Bool).new(false)
     @stopped = Channel(Nil).new
 
-    def run(service : Service) : Nil
+    def run(service : BrokerService) : Nil
       @service.set(service)
       unless @shutting_down.get
         service.start(nil)

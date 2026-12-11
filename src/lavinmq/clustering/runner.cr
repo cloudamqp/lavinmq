@@ -6,7 +6,7 @@ require "./replication/server"
 require "./election"
 require "../latest_value"
 require "../runner"
-require "../client_route"
+require "../client_listeners"
 
 # Elects the leader and makes the other nodes follow it. The leader election
 # and ISR storage are done by an etcd cluster (EtcdRunner) or by the nodes
@@ -14,7 +14,7 @@ require "../client_route"
 abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   Log = LavinMQ::Log.for "clustering.runner"
 
-  def self.create(config : Config, clients : ClientRoute) : Runner
+  def self.create(config : Config, clients : ClientListeners) : Runner
     Log.info { "Clustering backend: #{config.clustering_backend_name}" }
     case config.clustering_backend
     in .etcd?    then EtcdRunner.new(config, clients)
@@ -30,7 +30,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # makes no replication client.
   @follow_lock = Mutex.new
   # What #run starts once this node leads, closed by #shutdown
-  @service = Atomic(Service?).new(nil)
+  @service = Atomic(BrokerService?).new(nil)
   # Set by #shutdown and #stop from the shutdown fiber, read by #run's and
   # the HTTP API's fibers
   @stopping = Atomic(Bool).new(false)
@@ -46,7 +46,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # it in .clustering_id, see .clustering_id, the builtin backend in its raft
   # state, see RaftRunner. *clients* is where client connections go while
   # this node doesn't serve them: forwarded to the leader, or held.
-  def initialize(@config : Config, @id : Int32, @clients : ClientRoute)
+  def initialize(@config : Config, @id : Int32, @clients : ClientListeners)
     @advertised_uri = Runner.advertised_uri(@config)
     Log.info { "ID: #{@id.to_s(36)}" }
   end
@@ -69,7 +69,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # if *lost* fires and the startup doesn't stop. The replication server is
   # fenced from the start if *lost* fired before it was stored, as nothing
   # fenced it then.
-  private def start_serving(lost : Channel, service : Service) : Replication::Server
+  private def start_serving(lost : Channel, service : BrokerService) : Replication::Server
     started = Channel(Nil).new
     spawn(watchdog(started, "Lost leadership while starting to serve, and the startup didn't stop, exiting",
       armed: lost), name: "Startup watchdog")
@@ -220,7 +220,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # Acts on each role the election gives this node, the newest one, until
   # stopped: the only fiber that starts or stops the service and follows a
   # leader, so they happen in order.
-  private def role_loop(roles : LatestValue(Election::Role), service : Service) : Nil
+  private def role_loop(roles : LatestValue(Election::Role), service : BrokerService) : Nil
     changed = roles.subscribe
     until @stopping.get
       case role = roles.get
@@ -245,7 +245,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # Serves until *role*'s term ends, leadership is handed over or this node
   # stops. True if it's to serve again in the same term, as a handover
   # didn't happen.
-  private def lead(role : Election::Lead, roles : LatestValue(Election::Role), service : Service) : Bool
+  private def lead(role : Election::Lead, roles : LatestValue(Election::Role), service : BrokerService) : Bool
     lost = Channel(Nil).new
     ended = Channel(Nil).new
     watched = Channel(Nil).new

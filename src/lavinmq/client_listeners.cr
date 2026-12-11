@@ -2,7 +2,6 @@ require "socket"
 require "openssl"
 require "./config"
 require "./client_forwarder"
-require "./client_route"
 require "./amqp/server"
 require "./mqtt/server"
 require "./http/http_server"
@@ -16,7 +15,7 @@ module LavinMQ
   # follows (#forward), so a client can connect to any node, and otherwise
   # it waits in the listen backlog (#hold). Only the runner's role loop
   # changes the route, directly or through the service it starts and stops.
-  class ClientListeners < ClientRoute
+  class ClientListeners
     Log = LavinMQ::Log.for "listeners"
 
     enum Kind
