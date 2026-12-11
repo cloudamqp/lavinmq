@@ -4,11 +4,11 @@ require "./sortable_json"
 module LavinMQ
   abstract class Exchange
     include SortableJSON
-    @name = ""
+    getter name = ""
 
     class AccessRefused < Error
-      def initialize(@exchange : Exchange)
-        super("Access refused to #{@exchange.name}")
+      def initialize(exchange : Exchange)
+        super("Access refused to #{exchange.name}")
       end
     end
   end

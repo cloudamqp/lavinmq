@@ -29,7 +29,7 @@ module MqttSpecs
           end
 
           read_publish(bob_io).topic.should eq "public/marker"
-          exchange = server.vhosts["/"].exchange("mqtt.default")
+          exchange = server.vhosts["/"].mqtt_exchange
           exchange.publish_in_count.should eq 2
           exchange.publish_out_count.should eq 1 # the marker only
         end
