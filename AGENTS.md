@@ -25,6 +25,7 @@ LavinMQ: message queue and streaming server (AMQP 0-9-1, MQTT 3.1.1) in Crystal.
 ## Specs
 - Add specs for behavior that could plausibly break (protocol semantics, persistence/recovery, concurrency, edge cases); bug fixes get a regression spec that fails before the fix.
 - Skip trivial code (getters, covered refactors, config plumbing); extend existing spec files rather than adding new ones.
+- To record calls or inject failures, reopen the class in the spec and wrap the method with `previous_def` (see `spec/mqtt/integrations/subscribe_spec.cr`). Don't add an abstract class, interface or injectable dependency to `src/` only so a spec can swap in a fake: the indirection makes the real code harder to follow and review.
 
 ## Docs
 - Describe user-facing features in docs/.
