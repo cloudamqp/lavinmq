@@ -671,10 +671,10 @@ describe "LavinMQ::HTTP::PrometheusController without a broker" do
       spawn metrics.listen
       begin
         HTTP::Client.get("http://#{addr}/metrics").body.should_not contain "lavinmq_uptime"
-        # What the Launcher does once this node serves
+        # What BrokerService does once this node serves
         metrics.broker = s
         HTTP::Client.get("http://#{addr}/metrics").body.should contain "lavinmq_uptime"
-        # What the Launcher does once this node stopped serving
+        # What BrokerService does when this node stops serving
         metrics.broker = nil
         HTTP::Client.get("http://#{addr}/metrics").body.should_not contain "lavinmq_uptime"
       ensure

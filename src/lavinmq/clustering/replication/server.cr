@@ -5,7 +5,6 @@ require "./follower"
 require "./checksums"
 require "../coordinator"
 require "../../config"
-require "../../accept_loop"
 require "../../bool_channel"
 require "../../message"
 require "../../mfile"
@@ -15,16 +14,9 @@ require "sync/shared"
 
 module LavinMQ
   module Clustering::Replication
-    # When a follower connects:
-    # It sends a static header (wrong header disconnects the client)
-    # It sends its password (servers closes the connection if the password is wrong)
-    # Server sends a list of files in its data directory and the sha1 hash of those files
-    # Client requests files that is missing or has mismatching checksums of
-    # In the meantime the server queues up changes (all publishes/consumes are paused)
-    # When client doesn't request more files starts to stream changes
-    # Server sends "appends", which include the file path and the bytes to be appended
-    # It also sends which files should be deleted or has been rewritten (such as json files)
-    # The follower sends back/acknowledges how many bytes it has received
+    # Authenticate each follower and compare file checksums. Queue changes
+    # while the follower fetches missing or outdated files, then stream
+    # changes and track the bytes the follower acknowledges.
     class Server
       include FileIndex
       include Replicator
@@ -348,29 +340,6 @@ module LavinMQ
         @coordinator.password
       end
 
-      # Guarded by @lock
-      @listeners = Array(TCPServer).new(1)
-
-      # Does nothing but close *server* once this server is closed, which can
-      # happen before it runs, see #close
-      def listen(server : TCPServer)
-        server.listen
-        listening = @lock.synchronize do
-          next false if fenced?
-          @listeners << server
-          true
-        end
-        unless listening
-          server.close
-          return
-        end
-        Log.info { "Listening on #{server.local_address}" }
-
-        AcceptLoop.each(server, "Replication listener") do |socket|
-          accept(socket)
-        end
-      end
-
       # Serves a follower that connected to the runner's replication listener
       def accept(socket : TCPSocket) : Nil
         return socket.close if fenced?
@@ -625,11 +594,10 @@ module LavinMQ
       def fence : Nil
         mark_fenced
         @lock.synchronize do
-          @listeners.each &.close
           @followers.each &.close
           @followers.clear
         end
-        Fiber.yield # required for follower/listener fibers to actually finish
+        Fiber.yield # let follower fibers finish
       end
 
       def close

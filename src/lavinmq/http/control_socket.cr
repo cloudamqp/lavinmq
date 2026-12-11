@@ -8,9 +8,9 @@ module LavinMQ
 
     class ControlSocketInUseError < ControlSocketError; end
 
-    # The internal UNIX socket used by lavinmqctl. The Launcher binds it once
-    # for the process and keeps it through the node's role changes: while the
-    # node serves, requests go to the broker's HTTP API (#api=). Otherwise
+    # The internal UNIX socket used by lavinmqctl. BrokerService keeps it bound
+    # across role changes and retries at broker startup if it was in use.
+    # While serving, requests go to the broker's HTTP API (#api=). Otherwise
     # they get a 503 saying it's starting (#starting) or a follower, or with
     # *cluster_status*, GET /api/cluster gets this node's view of the
     # cluster, so it can be inspected also when there's no leader to proxy to.

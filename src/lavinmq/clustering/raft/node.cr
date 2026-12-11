@@ -2,9 +2,7 @@ require "json"
 require "./core"
 require "./storage"
 require "./transport"
-require "../../bool_channel"
 require "../../latest_value"
-require "../election"
 require "../../logger"
 require "../../../stdlib/channel"
 
@@ -146,17 +144,18 @@ module LavinMQ::Clustering::Raft
     private alias Event = TransportEvent | Propose | ChangeMembership | Transfer | CheckTransfer | GetStatus | GetMetrics |
                           EtcdIsr
 
-    # The leader's URI and whether it's this node, read together: read apart,
-    # a node that lost its term in between looks like another node at its URI
-    record Leadership, uri : String?, leader : Bool
+    # The role the broker can act on. An elected Raft leader must commit
+    # an entry in its term before it knows the current ISR and may serve.
+    # Include the term so losing and regaining leadership is observable
+    # even if the runner was busy throughout the intervening election.
+    record Lead, term : Int64
+    record Follow, uri : String, term : Int64
+    record NoLeader, term : Int64
+    alias BrokerRole = Lead | Follow | NoLeader
 
-    # True while this node is the leader and has committed an entry in its
-    # term, i.e. it knows the latest committed ISR.
-    getter serving = BoolChannel.new(false)
-    # Notified (non-blocking, coalesced) whenever `leader_uri` changes.
+    getter role : LatestValue(BrokerRole)
+    # Wakes a leadership transfer waiting for the Raft leader to change.
     getter leader_changed = Channel(Nil).new(1)
-    # Lead once serving, Follow while another node leads, else NoLeader
-    getter role : LatestValue(Election::Role)
 
     EVENT_QUEUE_SIZE = 256
     ETCD_ISR_RETRY   = 5.seconds
@@ -226,7 +225,7 @@ module LavinMQ::Clustering::Raft
       @core.etcd_isr = Set(Int32).new unless @etcd_isr
       @seeds = seeds.to_set << @address
       @term = @core.term
-      @role = LatestValue(Election::Role).new(Election::NoLeader.new(@term))
+      @role = LatestValue(BrokerRole).new(NoLeader.new(@term))
       @committed_isr = @core.committed_isr
       @membership = @core.latest_membership
       @committed_membership = @core.committed_membership
@@ -256,10 +255,6 @@ module LavinMQ::Clustering::Raft
 
     def leader? : Bool
       @state_lock.synchronize { @leader }
-    end
-
-    def leadership : Leadership
-      @state_lock.synchronize { Leadership.new(@leader_uri, @leader) }
     end
 
     def term : Int64
@@ -435,8 +430,7 @@ module LavinMQ::Clustering::Raft
       @pending.clear
       @deferred.each &.reply.send(false)
       @deferred.clear
-      @serving.set(false)
-      @role.set(Election::NoLeader.new(@core.term))
+      @role.set(NoLeader.new(@core.term))
       @stopped.close
     end
 
@@ -662,17 +656,16 @@ module LavinMQ::Clustering::Raft
         # Broker code, keep it off the raft context
         callback.try { |cb| Fiber::ExecutionContext.default.spawn(name: "raft member removed") { cb.call(id) } }
       end
-      @serving.swap(@core.serving_leader?)
       @role.set(current_role(leader, uri, term))
     end
 
-    private def current_role(leader : Bool, uri : String?, term : Int64) : Election::Role
+    private def current_role(leader : Bool, uri : String?, term : Int64) : BrokerRole
       if leader
-        @core.serving_leader? ? Election::Lead.new(term) : Election::NoLeader.new(term)
+        @core.serving_leader? ? Lead.new(term) : NoLeader.new(term)
       elsif uri
-        Election::Follow.new(uri, term)
+        Follow.new(uri, term)
       else
-        Election::NoLeader.new(term)
+        NoLeader.new(term)
       end
     end
 
@@ -721,8 +714,6 @@ module LavinMQ::Clustering::Raft
       end
     end
 
-    # Why a new cluster hasn't elected its first leader, see
-    # Core#bootstrap_choice, logged when it changes
     # The votes asked for and answered, which elect the leader, and what the
     # seeds tell each other to agree on the first one
     private def log_election(to : Int32, msg : Message) : Nil
@@ -744,6 +735,8 @@ module LavinMQ::Clustering::Raft
       pre_vote ? "pre-vote" : (transfer ? "vote for a transfer" : "vote")
     end
 
+    # Why a new cluster hasn't elected its first leader, see
+    # Core#bootstrap_choice, logged when it changes
     private def log_bootstrap_wait : Nil
       wait = @core.bootstrap_wait
       return if wait == @logged_bootstrap_wait

@@ -11,10 +11,9 @@ require "./clustering/replication/client"
 module LavinMQ
   # The client ports (AMQP, MQTT and HTTP, with TLS and on unix sockets),
   # bound once for the process. What they accept goes one route at a time:
-  # to this node's brokers while it serves (#serve), to the leader while it
+  # to this node's protocol servers while it serves (#serve), to the leader while it
   # follows (#forward), so a client can connect to any node, and otherwise
-  # it waits in the listen backlog (#hold). Only the runner's role loop
-  # changes the route, directly or through the service it starts and stops.
+  # it waits in the listen backlog (#hold). The runner chooses the route.
   class ClientListeners
     Log = LavinMQ::Log.for "listeners"
 
@@ -37,11 +36,11 @@ module LavinMQ
       end
     end
 
-    alias Brokers = {AMQP::Server, MQTT::Server, HTTP::Server}
+    alias ProtocolServers = {AMQP::Server, MQTT::Server, HTTP::Server}
 
     @listeners = Array(Listener).new
-    # Where connections go: this node's brokers, the leader, or nowhere yet
-    @route : (Brokers | Clustering::Replication::Client::Leader)? = nil
+    # Where connections go: this node's protocol servers, the leader, or nowhere yet
+    @route : (ProtocolServers | Clustering::Replication::Client::Leader)? = nil
     @lock = Mutex.new
     @closed = false
     # Open while what's accepted has somewhere to go. The accept loops wait
@@ -156,22 +155,22 @@ module LavinMQ
 
     private def dispatch(l : Listener, client : Socket) : Nil
       loop do
-        brokers = @lock.synchronize do
+        servers = @lock.synchronize do
           return client.close if @closed
           case route = @route
-          in Brokers then route
+          in ProtocolServers then route
           in Clustering::Replication::Client::Leader
             # Tracked under the lock, so #serve closes it if it comes next
             return @forwarder.forward(l, client, route)
           in Nil then nil
           end
         end
-        unless brokers
+        unless servers
           # Held since it was accepted: it waits like the ones in the backlog
           @accepting.when_true.receive
           next
         end
-        amqp, mqtt, http = brokers
+        amqp, mqtt, http = servers
         case l.kind
         in .amqp? then amqp.accept(client, l.tls)
         in .mqtt? then mqtt.accept(client, l.tls)

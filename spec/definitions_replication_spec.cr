@@ -88,9 +88,6 @@ class DiskVisibilitySpyReplicator
   def close
   end
 
-  def listen(server : TCPServer)
-  end
-
   def clear
   end
 

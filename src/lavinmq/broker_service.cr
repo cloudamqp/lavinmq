@@ -13,9 +13,8 @@ require "./runner"
 require "../stdlib/openssl_on_server_name"
 
 module LavinMQ
-  # The broker and the AMQP, MQTT and HTTP servers that serve its clients,
-  # through the client ports, the lavinmqctl socket and the metrics port,
-  # which it binds once for the life of the process
+  # Owns the client, control and metrics listeners for the life of the
+  # process. The broker and its protocol servers run only while serving.
   class BrokerService
     Log = LavinMQ::Log.for "launcher"
 
@@ -24,9 +23,8 @@ module LavinMQ
     @mqtt_server : LavinMQ::MQTT::Server?
     @http_server : LavinMQ::HTTP::Server?
     @started_at : Time::Instant?
-    # Serializes starting, stopping and closing, so that #close waits for a
-    # startup under way: closing the broker under it would fail what's still
-    # to come, e.g. loading definitions exits 1
+    # Shutdown must wait for startup to finish. Closing the broker while
+    # loading definitions, for example, would make the import fail.
     @lock = Mutex.new
     @closed = false
     # The broker's API while this node serves, the runner's view of the
@@ -38,8 +36,7 @@ module LavinMQ
     @http_tls_context : OpenSSL::SSL::Context::Server?
 
     # *runner* is for the HTTP API and the metrics. *client_listeners* hand
-    # connections to the brokers while this node serves, and to the leader
-    # otherwise.
+    # connections to the local protocol servers or forward them to the leader.
     def initialize(@config : Config, @runner : Runner, @client_listeners : ClientListeners)
       runner = @runner
       @control_socket = HTTP::ControlSocket.new(@config.control_unix_path, -> { runner.cluster_status })
@@ -74,10 +71,9 @@ module LavinMQ
       end
     end
 
-    # Starts the broker, with what it replicates through, nil without
-    # clustering. Returns the servers that the runner hands client
-    # connections to, nil once closed.
-    def start(replicator : Clustering::Replication::Replicator?) : ClientListeners::Brokers?
+    # Standalone brokers have no replicator. Return the protocol servers
+    # for the runner to route clients to, or nil if shutdown came first.
+    def start(replicator : Clustering::Replication::Replicator?) : ClientListeners::ProtocolServers?
       @lock.synchronize do
         return if @closed
         @started_at = Time.instant
@@ -106,24 +102,22 @@ module LavinMQ
         @control_socket.api = http_server.handler
         @metrics_server.try &.broker = server
         SystemD.notify_ready
-        Fiber.yield # Yield to let listeners spawn before logging startup time
+        Fiber.yield
         if started_at = @started_at
           Log.info { "Finished startup in #{(Time.instant - started_at).total_seconds}s" }
         end
       end
     end
 
-    # Stops serving clients and closes the broker, which can be started
-    # again. Raises if the broker didn't close. Does nothing once closed.
-    # The runner holds new connections first. The broker keeps the
-    # replicator's checksums, which the replication client reuses when this
-    # node follows.
-    def stop : Nil
+    # During demotion the runner holds new connections, stops the broker
+    # here, then closes the replicator to save the final checksums. Keep the
+    # listeners open for forwarding and for the next leadership term.
+    def stop_broker : Nil
       @lock.synchronize do
         return if @closed
         # Scrapes would get the closed broker's metrics until it's done
         @metrics_server.try &.broker = nil
-        stop_serving
+        close_servers
         @http_server = nil
         @amqp_server = nil
         @mqtt_server = nil
@@ -131,22 +125,20 @@ module LavinMQ
       end
     end
 
-    # Stops serving for good and closes the ports, once a startup under way
-    # is done. It doesn't start again.
+    # Permanently close the listeners and prevent any further startup.
     def close : Nil
       @lock.synchronize do
         return if @closed
         @closed = true
         @client_listeners.close
-        stop_serving rescue nil
+        close_servers rescue nil
         @control_socket.close
         @metrics_server.try &.close rescue nil
       end
     end
 
-    # Raises if the broker didn't close, it may still write to the data
-    # directory
-    private def stop_serving : Nil
+    # Propagate broker close failures. It may still be writing to disk.
+    private def close_servers : Nil
       @control_socket.api = nil
       @http_server.try &.close rescue nil
       @amqp_server.try &.close rescue nil
@@ -154,8 +146,8 @@ module LavinMQ
       @server.try &.close
     end
 
-    # Replicated writes in it fail once leadership is lost, but what it opened
-    # before that wouldn't be closed when stopping to serve, so it exits
+    # If construction fails on a replicated write, we have no server
+    # reference to close during demotion. Exit to release the open files.
     private def new_server(replicator : Clustering::Replication::Replicator?) : LavinMQ::Server
       LavinMQ::Server.new(@config, replicator)
     rescue ex : Clustering::Coordinator::StaleLeadership
@@ -283,10 +275,10 @@ module LavinMQ
       end
     end
 
-    private def load_definitions(amqp_server)
+    private def load_definitions(server)
       path = @config.load_definitions
       return if path.empty?
-      GlobalDefinitions.import_from_file(path, amqp_server)
+      GlobalDefinitions.import_from_file(path, server)
     rescue File::NotFoundError
       Log.error { "Failed to load definitions: file '#{path}' does not exist" }
       exit 1

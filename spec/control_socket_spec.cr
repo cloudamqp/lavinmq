@@ -1,8 +1,7 @@
 require "./spec_helper"
 require "../src/lavinmq/http/control_socket"
 
-# Serves *http_server*'s API on a control socket at *path*, as the Launcher
-# does while the node serves
+# Expose the local broker's HTTP API as BrokerService does while serving.
 private def with_control_api(http_server, path, &)
   socket = LavinMQ::HTTP::ControlSocket.new(path)
   socket.bind!

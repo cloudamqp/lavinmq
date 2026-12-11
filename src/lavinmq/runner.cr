@@ -2,40 +2,33 @@ require "./broker_service"
 require "./clustering/cluster_admin"
 
 module LavinMQ
-  # Decides when this node serves clients, and starts and closes the BrokerService
-  # that does: StandaloneRunner right away, a clustering runner
-  # (Clustering::Runner) once it leads.
-  #
-  # The Launcher calls #run in one fiber and #shutdown from another.
+  # Launcher calls #bind once, then #run on the main fiber. A signal
+  # handler can call #shutdown from another fiber even before #run starts.
   abstract class Runner
-    # Binds the ports the runner listens on itself, at startup, so that a
-    # port in use stops the process before it joins a cluster
+    # Bind any backend-specific ports before joining the cluster.
     def bind : Nil
     end
 
-    # Starts *service* whenever this node is to serve, and stops it when it
-    # stops leading. Returns once #shutdown has started, at the latest when
-    # it gives up the node's role.
+    # Start the broker immediately in standalone mode or whenever this node
+    # leads. Return once shutdown is under way, possibly before it completes.
     abstract def run(service : BrokerService) : Nil
 
-    # Shuts down gracefully, at most once: closes the service while this
-    # node still has its role, so what closing writes is still replicated.
-    # Then the node gives up its role, which makes #run return, and frees
-    # what it holds for the broker, e.g. replication, whose checksums are
-    # stored after the broker's last writes.
-    abstract def shutdown : Nil
+    # Close the broker while this node still owns its role so its final
+    # writes are replicated. Then relinquish leadership and close the
+    # replicator to store the checksums of the final broker state.
+    abstract def shutdown(service : BrokerService) : Nil
 
-    # The cluster's membership and leadership, for the HTTP API, nil when
-    # the runner has none to manage
-    abstract def cluster_admin : Clustering::ClusterAdmin?
+    # Cluster administration is available only with the builtin backend.
+    def cluster_admin : Clustering::ClusterAdmin?
+    end
 
-    # This node's view of the cluster, which the lavinmqctl socket answers
-    # GET /api/cluster with while this node doesn't serve, see
-    # HTTP::ControlSocket. Nil to answer as a follower.
-    abstract def cluster_status : String?
+    # The local view for GET /api/cluster over the control socket while
+    # the broker is offline. With no local view, use the usual 503 response.
+    def cluster_status : String?
+    end
 
-    # Writes the runner's own metrics to every Prometheus scrape, whatever the
-    # node's role, see HTTP::MetricsServer
-    abstract def write_metrics(writer) : Nil
+    # Backend metrics are available throughout the process lifetime.
+    def write_metrics(writer) : Nil
+    end
   end
 end

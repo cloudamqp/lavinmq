@@ -1,5 +1,5 @@
 require "../spec_helper"
-require "../../src/lavinmq/clustering/runner"
+require "../../src/lavinmq/clustering/raft_runner"
 require "../../src/lavinmq/clustering/raft/transport"
 
 # A single node raft cluster behind the HTTP API
@@ -20,7 +20,9 @@ private def with_cluster_api(&)
     config.metrics_http_port = -1
     runner = LavinMQ::Clustering::RaftRunner.new(config, LavinMQ::ClientListeners.new(config))
     serving = Channel(Nil).new
-    spawn(name: "cluster api spec") { runner.run { serving.send nil } }
+    service = SpecService.new { serving.send nil }
+    runner.bind
+    spawn(name: "cluster api spec") { runner.run(service) }
     select
     when serving.receive
     when timeout(5.seconds)
@@ -36,7 +38,7 @@ private def with_cluster_api(&)
         h.close
       end
     ensure
-      runner.shutdown
+      runner.shutdown(service)
     end
   end
 end

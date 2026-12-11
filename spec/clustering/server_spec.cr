@@ -29,9 +29,7 @@ private def sync_fake_follower(server, port, id : Int32) : {TCPSocket, Compress:
 end
 
 describe LavinMQ::Clustering::Replication::Server do
-  # A leader that loses leadership right after it started to serve can close
-  # its replicator before the listener fiber runs
-  it "doesn't listen once closed, and keeps the checksums nothing changed" do
+  it "keeps restored checksums when closed before the first write" do
     with_datadir do |data_dir|
       config = LavinMQ::Config.new
       config.data_dir = data_dir
@@ -39,19 +37,6 @@ describe LavinMQ::Clustering::Replication::Server do
       File.write(checksums, "#{Digest::SHA1.digest("a").hexstring} 1 *a\n")
       server = LavinMQ::Clustering::Replication::Server.new(config, NullCoordinator.new, 0)
       server.close
-      tcp = TCPServer.new("127.0.0.1", 0)
-      listened = Channel(Nil).new
-      spawn(name: "listener of a closed replicator") do
-        server.listen(tcp)
-        listened.close
-      end
-      select
-      when listened.receive?
-      when timeout(5.seconds)
-        tcp.close
-        fail "a closed replicator kept listening"
-      end
-      tcp.closed?.should be_true
       File.read(checksums).should_not be_empty
     end
   end
@@ -164,10 +149,8 @@ describe LavinMQ::Clustering::Replication::Server do
           NullCoordinator.new,
           0)
         server.register_file(path)
-        tcp_server = TCPServer.new("localhost", 0)
-        spawn { server.listen(tcp_server) }
-        # restore (run by listen) truncates the file once it's loaded
-        wait_for { File.size(checksums_path) == 0 }
+        # The replication server restores checksums when it's created.
+        File.size(checksums_path).should eq 0
 
         # The sizeless entry is a miss: recomputed, not served stale.
         uncapped = [] of Bytes
@@ -182,7 +165,6 @@ describe LavinMQ::Clustering::Replication::Server do
         capped.should eq [Digest::SHA1.digest(content)]
       ensure
         server.try &.close
-        tcp_server.try &.close
         FileUtils.rm_rf LavinMQ::Config.instance.data_dir
       end
     end
@@ -427,22 +409,27 @@ describe LavinMQ::Clustering::Replication::Server do
 end
 
 describe LavinMQ::Clustering::Replication::Server do
-  # The runner closes it once the broker is closed, which can be before the
-  # fiber listening on the clustering port runs
-  it "closes a listener it starts listening on once closed" do
+  it "closes a connection handed to a fenced replicator" do
     with_datadir do |data_dir|
       config = LavinMQ::Config.new
       config.data_dir = data_dir
       server = LavinMQ::Clustering::Replication::Server.new(config, NullCoordinator.new, 0)
       listener = TCPServer.new("127.0.0.1", 0)
-      server.close
-      server.listen(listener)
-      listener.closed?.should be_true
+      client = TCPSocket.new("127.0.0.1", listener.local_address.port)
+      socket = listener.accept
+      server.fence
+      server.accept(socket)
+      socket.closed?.should be_true
+    ensure
+      socket.try &.close
+      client.try &.close
+      listener.try &.close
+      server.try &.close
     end
   end
 
   # The next replication client would trust it for a file the broker changed
-  it "drops the stored checksum of a file changed before it listened" do
+  it "drops the stored checksum of a file changed before accepting followers" do
     with_datadir do |data_dir|
       config = LavinMQ::Config.new
       config.data_dir = data_dir

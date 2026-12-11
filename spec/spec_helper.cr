@@ -65,7 +65,7 @@ class LavinMQ::Server
 
   # Close the spec-built servers (if any) before tearing down the stores, so
   # specs only have to close the server they were handed. HTTP first, since it
-  # holds references to the protocol servers (matches Launcher#stop order).
+  # holds references to the protocol servers (matches BrokerService#close_servers order).
   def close
     @http_server.try &.close
     @amqp_server.try &.close
@@ -452,9 +452,6 @@ class NoOpReplicator
   def close
   end
 
-  def listen(server : TCPServer)
-  end
-
   def clear
   end
 
@@ -529,6 +526,7 @@ end
 # clients are handed to it, *on_stop* when stopped and *on_close* when closed.
 # It has no servers to hand clients to.
 class SpecService < LavinMQ::BrokerService
+  setter on_start : LavinMQ::Clustering::Replication::Replicator? -> Nil
   property on_finish_startup : Proc(Nil)? = nil
   property on_stop : Proc(Nil)? = nil
   property on_close : Proc(Nil)? = nil
@@ -537,7 +535,7 @@ class SpecService < LavinMQ::BrokerService
     super(*spec_service_args)
   end
 
-  def start(replicator : LavinMQ::Clustering::Replication::Replicator?) : LavinMQ::ClientListeners::Brokers?
+  def start(replicator : LavinMQ::Clustering::Replication::Replicator?) : LavinMQ::ClientListeners::ProtocolServers?
     @on_start.call(replicator)
     nil
   end
@@ -546,19 +544,12 @@ class SpecService < LavinMQ::BrokerService
     @on_finish_startup.try &.call
   end
 
-  def stop : Nil
+  def stop_broker : Nil
     @on_stop.try &.call
   end
 
   def close : Nil
     @on_close.try &.call
-  end
-end
-
-abstract class LavinMQ::Runner
-  # Runs with a SpecService that runs the block when started
-  def run(&block : LavinMQ::Clustering::Replication::Replicator? -> Nil) : Nil
-    run(SpecService.new(&block))
   end
 end
 
@@ -570,13 +561,7 @@ private class ClientMetricsRunner < LavinMQ::Runner
   def run(service : LavinMQ::BrokerService) : Nil
   end
 
-  def shutdown : Nil
-  end
-
-  def cluster_admin : LavinMQ::Clustering::ClusterAdmin?
-  end
-
-  def cluster_status : String?
+  def shutdown(service : LavinMQ::BrokerService) : Nil
   end
 
   def write_metrics(writer) : Nil

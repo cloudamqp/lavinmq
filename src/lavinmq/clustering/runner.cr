@@ -5,77 +5,72 @@ require "./coordinator"
 require "./replication/server"
 require "../runner"
 require "../client_listeners"
+require "../accept_loop"
 
-# Elects the leader and makes the other nodes follow it. The leader election
-# and ISR storage are done by an etcd cluster (EtcdRunner) or by the nodes
-# themselves with Raft (RaftRunner), chosen by `[clustering] backend`.
+# Shared broker and replication lifecycle for EtcdRunner and RaftRunner.
+# The listener lives for the process. Each leadership term gets its own
+# replication server, and each follower replicates from its current leader.
 abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   Log = LavinMQ::Log.for "clustering.runner"
 
-  def self.create(config : Config, clients : ClientListeners) : Runner
-    Log.info { "Clustering backend: #{config.clustering_backend_name}" }
-    case config.clustering_backend
-    in .etcd?    then EtcdRunner.new(config, clients)
-    in .builtin? then RaftRunner.new(config, clients)
-    end
-  end
-
   getter id : Int32
 
-  @repli_client = Atomic(Replication::Client?).new(nil)
-  # What #run starts once this node leads, closed by #shutdown
-  @service = Atomic(BrokerService?).new(nil)
-  # Set by #shutdown and #stop from the shutdown fiber, read by #run's and
-  # the HTTP API's fibers
+  abstract def coordinator : Coordinator
+
   @stopping = Atomic(Bool).new(false)
+  @replication_client = Atomic(Replication::Client?).new(nil)
+  @replicator = Atomic(Replication::Server?).new(nil)
+  @replication_listener = Atomic(TCPServer?).new(nil)
+  @accepting_followers = BoolChannel.new(false)
+  @demotion_timeout = 60.seconds
 
-  # How long stopping to serve, or a startup that lost leadership, may take
-  # before the process exits instead, so a node that isn't the leader anymore
-  # never keeps serving
-  property demotion_timeout : Time::Span = 60.seconds
-
-  # *id*: this node's unique id, for tracking the ISR. The etcd backend keeps
-  # it in .clustering_id, see EtcdRunner.clustering_id, the builtin backend in
-  # its raft state, see RaftRunner. *clients* is where client connections go while
-  # this node doesn't serve them: forwarded to the leader, or held.
-  def initialize(@config : Config, @id : Int32, @clients : ClientListeners)
+  def initialize(@config : Config, @id : Int32, @client_listeners : ClientListeners)
     @advertised_uri = Runner.advertised_uri(@config)
     Log.info { "ID: #{@id.to_s(36)}" }
   end
 
-  abstract def coordinator : Coordinator
-
-  # The replication server of the term this node leads, from #run's fiber
-  # until it's closed, see #close_replicator
-  @replicator = Atomic(Replication::Server?).new(nil)
-
-  # The replication server for a term this node leads, which #run starts the
-  # service with. See #close_replicator.
-  private def new_replicator : Replication::Server
-    Replication::Server.new(@config, coordinator, @id).tap { |r| @replicator.set(r) }
+  def bind : Nil
+    server = TCPServer.new(@config.clustering_bind, @config.clustering_port)
+    Log.info { "Bound replication to #{server.local_address}" }
+    @replication_listener.set(server)
+    return close_replication_listener if @stopping.get
+    spawn(name: "Replication listener") { accept_followers(server) }
   end
 
-  # Makes this term's replication server and starts *service* with it, see
-  # #run. Accepts followers before clients, so that the leader trusts the
-  # PROXY headers of the connections they forward as soon as possible. Exits
-  # if *lost* fires and the startup doesn't stop. The replication server is
-  # fenced from the start if *lost* fired before it was stored, as nothing
-  # fenced it then.
-  private def start_serving(lost : Channel, service : BrokerService) : Replication::Server
+  def shutdown(service : BrokerService) : Nil
+    return if @stopping.swap(true)
+    begin
+      service.close
+    ensure
+      stop_coordination
+      close_replicator
+      close_replication_listener
+    end
+  end
+
+  # Relinquish this node's role and let #run return.
+  private abstract def stop_coordination : Nil
+
+  # The startup watchdog starts counting only if leadership is lost.
+  # A slow startup is safe while this node still leads.
+  private def start_serving(service : BrokerService, leadership_lost : Channel(Nil)) : Replication::Server
     started = Channel(Nil).new
     spawn(watchdog(started, "Lost leadership while starting to serve, and the startup didn't stop, exiting",
-      armed: lost), name: "Startup watchdog")
-    execute_shell_command(@config.clustering_on_leader_elected, "leader_elected")
-    # Once the replication client stored the checksums it restores
-    replicator = new_replicator
-    select
-    when lost.receive? then replicator.fence
-    else
-    end
+      armed: leadership_lost), name: "Startup watchdog")
+    run_hook(@config.clustering_on_leader_elected, "leader_elected")
+    # The replication client has finished storing its checksums. The new
+    # server restores them before the broker starts writing.
+    replicator = Replication::Server.new(@config, coordinator, @id)
+    @replicator.set(replicator)
+    # The watcher signals loss before fencing. Check after publishing in
+    # case it ran while the server was being constructed.
+    replicator.fence if leadership_lost.closed?
     begin
       servers = service.start(replicator)
+      # Followers authenticate before the broker can trust the PROXY
+      # headers they forward. Give them a head start on client connections.
       @accepting_followers.set(true) unless @stopping.get
-      servers.try { |s| @clients.serve(*s) }
+      servers.try { |s| @client_listeners.serve(*s) }
       service.finish_startup
     ensure
       started.close
@@ -83,23 +78,29 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     replicator
   end
 
-  # Bound once, followers connect to it whenever this node leads
-  @replication_listener = Atomic(TCPServer?).new(nil)
-  # Open while this node leads and its broker has started, followers wait in
-  # the listen backlog until then
-  @accepting_followers = BoolChannel.new(false)
+  # On involuntary loss, stop confirming writes before draining the broker.
+  private def demote(service : BrokerService) : Nil
+    @replicator.get.try &.fence
+    stop_serving(service)
+  end
 
-  # Binds the replication listener, unless it's bound already: the Launcher
-  # binds before #run, which binds too for callers that don't
-  def bind : Nil
-    return if @replication_listener.get
-    server = TCPServer.new(@config.clustering_bind, @config.clustering_port)
-    unless @replication_listener.compare_and_set(nil, server)[1]
-      server.close
-      return
+  # A planned handover runs after the broker's last writes, while followers
+  # are still connected. The next term can start the broker again.
+  private def stop_serving(service : BrokerService, handover : Proc(Nil)? = nil) : Nil
+    done = Channel(Nil).new
+    spawn(watchdog(done, "Stopping the broker took longer than #{@demotion_timeout.total_seconds.to_i}s, exiting"),
+      name: "Demotion watchdog")
+    begin
+      @client_listeners.hold
+      service.stop_broker
+      handover.try &.call
+      close_replicator
+    rescue ex
+      Log.fatal(exception: ex) { "Failed to stop serving, exiting" }
+      exit 3
+    ensure
+      done.close
     end
-    Log.info { "Bound replication to #{server.local_address}" }
-    spawn(name: "Replication listener") { accept_followers(server) }
   end
 
   private def accept_followers(server : TCPServer) : Nil
@@ -124,11 +125,50 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     @replicator.swap(nil).try &.close
   end
 
-  # The URI this node campaigns with, which followers read to find the leader:
-  # its replication address, and in the query the client ports it listens on,
-  # so followers forward to them even when their own ports differ. Ports given
-  # in the configured advertised_uri's query win, for when the leader is reached
-  # through other ports than it binds (NAT, container port mappings).
+  # Start the timeout immediately for demotion, or when *armed* closes
+  # for a startup that lost leadership.
+  private def watchdog(done : Channel(Nil), message : String, armed : Channel? = nil) : Nil
+    if armed
+      select
+      when done.receive?
+        return
+      when armed.receive?
+      end
+    end
+    select
+    when done.receive?
+    when timeout(@demotion_timeout)
+      Log.fatal { message }
+      exit 3
+    end
+  end
+
+  # Two nodes advertising the same replication address are the same node, even
+  # if they advertise different client ports
+  private def same_node?(a : String, b : String) : Bool
+    a = URI.parse(a)
+    b = URI.parse(b)
+    a.hostname == b.hostname && (a.port || 5679) == (b.port || 5679)
+  end
+
+  private def handle_follow_errors(&)
+    yield
+  rescue ex : Error
+    Log.fatal { ex.message }
+    exit 36 # 36 for CF (Cluster Follower)
+  rescue ex
+    Log.fatal(exception: ex) { "Unhandled exception while following leader" }
+    exit 36 # 36 for CF (Cluster Follower)
+  end
+
+  # Only followers have replication client metrics.
+  def write_metrics(writer) : Nil
+    @replication_client.get.try &.write_metrics(writer)
+  end
+
+  # Followers replicate from the advertised address and forward clients to
+  # the ports in its query. Explicit ports take precedence for NAT and
+  # container port mappings.
   def self.advertised_uri(config : Config) : String
     uri = URI.parse(config.clustering_advertised_uri_or_default)
     params = uri.query_params
@@ -147,106 +187,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     uri.to_s
   end
 
-  def shutdown : Nil
-    @stopping.set(true)
-    begin
-      @service.get.try &.close
-    ensure
-      stop
-      close_replicator
-      close_replication_listener
-    end
-  end
-
-  # Gives up the node's role, so #run returns, see #shutdown
-  private abstract def stop
-
-  # Exits unless *done* is closed within the demotion timeout, counted from
-  # when *armed* fires, or right away without it: a node that isn't the
-  # leader anymore must never keep serving.
-  private def watchdog(done : Channel(Nil), message : String, armed : Channel? = nil) : Nil
-    if armed
-      select
-      when done.receive?
-        return
-      when armed.receive?
-      end
-    end
-    select
-    when done.receive?
-    when timeout(@demotion_timeout)
-      Log.fatal { message }
-      exit 3
-    end
-  end
-
-  # Stops the service once leadership was lost, without exiting: this node
-  # then follows the new leader, and the service starts again the next time
-  # it's elected
-  private def demote : Nil
-    # Nothing more is confirmed. Closed once the broker is, it writes files
-    # until then.
-    @replicator.get.try &.fence
-    stop_serving { }
-  end
-
-  # Stops the service, and yields while the followers are still connected,
-  # e.g. to hand over leadership, before disconnecting them. Exits if that
-  # fails or hangs.
-  private def stop_serving(&) : Nil
-    done = Channel(Nil).new
-    spawn(watchdog(done, "Stopping to serve took longer than #{@demotion_timeout.total_seconds.to_i}s, exiting"),
-      name: "Demotion watchdog")
-    begin
-      # New connections wait from now on, not handed to the closing broker
-      @clients.hold
-      @service.get.try &.stop
-      yield
-      close_replicator
-    rescue ex
-      Log.fatal(exception: ex) { "Failed to stop serving, exiting" }
-      exit 3
-    ensure
-      done.close
-    end
-  end
-
-  # Two nodes advertising the same replication address are the same node, even
-  # if they advertise different client ports
-  private def same_node?(a : String, b : String) : Bool
-    a = URI.parse(a)
-    b = URI.parse(b)
-    a.hostname == b.hostname && (a.port || 5679) == (b.port || 5679)
-  end
-
-  # Runs a follower monitor, which replicates from the leader until this node
-  # becomes the leader itself
-  private def follow_leader(&)
-    yield
-  rescue ex : Error
-    Log.fatal { ex.message }
-    exit 36 # 36 for CF (Cluster Follower)
-  rescue ex
-    Log.fatal(exception: ex) { "Unhandled exception while following leader" }
-    exit 36 # 36 for CF (Cluster Follower)
-  end
-
-  # Client connections wait until there's a leader to forward them to again.
-  # The replication client stays visible to a promotion until it's closed, as
-  # that waits for it to stop writing files.
-  private def stop_following : Nil
-    @clients.hold
-    client = @repli_client.get || return
-    client.close
-    @repli_client.compare_and_set(client, nil)
-  end
-
-  # The replication client's while following
-  def write_metrics(writer) : Nil
-    @repli_client.get.try &.write_metrics(writer)
-  end
-
-  private def execute_shell_command(command : String, event : String)
+  private def run_hook(command : String, event : String)
     return if command.empty?
 
     Log.info { "Executing #{event} hook in background: #{command}" }
@@ -265,6 +206,3 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
 
   class Error < Exception; end
 end
-
-require "./etcd_runner"
-require "./raft_runner"

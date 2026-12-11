@@ -1,6 +1,5 @@
 require "../spec_helper"
 require "../../src/lavinmq/launcher"
-require "../../src/lavinmq/clustering/runner"
 
 private def clustering_config(data_dir : String) : LavinMQ::Config
   config = LavinMQ::Config.new
@@ -48,7 +47,7 @@ private def run_launcher(launcher : LavinMQ::Launcher, exited : Channel(Nil)) : 
 end
 
 private def stop_launchers(launchers, exited) : Nil
-  launchers.reverse_each &.stop
+  launchers.reverse_each &.shutdown
   launchers.size.times do
     select
     when exited.receive
@@ -87,7 +86,9 @@ describe LavinMQ::Clustering::Runner do
   it "uses the etcd backend by default" do
     with_datadir do |data_dir|
       config = clustering_config(data_dir)
-      LavinMQ::Clustering::Runner.create(config, LavinMQ::ClientListeners.new(config)).should be_a LavinMQ::Clustering::EtcdRunner
+      config.data_dir_lock = false
+      launcher = LavinMQ::Launcher.new(config)
+      launcher.@runner.should be_a LavinMQ::Clustering::EtcdRunner
     end
   end
 
@@ -95,7 +96,9 @@ describe LavinMQ::Clustering::Runner do
     with_datadir do |data_dir|
       config = clustering_config(data_dir)
       config.clustering_backend = LavinMQ::ClusteringBackend::Builtin
-      LavinMQ::Clustering::Runner.create(config, LavinMQ::ClientListeners.new(config)).should be_a LavinMQ::Clustering::RaftRunner
+      config.data_dir_lock = false
+      launcher = LavinMQ::Launcher.new(config)
+      launcher.@runner.should be_a LavinMQ::Clustering::RaftRunner
     end
   end
 
@@ -128,7 +131,7 @@ describe LavinMQ::Clustering::Runner do
         false
       end
       File.exists?(File.join(data_dir, ".raft_state")).should be_true
-      launcher.stop
+      launcher.shutdown
       select
       when stopped.receive?
       when timeout(5.seconds)
@@ -140,32 +143,15 @@ describe LavinMQ::Clustering::Runner do
   it "follows a leader while the launcher holds the data dir lock", tags: "slow" do
     with_datadir do |leader_dir|
       with_datadir do |follower_dir|
-        configs = {leader_dir, follower_dir}.map do |dir|
-          config = clustering_config(dir)
-          config.clustering_backend = LavinMQ::ClusteringBackend::Builtin
-          config.clustering_election_timeout = 300
-          config.clustering_heartbeat_interval = 50
-          config.amqp_bind = config.http_bind = config.mqtt_bind = "127.0.0.1"
-          config.amqp_port = config.http_port = config.mqtt_port = 0
-          config.amqps_port = config.https_port = config.mqtts_port = -1
-          config.unix_path = config.http_unix_path = config.mqtt_unix_path = ""
-          config.control_unix_path = File.join(dir, "control.sock")
-          config.metrics_http_bind = "127.0.0.1"
-          config.metrics_http_port = free_port
-          config.data_dir_lock = true
-          config
-        end
-        seeds = configs.join(',', &.clustering_coordination_address)
-        configs.each &.clustering_seeds = seeds
-        File.write(File.join(configs[0].data_dir, "spec-broker-data"), "") # the first leader, see Raft::Core#bootstrap_choice
+        configs = raft_launcher_configs({leader_dir, follower_dir})
+        configs.each &.data_dir_lock = true
         launchers = configs.map { |c| LavinMQ::Launcher.new(c) }
         exited = Channel(Nil).new(2)
         launchers.each { |l| run_launcher(l, exited) }
         # The replication client would wait forever for the lock its own
         # launcher holds, and never report
-        metrics = "http://127.0.0.1:#{configs[1].metrics_http_port}/metrics"
         wait_for(10.seconds) do
-          body = HTTP::Client.get(metrics).body rescue ""
+          body = metrics_of(configs[1])
           body.includes?("lavinmq_cluster_received_bytes_total") && body.includes?("lavinmq_clustering_has_leader 1")
         end
       ensure
@@ -197,7 +183,7 @@ describe LavinMQ::Clustering::Runner do
           to = 1 - from
           plan = runners[from].request_transfer.as(LavinMQ::Clustering::RaftRunner::Transfer)
           plan.target.should eq runners[to].id
-          runners[from].step_down(plan)
+          runners[from].schedule_transfer(plan)
           # The old leader follows the new one, in the same process
           begin
             wait_for(20.seconds) do
@@ -205,7 +191,7 @@ describe LavinMQ::Clustering::Runner do
               # It serves again if the target hasn't answered it within an
               # election timeout when it hands over, as on a busy CI runner
               if (again = runners[from].request_transfer).is_a?(LavinMQ::Clustering::RaftRunner::Transfer)
-                runners[from].step_down(again)
+                runners[from].schedule_transfer(again)
               end
               false
             end
@@ -256,7 +242,7 @@ describe LavinMQ::Clustering::Runner do
         end
 
         # The other voter goes away, the leader can't keep its quorum
-        launchers[1].stop
+        launchers[1].shutdown
         exited.receive
         wait_for(5.seconds) { !leader.node.leader? }
         wait_for(5.seconds) { !metrics_of(configs[0]).includes?("lavinmq_uptime") }

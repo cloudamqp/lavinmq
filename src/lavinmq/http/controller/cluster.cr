@@ -75,7 +75,7 @@ module LavinMQ
             ensure
               # The transfer is claimed, so it has to proceed even if the
               # client went away, or no later transfer could be requested
-              cluster.step_down(plan)
+              cluster.schedule_transfer(plan)
             end
           in String
             conflict(context, plan)

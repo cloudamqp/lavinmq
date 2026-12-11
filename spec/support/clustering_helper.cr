@@ -1,6 +1,25 @@
 require "lz4"
 require "../../src/lavinmq/clustering/replication/client"
 require "../../src/lavinmq/clustering/replication/server"
+require "../../src/lavinmq/accept_loop"
+require "../../src/lavinmq/clustering/raft/node"
+
+# Specs that exercise replication without a runner own their TCP listeners.
+class LavinMQ::Clustering::Replication::Server
+  def listen(server : TCPServer) : Nil
+    spawn(name: "Close spec replication listener") do
+      when_fenced.receive
+      server.close
+    end
+    LavinMQ::AcceptLoop.each(server, "Spec replication listener") { |socket| accept(socket) }
+  end
+end
+
+class LavinMQ::Clustering::Raft::Node
+  def serving? : Bool
+    role.get.is_a?(Lead)
+  end
+end
 
 FREE_PORTS_HANDED_OUT = Set(Int32).new
 FREE_PORTS_LOCK       = Mutex.new

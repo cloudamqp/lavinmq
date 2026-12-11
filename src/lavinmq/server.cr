@@ -105,10 +105,6 @@ module LavinMQ
       end
     end
 
-    def listen_clustering(server : TCPServer)
-      @replicator.try &.listen(server)
-    end
-
     def close
       return if @closed.swap(true)
       # Can lose leadership while closing, e.g. while handing it over

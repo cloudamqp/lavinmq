@@ -15,15 +15,9 @@ class SlowClusteringServer < LavinMQ::Clustering::Replication::Server
     end
   end
 
-  # Override close to avoid checksums.sha1 file write issues in tests
+  # Skip storing checksums when the spec has already removed its files.
   def close
-    @listeners.each &.close
-    @lock.synchronize do
-      @followers.each &.close
-      @followers.clear
-    end
-    Fiber.yield # required for follower/listener fibers to actually finish
-    # Skip checksums.store to avoid file write errors in tests
+    fence
   end
 end
 

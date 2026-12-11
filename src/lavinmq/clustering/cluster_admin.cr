@@ -24,11 +24,11 @@ module LavinMQ
 
       # Claims a leadership transfer to `target` (a clustering id or address),
       # or to any member that can take over. Returns why not if it can't be
-      # done right now. An accepted transfer has to be followed by #step_down.
+      # done right now. An accepted transfer has to be followed by #schedule_transfer.
       abstract def request_transfer(target : String? = nil) : Transfer | String
 
-      # Stops serving and hands leadership over, without waiting for it
-      abstract def step_down(target : Transfer) : Nil
+      # Queue the accepted transfer after the HTTP response has been sent.
+      abstract def schedule_transfer(transfer : Transfer) : Nil
     end
   end
 end

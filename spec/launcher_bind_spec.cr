@@ -44,20 +44,12 @@ private class ReplicatingService < LavinMQ::BrokerService
     super(*spec_service_args)
   end
 
-  def start(replicator : LavinMQ::Clustering::Replication::Replicator?) : LavinMQ::ClientListeners::Brokers?
+  def start(replicator : LavinMQ::Clustering::Replication::Replicator?) : LavinMQ::ClientListeners::ProtocolServers?
     @service.start(@replicator)
   end
 
   def finish_startup : Nil
     @service.finish_startup
-  end
-
-  def stop : Nil
-    @service.stop
-  end
-
-  def close : Nil
-    @service.close
   end
 end
 
@@ -71,7 +63,7 @@ private class ReplicatingRunner < LavinMQ::StandaloneRunner
     super(ReplicatingService.new(service, @replicator))
   end
 
-  def shutdown : Nil
+  def shutdown(service : LavinMQ::BrokerService) : Nil
     super
   ensure
     @replicator.try &.close
@@ -102,7 +94,7 @@ private class StoppingMidStartRunner < LavinMQ::StandaloneRunner
   end
 
   def cluster_admin : LavinMQ::Clustering::ClusterAdmin?
-    spawn(name: "launcher spec stop") { @launcher.stop }
+    spawn(name: "launcher spec stop") { @launcher.shutdown }
     sleep 100.milliseconds
     @closed_under_startup = @launcher.@service.server.try &.closed?
     nil
@@ -130,30 +122,19 @@ private class EarlyReturnRunner < LavinMQ::Runner
   getter? stopped = false
   getter started = Channel(Nil).new
   @stopping = Channel(Nil).new
-  @service : LavinMQ::BrokerService?
 
   def run(service : LavinMQ::BrokerService) : Nil
-    @service = service
     service.start(nil)
     service.finish_startup
     @started.close
     @stopping.receive?
   end
 
-  def shutdown : Nil
+  def shutdown(service : LavinMQ::BrokerService) : Nil
     @stopping.close
-    @service.try &.close
+    service.close
     sleep 200.milliseconds
     @stopped = true
-  end
-
-  def cluster_admin : LavinMQ::Clustering::ClusterAdmin?
-  end
-
-  def cluster_status : String?
-  end
-
-  def write_metrics(writer) : Nil
   end
 end
 
@@ -162,7 +143,7 @@ describe LavinMQ::Launcher do
     with_datadir do |data_dir|
       config = standalone_config(data_dir)
       launcher = LavinMQ::Launcher.new(config)
-      launcher.runner_for_spec = StoppingRunner.new(-> { launcher.stop })
+      launcher.runner_for_spec = StoppingRunner.new(-> { launcher.shutdown })
       begin
         run_until_stopped(launcher)
         launcher.@service.server.should be_nil
@@ -195,7 +176,7 @@ describe LavinMQ::Launcher do
       launcher = LavinMQ::Launcher.new(config)
       # A shutdown arrives in a fiber of its own while the broker loads
       stop_launcher = -> do
-        spawn(name: "launcher spec stop") { launcher.stop }
+        spawn(name: "launcher spec stop") { launcher.shutdown }
         Fiber.yield
       end
       launcher.runner_for_spec = ReplicatingRunner.new(FirstWriteServer.new(config, stop_launcher))
@@ -233,7 +214,7 @@ describe LavinMQ::Launcher do
       end
       File.exists?(config.control_unix_path).should be_false
     ensure
-      launcher.try &.stop
+      launcher.try &.shutdown
     end
   ensure
     blocker.try &.close
@@ -255,7 +236,7 @@ describe LavinMQ::Launcher do
       rescue Socket::Error
         false
       end
-      launcher.stop
+      launcher.shutdown
       select
       when done.receive?
       when timeout(10.seconds)
@@ -288,7 +269,7 @@ describe LavinMQ::Launcher do
         done.close
       end
       runner.started.receive?
-      spawn(name: "shutdown") { launcher.stop }
+      spawn(name: "shutdown") { launcher.shutdown }
       select
       when done.receive?
       when timeout(5.seconds)
@@ -335,7 +316,7 @@ describe LavinMQ::Launcher do
         fail "launcher didn't exit"
       end
     ensure
-      launcher.try &.stop
+      launcher.try &.shutdown
     end
   end
 end

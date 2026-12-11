@@ -7,21 +7,20 @@ require "./broker_service"
 require "./client_listeners"
 require "./data_dir_lock"
 require "./pidfile"
-require "./clustering/runner"
+require "./clustering/etcd_runner"
+require "./clustering/raft_runner"
 require "./standalone_runner"
 
 module LavinMQ
   class Launcher
     Log              = LavinMQ::Log.for "launcher"
     SHUTDOWN_TIMEOUT = 10.seconds
-    @first_shutdown_attempt = true
-    # Closed once #run has returned
+    @shutdown_signal_received = Atomic(Bool).new(false)
+    # The signal handler waits for #run before forcing a process exit.
     @run_done = Channel(Nil).new
     @data_dir_lock : DataDirLock?
-    # Set when #stop starts, from the shutdown fiber, read by #run
-    @closed = Atomic(Bool).new(false)
-    # Closed when #stop is done
-    @stopped = Channel(Nil).new
+    @shutdown_started = Atomic(Bool).new(false)
+    @shutdown_done = Channel(Nil).new
     @runner : Runner
     @service : BrokerService
 
@@ -39,17 +38,24 @@ module LavinMQ
       print_data_dir_read_ahead
 
       listeners = ClientListeners.new(@config)
-      @runner = if @config.clustering?
-                  Clustering::Runner.create(@config, listeners)
-                else
-                  StandaloneRunner.new(listeners)
-                end
+      @runner = build_runner(listeners)
       @service = BrokerService.new(@config, @runner, listeners)
       setup_signal_traps
       GCPauseRecorder.install
     end
 
+    private def build_runner(listeners : ClientListeners) : Runner
+      return StandaloneRunner.new(listeners) unless @config.clustering?
+
+      Log.info { "Clustering backend: #{@config.clustering_backend_name}" }
+      case @config.clustering_backend
+      in .etcd?    then Clustering::EtcdRunner.new(@config, listeners)
+      in .builtin? then Clustering::RaftRunner.new(@config, listeners)
+      end
+    end
+
     def run
+      # Bind the configured listeners before starting the broker or campaigning.
       begin
         @service.bind
         @runner.bind
@@ -57,31 +63,24 @@ module LavinMQ
         @service.close
         abort "Error: #{ex.message}"
       end
-      begin
-        @runner.run(@service)
-      rescue ex : Socket::BindError # from the service's startup
-        stop
-        abort "Error: #{ex.message}"
-      end
-      # The runner returns once a shutdown has started, e.g. when its lease
-      # expires meanwhile, and the broker may still be closing, so the data
-      # dir stays locked until the shutdown is done
-      @stopped.receive? if @closed.get
-      @service.close
+
+      @runner.run(@service)
+      # A runner can return while the shutdown fiber is still closing the
+      # broker or storing replication checksums. Keep the data dir locked.
+      @shutdown_done.receive? if @shutdown_started.get
       @data_dir_lock.try &.release
     ensure
       @run_done.close
     end
 
-    def stop
-      return if @closed.swap(true)
+    def shutdown
+      return if @shutdown_started.swap(true)
       begin
         Log.warn { "Stopping" }
         SystemD.notify_stopping
-        @runner.shutdown
-        @service.close # if the runner didn't have it yet
+        @runner.shutdown(@service)
       ensure
-        @stopped.close
+        @shutdown_done.close
       end
     end
 
@@ -222,35 +221,37 @@ module LavinMQ
       @service.reload
     end
 
-    private def shutdown_server
-      if @first_shutdown_attempt
-        @first_shutdown_attempt = false
-        stop
-        # The process exits once #run has returned. Exiting from here
-        # instead closes the log while #run, or this, could still log.
-        select
-        when @run_done.receive?
-          return
-        when timeout(SHUTDOWN_TIMEOUT)
-          Log.warn { "Shutdown didn't finish in #{SHUTDOWN_TIMEOUT.total_seconds}s, exiting" }
-        end
-        Log.info { "Fibers: " }
-        Fiber.list { |f| Log.info { f.inspect } }
-        Fiber.yield
-        exit 0
-      else
-        Log.info { "Fibers: " }
-        Fiber.list { |f| Log.info { f.inspect } }
+    # Let the main fiber exit after #run returns so logging stays available
+    # throughout shutdown. A second signal forces an immediate exit.
+    private def handle_shutdown_signal
+      if @shutdown_signal_received.swap(true)
+        log_fibers
         exit 1
       end
+
+      shutdown
+      select
+      when @run_done.receive?
+        return
+      when timeout(SHUTDOWN_TIMEOUT)
+        Log.warn { "Shutdown didn't finish in #{SHUTDOWN_TIMEOUT.total_seconds}s, exiting" }
+      end
+      log_fibers
+      Fiber.yield
+      exit 0
+    end
+
+    private def log_fibers
+      Log.info { "Fibers: " }
+      Fiber.list { |f| Log.info { f.inspect } }
     end
 
     private def setup_signal_traps
       Signal::USR1.trap { dump_debug_info }
       Signal::USR2.trap { run_gc }
       Signal::HUP.trap { reload_server }
-      Signal::INT.trap { shutdown_server }
-      Signal::TERM.trap { shutdown_server }
+      Signal::INT.trap { handle_shutdown_signal }
+      Signal::TERM.trap { handle_shutdown_signal }
       Signal::SEGV.reset # Let the OS generate a coredump
     end
   end

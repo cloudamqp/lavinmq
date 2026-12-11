@@ -1587,8 +1587,8 @@ private def with_launcher(ini : String, &)
   end
 end
 
-# Reload behaviour that lives in the launcher: TLS/SNI changes are applied for
-# the supported cases and warn that a restart is required for the rest.
+# Launcher reloads the config. BrokerService applies supported TLS and SNI
+# changes and warns when a restart is required.
 describe LavinMQ::Launcher do
   describe "config reload" do
     it "serves the configured SNI certificate, and a rotated one after reload" do

@@ -83,7 +83,6 @@ module LavinMQ
         false
       end
 
-      abstract def listen(server : TCPServer)
       abstract def clear
       abstract def password : String
     end

@@ -85,7 +85,7 @@ private class TCPRaftCluster
   end
 
   def leader : Raft::Node?
-    @nodes.values.find(&.serving.value)
+    @nodes.values.find(&.serving?)
   end
 
   def wait_for_leader(except : Raft::Node? = nil) : Raft::Node
@@ -169,11 +169,8 @@ ensure
   cluster.try &.close
 end
 
-# Runs a membership change on the current leader, again on the next one if
-# leadership moved first
-# Asks whoever leads, again when leadership moved before the change was
-# committed (Lost), which the next leader may still commit (Pending, then
-# AlreadyMember)
+# Retry on the next leader if leadership changes before commit. The new
+# leader may still commit the original request (Pending, then AlreadyMember).
 private def on_current_leader(cluster, & : Raft::Node -> Raft::MembershipError?) : Raft::MembershipError?
   result = nil
   wait_for(5.seconds) do
@@ -209,9 +206,9 @@ describe Raft::Node do
       leader_addr = c.nodes.key_for(leader)
       wait_for(5.seconds) do
         term = leader.term
-        leader.role.get == LavinMQ::Clustering::Election::Lead.new(term) &&
+        leader.role.get == Raft::Node::Lead.new(term) &&
           c.nodes.each_value.all? do |n|
-            n == leader || n.role.get == LavinMQ::Clustering::Election::Follow.new("tcp://#{leader_addr}", term)
+            n == leader || n.role.get == Raft::Node::Follow.new("tcp://#{leader_addr}", term)
           end
       end
       follower = c.nodes.each_value.find! { |n| n != leader }
@@ -222,8 +219,8 @@ describe Raft::Node do
       when changed.receive?
       when timeout(5.seconds) then fail "follower's role didn't change"
       end
-      follower.role.get.should_not eq LavinMQ::Clustering::Election::Follow.new("tcp://#{leader_addr}", leader.term)
-      leader.role.get.should be_a LavinMQ::Clustering::Election::NoLeader # stopped
+      follower.role.get.should_not eq Raft::Node::Follow.new("tcp://#{leader_addr}", leader.term)
+      leader.role.get.should be_a Raft::Node::NoLeader # stopped
     end
   end
 
@@ -287,7 +284,7 @@ describe Raft::Node do
       100.milliseconds, 20.milliseconds)
     transport.node = node
     node.run(transport)
-    wait_for { node.serving.value }
+    wait_for { node.serving? }
     first = node.metrics.should_not(be_nil)
     first.leader_changes.should eq 1
     # No followers answering: it steps down on losing its quorum, and the
@@ -440,10 +437,10 @@ describe Raft::Node do
       100.milliseconds, 20.milliseconds)
     transport.node = node
     node.run(transport)
-    wait_for { node.serving.value }
+    wait_for { node.serving? }
     transport.stall = 250.milliseconds
     node.propose_isr(Set{1, 2, 3}).should be_true
-    node.serving.value.should be_true
+    node.serving?.should be_true
   ensure
     node.try &.close
     FileUtils.rm_rf dir if dir
@@ -539,7 +536,7 @@ describe Raft::Node do
     node = Raft::Node.new(raft_storage(dir, 1), addr, "tcp://#{addr}", seeds,
       100.milliseconds, 20.milliseconds)
     node.run(server, "secret")
-    wait_for(5.seconds) { node.serving.value }
+    wait_for(5.seconds) { node.serving? }
     node.membership.should eq Raft::Membership.new(Set{1}, Set(Int32).new, {1 => addr})
   ensure
     node.try &.close
