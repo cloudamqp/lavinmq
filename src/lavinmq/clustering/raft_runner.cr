@@ -3,6 +3,8 @@ require "./cluster_admin"
 require "./coordinator"
 require "./raft/node"
 require "./raft/transport"
+require "./election"
+require "../latest_value"
 require "../etcd"
 require "../../stdlib/channel"
 
@@ -14,6 +16,8 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   include Coordinator
 
   @step_down_requested = Channel(Transfer).new(1)
+  # Closed by #stop, ends #role_loop
+  @stop_signal = Channel(Nil).new
   @transfer_target : Int32? = nil
   @transfer_lock = Mutex.new
   # Set once, by the first #stop
@@ -112,6 +116,95 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     bind
     start_node
     role_loop(@node.role, service)
+  end
+
+  # Acts on each role the election gives this node, the newest one, until
+  # stopped: the only fiber that starts or stops the service and follows a
+  # leader, so they happen in order.
+  private def role_loop(roles : LatestValue(Election::Role), service : BrokerService) : Nil
+    changed = roles.subscribe
+    until @stopping.get
+      case role = roles.get
+      in Election::Lead
+        next if lead(role, roles, service)
+      in Election::Follow
+        follow_leader { follow(role) }
+      in Election::NoLeader
+        Log.warn { "No leader available" } if @repli_client.get
+        stop_following
+      end
+      select
+      when changed.receive?
+      when @stop_signal.receive?
+      end
+    end
+  ensure
+    roles.unsubscribe(changed) if changed
+    stop_following
+  end
+
+  # Serves until *role*'s term ends, leadership is handed over or this node
+  # stops. True if it's to serve again in the same term, as a handover
+  # didn't happen.
+  private def lead(role : Election::Lead, roles : LatestValue(Election::Role), service : BrokerService) : Bool
+    lost = Channel(Nil).new
+    ended = Channel(Nil).new
+    watched = Channel(Nil).new
+    spawn(name: "Leadership watcher") do
+      watch_leadership(role, roles, lost, ended)
+    ensure
+      watched.close
+    end
+    transfer = begin
+      stop_following
+      leading(role.term)
+      start_serving(lost, service)
+      serve_until_lost(lost)
+    rescue Coordinator::StaleLeadership
+      # Lost while starting to serve, replicated writes during startup fail
+      # with it, also when a fenced replicator or the Persister raises it
+      nil
+    ensure
+      ended.close
+      watched.receive? # so it can't fence the next term's replicator
+    end
+    return false if @stopping.get
+    step_down_as_leader(role, roles, transfer)
+  end
+
+  # Fences the replicator once the role isn't *role* anymore, right away,
+  # also while the broker starts or stops: nothing more is confirmed. Closes
+  # *lost* first, as a replicator stored after the fence checks it.
+  private def watch_leadership(role, roles, lost : Channel(Nil), ended : Channel(Nil)) : Nil
+    changed = roles.subscribe
+    while roles.get == role
+      select
+      when changed.receive?
+      when ended.receive?
+        return
+      end
+    end
+    lost.close
+    @replicator.get.try &.fence
+  ensure
+    roles.unsubscribe(changed) if changed
+  end
+
+  # Replicates from the leader of *role*, and forwards client connections
+  # to it
+  private def follow(role : Election::Follow) : Nil
+    uri = role.uri
+    if client = @repli_client.get
+      return if client.follows?(uri)
+      stop_following
+    end
+    raise Error.new("Another node in the cluster is advertising the same URI") if same_node?(uri, @advertised_uri)
+    @clients.forward(Replication::Client::Leader.parse(URI.parse(uri)))
+    client = replication_client
+    @repli_client.set(client)
+    Log.info { "Leader: #{uri}" }
+    spawn client.follow(uri), name: "Replication client #{uri}"
+    SystemD.notify_ready
   end
 
   private def stop
@@ -223,8 +316,23 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     true
   end
 
+  # Stops serving. True if leadership wasn't handed over, so this node serves
+  # again in the same term.
   private def step_down_as_leader(role : Election::Lead, roles, transfer : Transfer?) : Bool
-    super
+    Log.warn { transfer ? "Stepping down, handing over leadership to #{transfer.address}" : "Lost leadership, continuing as a follower" }
+    execute_shell_command(@config.clustering_on_leader_lost, "leader_lost")
+    if transfer
+      # Once the clients are disconnected, and the followers have acked
+      # everything and are still connected, so the target is still in the ISR
+      stop_serving { hand_over_leadership }
+      if roles.get == role
+        Log.warn { "Leadership wasn't handed over to #{transfer.address}, serving again" }
+        return true
+      end
+    else
+      demote
+    end
+    false
   ensure
     # A transfer requested as leadership was lost is void, it mustn't be done
     # in a later term or block the next one
