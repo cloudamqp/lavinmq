@@ -36,18 +36,15 @@ module LavinMQ
       spawn(name: "Forward #{l.kind} to the leader") { forward_to(l, client, leader) }
     end
 
-    # The connections forwarded so far, for the caller to close, as this
-    # node now serves them itself
-    def take_forwarded : Array(IO)
-      @lock.synchronize { @forwarded.to_a.tap { @forwarded.clear } }
+    # Closes the connections forwarded so far, so their clients reconnect
+    def close_forwarded : Nil
+      forwarded = @lock.synchronize { @forwarded.dup.tap { @forwarded.clear } }
+      forwarded.each { |io| io.close rescue nil }
     end
 
     def close : Nil
-      forwarded = @lock.synchronize do
-        @closed = true
-        @forwarded.dup.tap { @forwarded.clear }
-      end
-      forwarded.each { |io| io.close rescue nil }
+      @lock.synchronize { @closed = true }
+      close_forwarded
     end
 
     private def forward_to(l : ClientListeners::Listener, client : Socket, leader : Clustering::Replication::Client::Leader) : Nil

@@ -106,8 +106,8 @@ module LavinMQ
     # forwarded to the old leader are closed, so their clients reconnect to
     # this node.
     def serve(amqp : AMQP::Server, mqtt : MQTT::Server, http : HTTP::Server) : Nil
-      forwarded = route({amqp, mqtt, http}) { @forwarder.take_forwarded } || return
-      forwarded.each { |io| io.close rescue nil }
+      route({amqp, mqtt, http}) || return
+      @forwarder.close_forwarded
       @listeners.each do |l|
         case l.kind
         in .amqp? then amqp.adopt(l.server)
@@ -118,12 +118,12 @@ module LavinMQ
     end
 
     def forward(leader : Clustering::Replication::Client::Leader) : Nil
-      route(leader) { }
+      route(leader)
     end
 
     # Connections already forwarded stay connected
     def hold : Nil
-      route(nil) { }
+      route(nil)
     end
 
     def close : Nil
@@ -136,14 +136,13 @@ module LavinMQ
       @listeners.each { |l| l.server.close rescue nil }
     end
 
-    # Sets the route, and yields under the same lock, so that no dispatch
-    # sees the old route once the block has run
-    private def route(to, &)
+    # No dispatch sees the old route once this returns. False when closed.
+    private def route(to) : Bool
       @lock.synchronize do
-        return if @closed
+        return false if @closed
         @route = to
         @accepting.set(!to.nil?)
-        yield
+        true
       end
     end
 
