@@ -112,6 +112,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   # the raft node keeps running, so a node that hands over leadership still
   # counts for the new leader's quorum. Returns once the node is stopped.
   def run(service : BrokerService) : Nil
+    return if @stopping.get # #shutdown closed the ports
     @service.set(service)
     bind
     start_node
