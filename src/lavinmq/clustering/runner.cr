@@ -89,7 +89,8 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # the listen backlog until then
   @accepting_followers = BoolChannel.new(false)
 
-  # Binds the replication listener, unless #run did already
+  # Binds the replication listener, unless it's bound already: the Launcher
+  # binds before #run, which binds too for callers that don't
   def bind : Nil
     return if @replication_listener.get
     server = TCPServer.new(@config.clustering_bind, @config.clustering_port)

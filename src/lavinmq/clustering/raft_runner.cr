@@ -380,7 +380,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   # Bound with the replication listener, served by the raft node
   @coordination_listener = Atomic(TCPServer?).new(nil)
 
-  # Binds the raft port too, unless #run did already
+  # Binds the raft port too, unless it's bound already, see Runner#bind
   def bind : Nil
     super
     return if @coordination_listener.get
