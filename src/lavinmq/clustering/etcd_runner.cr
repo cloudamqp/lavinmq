@@ -14,7 +14,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
 
   def self.new(config : Config, clients : ClientRoute)
     etcd = Etcd.new(config.clustering_etcd_endpoints)
-    new(config, etcd, EtcdCoordinator.new(config, etcd), clients)
+    new(config, etcd, EtcdCoordinator.new(etcd, config.clustering_etcd_prefix), clients)
   end
 
   def initialize(config : Config, @etcd : Etcd, @coordinator : EtcdCoordinator, clients : ClientRoute)

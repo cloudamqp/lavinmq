@@ -213,14 +213,14 @@ describe LavinMQ::Etcd, tags: "etcd" do
 
         # The stale node wins first and arms its coordinator via campaign.
         stale_lease = sl = stale_etcd.lease_grant(10)
-        stale_coordinator = LavinMQ::Clustering::EtcdCoordinator.new(config, stale_etcd)
+        stale_coordinator = LavinMQ::Clustering::EtcdCoordinator.new(stale_etcd, config.clustering_etcd_prefix)
         stale_coordinator.campaign("node-a", sl.id)
         stale_coordinator.update_isr(Set{1, 2})
         stale_etcd.get(isr_key).should eq "1,2"
 
         # The current node campaigns on the same election; it blocks until the
         # stale lease is released, then wins and arms its own coordinator.
-        current_coordinator = LavinMQ::Clustering::EtcdCoordinator.new(config, current_etcd)
+        current_coordinator = LavinMQ::Clustering::EtcdCoordinator.new(current_etcd, config.clustering_etcd_prefix)
         current_lease = cl = current_etcd.lease_grant(10)
         elected = Channel(Nil).new(1)
         spawn(name: "stale ISR election spec") do

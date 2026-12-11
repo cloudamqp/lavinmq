@@ -17,7 +17,8 @@ module LavinMQ::Clustering
     # an immutable record, so get returns a safe value-copy.
     @election_leader = Sync::Exclusive(Etcd::ElectionLeader?).new(nil)
 
-    def initialize(@config : Config, @etcd : Etcd)
+    # Keeps its keys under *prefix* in *etcd*
+    def initialize(@etcd : Etcd, @prefix : String)
     end
 
     # Campaign for leadership and capture the won election as the fencing token
@@ -75,15 +76,15 @@ module LavinMQ::Clustering
     end
 
     private def leader_key : String
-      "#{@config.clustering_etcd_prefix}/leader"
+      "#{@prefix}/leader"
     end
 
     private def isr_key : String
-      "#{@config.clustering_etcd_prefix}/isr"
+      "#{@prefix}/isr"
     end
 
     def password : String
-      key = "#{@config.clustering_etcd_prefix}/clustering_secret"
+      key = "#{@prefix}/clustering_secret"
       secret = Random::Secure.base64(32)
       stored = @etcd.put_or_get(key, secret)
       Log.info { "Generated new clustering secret" } if stored == secret
