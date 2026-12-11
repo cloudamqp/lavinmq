@@ -210,15 +210,14 @@ module LavinMQ::Clustering::Raft
       @@execution_context_lock.synchronize { @@execution_context ||= Fiber::ExecutionContext::Concurrent.new("Raft") }
     end
 
-    # *storage* has this node's id and raft state, see
-    # Storage#load_or_create. Other nodes reach it at *address*, followers
+    # *state* must come from *storage* via Storage#load_or_create.
+    # Other nodes reach it at *address*, followers
     # replicate from *uri* while it leads, and *seeds* are the nodes to form
     # or join a cluster with. *etcd_id* and *etcd_isr* are for the first
     # leader after a migration from etcd, see Core#etcd_isr=.
-    def initialize(@storage : Storage, @address : String, uri : String, seeds : Enumerable(String),
+    def initialize(@storage : Storage, *, state : HardState, @address : String, uri : String, seeds : Enumerable(String),
                    @election_timeout : Time::Span, heartbeat_interval : Time::Span,
                    has_data = false, etcd_id : Int32? = nil, @etcd_isr : (-> Set(Int32)?)? = nil)
-      state = storage.load || raise ArgumentError.new("No raft state in #{storage.path}")
       @id = state.node_id
       @core = Core.new(@id, @address, seeds, uri, election_timeout, heartbeat_interval,
         Time.instant, state, has_data: has_data, etcd_id: etcd_id)

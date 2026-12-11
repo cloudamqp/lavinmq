@@ -32,10 +32,16 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     etcd_id = EtcdRunner.stored_clustering_id(config) if has_data && no_log
     super(config, state.node_id, client_listeners)
     @retire_etcd_isr.set(true) if etcd_id
-    @node = Raft::Node.new(storage, @config.clustering_coordination_address, @advertised_uri,
-      @config.clustering_seed_addresses,
-      @config.clustering_election_timeout.milliseconds, @config.clustering_heartbeat_interval.milliseconds,
-      has_data: has_data, etcd_id: etcd_id, etcd_isr: -> { self.class.etcd_isr(config) })
+    @node = Raft::Node.new(storage,
+      state: state,
+      address: @config.clustering_coordination_address,
+      uri: @advertised_uri,
+      seeds: @config.clustering_seed_addresses,
+      election_timeout: @config.clustering_election_timeout.milliseconds,
+      heartbeat_interval: @config.clustering_heartbeat_interval.milliseconds,
+      has_data: has_data,
+      etcd_id: etcd_id,
+      etcd_isr: -> { self.class.etcd_isr(config) })
     # Disconnect removed members even if the broker is already running.
     @node.on_member_removed { |id| @replicator.get.try &.drop_follower(id) }
   end
