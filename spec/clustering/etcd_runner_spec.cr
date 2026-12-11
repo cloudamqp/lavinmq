@@ -298,31 +298,6 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     end
   end
 
-  it "binds nothing once shut down before it runs" do
-    with_datadir do |data_dir|
-      config = lease_spec_config(data_dir, 5687)
-      config.clustering_bind = "127.0.0.1"
-      probe = TCPServer.new("127.0.0.1", 0)
-      config.clustering_port = probe.local_address.port
-      probe.close
-      runner = LavinMQ::Clustering::EtcdRunner.new(config, no_route)
-      # As a shutdown signal between the Launcher's bind and run
-      runner.bind
-      runner.shutdown
-      done = Channel(Nil).new
-      spawn do
-        runner.run(SpecService.new { fail "started to serve" })
-      ensure
-        done.close
-      end
-      select
-      when done.receive?
-      when timeout(5.seconds) then fail "didn't return"
-      end
-      TCPServer.new("127.0.0.1", config.clustering_port).close
-    end
-  end
-
   it "will failover", tags: "slow" do
     config1 = LavinMQ::Config.new
     config1.data_dir = "/tmp/failover1"

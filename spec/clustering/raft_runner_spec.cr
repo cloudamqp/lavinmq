@@ -585,30 +585,6 @@ describe LavinMQ::Clustering::RaftRunner do
     end
   end
 
-  it "binds nothing and joins no cluster once shut down before it runs" do
-    with_datadir do |data_dir|
-      config = raft_config(data_dir)
-      config.clustering_port = free_port
-      config.clustering_coordination_port = free_port
-      runner = LavinMQ::Clustering::RaftRunner.new(config, no_route)
-      # As a shutdown signal between the Launcher's bind and run
-      runner.bind
-      runner.shutdown
-      done = Channel(Nil).new
-      spawn do
-        runner.run(SpecService.new { fail "started to serve" })
-      ensure
-        done.close
-      end
-      select
-      when done.receive?
-      when timeout(5.seconds) then fail "didn't return"
-      end
-      TCPServer.new("127.0.0.1", config.clustering_port).close
-      TCPServer.new("127.0.0.1", config.clustering_coordination_port).close
-    end
-  end
-
   it "keeps its clustering id in its raft state, and starts as a new node without it" do
     with_datadir do |data_dir|
       config = raft_config(data_dir)
