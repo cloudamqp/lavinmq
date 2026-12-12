@@ -195,6 +195,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
         return
       when transfer = @transfer_requests.receive
         return transfer unless stale?(transfer)
+        release_claim(transfer)
       when @stop_signal.receive?
         return
       end
@@ -247,7 +248,11 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
       return if @transfer_requests.try_send?(transfer)
       Log.warn { "A step down is already pending, not handing over to #{transfer.address}" }
     end
-    # Not done, so its claim mustn't block the next request
+    release_claim(transfer)
+  end
+
+  # A transfer that isn't done mustn't block the next request
+  private def release_claim(transfer : Transfer) : Nil
     @transfer_lock.synchronize { @transfer_target = nil if @transfer_target == transfer.target }
   end
 
