@@ -157,6 +157,34 @@ describe "GC" do
   end
 
   {% if flag?(:gc_lavinmq) %}
+    it "keeps new allocations out of half-full old pointer blocks" do
+      pending!("needs generational collections") unless LavinGC.generational?
+      # Four slots per block. Retain every other slot across a full GC.
+      old = Array.new(512) { GC.malloc(1000) }
+      old.each_index { |i| old[i] = Pointer(Void).null if i.odd? }
+      GC.collect
+      blocks = old.map { |ptr| ptr.address >> 12 }.to_set
+      fresh = Array.new(512) { GC.malloc(1000) }
+      # The allocating thread can still own one block at collection time.
+      fresh.count { |ptr| blocks.includes?(ptr.address >> 12) }.should be <= 4
+      old.count(&.null?).should eq 256
+    end
+
+    it "still fills sparse blocks and blocks of pointer-free objects" do
+      # Eight slots per block. Leave one pointerful or four atomic objects.
+      [false, true].each do |atomic|
+        old = Array.new(1024) { atomic ? GC.malloc_atomic(500) : GC.malloc(500) }
+        stride = atomic ? 2 : 8
+        old.each_index { |i| old[i] = Pointer(Void).null unless i.divisible_by?(stride) }
+        GC.collect
+        blocks = old.map { |ptr| ptr.address >> 12 }.to_set
+        fresh = Array.new(2048) { atomic ? GC.malloc_atomic(500) : GC.malloc(500) }
+        # Conservative roots and the thread's current block can keep some slots.
+        fresh.count { |ptr| blocks.includes?(ptr.address >> 12) }.should be > 400
+        old.count { |ptr| !ptr.null? }.should eq 1024 // stride
+      end
+    end
+
     # libgc gives up: "Signals delivery fails constantly"
     it "collects with a thread that was started with the collector's signals blocked" do
       mask = uninitialized LibC::SigsetT
