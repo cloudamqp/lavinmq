@@ -37,6 +37,7 @@ lib LibLavinGC
   PT_LOAD        =      1
   PF_W           =      2
   SIG_BLOCK      =      0
+  SIG_UNBLOCK    =      1
 
   struct ThreadRec
     pthread : LibC::PthreadT
@@ -638,7 +639,7 @@ module LavinGC
   # Returns *count* contiguous free blocks. With the lock held.
   private def self.alloc_blocks(count : UInt64) : UInt32
     block = take_free(count)
-    if block == NONE && @@frontier &+ count > @@max_blocks && @@since_gc.get(:relaxed) > 0
+    if block == NONE && @@frontier &+ count > @@max_blocks && @@since_gc.get(:relaxed) > 0 && @@disabled == 0
       collect(full: true)
       block = take_free(count)
     end
@@ -812,6 +813,13 @@ module LavinGC
     LibC.pthread_attr_destroy(pointerof(attr))
     rec.value.stack_lo = address.address
     rec.value.stack_hi = address.address &+ stack_size
+    # The mask is inherited from the thread that started this one, and a
+    # collection waits for ever for a thread that doesn't get the signal
+    mask = uninitialized LibC::SigsetT
+    LibC.sigemptyset(pointerof(mask))
+    LibC.sigaddset(pointerof(mask), SIG_SUSPEND)
+    LibC.sigaddset(pointerof(mask), SIG_RESUME)
+    LibC.pthread_sigmask(LibLavinGC::SIG_UNBLOCK, pointerof(mask), nil)
     @@current = rec
     lock
     rec.value.next = @@threads
@@ -1009,11 +1017,13 @@ module LavinGC
     end
   {% end %}
 
+  # Not while disabled, as with libgc
   def self.collect_now : Nil
     lock
-    collect(full: true)
+    disabled = @@disabled != 0
+    collect(full: true) unless disabled
     unlock
-    run_finalizers
+    run_finalizers unless disabled
   end
 
   # With the lock held. A minor collection, unless a full one is asked for or
@@ -1632,6 +1642,8 @@ module LavinGC
   # finalized first. They are kept, with all they refer to, until their
   # finalizer ran: for this collection, `unmark_kept` makes them new again
   # after the sweep, so the next collection frees them, a minor one too.
+  # Objects with finalizers that refer to each other are never finalized, nor
+  # freed, as with libgc: there's no order to finalize them in.
   private def self.mark_finalizable(marker : LibLavinGC::Marker*) : Nil
     table = pointerof(@@finalizers)
     return if table.value.count == 0

@@ -140,7 +140,50 @@ describe "GC" do
     (GC.stats.heap_size.to_i64 - before.to_i64).should be < 512_i64 << 20
   end
 
+  it "doesn't collect while disabled" do
+    before = GCSpec::Finalized.count
+    GC.disable
+    GC.disable
+    begin
+      GCSpec.finalizables(1000)
+      GC.enable
+      GCSpec.collect
+      GCSpec::Finalized.count.should eq before
+    ensure
+      GC.enable
+    end
+    GCSpec.collect
+    (GCSpec::Finalized.count - before).should be > 900
+  end
+
   {% if flag?(:gc_lavinmq) %}
+    # libgc gives up: "Signals delivery fails constantly"
+    it "collects with a thread that was started with the collector's signals blocked" do
+      mask = uninitialized LibC::SigsetT
+      previous = uninitialized LibC::SigsetT
+      LibC.sigfillset(pointerof(mask))
+      stop = Atomic(Bool).new(false)
+      started = Atomic(Bool).new(false)
+      LibC.pthread_sigmask(0, pointerof(mask), pointerof(previous)) # SIG_BLOCK
+      begin
+        # Not an execution context: its thread may be a pooled one, started earlier
+        thread = Thread.new("gc-spec-masked") do
+          until stop.get
+            Array.new(100) { |i| "garbage #{i}" }
+            started.set(true)
+          end
+        end
+      ensure
+        LibC.pthread_sigmask(2, pointerof(previous), nil) # SIG_SETMASK
+      end
+      until started.get
+        Thread.yield
+      end
+      3.times { GC.collect }
+      stop.set(true)
+      thread.join
+    end
+
     it "has no stale pointers in a large object that grew in place" do
       junk = Array.new(50) { Pointer(Void*).malloc(1536) } # four blocks each
       junk.each { |ptr| 1536.times { |i| ptr[i] = Pointer(Void).new(0xDEADBEEF_u64) } }
