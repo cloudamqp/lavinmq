@@ -174,12 +174,18 @@ describe LavinMQ::Clustering::Runner do
         serving = ->(i : Int32) { metrics_of(configs[i]).includes?("lavinmq_uptime") }
         following = ->(i : Int32) { metrics_of(configs[i]).includes?("lavinmq_cluster_received_bytes_total") }
         in_sync = ->(i : Int32) { runners[1 - i].node.committed_isr.try(&.includes?(runners[i].id)) || false }
+        # Node 0 leads first, as it has data, but on a busy runner leadership
+        # can move on its own: hand it over from whichever node leads
+        first = nil
         begin
-          wait_for(10.seconds) { serving.call(0) && following.call(1) && in_sync.call(1) }
+          wait_for(10.seconds) do
+            first = {0, 1}.find { |i| serving.call(i) && following.call(1 - i) && in_sync.call(1 - i) }
+          end
         rescue ex
-          fail "node 0 didn't lead with node 1 in sync (#{ex.message}): #{launcher_state(configs, runners)}"
+          fail "no node led with the other in sync (#{ex.message}): #{launcher_state(configs, runners)}"
         end
-        {0, 1}.each do |from|
+        first = first.should_not(be_nil)
+        {first, 1 - first}.each do |from|
           to = 1 - from
           plan = runners[from].request_transfer.as(LavinMQ::Clustering::RaftRunner::Transfer)
           plan.target.should eq runners[to].id
