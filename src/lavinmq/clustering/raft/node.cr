@@ -319,13 +319,10 @@ module LavinMQ::Clustering::Raft
         return "Timed out joining the cluster, retry join_cluster to resume" unless remaining.positive?
         response = transport.request_join(peer, action, remaining)
         case response.result
-        in .done?
-          if action.discover?
-            error = rediscover(peer, response.detail)
-            return error if error
-          end
-          return if !promote || action.promote?
-          action = JoinAction::Promote
+        in .done?, .unknown_member?
+          next_action = next_join_action(peer, action, response, promote)
+          return next_action unless next_action.is_a?(JoinAction)
+          action = next_action
         in .refused?
           return response.detail
         in .redirect?
@@ -345,6 +342,31 @@ module LavinMQ::Clustering::Raft
       "Cannot join through #{peer}: #{ex.message}"
     end
 
+    private def next_join_action(peer : String, action : JoinAction, response : JoinResponse,
+                                 promote : Bool) : JoinAction | String?
+      if response.result.unknown_member?
+        return "Not members of the same cluster" unless action.discover? && pending_admission?(response.detail)
+        return JoinAction::Add
+      end
+      if action.discover?
+        error = rediscover(peer, response.detail)
+        return error if error
+      end
+      JoinAction::Promote if promote && !action.promote?
+    end
+
+    # A previous leader may have replicated AddLearner to us but lost it
+    # before commit. Retry only through a known peer and only while our
+    # admission is uncommitted. A removed member must stay removed.
+    private def pending_admission?(peer_id : String) : Bool
+      id = peer_id.to_i?(36) || return false
+      @state_lock.synchronize do
+        m = @membership
+        return false unless m && m.includes?(id) && m.learners.includes?(@id)
+        !@committed_membership.try(&.includes?(@id))
+      end
+    end
+
     private def rediscover(peer : String, peer_id : String) : String?
       id = peer_id.to_i?(36) || return "Invalid peer id"
       reply = Channel(Bool).new(1)
@@ -355,7 +377,8 @@ module LavinMQ::Clustering::Raft
 
     private def discovery_response(id : Int32) : JoinResponse
       m = membership
-      return JoinResponse.new(:refused, "Not members of the same cluster") unless m && m.includes?(@id) && m.includes?(id)
+      return JoinResponse.new(:refused, "Not members of the same cluster") unless m && m.includes?(@id)
+      return JoinResponse.new(:unknown_member, @id.to_s(36)) unless m.includes?(id)
       JoinResponse.new(:done, @id.to_s(36))
     end
 
@@ -386,7 +409,7 @@ module LavinMQ::Clustering::Raft
       case error
       when nil
         JoinResponse.new(:done)
-      when MembershipError::NotInIsr, MembershipError::NotCaughtUp, MembershipError::Pending,
+      when MembershipError::NotInIsr, MembershipError::NotCaughtUp, MembershipError::Pending, MembershipError::Lost,
            MembershipError::NotServing, MembershipError::NotLeader, MembershipError::AlreadyMember
         JoinResponse.new(:retry)
       else

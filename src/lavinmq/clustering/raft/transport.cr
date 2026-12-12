@@ -30,6 +30,7 @@ module LavinMQ::Clustering::Raft
     Redirect
     Retry
     Refused
+    UnknownMember
   end
 
   record JoinResponse, result : JoinResult, detail : String = ""

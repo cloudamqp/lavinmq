@@ -500,6 +500,29 @@ describe Raft::Node do
     end
   end
 
+  it "retries an uncommitted learner admission after the next leader overwrote it" do
+    with_raft_cluster do |c|
+      leader = c.wait_for_leader
+      original = leader.membership.should_not(be_nil)
+      # The joiner persisted the old leader's last entry. The other voters
+      # elected a new leader without it and committed a new term at index 2.
+      dir = c.new_dir
+      address, _ = c.start_extra(40, dir)
+      c.stop(address)
+      pending = Raft::Membership.new(original.voters, Set{40}, original.addresses.merge({40 => address}))
+      entries = [Raft::Entry.new(1, nil, pending)]
+      Raft::Storage.new(dir).save(Raft::HardState.new(1, nil, 1, 1, Set{1}, entries, original, 40))
+      joining = c.start(address, 0, 40, dir)
+      foreign_address, foreign = c.start_extra(41)
+      foreign.bootstrap.should be_true
+      joining.join_cluster(foreign_address, true, 5.seconds).should_not(be_nil).should contain "same cluster"
+      foreign.membership.should_not(be_nil).learners.should be_empty
+      joining.join_cluster(c.nodes.key_for(leader), true, 5.seconds).should be_nil
+      wait_for { leader.membership.try &.learners.includes?(40) }
+      wait_for { Raft::Storage.new(dir).load.try &.snapshot_membership.try &.learners.includes?(40) }
+    end
+  end
+
   it "only admits the authenticated node if its advertised address reaches that same node" do
     with_raft_cluster(1) do |c|
       leader = c.wait_for_leader
@@ -518,6 +541,8 @@ describe Raft::Node do
       address, joining = c.start_extra(40)
       joining.join_cluster(c.address(0), true, 5.seconds).should be_nil
       leader.remove_member(40).should be_nil
+      wait_for { !joining.self_member? }
+      joining.join_cluster(c.address(0), true, 5.seconds).should_not(be_nil).should contain "removed"
       client = Raft::TCPTransport.new("secret", 40, address, ->(_event : Raft::TransportEvent) { })
       client.request_join(c.address(0), Raft::JoinAction::Promote, 5.seconds).result.refused?.should be_true
       leader.membership.should_not(be_nil).includes?(40).should be_false

@@ -96,7 +96,14 @@ When the password is left out, `add_user`, `change_password` and `hash_password`
 
 ### Cluster (builtin backend)
 
-Run against the leader, or any node with `--uri`, followers proxy the requests to the leader. Addresses are the nodes' coordination addresses (`host:port`). See [clustering](clustering.md#changing-the-cluster-membership).
+Run `bootstrap_cluster` and `join_cluster` on the node being configured. Both use the local control socket and reject `--uri` and `--host`. Use `--control-unix-path` to select the socket. Coordination addresses take the form `host[:port]` and default to port `5680`. See [Forming a cluster](clustering.md#forming-a-cluster).
+
+| Command | Description |
+|---------|-------------|
+| `bootstrap_cluster [--use-existing-data]` | Create a cluster on exactly one pending node. Use `--use-existing-data` only when this node holds the authoritative copy of the broker data. |
+| `join_cluster <address> [--learner] [--timeout=<seconds>]` | Join through an existing member. Joining can overwrite local data. The node becomes a voter once synchronized unless you specify `--learner`. The timeout defaults to 60 seconds. Rerun to resume an interrupted join or [reconnect existing members](clustering.md#changing-a-nodes-address). |
+
+Run the following commands against the leader or use `--uri` with any node. Followers proxy requests to the leader. See [Changing the cluster membership](clustering.md#changing-the-cluster-membership).
 
 | Command | Description |
 |---------|-------------|
