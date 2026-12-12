@@ -246,7 +246,7 @@ module LavinMQ
     end
 
     private def bind_clustering_listener(bind, port)
-      TCPServer.new(bind, port)
+      TCPServer.new(bind, port, backlog: AcceptLoop::BACKLOG)
     rescue ex : Socket::BindError
       abort "Error: #{ex.message}"
     end

@@ -11,13 +11,13 @@ module LavinMQ
       @local_address : String
 
       def initialize(bind_host, bind_port)
-        @server = s = TCPServer.new(bind_host, bind_port)
+        @server = s = TCPServer.new(bind_host, bind_port, backlog: AcceptLoop::BACKLOG)
         @local_address = s.local_address.to_s
       end
 
       def initialize(path : String)
         File.delete?(path)
-        @server = s = UNIXServer.new(path)
+        @server = s = UNIXServer.new(path, backlog: AcceptLoop::BACKLOG)
         @local_address = s.local_address.to_s
         File.chmod(path, 0o666)
       end

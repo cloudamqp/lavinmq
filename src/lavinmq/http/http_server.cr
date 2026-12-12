@@ -83,7 +83,14 @@ module LavinMQ
 
       def bind_unix(path)
         File.delete?(path)
-        addr = @http.bind_unix(path)
+        unix = UNIXServer.new(path, backlog: AcceptLoop::BACKLOG)
+        begin
+          @http.bind(unix)
+        rescue ex
+          unix.close
+          raise ex
+        end
+        addr = unix.local_address
         File.chmod(path, 0o666)
         Log.info { "Bound to #{addr}" }
         addr
