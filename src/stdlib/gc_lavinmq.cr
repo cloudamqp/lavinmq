@@ -1756,8 +1756,10 @@ module LavinGC
             allocs[w] = marks[w]
             used &+= marks[w].popcount
           end
-          if used < @@class_nobj[cls]
-            idx = @@flags[block] & F_ATOMIC != 0 ? cls.to_i32 + NCLASSES : cls.to_i32
+          slots = @@class_nobj[cls]
+          atomic = @@flags[block] & F_ATOMIC != 0
+          if used < slots && (atomic || !@@generational || used * 4 < slots || !old_block?(block))
+            idx = atomic ? cls.to_i32 + NCLASSES : cls.to_i32
             @@next[block] = @@partial[idx]
             @@partial[idx] = block.to_u32
           end
@@ -1775,6 +1777,17 @@ module LavinGC
     @@live = live
     @@free_blocks = free_blocks
     @@clean_blocks &+= clean_blocks
+  end
+
+  # Filling a hole next to old objects makes every minor collection rescan
+  # them until the next full collection. Leave those holes alone unless the
+  # block is less than a quarter full, to bound the space lost to fragmentation.
+  @[AlwaysInline]
+  private def self.old_block?(block : UInt64) : Bool
+    # In a full collection all survivors are about to become old.
+    return true if @@full
+    olds = @@olds + block * 4
+    (olds[0] | olds[1] | olds[2] | olds[3]) != 0
   end
 
   # True if the block is free, or holds nothing that was marked: it's freed then
