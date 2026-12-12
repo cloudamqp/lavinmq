@@ -21,27 +21,30 @@ module LavinMQ
     end
 
     class TopicBindingKey
+      # Abort: a later # has already tried every remaining word, so an
+      # earlier # can't match by skipping more words. This keeps matching
+      # O(words * segments) however many # there are.
+      enum Result : UInt8
+        NoMatch
+        Match
+        Abort
+      end
+
       abstract class Segment
-        abstract def match?(rk) : Bool
+        abstract def match(rk) : Result
       end
 
       class HashSegment < Segment
         def initialize(@next : Segment?)
         end
 
-        def match?(rk) : Bool
-          if n = @next
-            return true if n.match?(rk)
-            return false unless rk
-
-            loop do
-              rk = rk.next
-              break unless rk
-              return true if n.match?(rk)
-            end
-            return false
+        def match(rk) : Result
+          n = @next || return Result::Match
+          loop do
+            result = n.match(rk)
+            return result unless result.no_match?
+            rk = rk.try(&.next) || return Result::Abort
           end
-          true
         end
       end
 
@@ -49,13 +52,12 @@ module LavinMQ
         def initialize(@next : Segment?)
         end
 
-        def match?(rk) : Bool
-          return false unless rk
+        def match(rk) : Result
+          return Result::NoMatch unless rk
           if check = @next
-            n = rk.next
-            check.match?(n)
+            check.match(rk.next)
           else
-            rk.next.nil?
+            rk.next.nil? ? Result::Match : Result::NoMatch
           end
         end
       end
@@ -64,14 +66,13 @@ module LavinMQ
         def initialize(@s : Bytes, @next : Segment?)
         end
 
-        def match?(rk) : Bool
-          return false unless rk
-          return false unless rk.value == @s
+        def match(rk) : Result
+          return Result::NoMatch unless rk
+          return Result::NoMatch unless rk.value == @s
           if check = @next
-            n = rk.next
-            check.match?(n)
+            check.match(rk.next)
           else
-            rk.next.nil?
+            rk.next.nil? ? Result::Match : Result::NoMatch
           end
         end
       end
@@ -91,7 +92,7 @@ module LavinMQ
       def matches?(rk) : Bool
         return false unless rk
         if checker = @checker
-          checker.match?(rk)
+          checker.match(rk).match?
         else
           false
         end
