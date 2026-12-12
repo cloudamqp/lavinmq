@@ -160,6 +160,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
       stop_following
       prepare_leadership
       start_serving(service, leadership_lost)
+      SystemD.notify_status("Leading")
       wait_for_leadership_end(leadership_lost)
     rescue Coordinator::StaleLeadership
       # Replicated writes during startup fail as soon as leadership is lost.
