@@ -3,6 +3,24 @@ require "weak_ref"
 require "../src/stdlib/gc"
 require "../src/stdlib/gc_lavinmq"
 
+{% if flag?(:gc_lavinmq) %}
+  module LavinGC
+    describe "parallel marking" do
+      it "counts only the queued range lengths without consuming the stack" do
+        marker = LibLavinGC::Marker.new
+        parallel_work?(pointerof(marker)).should be_false
+        ranges = StaticArray[UInt64::MAX, SOLO_BYTES - 8, UInt64::MAX, 8_u64]
+        marker.base = ranges.to_unsafe
+        marker.top = 1_u64
+        parallel_work?(pointerof(marker)).should be_false
+        marker.top = 2_u64
+        parallel_work?(pointerof(marker)).should be_true
+        marker.top.should eq 2
+      end
+    end
+  end
+{% end %}
+
 {% if flag?(:patched_libgc) %}
   lib LibGC
     fun set_log_fd = GC_set_log_fd(fd : LibC::Int)
