@@ -32,8 +32,15 @@ private def raft_launcher_configs(dirs : Enumerable(String)) : Array(LavinMQ::Co
   end.to_a
   seeds = configs.join(',', &.clustering_coordination_address)
   configs.each &.clustering_seeds = seeds
-  File.write(File.join(configs[0].data_dir, "spec-broker-data"), "") # the first leader, see Raft::Core#bootstrap_choice
+  mark_broker_data(configs[0].data_dir) # the first leader, see Raft::Core#bootstrap_choice
   configs
+end
+
+# What Clustering.broker_data? takes for broker data: a vhost's directory
+private def mark_broker_data(data_dir : String) : Nil
+  vhost_dir = File.join(data_dir, Digest::SHA1.hexdigest("/"))
+  Dir.mkdir_p vhost_dir
+  File.write(File.join(vhost_dir, ".vhost"), "/")
 end
 
 private def run_launcher(launcher : LavinMQ::Launcher, exited : Channel(Nil)) : Nil

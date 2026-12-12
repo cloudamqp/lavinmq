@@ -130,11 +130,15 @@ A raft node keeps its clustering id in its election state (`.raft_state` in the 
 
 A node without election state (`.raft_state` in the data dir) doesn't know whether its broker data is current, e.g. when the cluster is new or was just migrated from etcd. So the first leader is agreed on by the seeds, once every node in `seeds` is up and has told the others that it has no election state either:
 
+A data dir has broker data when it holds `schema_version`, `vhosts.json`, `users.json` or a vhost's directory. Other entries, like the `lost+found` of a newly formatted volume, don't count.
+
 - If no node has broker data, the one with the lowest clustering id becomes leader.
 - If one node has broker data, it becomes leader, and the others sync it.
 - If several have broker data, and any of them was on the etcd backend (it has a `.clustering_id` file), the seeds read the etcd backend's ISR, see [Migrating from etcd to the builtin backend](#migrating-from-etcd-to-the-builtin-backend), and one of those in it becomes leader. They read it once all of them are up, and again every 5 seconds while etcd doesn't answer. If none was on etcd, there's no ISR in etcd, or none of them is in it, nothing tells whose data is current, so no node becomes leader, and they log a warning. Keep the data dir of the node to lead and empty those of the others (they sync from the leader anyway), or point `etcd_endpoints` at the old etcd cluster.
 
 A node with election state never takes part, and while a seed is down, or has election state, no first leader is elected: the cluster may already exist. A node with an empty data dir never becomes leader while another seed has data, so replaced nodes can't outvote the one with the data and make it sync their empty state. A cluster of a single node elects itself right away.
+
+A node tells systemd that it's ready (`Type=notify`) once it listens on the coordination port, not once the cluster has a leader, so `systemctl start lavinmq` returns on the first node of a new cluster while the other seeds are still down, and on a node that waits to be added or for a quorum. Whether it follows a leader is in its status line (`systemctl status lavinmq`) and in `cluster_status`.
 
 Every node of a new cluster needs the same nodes in `seeds`. The seeds compare them, and while any node has others than the rest, also one that lists this node without being in its `seeds`, no first leader is elected, and they log a warning. Otherwise the nodes in the shorter list would form the cluster without the others, which would wait for a first leader forever. A node that was started after the cluster had formed can't be compared, so the members log a warning that it has them as a seed but isn't a member: add it with `add_cluster_member` (the warning is expected for a node joining that way). Until a node is in a cluster, `cluster_status` shows its role as `pending`.
 

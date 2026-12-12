@@ -24,7 +24,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   def initialize(config : Config, client_listeners : ClientListeners)
     FileSystem.mkdir_p config.data_dir
     storage = Raft::Storage.new(config.data_dir)
-    state = storage.load_or_create
+    state = load_state(storage)
     has_data = Clustering.broker_data?(config.data_dir)
     # The first start persists the node id. The log stays empty until
     # the cluster elects its first leader.
@@ -46,6 +46,16 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     @node.on_member_removed { |id| @replicator.get.try &.drop_follower(id) }
   end
 
+  # Its election state can't be made up again: without it the node can't
+  # tell which terms it voted in, so it has to rejoin as a new node.
+  private def load_state(storage : Raft::Storage) : Raft::HardState
+    storage.load_or_create
+  rescue ex : Raft::Storage::CorruptError
+    abort "Error: #{ex.message}. It's this node's election state and can't be repaired. Delete it to start the node " \
+          "as a new one, then remove its old id from the cluster and add the node again, see \"Changing the cluster " \
+          "membership\" in docs/clustering.md"
+  end
+
   def bind : Nil
     super
     server = TCPServer.new(@config.clustering_bind, @config.clustering_coordination_port)
@@ -62,6 +72,11 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     return if @stopping.get
     server = @coordination_listener.get || raise "Raft port not bound"
     @node.run(server, @config.clustering_secret)
+    # The node is up once it takes part in the cluster, not once the cluster
+    # has a leader: the first leader needs every seed up, and a node waiting
+    # to be added, or for a quorum, may wait for long. Starting the nodes one
+    # by one would otherwise never get past the first.
+    SystemD.notify_ready
     role_loop(service)
   end
 
@@ -85,6 +100,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
       in Raft::Node::NoLeader
         Log.warn { "No leader available" } if @replication_client.get
         stop_following
+        SystemD.notify_status("Waiting for a leader")
       end
       select
       when changed.receive?
@@ -111,7 +127,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     @replication_client.set(client)
     Log.info { "Leader: #{uri}" }
     spawn client.follow(leader), name: "Replication client #{uri}"
-    SystemD.notify_ready
+    SystemD.notify_status("Following #{uri}")
   end
 
   # Only the role loop changes the replication client. Wait for its last
@@ -233,7 +249,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     return "This node is not the leader" if @stopping.get
     status = @node.status || return "The raft node didn't answer in time, try again"
     if target
-      id = status.resolve(target) || return "#{target} is not a member"
+      id = ClusterAdmin.resolve(status, target) || return "#{target} is not a member"
     end
     case check = @node.transfer_check(id)
     in Raft::Node::TransferCandidate

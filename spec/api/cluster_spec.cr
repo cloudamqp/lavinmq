@@ -125,6 +125,19 @@ describe LavinMQ::HTTP::ClusterController do
     end
   end
 
+  it "finds a member by its host name alone when it has the default port, like it was added" do
+    membership = LavinMQ::Clustering::Raft::Membership.new(Set{1}, Set{4}, {1 => "node1:5680", 4 => "node4:5680", 5 => "[::1]:5680"})
+    status = LavinMQ::Clustering::Raft::Status.new(1, "node1:5680", LavinMQ::Clustering::Raft::Role::Leader, 1_i64, 1, membership,
+      Hash(Int32, Int64).new, 0_i64, Set(Int32).new, nil)
+    admin = LavinMQ::Clustering::ClusterAdmin
+    admin.resolve(status, "node4").should eq 4
+    admin.resolve(status, "node4:5680").should eq 4
+    admin.resolve(status, "4").should eq 4
+    admin.resolve(status, "[::1]").should eq 5
+    admin.resolve(status, "node4:5681").should be_nil
+    admin.resolve(status, "node9").should be_nil
+  end
+
   it "refuses to hand over leadership to a node that isn't an eligible voter" do
     with_cluster_api do |http, addr|
       http.post("/api/cluster/transfer-leadership", body: "{}").status_code.should eq 409

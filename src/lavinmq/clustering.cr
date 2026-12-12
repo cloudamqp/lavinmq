@@ -42,13 +42,17 @@ module LavinMQ
       type.nil? || type.socket? || type.pipe?
     end
 
-    # Whether the data dir has broker data, i.e. anything but the replication
-    # checksums and node local entries (see .node_local?)
+    # What a broker writes at the top of its data dir, see .broker_data?
+    BROKER_FILES = {"schema_version", "vhosts.json", "users.json"}
+
+    # Whether the data dir has broker data: one of BROKER_FILES, or a vhost's
+    # directory. Other entries aren't the broker's, like the lost+found of a
+    # newly formatted volume, which every node of a new cluster may have.
     def self.broker_data?(data_dir : String) : Bool
       return false unless Dir.exists?(data_dir)
+      return true if BROKER_FILES.any? { |f| File.exists?(File.join(data_dir, f)) }
       Dir.each_child(data_dir) do |child|
-        next if child.starts_with?("checksums.sha1") || node_local?(data_dir, child)
-        return true
+        return true if File.exists?(File.join(data_dir, child, ".vhost"))
       end
       false
     end

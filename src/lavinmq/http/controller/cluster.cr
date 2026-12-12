@@ -106,7 +106,7 @@ module LavinMQ
       # refers to.
       private def require_member(context, cluster : Clustering::ClusterAdmin, ref : String) : Int32
         status = require_status(context, cluster)
-        status.resolve(ref) || not_found(context, "#{ref} is not a member of the cluster")
+        Clustering::ClusterAdmin.resolve(status, ref) || not_found(context, "#{ref} is not a member of the cluster")
       end
 
       private def change(context, error : Clustering::Raft::MembershipError?, success : Int32, member : String) : Nil

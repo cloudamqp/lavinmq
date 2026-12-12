@@ -574,6 +574,14 @@ private class FailingOnceServer < TCPServer
 end
 
 describe Raft::TCPTransport do
+  it "closes a listener it's given after it was closed" do
+    transport = Raft::TCPTransport.new("secret", 1, "node1:5680", ->(_e : Raft::TransportEvent) { })
+    transport.close
+    server = TCPServer.new("127.0.0.1", 0)
+    transport.listen(server) # returns instead of accepting
+    server.closed?.should be_true
+  end
+
   it "inspects without the password" do
     transport = Raft::TCPTransport.new("hunter2", 1, "node1:5680", ->(_e : Raft::TransportEvent) { })
     transport.inspect.should_not contain "hunter2"

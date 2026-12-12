@@ -213,7 +213,11 @@ private class RunnerCluster
   def add_node(port : Int32, seeds : String, data = false) : ExitRecordingRunner
     dir = File.tempname("lavinmq", "runner-spec")
     Dir.mkdir_p dir
-    File.write(File.join(dir, "spec-broker-data"), "") if data
+    if data
+      vhost_dir = File.join(dir, Digest::SHA1.hexdigest("/"))
+      Dir.mkdir_p vhost_dir
+      File.write(File.join(vhost_dir, ".vhost"), "/")
+    end
     @ids[@dirs.size]?.try { |id| File.write(File.join(dir, ".clustering_id"), id.to_s(36)) }
     @dirs << dir
     config = LavinMQ::Config.new
@@ -661,8 +665,9 @@ describe LavinMQ::Clustering::RaftRunner do
   end
 
   # Seeds use the presence of broker data to decide who can lead first.
-  it "doesn't count a leftover socket or schema backups as broker data" do
+  it "doesn't count a leftover socket, schema backups or a volume's lost+found as broker data" do
     with_datadir do |data_dir|
+      Dir.mkdir_p File.join(data_dir, "lost+found")
       File.write(File.join(data_dir, ".clustering_id"), "1")
       File.write(File.join(data_dir, "checksums.sha1"), "")
       Dir.mkdir_p File.join(data_dir, "backups", "2026-01-01T00:00:00Z")
@@ -670,6 +675,11 @@ describe LavinMQ::Clustering::RaftRunner do
       UNIXServer.new(File.join(data_dir, "lavinmqctl.sock")).close(delete: false)
       LavinMQ::Clustering.broker_data?(data_dir).should be_false
       File.write(File.join(data_dir, "users.json"), "[]")
+      LavinMQ::Clustering.broker_data?(data_dir).should be_true
+      File.delete(File.join(data_dir, "users.json"))
+      vhost_dir = File.join(data_dir, Digest::SHA1.hexdigest("/"))
+      Dir.mkdir_p vhost_dir
+      File.write(File.join(vhost_dir, ".vhost"), "/")
       LavinMQ::Clustering.broker_data?(data_dir).should be_true
     end
   end

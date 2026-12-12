@@ -115,7 +115,12 @@ module LavinMQ::Clustering::Raft
     end
 
     def listen(server : TCPServer) : Nil
-      @server = server
+      # Under the lock, like #close: one that came first has closed nothing
+      listening = @lock.synchronize do
+        @server = server unless @closed.get
+        !@closed.get
+      end
+      return server.close unless listening
       AcceptLoop.each(server, "Raft listener") do |socket|
         spawn_inbound(socket)
       end
@@ -154,9 +159,9 @@ module LavinMQ::Clustering::Raft
     end
 
     def close : Nil
-      @server.try &.close
       @lock.synchronize do
         @closed.set(true)
+        @server.try &.close
         @outbound.each_value &.close
         # Or peers stay connected to a transport that discards what they send
         @inbound.each { |socket| socket.close rescue nil }

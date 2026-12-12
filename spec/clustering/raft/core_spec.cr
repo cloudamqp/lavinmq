@@ -404,6 +404,20 @@ describe Raft::Core do
     old.role.leader?.should be_false
   end
 
+  it "waits an election timeout before it campaigns after it was deposed" do
+    sim = SimCluster.new(3)
+    sim.run_until { sim.leader.try &.serving_leader? }
+    # Long enough for the deadline from before it led to have passed
+    sim.advance(SimCluster::ELECTION * 5)
+    old = sim.leader.should_not(be_nil)
+    peer = sim.cores.keys.reject(old.id).first
+    old.step(Raft::AppendResponse.new(peer, old.term + 1, false, 0), sim.now)
+    old.role.leader?.should be_false
+    old.tick(sim.now)
+    old.take_outbox.count { |(_to, msg)| msg.is_a?(Raft::RequestVote) }.should eq 0
+    old.next_deadline(sim.now).should be >= sim.now + SimCluster::ELECTION
+  end
+
   describe "ticked only at its deadlines" do
     it "elects, keeps and fails over a leader" do
       sim = SimCluster.new(3)

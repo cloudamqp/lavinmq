@@ -1037,7 +1037,12 @@ module LavinMQ::Clustering::Raft
         @voted_for = nil
         @dirty = true
       end
-      @leaderless_since = @now if @role.leader?
+      if @role.leader?
+        @leaderless_since = @now
+        # The deadline is from before it led. It waits an election timeout
+        # like any follower, or it would campaign against whoever deposed it
+        @election_deadline = @now + randomized_election_timeout
+      end
       @role = Role::Follower
       @pre_voting = false
       @transfer_target = nil

@@ -280,7 +280,10 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
 
   # The id in .clustering_id, nil if there's none
   protected def self.stored_clustering_id(config : Config) : Int32?
-    File.read(File.join(config.data_dir, ".clustering_id")).to_i(36)
+    path = File.join(config.data_dir, ".clustering_id")
+    raw = File.read(path).strip
+    raw.to_i?(36) || abort "Error: #{path} doesn't hold a clustering id (#{raw.inspect}). Restore it, or delete it to " \
+                           "start the node with a new id"
   rescue File::NotFoundError
     nil
   end
