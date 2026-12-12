@@ -129,9 +129,7 @@ module LavinMQ
               if columns
                 json.object do
                   columns.each do |col|
-                    json.field col, tuple[col]
-                  rescue KeyError
-                    next
+                    json.field col, tuple[col] if tuple.has_key?(col)
                   end
                 end
               else
