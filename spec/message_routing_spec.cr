@@ -189,6 +189,24 @@ module MessageRoutingSpec
         x.unbind(q11, "#.a.#")
       end
 
+      it "matches binding keys with many # in linear time" do
+        q = LavinMQ::QueueFactory.make(vhost, "q_many_hashes")
+        bk = "#.#.#.#.#.#.#.#.#.#.z"
+        x.bind(q, bk)
+        long_rk = (["a"] * 127).join(".")
+        matches(x, long_rk).should be_empty
+        matches(x, "#{long_rk}.z").should eq(Set{q})
+        matches(x, "z").should eq(Set{q})
+        x.unbind(q, bk)
+
+        bk = "#.a.#.b.#"
+        x.bind(q, bk)
+        matches(x, "a.b").should eq(Set{q})
+        matches(x, "c.a.c.c.b.c").should eq(Set{q})
+        matches(x, "b.a").should be_empty
+        x.unbind(q, bk)
+      end
+
       it "# should match zero segments" do
         q = LavinMQ::QueueFactory.make(vhost, "q_zero_segments")
         x.bind(q, "a.*.c.#")
