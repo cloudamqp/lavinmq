@@ -56,39 +56,6 @@ module LavinMQ::Clustering::Raft
     end
   end
 
-  # Why a new cluster has no first leader yet, see Core#bootstrap_choice
-  enum BootstrapWait
-    SeedsUnidentified
-    SeedsSilent
-    SeedHasElectionState
-    # Not every seed has the same seeds, so they'd disagree on who's in the
-    # cluster. Never resolves on its own.
-    SeedsDiffer
-    # Several seeds have broker data, and the etcd backend's ISR, which tells
-    # whose is current after a migration, is being read
-    EtcdIsrUnread
-    # Nothing tells whose broker data is current, so it never resolves on its
-    # own
-    AmbiguousData
-
-    def message : String
-      case self
-      in SeedsUnidentified    then "waiting for every seed to be identified"
-      in SeedsSilent          then "waiting to hear from every seed"
-      in SeedHasElectionState then "a seed has election state"
-      in SeedsDiffer          then "the nodes are configured with different seeds"
-      in EtcdIsrUnread        then "reading the etcd backend's ISR"
-      in AmbiguousData
-        "several seeds have broker data but no election state, and none was in the ISR of the etcd backend"
-      end
-    end
-
-    # Whether an operator has to act before a first leader can be elected
-    def blocked? : Bool
-      ambiguous_data? || seeds_differ?
-    end
-  end
-
   enum MembershipError
     NotLeader
     # The leader hasn't committed an entry in its term yet
@@ -143,11 +110,8 @@ module LavinMQ::Clustering::Raft
   #   voter's latest ISR, so a node lacking confirmed messages can never
   #   lead. Any committed ISR is on a majority, which every winner needs
   #   votes from.
-  # - A node that has never been part of the cluster (empty log) can't tell
-  #   whether its data is current, e.g. when starting a new cluster or after
-  #   migrating from etcd. So while no seed has a log, the nodes agree on
-  #   the first leader from what each seed tells the others, see
-  #   #bootstrap_choice, and only that node campaigns and gets votes.
+  # - Only an explicit bootstrap creates the first voter. A node without
+  #   membership waits to be added as a learner, even if it knows peers.
   # - Membership changes one server at a time (Raft dissertation §4.1): add as
   #   learner (not counted), promote (one more voter), remove. The latest
   #   membership entry in the log is in effect as soon as it's appended, so
@@ -218,16 +182,7 @@ module LavinMQ::Clustering::Raft
 
     @snapshot = Snapshot.new(0i64, 0i64, nil, nil)
     @entries = Array(Entry).new
-    # The configured seeds other than this node, used until the log has a
-    # membership. A seed that turns out to be this node under another name
-    # is dropped, see #identified.
-    @seed_addresses : Array(String)
-    # The clustering ids of the configured seeds that we know of
-    @seed_ids = Hash(String, Int32).new
-    # What the seeds without a log told us, by clustering id, also nodes
-    # that have us as a seed without being one of ours
-    @seed_info = Hash(Int32, SeedInfo).new
-    @etcd_isr : Set(Int32)? = nil
+    @discovered = Hash(Int32, String).new
     # Peers connected to us right now, with the address they advertise
     @live = Hash(Int32, String).new
     # Everyone but ourselves that the latest membership lists, voters and learners
@@ -262,15 +217,13 @@ module LavinMQ::Clustering::Raft
 
     # Bumped whenever something the owner publishes or connects to may have
     # changed (role, term, leader, log, commit, membership, peers and their
-    # addresses, the first leader's agreement), so it can skip that work for
+    # addresses), so it can skip that work for
     # the many events, like heartbeats and acks, that change none of it
     getter version = 0u64
 
-    def initialize(@id : Int32, @address : String, seeds : Enumerable(String), @uri : String,
+    def initialize(@id : Int32, @address : String, @uri : String,
                    @election_timeout : Time::Span, @heartbeat_interval : Time::Span,
-                   now : Time::Instant, state : HardState? = nil, @random : Random = Random.new,
-                   @has_data = false, @etcd_id : Int32? = nil)
-      @seed_addresses = seeds.reject(@address).uniq!
+                   now : Time::Instant, state : HardState? = nil, @random : Random = Random.new)
       @now = now
       @leaderless_since = now
       if state
@@ -325,7 +278,7 @@ module LavinMQ::Clustering::Raft
     end
 
     # The membership of the latest entry in the log, committed or not. It's
-    # nil until a leader has made it from its seeds.
+    # Nil until bootstrapped or admitted by a leader.
     def latest_membership : Membership?
       @entries.reverse_each { |e| e.membership.try { |m| return m } }
       @snapshot.membership
@@ -407,28 +360,34 @@ module LavinMQ::Clustering::Raft
     end
 
     # Where to send to a node: where it's connected from, else where the
-    # membership, a pending removal or the configured seeds say it is.
+    # membership or a pending removal says it is.
     def address_of(id : Int32) : String?
-      @live[id]? || latest_membership.try(&.addresses[id]?) || @departing[id]?.try(&.address) ||
-        @seed_ids.key_for?(id)
+      @live[id]? || latest_membership.try(&.addresses[id]?) || @departing[id]?.try(&.address)
     end
 
     # The addresses to keep connections to: every member, the nodes being told
     # they were removed, the leader even if we don't know yet that it's a
     # member (a node joining with an empty log can only answer the leader that
-    # way), and the configured seeds until there's a membership. Also the
-    # seeds while this node has moved or counts moved voters: the others may
-    # have moved too, and the membership only has their old addresses.
+    # way), and addresses supplied by join_cluster for known peers.
     def connect_to : Set(String)
       addrs = Set(String).new
       @peers.each { |p| address_of(p).try { |a| addrs << a } }
       @departing.each_value { |d| addrs << d.address }
       @leader.try { |l| address_of(l).try { |a| addrs << a } }
-      if latest_membership.nil? || moved_from || @trust_moved
-        @seed_addresses.each { |a| addrs << a }
-      end
+      @discovered.each_value { |a| addrs << a }
       addrs.delete(@address)
       addrs
+    end
+
+    # A discovery address only tells the transport where to dial. A peer
+    # must connect back before its address can be used for Raft messages.
+    def rediscover(id : Int32, address : String) : Bool
+      m = latest_membership
+      return false unless m && m.includes?(@id) && @peers.includes?(id)
+      return true if @live.has_key?(id)
+      @discovered[id] = address
+      changed
+      true
     end
 
     # A peer connected to us, advertising `address`. Every message from it
@@ -437,11 +396,10 @@ module LavinMQ::Clustering::Raft
     def connected(id : Int32, address : String, now : Time::Instant) : Nil
       @now = now
       return if id == @id
+      @discovered.delete(id)
       @live[id] = address
       changed
-      identified(address, id)
       manage_membership
-      announce(id)
     end
 
     def disconnected(id : Int32, address : String) : Nil
@@ -450,26 +408,15 @@ module LavinMQ::Clustering::Raft
       changed
     end
 
-    # The node at `address` has clustering id `id`. Only matters for
-    # seeds, until there's a membership. When it's this node, listed under
-    # another name than its own address (a short hostname, an IP), the seed
-    # is dropped: it would otherwise count as a voter that never answers, and
-    # the first leader would wait forever to learn its id.
-    def identified(address : String, id : Int32) : Nil
-      if id == @id
-        return unless @seed_addresses.delete(address)
-        @seed_ids.delete(address)
-      else
-        return if !@seed_addresses.includes?(address) || @seed_ids[address]? == id
-        @seed_ids[address] = id
-      end
-      changed
-      return if latest_membership
-      refresh_membership
-      manage_membership
-      # It connected to us first, under the name it advertises, which wasn't
-      # a peer to connect to then, so the announce from #connected was lost
-      announce(id) if (live = @live[id]?) && live != address
+    # Start a new cluster exactly once. Never reset a node that has heard
+    # from a leader or persisted any election state, even after removal.
+    def bootstrap(now : Time::Instant) : Bool
+      return false if @term > 0 || @voted_for || last_index > 0 || latest_membership || @leader
+      @now = now
+      @term = 1_i64
+      @voted_for = @id
+      become_leader(now)
+      true
     end
 
     # Leader whose no-op of this term is committed, i.e. it has applied every
@@ -478,11 +425,8 @@ module LavinMQ::Clustering::Raft
       @role.leader? && @snapshot.index >= @term_start_index
     end
 
-    # Before there's a membership every seed is a voter, also the
-    # ones whose id we don't know yet and so can't count.
     def quorum : Int32
-      voter_count = latest_membership ? @voters.size : @seed_addresses.size + 1
-      voter_count // 2 + 1
+      @voters.size // 2 + 1
     end
 
     # Append an ISR change. Returns its index, or nil when not the leader.
@@ -577,18 +521,20 @@ module LavinMQ::Clustering::Raft
           broadcast_append
         end
       else
-        if !@trust_moved && leaderless_for(now) >= @election_timeout * MOVED_TRUST_AFTER
+        if waiting_for_moved_voters? && leaderless_for(now) >= @election_timeout * MOVED_TRUST_AFTER
           @trust_moved = true
           changed
         end
         if now >= @election_deadline
           @election_deadline = now + randomized_election_timeout
           forget_leader
-          # Again each election timeout, in case one got lost
-          @seed_ids.each_value { |id| announce(id) }
           start_pre_vote(now)
         end
       end
+    end
+
+    private def waiting_for_moved_voters? : Bool
+      !@trust_moved && !latest_membership.nil?
     end
 
     # When #tick has something to do next. Nothing changes on its own before
@@ -605,7 +551,7 @@ module LavinMQ::Clustering::Raft
         end
       else
         deadline = @election_deadline
-        unless @trust_moved
+        if waiting_for_moved_voters?
           deadline = {deadline, leaderless_start + @election_timeout * MOVED_TRUST_AFTER}.min
         end
       end
@@ -684,87 +630,13 @@ module LavinMQ::Clustering::Raft
       in InstallSnapshot then handle_install_snapshot(msg, now)
       in TimeoutNow      then handle_timeout_now(msg, now)
       in CatchUp         then handle_catch_up(msg, now)
-      in SeedInfo        then record_seed_info(msg)
       end
-    end
-
-    # Tells a seed what it needs to agree on the first leader, while there's
-    # no cluster yet, see #bootstrap_choice
-    private def announce(id : Int32) : Nil
-      return if latest_membership
-      send id, SeedInfo.new(@id, @term, last_index, @has_data, @etcd_id, seed_set)
-    end
-
-    # This node and its seeds by clustering id, once it knows them all
-    def seed_set : Set(Int32)?
-      @seed_ids.values.to_set << @id if seeds_identified?
-    end
-
-    # The etcd backend's ISR, by the clustering ids the nodes had there, read
-    # by the owner once #bootstrap_wait asks for it. Read when every seed is
-    # up, so it's the ISR the etcd cluster ended with, and the same on every
-    # seed.
-    def etcd_isr=(isr : Set(Int32)) : Nil
-      @etcd_isr = isr
-      changed
-    end
-
-    # The node that may become the first leader while no seed has a log, nil
-    # while that isn't known. Only once every seed has told us it has no log
-    # either, so a seed that is down, or has a log, stops it: then a cluster
-    # may already exist. A node with broker data goes before nodes without,
-    # so a new node never takes over another's data. When several have data
-    # there's no telling whose is current, unless they were in the etcd ISR
-    # before a migration, see #etcd_isr=. Among equals the lowest clustering id leads, so
-    # every node makes the same choice.
-    def bootstrap_choice : Int32?
-      bootstrap_state.as?(Int32)
-    end
-
-    # Why there's no #bootstrap_choice, for logging, nil when there is one or
-    # it doesn't apply
-    def bootstrap_wait : BootstrapWait?
-      bootstrap_state.as?(BootstrapWait)
-    end
-
-    private def bootstrap_state : (Int32 | BootstrapWait)?
-      return if latest_membership || last_index > 0 || @seed_addresses.empty?
-      return BootstrapWait::SeedsUnidentified unless seeds_identified?
-      infos = @seed_ids.values.map { |id| @seed_info[id]? || return BootstrapWait::SeedsSilent }
-      if wait = seed_infos_wait(infos)
-        return wait
-      end
-      nodes = infos.map { |i| {i.from, i.has_data, i.etcd_id} } << {@id, @has_data, @etcd_id}
-      with_data = nodes.select(&.[1])
-      candidates =
-        case with_data.size
-        when 0 then nodes
-        when 1 then with_data
-        else        in_etcd_isr(with_data) || return BootstrapWait::EtcdIsrUnread
-        end
-      candidates.min_of?(&.[0]) || BootstrapWait::AmbiguousData
-    end
-
-    # What stops the seeds from agreeing, in what they told us
-    private def seed_infos_wait(infos : Array(SeedInfo)) : BootstrapWait?
-      return BootstrapWait::SeedsDiffer if seeds_differ?
-      return BootstrapWait::SeedsUnidentified if infos.any? &.seeds.nil?
-      BootstrapWait::SeedHasElectionState if infos.any? { |i| i.last_index > 0 }
-    end
-
-    # The nodes in the etcd backend's ISR, nil while it's unread. Only nodes
-    # that were on etcd have an etcd id, so without one there's none to read.
-    private def in_etcd_isr(nodes : Array({Int32, Bool, Int32?})) : Array({Int32, Bool, Int32?})?
-      return [] of {Int32, Bool, Int32?} if nodes.none?(&.[2])
-      isr = @etcd_isr || return
-      nodes.select { |n| (id = n[2]) && isr.includes?(id) }
     end
 
     private def handle_request_vote(msg : RequestVote, now : Time::Instant) : Nil
       up_to_date = log_up_to_date?(msg.last_log_index, msg.last_log_term)
       candidate_in_isr = in_isr?(latest_isr, msg.from)
-      eligible = up_to_date && candidate_in_isr && counted?(msg.from) &&
-                 may_vote_for_log?(msg.from, msg.last_log_index)
+      eligible = up_to_date && candidate_in_isr && counted?(msg.from)
       sticky = !msg.transfer && leader_recent?(now)
       if msg.pre_vote
         granted = msg.term > @term && !sticky && eligible
@@ -897,33 +769,6 @@ module LavinMQ::Clustering::Raft
       end
     end
 
-    private def record_seed_info(msg : SeedInfo) : Nil
-      @seed_info[msg.from] = msg
-      changed
-    end
-
-    # Whether a node that has us as a seed, ours or one connected to us, has
-    # other seeds than we do
-    private def seeds_differ? : Bool
-      mine = seed_set || return false
-      @seed_info.any? do |id, info|
-        next false unless @seed_ids.has_value?(id) || @live.has_key?(id)
-        (theirs = info.seeds) && theirs != mine
-      end
-    end
-
-    # Yields the nodes connected to us that aren't members but have us as a seed, so
-    # are waiting for a first leader that has been elected without them,
-    # by clustering id and the address they advertise
-    def each_outsider(& : Int32, String ->) : Nil
-      m = latest_membership || return
-      @seed_info.each_key do |id|
-        next if m.includes?(id)
-        address = @live[id]? || next
-        yield id, address
-      end
-    end
-
     # ameba:disable Metrics/CyclomaticComplexity
     private def handle_append_response(msg : AppendResponse, now : Time::Instant) : Nil
       if msg.term > @term
@@ -980,8 +825,7 @@ module LavinMQ::Clustering::Raft
       # At a new address the leader first has to make us a learner here,
       # unless there has been no leader to do so for a long time
       return false if moved_from && !@trust_moved
-      return false unless in_isr?(latest_isr, @id)
-      last_index > 0 || @seed_addresses.empty? || bootstrap_choice == @id
+      in_isr?(latest_isr, @id)
     end
 
     # Not heard from for an election timeout, so it's likely gone. Followers
@@ -1062,9 +906,8 @@ module LavinMQ::Clustering::Raft
       @departing.clear
       @progress.clear
       @peers.each { |p| @progress[p] = Progress.new(last_index + 1, now) }
-      # Seed what a previous leader hasn't, like the first leader's ISR
       membership = if latest_membership.nil?
-                     seed_membership if seeds_identified?
+                     Membership.new(Set{@id}, Set(Int32).new, {@id => @address})
                    elsif @trust_moved && !membership_pending?
                      # Elected by counting voters at new addresses: record them
                      # in the first entry, so everyone is at home again and the
@@ -1096,15 +939,11 @@ module LavinMQ::Clustering::Raft
     end
 
     # Leader housekeeping that is itself a membership change, so one at a
-    # time: seed the membership once every seed's id is known,
-    # make a member that connected from a new address a learner there, and
+    # time: make a member that connected from a new address a learner there,
     # promote such a relocated member back once it's eligible.
     private def manage_membership : Nil
       return if !serving_leader? || membership_pending?
-      unless m = latest_membership
-        append_membership(seed_membership) if seeds_identified?
-        return
-      end
+      m = latest_membership || return
       if @trust_moved
         @trust_moved = false
         changed
@@ -1160,49 +999,21 @@ module LavinMQ::Clustering::Raft
       @entries.any?(&.membership)
     end
 
-    private def seeds_identified? : Bool
-      @seed_ids.size == @seed_addresses.size
-    end
-
-    # Whether a member isn't connected from elsewhere than the membership (or
-    # before there is one, the configured seeds) says it is. Only then do its
-    # acks and votes count. Not being connected right now is fine: messages
+    # Only count a member at its recorded address.
+    # Not being connected right now is fine: messages
     # only arrive over a connection, and a peer that restarted may not have
     # reconnected to us yet. Non-members, like a removed node acking its
     # removal, have no address to be at. After a long time without a leader
-    # everyone counts, see @trust_moved. A seed may be listed under another
-    # name than it advertises, e.g. its IP address, so before there is a
-    # membership a peer also counts once we reached it through a seed: the
-    # transport only lets one address at a time connect with an id.
+    # everyone counts, see @trust_moved.
     private def at_home?(id : Int32) : Bool
       return true if id == @id || @trust_moved
       address = @live[id]? || return true
-      if m = latest_membership
-        expected = m.addresses[id]? || return true
-        expected == address
-      else
-        @seed_addresses.includes?(address) || @seed_ids.has_value?(id)
-      end
+      expected = latest_membership.try(&.addresses[id]?) || return true
+      expected == address
     end
 
     private def in_isr?(isr : Set(Int32)?, node_id : Int32) : Bool
       isr.nil? || isr.includes?(node_id)
-    end
-
-    # Without a log, and so before a cluster exists, only vote for the first
-    # leader the seeds agree on, see #bootstrap_choice, so new nodes without
-    # broker data can't outvote the one with the data and make it sync their
-    # empty state. Or for a candidate with a log, which is in the ISR, so it
-    # replicated from a leader: that's the first leader when it appended its
-    # first entry but went down before anyone else got it. Its voters have no
-    # log, and it has a membership, so the seeds no longer agree on a first
-    # leader, and without voting for it no leader is ever elected.
-    #
-    # A node without its raft state has a new clustering id (see HardState),
-    # so it can't have voted before under its id.
-    private def may_vote_for_log?(candidate : Int32, candidate_last_index : Int64) : Bool
-      return true if last_index > 0 || candidate_last_index > 0
-      bootstrap_choice == candidate
     end
 
     private def log_up_to_date?(index : Int64, term : Int64) : Bool
@@ -1239,21 +1050,16 @@ module LavinMQ::Clustering::Raft
       @voters.includes?(@id) ? 1 : 0
     end
 
-    private def seed_membership : Membership
-      addresses = {@id => @address}
-      @seed_ids.each { |addr, id| addresses[id] = @live[id]? || addr }
-      Membership.new(addresses.keys.to_set, Set(Int32).new, addresses)
-    end
-
     # Recompute who we talk to and who counts after the log or snapshot changed.
-    # Without a membership in the log the configured seeds are all voters.
     private def refresh_membership : Nil
       if m = latest_membership
         @voters = m.voters.dup
         @peers = m.members.reject(@id)
+        @discovered.reject! { |id, _| !m.includes?(@id) || !@peers.includes?(id) }
       else
-        @voters = @seed_ids.values.to_set << @id
-        @peers = @seed_ids.values.uniq!.reject(@id)
+        @discovered.clear
+        @voters.clear
+        @peers.clear
       end
       changed
       # Forget what we knew about peers that left, they may come back as new

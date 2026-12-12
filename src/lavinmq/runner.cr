@@ -27,6 +27,14 @@ module LavinMQ
     def cluster_status : String?
     end
 
+    def bootstrap_cluster(use_existing_data : Bool) : String?
+      "Requires the builtin clustering backend"
+    end
+
+    def join_cluster(address : String, learner : Bool, timeout : Time::Span) : String?
+      "Requires the builtin clustering backend"
+    end
+
     # Backend metrics are available throughout the process lifetime.
     def write_metrics(writer) : Nil
     end

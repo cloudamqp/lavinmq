@@ -138,11 +138,12 @@ module LavinMQ::Clustering::Raft
     private record CheckTransfer, target : Int32?, reply : Channel(TransferCandidate | TransferRefusal)
     private record GetStatus, reply : Channel(Status)
     private record GetMetrics, reply : Channel(Metrics)
-    private record EtcdIsr, isr : Set(Int32)
+    private record Rediscover, id : Int32, address : String, reply : Channel(Bool)
+    private record Bootstrap, reply : Channel(Bool)
     # A proposal that's answered once its entry is committed, or lost
     private record Pending, index : Int64, term : Int64, done : Bool ->
     private alias Event = TransportEvent | Propose | ChangeMembership | Transfer | CheckTransfer | GetStatus | GetMetrics |
-                          EtcdIsr
+                          Bootstrap | Rediscover
 
     # The role the broker can act on. An elected Raft leader must commit
     # an entry in its term before it knows the current ISR and may serve.
@@ -158,7 +159,6 @@ module LavinMQ::Clustering::Raft
     getter leader_changed = Channel(Nil).new(1)
 
     EVENT_QUEUE_SIZE = 256
-    ETCD_ISR_RETRY   = 5.seconds
     # Upper bounds, in seconds, of the storage save (fsync) histogram
     SAVE_BUCKETS = {0.001, 0.002, 0.004, 0.008, 0.016, 0.032, 0.064, 0.128, 0.256, 0.512, 1.024, 2.048, 4.096, 8.192}
 
@@ -179,14 +179,9 @@ module LavinMQ::Clustering::Raft
     @synced_peers = Set(String).new
     # The Core#version last published, nil before the first flush
     @published_version : UInt64? = nil
-    @seeds : Set(String)
-    @logged_seeds = false
     @election_timeout : Time::Span
     @id : Int32
     @logged_trust_moved = false
-    @logged_bootstrap_wait : BootstrapWait? = nil
-    @logged_outsiders = Set(Int32).new
-    @etcd_isr_requested = false
     # Metrics, only touched by the event loop
     # The leader and term last counted as a leader change: the same node
     # elected again in a later term is a change too
@@ -211,18 +206,13 @@ module LavinMQ::Clustering::Raft
     end
 
     # *state* must come from *storage* via Storage#load_or_create.
-    # Other nodes reach it at *address*, followers
-    # replicate from *uri* while it leads, and *seeds* are the nodes to form
-    # or join a cluster with. *etcd_id* and *etcd_isr* are for the first
-    # leader after a migration from etcd, see Core#etcd_isr=.
-    def initialize(@storage : Storage, *, state : HardState, @address : String, uri : String, seeds : Enumerable(String),
-                   @election_timeout : Time::Span, heartbeat_interval : Time::Span,
-                   has_data = false, etcd_id : Int32? = nil, @etcd_isr : (-> Set(Int32)?)? = nil)
+    # Other nodes reach it at *address*, followers replicate from *uri*
+    # while it leads.
+    def initialize(@storage : Storage, *, state : HardState, @address : String, uri : String,
+                   @election_timeout : Time::Span, heartbeat_interval : Time::Span)
       @id = state.node_id
-      @core = Core.new(@id, @address, seeds, uri, election_timeout, heartbeat_interval,
-        Time.instant, state, has_data: has_data, etcd_id: etcd_id)
-      @core.etcd_isr = Set(Int32).new unless @etcd_isr
-      @seeds = seeds.to_set << @address
+      @core = Core.new(@id, @address, uri, election_timeout, heartbeat_interval,
+        Time.instant, state)
       @term = @core.term
       @role = LatestValue(BrokerRole).new(NoLeader.new(@term))
       @committed_isr = @core.committed_isr
@@ -232,7 +222,8 @@ module LavinMQ::Clustering::Raft
 
     # Serves raft on *server*, and connects to the peers, with a TCPTransport
     def run(server : TCPServer, password : String) : Nil
-      transport = TCPTransport.new(password, @id, @address, ->deliver(TransportEvent))
+      transport = TCPTransport.new(password, @id, @address, ->deliver(TransportEvent),
+        on_join: ->handle_join(Int32, String, JoinAction))
       execution_context.spawn(name: "Raft listener") { transport.listen(server) }
       run(transport)
     end
@@ -264,8 +255,7 @@ module LavinMQ::Clustering::Raft
       @state_lock.synchronize { @committed_isr }
     end
 
-    # The membership in effect, committed or not. Nil until a leader has
-    # seeded it.
+    # The membership in effect, committed or not. Nil while pending.
     def membership : Membership?
       @state_lock.synchronize { @membership }
     end
@@ -298,13 +288,120 @@ module LavinMQ::Clustering::Raft
       false
     end
 
+    def bootstrap : Bool
+      reply = Channel(Bool).new(1)
+      @events.send Bootstrap.new(reply)
+      await reply, false
+    rescue Channel::ClosedError
+      false
+    end
+
+    # Existing members can rediscover each other without a leader or resume promotion.
+    def join_cluster(peer : String, learner : Bool, timeout : Time::Span) : String?
+      local = status || return "Raft node unavailable"
+      transport = @transport.as?(TCPTransport) || return "Raft transport unavailable"
+      promote = !learner
+      action = if m = local.membership
+                 return "This node was removed from the cluster" unless m.includes?(@id)
+                 promote = false if m.voters.includes?(@id)
+                 JoinAction::Discover
+               else
+                 JoinAction::Add
+               end
+      request_membership(transport, peer, action, promote, Time.instant + timeout)
+    end
+
+    private def request_membership(transport : TCPTransport, peer : String, action : JoinAction,
+                                   promote : Bool, deadline : Time::Instant) : String?
+      redirects = 0
+      loop do
+        remaining = deadline - Time.instant
+        return "Timed out joining the cluster, retry join_cluster to resume" unless remaining.positive?
+        response = transport.request_join(peer, action, remaining)
+        case response.result
+        in .done?
+          if action.discover?
+            error = rediscover(peer, response.detail)
+            return error if error
+          end
+          return if !promote || action.promote?
+          action = JoinAction::Promote
+        in .refused?
+          return response.detail
+        in .redirect?
+          redirects += 1
+          return "Leader changed repeatedly, retry join_cluster" if redirects > 3
+          peer = response.detail
+        in .retry?
+          select
+          when @stopped.receive? then return "Raft node stopped"
+          when timeout((deadline - Time.instant).clamp(Time::Span.zero, 250.milliseconds))
+          end
+        end
+      end
+    rescue TCPTransport::SelfConnection
+      "Cannot join through this node's own address"
+    rescue ex : TCPTransport::AuthError | IO::Error | Socket::Error | ArgumentError
+      "Cannot join through #{peer}: #{ex.message}"
+    end
+
+    private def rediscover(peer : String, peer_id : String) : String?
+      id = peer_id.to_i?(36) || return "Invalid peer id"
+      reply = Channel(Bool).new(1)
+      accepted = query Rediscover.new(id, peer, reply), reply
+      return "Raft node unavailable" if accepted.nil?
+      "Not members of the same cluster" unless accepted
+    end
+
+    private def discovery_response(id : Int32) : JoinResponse
+      m = membership
+      return JoinResponse.new(:refused, "Not members of the same cluster") unless m && m.includes?(@id) && m.includes?(id)
+      JoinResponse.new(:done, @id.to_s(36))
+    end
+
+    # Runs on a separate authenticated connection, never on the event loop.
+    # Only the requesting node's own identity can be admitted or promoted.
+    private def handle_join(id : Int32, address : String, action : JoinAction) : JoinResponse
+      return discovery_response(id) if action.discover?
+      view = status || return JoinResponse.new(:retry)
+      unless view.role.leader?
+        leader = view.leader.try { |l| view.address_of(l) }
+        return leader ? JoinResponse.new(:redirect, leader) : JoinResponse.new(:refused, "No known leader, try another member")
+      end
+      committed = @state_lock.synchronize { @committed_membership }
+      return JoinResponse.new(:retry) unless committed && committed == view.membership
+      if committed.includes?(id)
+        return JoinResponse.new(:refused, "Node id already in use at another address") unless committed.addresses[id] == address
+        return JoinResponse.new(:done) unless action.promote? && committed.learners.includes?(id)
+        error = promote(id)
+      elsif action.add?
+        error = add_learner(address, expected_id: id)
+      else
+        return JoinResponse.new(:refused, "This node is not a member of that cluster")
+      end
+      join_result(error)
+    end
+
+    private def join_result(error : MembershipError?) : JoinResponse
+      case error
+      when nil
+        JoinResponse.new(:done)
+      when MembershipError::NotInIsr, MembershipError::NotCaughtUp, MembershipError::Pending,
+           MembershipError::NotServing, MembershipError::NotLeader, MembershipError::AlreadyMember
+        JoinResponse.new(:retry)
+      else
+        JoinResponse.new(:refused, error.message)
+      end
+    end
+
     # Add the node at `address` as non-voting learner. It must be running, so
     # its clustering id can be asked for. Each of the membership changes blocks
     # until the change is committed and returns nil, or returns why it was
     # refused (or lost, see MembershipError::Lost).
-    def add_learner(address : String) : MembershipError?
+    def add_learner(address : String, expected_id : Int32? = nil) : MembershipError?
       return MembershipError::NotLeader unless leader?
       id = @transport.try(&.probe(address)) || return MembershipError::Unreachable
+      return MembershipError::AddressInUse if expected_id && expected_id != id
       change MembershipChange::AddLearner, id, address
     end
 
@@ -454,18 +551,13 @@ module LavinMQ::Clustering::Raft
       case event
       in Message
         @core.step(event, Time.instant)
-        if event.is_a?(SeedInfo)
-          Log.debug { "Seed #{event.from.to_s(36)} has data: #{event.has_data}, log: #{event.last_index > 0}, knows every seed: #{!event.seeds.nil?}" }
-          log_bootstrap_wait
-        end
       in Connected
         Log.debug { "#{event.address} (#{event.id.to_s(36)}) connected" }
         @core.connected(event.id, event.address, Time.instant)
       in Disconnected
         @core.disconnected(event.id, event.address)
-      in Identified
-        Log.debug { "#{event.address} is #{event.id.to_s(36)}" }
-        @core.identified(event.address, event.id)
+      in Rediscover
+        event.reply.send @core.rediscover(event.id, event.address)
       in Propose
         propose(event)
       in ChangeMembership
@@ -484,8 +576,12 @@ module LavinMQ::Clustering::Raft
         event.reply.send build_status
       in GetMetrics
         event.reply.send build_metrics
-      in EtcdIsr
-        @core.etcd_isr = event.isr
+      in Bootstrap
+        if @core.bootstrap(Time.instant)
+          @pending << pending(@core.last_index, event.reply)
+        else
+          event.reply.send(false)
+        end
       end
     end
 
@@ -533,7 +629,7 @@ module LavinMQ::Clustering::Raft
     end
 
     # Entries the leader has appended but not committed, whether proposed by
-    # a caller or by the Core itself (membership seeding, relocation)
+    # a caller or by the Core itself (bootstrap, relocation)
     private def proposals_pending : Int64
       @core.role.leader? ? @core.last_index - @core.commit_index : 0_i64
     end
@@ -552,7 +648,7 @@ module LavinMQ::Clustering::Raft
       publish = version != @published_version
       # Before sending: the transport drops what's sent to an address it
       # doesn't connect to, and this step may have added one, e.g. a learner
-      # just added or a seed now known by the address it advertises
+      # just added or the leader of a node joining the cluster
       sync_transport if publish
       if transport = @transport
         @core.take_outbox.each do |(to, msg)|
@@ -645,11 +741,7 @@ module LavinMQ::Clustering::Raft
         Log.info { uri ? "Leader: #{uri} (term #{@core.term})" : "No leader (term #{@core.term})" }
         @leader_changed.try_send?(nil)
       end
-      log_seeds_if_different(committed)
       log_trust_moved
-      log_bootstrap_wait
-      log_outsiders
-      request_etcd_isr if @core.bootstrap_wait.try &.etcd_isr_unread?
       removed.each do |id|
         Log.info { "Node #{id.to_s(36)} was removed from the cluster" }
         # Broker code, keep it off the raft context
@@ -686,35 +778,6 @@ module LavinMQ::Clustering::Raft
       end
     end
 
-    # Reads it off the event loop, as etcd may be slow, and again while etcd
-    # doesn't answer, so every seed gets it
-    private def request_etcd_isr : Nil
-      return if @etcd_isr_requested
-      @etcd_isr_requested = true
-      read = @etcd_isr || return
-      Fiber::ExecutionContext.default.spawn(name: "raft etcd ISR") do
-        warned = false
-        until isr = read.call
-          unless warned
-            Log.warn do
-              "No first leader: several seeds have broker data, and etcd, which has the ISR that tells whose is " \
-              "current, doesn't answer. Retrying. Start etcd, or empty the data dirs of all but one of them, see " \
-              "\"Forming a cluster\" in docs/clustering.md"
-            end
-            warned = true
-          end
-          select
-          when @stopped.receive? then break
-          when timeout(ETCD_ISR_RETRY)
-          end
-        end
-        @events.send EtcdIsr.new(isr) if isr
-      rescue Channel::ClosedError
-      end
-    end
-
-    # The votes asked for and answered, which elect the leader, and what the
-    # seeds tell each other to agree on the first one
     private def log_election(to : Int32, msg : Message) : Nil
       case msg
       when RequestVote
@@ -722,53 +785,13 @@ module LavinMQ::Clustering::Raft
       when VoteResponse
         Log.debug do
           "#{msg.granted ? "Granted" : "Refused"} #{to.to_s(36)} a #{vote_kind(msg.pre_vote, false)} in term " \
-          "#{msg.term}, with log index #{@core.last_index}, ISR #{@core.latest_isr.try &.map(&.to_s(36))}, " \
-          "first leader #{@core.bootstrap_choice.try(&.to_s(36)) || "not agreed"}"
+          "#{msg.term}, with log index #{@core.last_index}, ISR #{@core.latest_isr.try &.map(&.to_s(36))}"
         end
-      when SeedInfo
-        Log.debug { "Telling seed #{to.to_s(36)} this node's data and log, knowing every seed: #{!msg.seeds.nil?}" }
       end
     end
 
     private def vote_kind(pre_vote : Bool, transfer : Bool) : String
       pre_vote ? "pre-vote" : (transfer ? "vote for a transfer" : "vote")
-    end
-
-    # Why a new cluster hasn't elected its first leader, see
-    # Core#bootstrap_choice, logged when it changes
-    private def log_bootstrap_wait : Nil
-      wait = @core.bootstrap_wait
-      return if wait == @logged_bootstrap_wait
-      @logged_bootstrap_wait = wait
-      unless wait
-        @core.bootstrap_choice.try { |id| Log.debug { "First leader agreed: #{id.to_s(36)}" } }
-        return
-      end
-      if wait.seeds_differ?
-        Log.warn do
-          "No first leader: #{wait.message}. Give every node the same seeds, see \"Forming a cluster\" in " \
-          "docs/clustering.md"
-        end
-      elsif wait.blocked?
-        Log.warn do
-          "No first leader: #{wait.message}. Keep etcd_endpoints set until the cluster has a leader, or empty " \
-          "the data dirs of all but one of them, see \"Forming a cluster\" in docs/clustering.md"
-        end
-      else
-        Log.info { "No first leader yet: #{wait.message}" }
-      end
-    end
-
-    # Logged once per node
-    private def log_outsiders : Nil
-      @core.each_outsider do |id, address|
-        next unless @logged_outsiders.add?(id)
-        Log.warn do
-          "Node #{id.to_s(36)} at #{address} has this node as a seed but isn't a member, so it waits. Add it with " \
-          "add_cluster_member, or if it was meant to form the cluster with the others, it has other seeds than " \
-          "they had, see \"Forming a cluster\" in docs/clustering.md"
-        end
-      end
     end
 
     private def log_membership_change(before : Membership?, after : Membership?) : Nil
@@ -778,23 +801,6 @@ module LavinMQ::Clustering::Raft
         next if old.nil? || old == address
         Log.info { "Node #{id.to_s(36)} moved from #{old} to #{address}" }
       end
-    end
-
-    # Seeds that differ from the membership are normal, e.g. on a node that
-    # joined through one member, but worth knowing about.
-    private def log_seeds_if_different(membership : Membership?) : Nil
-      return if @logged_seeds || membership.nil?
-      @logged_seeds = true
-      return if membership.addresses.values.to_set == @seeds
-      Log.info do
-        "Using the cluster membership from the raft log (voters: #{describe(membership, membership.voters)}; " \
-        "learners: #{describe(membership, membership.learners)}), the configured seeds " \
-        "(#{@seeds.to_a.sort.join(", ")}) are only used to form or join a cluster"
-      end
-    end
-
-    private def describe(membership : Membership, ids : Set(Int32)) : String
-      ids.map { |id| "#{membership.addresses[id]? || "?"} (#{id.to_s(36)})" }.sort!.join(", ")
     end
   end
 end

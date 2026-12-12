@@ -22,7 +22,8 @@ private def raft_launcher_configs(dirs : Enumerable(String)) : Array(LavinMQ::Co
     config.clustering_election_timeout = 300
     config.clustering_heartbeat_interval = 50
     config.amqp_bind = config.http_bind = config.mqtt_bind = "127.0.0.1"
-    config.amqp_port = config.http_port = config.mqtt_port = 0
+    config.amqp_port = config.mqtt_port = 0
+    config.http_port = -1
     config.amqps_port = config.https_port = config.mqtts_port = -1
     config.unix_path = config.http_unix_path = config.mqtt_unix_path = ""
     config.control_unix_path = File.join(dir, "control.sock")
@@ -30,17 +31,22 @@ private def raft_launcher_configs(dirs : Enumerable(String)) : Array(LavinMQ::Co
     config.metrics_http_port = free_port
     config
   end.to_a
-  seeds = configs.join(',', &.clustering_coordination_address)
-  configs.each &.clustering_seeds = seeds
-  mark_broker_data(configs[0].data_dir) # the first leader, see Raft::Core#bootstrap_choice
   configs
 end
 
-# What Clustering.broker_data? takes for broker data: a vhost's directory
-private def mark_broker_data(data_dir : String) : Nil
-  vhost_dir = File.join(data_dir, Digest::SHA1.hexdigest("/"))
-  Dir.mkdir_p vhost_dir
-  File.write(File.join(vhost_dir, ".vhost"), "/")
+private def form_cluster(launchers)
+  leader, follower = launchers.map { |l| l.@runner.as(LavinMQ::Clustering::RaftRunner) }
+  leader.bootstrap_cluster(false).should be_nil
+  wait_for { leader.node.serving? }
+  address = leader.node.status.should_not(be_nil).address
+  path = launchers[1].@config.control_unix_path
+  wait_for { File.exists?(path) }
+  client = HTTP::Client.new(UNIXSocket.new(path))
+  response = client.post("/api/cluster/join?address=#{address}&timeout=10")
+  response.status_code.should eq(204), response.body
+  leader.status.should_not(be_nil).membership.should_not(be_nil).voters.should contain follower.id
+ensure
+  client.try &.close
 end
 
 private def run_launcher(launcher : LavinMQ::Launcher, exited : Channel(Nil)) : Nil
@@ -77,7 +83,7 @@ private def launcher_state(configs, runners) : String
     "node #{i}: leader #{node.leader?}, serving #{metrics.includes?("lavinmq_uptime")}, " \
     "following #{metrics.includes?("lavinmq_cluster_received_bytes_total")}, " \
     "leader_uri #{node.leader_uri.inspect}, isr #{node.committed_isr.try(&.to_a).inspect}, " \
-    "first leader wait #{node.@logged_bootstrap_wait.inspect}"
+    "membership #{node.membership.inspect}"
   end
 end
 
@@ -130,6 +136,11 @@ describe LavinMQ::Clustering::Runner do
       ensure
         stopped.close
       end
+      wait_for { File.exists?(config.control_unix_path) }
+      client = HTTP::Client.new(UNIXSocket.new(config.control_unix_path))
+      client.post("/api/cluster/bootstrap").status_code.should eq 204
+      client.post("/api/cluster/bootstrap").status_code.should eq 409
+      client.close
       # The port is bound from the start, it serves AMQP once this node leads
       wait_for(10.seconds) do
         AMQP::Client.new(host: "127.0.0.1", port: config.amqp_port).connect.close
@@ -155,6 +166,7 @@ describe LavinMQ::Clustering::Runner do
         launchers = configs.map { |c| LavinMQ::Launcher.new(c) }
         exited = Channel(Nil).new(2)
         launchers.each { |l| run_launcher(l, exited) }
+        form_cluster(launchers)
         # The replication client would wait forever for the lock its own
         # launcher holds, and never report
         wait_for(10.seconds) do
@@ -177,11 +189,12 @@ describe LavinMQ::Clustering::Runner do
         launchers = configs.map { |c| LavinMQ::Launcher.new(c) }
         exited = Channel(Nil).new(2)
         launchers.each { |l| run_launcher(l, exited) }
+        form_cluster(launchers)
         runners = launchers.map { |l| l.@runner.as(LavinMQ::Clustering::RaftRunner) }
         serving = ->(i : Int32) { metrics_of(configs[i]).includes?("lavinmq_uptime") }
         following = ->(i : Int32) { metrics_of(configs[i]).includes?("lavinmq_cluster_received_bytes_total") }
         in_sync = ->(i : Int32) { runners[1 - i].node.committed_isr.try(&.includes?(runners[i].id)) || false }
-        # Node 0 leads first, as it has data, but on a busy runner leadership
+        # Node 0 bootstraps, but on a busy runner leadership
         # can move on its own: hand it over from whichever node leads
         first = nil
         begin
@@ -243,6 +256,7 @@ describe LavinMQ::Clustering::Runner do
         launchers = configs.map { |c| LavinMQ::Launcher.new(c) }
         exited = Channel(Nil).new(3)
         launchers.each { |l| run_launcher(l, exited) }
+        form_cluster(launchers)
         runners = launchers.map { |l| l.@runner.as(LavinMQ::Clustering::RaftRunner) }
         leader = runners[0]
         begin

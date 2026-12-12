@@ -4,12 +4,18 @@ require "../../../src/lavinmq/clustering/raft/transport"
 
 private alias Raft = LavinMQ::Clustering::Raft
 
-private def new_node(dir : String, id : Int32, address : String, seeds : Array(String),
+private def new_node(dir : String, id : Int32, address : String,
                      heartbeat = 20.milliseconds) : Raft::Node
   storage = Raft::Storage.new(dir)
   Raft::Node.new(storage, state: storage.load_or_create(id),
-    address: address, uri: "tcp://#{address}", seeds: seeds,
+    address: address, uri: "tcp://#{address}",
     election_timeout: 100.milliseconds, heartbeat_interval: heartbeat)
+end
+
+private def save_voters(dir, id, addrs)
+  addresses = addrs.map_with_index { |a, i| {i + 1, a} }.to_h
+  membership = Raft::Membership.new(addresses.keys.to_set, Set(Int32).new, addresses)
+  Raft::Storage.new(dir).save(Raft::HardState.new(1, nil, 1, 1, Set{1}, [] of Raft::Entry, membership, id))
 end
 
 private class TCPRaftCluster
@@ -27,14 +33,14 @@ private class TCPRaftCluster
       @servers[addr] = listeners[i]
       dirs << (dir = File.tempname("raft-node-spec"))
       Dir.mkdir_p dir
+      save_voters(dir, i + 1, @addrs)
       start(addr, i)
     end
   end
 
-  def start(addr : String, index = @addrs.index!(addr), id = index + 1, dir = dirs[index],
-            peers = @addrs) : Raft::Node
+  def start(addr : String, index = @addrs.index!(addr), id = index + 1, dir = dirs[index]) : Raft::Node
     server = @servers[addr]? || (@servers[addr] = TCPServer.new("127.0.0.1", addr.split(':').last.to_i))
-    node = @nodes[addr] = new_node(dir, id, addr, peers, heartbeat: @heartbeat)
+    node = @nodes[addr] = new_node(dir, id, addr, heartbeat: @heartbeat)
     node.run(server, @password)
     node
   end
@@ -55,11 +61,10 @@ private class TCPRaftCluster
     new_addr
   end
 
-  # Restarts every node at once on new ports, with their data dirs and
-  # seeds listing the new addresses. Returns the new addresses.
+  # Reserve new ports before releasing the old ones to avoid reusing them.
   def move_all : Array(String)
-    @addrs.each { |a| stop(a) }
     servers = @addrs.map { TCPServer.new("127.0.0.1", 0) }
+    @addrs.each { |a| stop(a) }
     @addrs = servers.map { |s| "127.0.0.1:#{s.local_address.port}" }
     @addrs.each_with_index { |a, i| @servers[a] = servers[i] }
     @addrs.each_with_index { |a, i| start(a, i) }
@@ -67,11 +72,11 @@ private class TCPRaftCluster
   end
 
   # Starts a node with a new data dir that isn't part of the cluster.
-  def start_extra(id : Int32, peers : Array(String), dir = new_dir) : Tuple(String, Raft::Node)
+  def start_extra(id : Int32, dir = new_dir) : Tuple(String, Raft::Node)
     server = TCPServer.new("127.0.0.1", 0)
     addr = "127.0.0.1:#{server.local_address.port}"
     @servers[addr] = server
-    node = start(addr, 0, id, dir, [addr] + peers)
+    node = start(addr, 0, id, dir)
     {addr, node}
   end
 
@@ -135,8 +140,6 @@ private class StallingTransport < Raft::Transport
     node = @node.should_not(be_nil)
     id = @node_ids[to]
     case msg
-    when Raft::SeedInfo
-      node.deliver Raft::SeedInfo.new(id, 0, 0, has_data: false, etcd_id: nil, seeds: msg.seeds)
     when Raft::RequestVote
       node.deliver Raft::VoteResponse.new(id, msg.term, true, pre_vote: msg.pre_vote)
     when Raft::AppendEntries
@@ -182,6 +185,11 @@ private def on_current_leader(cluster, & : Raft::Node -> Raft::MembershipError?)
       Raft::MembershipError::Lost, Raft::MembershipError::Pending)
   end
   result
+end
+
+private def stalling_node(dir)
+  save_voters(dir, 1, ["a", "b", "c"])
+  new_node(dir, 1, "a")
 end
 
 describe Raft::Node do
@@ -267,10 +275,10 @@ describe Raft::Node do
     Dir.mkdir_p dir
     transport = StallingTransport.new({"b" => 2, "c" => 3})
     transport.ack = false
-    node = new_node(dir, 1, "a", ["a", "b", "c"])
+    node = stalling_node(dir)
     transport.node = node
     node.run(transport)
-    # Its seeded membership, which no caller proposed, can't commit
+    # Its first no-op, which no caller proposed, can't commit
     wait_for { node.metrics.try &.is_leader }
     node.metrics.should_not(be_nil).proposals_pending.should be > 0
   ensure
@@ -282,7 +290,7 @@ describe Raft::Node do
     dir = File.tempname("raft-node-spec")
     Dir.mkdir_p dir
     transport = StallingTransport.new({"b" => 2, "c" => 3})
-    node = new_node(dir, 1, "a", ["a", "b", "c"])
+    node = stalling_node(dir)
     transport.node = node
     node.run(transport)
     wait_for { node.serving? }
@@ -302,7 +310,7 @@ describe Raft::Node do
       dir = File.tempname("raft-node-spec")
       Dir.mkdir_p dir
       # Not run, like an event loop stuck in an fsync while events queue up
-      node = new_node(dir, 1, "127.0.0.1:1", ["127.0.0.1:1"])
+      node = new_node(dir, 1, "127.0.0.1:1")
       queued.times { node.deliver Raft::Disconnected.new(2, "127.0.0.1:2") }
       gave_up = Channel(Bool).new(2)
       spawn { gave_up.send node.status.nil? }
@@ -355,7 +363,7 @@ describe Raft::Node do
     end
   end
 
-  it "reports the seeded membership and refuses changes on a follower" do
+  it "reports the persisted membership and refuses changes on a follower" do
     with_raft_cluster do |c|
       c.propose_isr(Set{1, 2, 3})
       wait_for { c.nodes.values.all? { |n| n.membership.try(&.voters.size) == 3 } }
@@ -416,7 +424,7 @@ describe Raft::Node do
   it "closes without having been run" do
     dir = File.tempname("raft-node-spec")
     Dir.mkdir_p dir
-    node = new_node(dir, 1, "127.0.0.1:1", ["127.0.0.1:1"])
+    node = new_node(dir, 1, "127.0.0.1:1")
     done = Channel(Nil).new
     spawn { node.close; done.close }
     select
@@ -432,7 +440,7 @@ describe Raft::Node do
     dir = File.tempname("raft-node-spec")
     Dir.mkdir_p dir
     transport = StallingTransport.new({"b" => 2, "c" => 3})
-    node = new_node(dir, 1, "a", ["a", "b", "c"])
+    node = stalling_node(dir)
     transport.node = node
     node.run(transport)
     wait_for { node.serving? }
@@ -460,7 +468,8 @@ describe Raft::Node do
     nodes = addrs.map_with_index do |addr, i|
       node_dir = File.join(dir, i.to_s)
       Dir.mkdir_p node_dir
-      node = new_node(node_dir, i + 1, addr, addrs)
+      save_voters(node_dir, i + 1, addrs)
+      node = new_node(node_dir, i + 1, addr)
       node.run(servers[i], "password#{i}")
       node
     end
@@ -472,10 +481,69 @@ describe Raft::Node do
     FileUtils.rm_rf dir if dir
   end
 
+  it "joins through a follower, waits for the ISR and can resume promotion" do
+    with_raft_cluster do |c|
+      leader = c.wait_for_leader
+      follower = c.nodes.values.find! { |n| n != leader }
+      wait_for { follower.leader_uri }
+      peer = c.nodes.key_for(follower)
+      _, joining = c.start_extra(40)
+      joining.join_cluster(peer, true, 5.seconds).should be_nil
+      wait_for { joining.membership.try &.learners.includes?(40) }
+      joining.join_cluster(peer, false, 500.milliseconds).should_not(be_nil).should contain "Timed out"
+      leader.membership.should_not(be_nil).learners.should contain 40
+      c.propose_isr(Set{1, 2, 3, 40})
+      joining.join_cluster(peer, false, 5.seconds).should be_nil
+      wait_for { joining.membership.try &.voters.includes?(40) }
+      joining.join_cluster(peer, false, 5.seconds).should be_nil
+      c.wait_for_leader.membership.should_not(be_nil).voters.should eq Set{1, 2, 3, 40}
+    end
+  end
+
+  it "only admits the authenticated node if its advertised address reaches that same node" do
+    with_raft_cluster(1) do |c|
+      leader = c.wait_for_leader
+      address, _ = c.start_extra(40)
+      client = Raft::TCPTransport.new("secret", 41, address, ->(_event : Raft::TransportEvent) { })
+      client.request_join(c.address(0), Raft::JoinAction::Add, 5.seconds).result.refused?.should be_true
+      leader.membership.should_not(be_nil).learners.should be_empty
+    ensure
+      client.try &.close
+    end
+  end
+
+  it "doesn't readmit a removed learner on a delayed promotion request" do
+    with_raft_cluster(1) do |c|
+      leader = c.wait_for_leader
+      address, joining = c.start_extra(40)
+      joining.join_cluster(c.address(0), true, 5.seconds).should be_nil
+      leader.remove_member(40).should be_nil
+      client = Raft::TCPTransport.new("secret", 40, address, ->(_event : Raft::TransportEvent) { })
+      client.request_join(c.address(0), Raft::JoinAction::Promote, 5.seconds).result.refused?.should be_true
+      leader.membership.should_not(be_nil).includes?(40).should be_false
+    ensure
+      client.try &.close
+    end
+  end
+
+  it "rejects a join with a different password before admitting the learner" do
+    with_raft_cluster(1) do |c|
+      leader = c.wait_for_leader
+      server = TCPServer.new("127.0.0.1", 0)
+      joining = new_node(c.new_dir, 40, "127.0.0.1:#{server.local_address.port}")
+      joining.run(server, "wrong")
+      joining.join_cluster(c.address(0), true, 5.seconds).should_not(be_nil).should contain "password"
+      leader.membership.should_not(be_nil).learners.should be_empty
+    ensure
+      joining.try &.close
+      server.try &.close
+    end
+  end
+
   it "adds a learner by address, asking it for its clustering id" do
     with_raft_cluster do |c|
       c.propose_isr(Set{1, 2, 3})
-      addr, _ = c.start_extra(40, [c.address(0)])
+      addr, _ = c.start_extra(40)
       # With its 100 ms election timeout a loaded runner can move leadership
       # between finding the leader and asking it, so ask whoever leads then
       on_current_leader(c, &.add_learner(addr)).in?(nil, Raft::MembershipError::AlreadyMember).should be_true
@@ -490,7 +558,7 @@ describe Raft::Node do
   it "replicates to a learner it just added without waiting for the next heartbeat" do
     with_raft_cluster(1, heartbeat: 1.minute) do |c|
       c.wait_for_leader
-      addr, learner = c.start_extra(40, [c.address(0)])
+      addr, learner = c.start_extra(40)
       on_current_leader(c, &.add_learner(addr)).should be_nil
       wait_for(5.seconds) { learner.membership.try &.learners.includes?(40) }
     end
@@ -513,11 +581,38 @@ describe Raft::Node do
     end
   end
 
-  it "elects a leader after every node moved at once, through the seeds" do
+  it "refuses discovery across clusters sharing the same password" do
+    with_raft_cluster(1) do |c|
+      leader = c.wait_for_leader
+      _, other = c.start_extra(40)
+      other.bootstrap.should be_true
+      other.join_cluster(c.address(0), false, 5.seconds).should_not(be_nil).should contain "same cluster"
+      leader.membership.should_not(be_nil).voters.should eq Set{1}
+      other.membership.should_not(be_nil).voters.should eq Set{40}
+    end
+  end
+
+  it "cannot elect a leader after rediscovering only a minority of voters" do
+    with_raft_cluster(5) do |c|
+      c.wait_for_leader
+      voters = c.move_all
+      first = c.nodes[voters.first]
+      first.join_cluster(voters[1], false, 5.seconds).should be_nil
+      wait_for { first.metrics.try &.peers[2]? }
+      sleep 600.milliseconds # beyond the timeout for trusting moved voters
+      c.nodes.values.none?(&.leader?).should be_true
+      first.membership.should_not(be_nil).voters.should eq Set{1, 2, 3, 4, 5}
+    end
+  end
+
+  it "elects a leader after every node moved at once using join_cluster" do
     with_raft_cluster do |c|
-      leader = c.propose_isr(Set{1, 2, 3})
+      c.wait_for_leader
       wait_for { c.nodes.values.all? { |n| n.membership.try(&.voters.size) == 3 } }
       new_addrs = c.move_all
+      new_addrs.skip(1).each do |address|
+        c.nodes[address].join_cluster(new_addrs.first, false, 5.seconds).should be_nil
+      end
       leader = c.wait_for_leader
       wait_for(5.seconds) do
         m = leader.membership
@@ -526,14 +621,17 @@ describe Raft::Node do
     end
   end
 
-  it "leads a single node cluster whose only seed names it differently" do
+  it "only leads after explicit bootstrap and persists it before answering" do
     server = TCPServer.new("127.0.0.1", 0)
     addr = "127.0.0.1:#{server.local_address.port}"
-    seeds = ["localhost:#{server.local_address.port}"]
     dir = File.tempname("raft-node-spec")
     Dir.mkdir_p dir
-    node = new_node(dir, 1, addr, seeds)
+    node = new_node(dir, 1, addr)
     node.run(server, "secret")
+    node.bootstrap.should be_true
+    state = Raft::Storage.new(dir).load.should_not(be_nil)
+    state.snapshot_membership.should eq Raft::Membership.new(Set{1}, Set(Int32).new, {1 => addr})
+    node.bootstrap.should be_false
     wait_for(5.seconds) { node.serving? }
     node.membership.should eq Raft::Membership.new(Set{1}, Set(Int32).new, {1 => addr})
   ensure
@@ -550,7 +648,7 @@ describe Raft::Node do
       original = c.address(index)
       copy_dir = c.new_dir
       FileUtils.cp(File.join(c.dirs[index], ".raft_state"), copy_dir)
-      _, copy = c.start_extra(index + 1, [c.address(0), c.address(1), c.address(2)], copy_dir)
+      _, copy = c.start_extra(index + 1, copy_dir)
       sleep 1.second
       membership = leader.membership.should_not(be_nil)
       membership.addresses[index + 1].should eq original
@@ -666,10 +764,8 @@ describe Raft::TCPTransport do
     server = TCPServer.new("127.0.0.1", 0)
     addr = "127.0.0.1:#{server.local_address.port}"
     alias_addr = "localhost:#{server.local_address.port}"
-    events = Channel(Raft::TransportEvent).new(16)
-    transport = Raft::TCPTransport.new("secret", 1, addr, ->(e : Raft::TransportEvent) { events.send e }).tap &.update_peers([alias_addr])
+    transport = Raft::TCPTransport.new("secret", 1, addr, ->(_e : Raft::TransportEvent) { })
     spawn transport.listen(server)
-    events.receive.should eq Raft::Identified.new(alias_addr, 1)
     transport.probe(alias_addr).should eq 1
   ensure
     transport.try &.close
@@ -892,8 +988,6 @@ describe Raft::Codec do
       Raft::InstallSnapshot.new(1, 3, "tcp://a:5679", 8, 2, Set{42}),
       Raft::TimeoutNow.new(1, 3),
       Raft::CatchUp.new(2, 3, 8, 2, Set{42}, [Raft::Entry.new(3, Set{7})]),
-      Raft::SeedInfo.new(3, 0, 0, has_data: true, etcd_id: nil, seeds: nil),
-      Raft::SeedInfo.new(3, 0, 0, has_data: true, etcd_id: 42, seeds: Set{1, 3, 42}),
     ] of Raft::Message
     msgs.each { |m| Raft::Codec.decode(Raft::Codec.encode(m)).should eq m }
   end

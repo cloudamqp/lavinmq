@@ -61,7 +61,7 @@
       '201':
         description: The learner was added.
       '409':
-        description: Another membership change is pending, the node is already a member or couldn't be reached.
+        description: Another membership change is pending, the node is already a member, unreachable or has a different id.
         content:
           application/json:
             schema:

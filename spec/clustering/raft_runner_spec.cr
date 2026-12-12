@@ -184,20 +184,20 @@ private class RunnerCluster
   # Shared by the runners, never bound
   getter route = RecordingRoute.new
 
-  # `data`: the nodes with broker data, so with one the first leader is
-  # known, see Raft::Core#bootstrap_choice. `etcd_endpoints`: where they read
-  # the etcd backend's ISR from, nothing listens there by default. `ids`:
-  # the nodes' etcd backend clustering ids (.clustering_id), as before a
-  # migration, none by default.
+  # Start election tests from an existing membership. Bootstrap and
+  # migration tests start with no Raft log.
   def initialize(size : Int32, data = [0], @election_timeout = 300,
-                 @etcd_endpoints = "localhost:1", @ids = [] of Int32)
+                 @etcd_endpoints = "localhost:1", @ids = [] of Int32, pending = false)
     ports = Array.new(size) { reserve_port }
     # Another process can take a reserved port between its release and the
     # node binding it, so don't let a node join someone else's cluster
     @password = Random::Secure.hex(16)
-    seeds = ports.map { |p| "127.0.0.1:#{p}" }.join(',')
+    unless pending
+      addresses = ports.map_with_index { |port, i| {i + 1, "127.0.0.1:#{port}"} }.to_h
+      membership = LavinMQ::Clustering::Raft::Membership.new(addresses.keys.to_set, Set(Int32).new, addresses)
+    end
     ports.each do |port|
-      add_node(port, seeds, data.includes?(@dirs.size))
+      add_node(port, data.includes?(@dirs.size), membership)
     end
   end
 
@@ -210,9 +210,14 @@ private class RunnerCluster
   end
 
   # A node that isn't started yet, with broker data if `data`
-  def add_node(port : Int32, seeds : String, data = false) : ExitRecordingRunner
+  def add_node(port : Int32, data = false, membership = nil) : ExitRecordingRunner
     dir = File.tempname("lavinmq", "runner-spec")
     Dir.mkdir_p dir
+    if membership
+      state = LavinMQ::Clustering::Raft::HardState.new(1, nil, 1, 1, Set{1},
+        [] of LavinMQ::Clustering::Raft::Entry, membership, @dirs.size + 1)
+      LavinMQ::Clustering::Raft::Storage.new(dir).save(state)
+    end
     if data
       vhost_dir = File.join(dir, Digest::SHA1.hexdigest("/"))
       Dir.mkdir_p vhost_dir
@@ -227,7 +232,7 @@ private class RunnerCluster
     config.clustering = true
     config.clustering_bind = "127.0.0.1"
     config.clustering_coordination_port = port
-    config.clustering_seeds = seeds
+    config.clustering_backend = LavinMQ::ClusteringBackend::Builtin
     config.clustering_secret = @password
     config.clustering_election_timeout = @election_timeout
     config.clustering_heartbeat_interval = @election_timeout // 6
@@ -324,9 +329,9 @@ end
 
 # A failure has the clustering logs of the example, to say why
 private def with_runners(size = 3, data = [0], election_timeout = 300,
-                         etcd_endpoints = "localhost:1", ids = [] of Int32, &)
+                         etcd_endpoints = "localhost:1", ids = [] of Int32, pending = false, &)
   with_logs("lmq.clustering.*", :debug) do |logs|
-    cluster = RunnerCluster.new(size, data, election_timeout, etcd_endpoints, ids)
+    cluster = RunnerCluster.new(size, data, election_timeout, etcd_endpoints, ids, pending)
     yield cluster
   rescue ex : Spec::AssertionFailed
     raise Spec::AssertionFailed.new("#{ex.message}, logs:\n#{logs}", ex.file, ex.line)
@@ -351,7 +356,7 @@ private def raft_config(data_dir : String) : LavinMQ::Config
   config.data_dir = data_dir
   config.clustering = true
   config.clustering_bind = "127.0.0.1"
-  config.clustering_seeds = "127.0.0.1:5680"
+  config.clustering_backend = LavinMQ::ClusteringBackend::Builtin
   config.clustering_secret = "raft-runner-spec"
   config.clustering_advertised_uri = "tcp://127.0.0.1:5679"
   config
@@ -543,18 +548,16 @@ describe LavinMQ::Clustering::RaftRunner do
     end
   end
 
-  it "elects the only node with data first, and none while several have data", tags: "slow" do
-    with_runners(data: [1]) do |cluster|
+  it "requires explicit selection of an authoritative copy when bootstrapping existing data", tags: "slow" do
+    with_runners(data: [0, 1], pending: true) do |cluster|
       cluster.start_all
-      cluster.next_leader.should eq cluster.runners[1]
-    end
-    with_runners(data: [0, 1]) do |cluster|
-      cluster.start_all
-      select
-      when c = cluster.serving.receive
-        fail "#{c.id} was elected without knowing if its data is current"
-      when timeout(1.second)
-      end
+      receive_within(cluster.serving, 1.second).should be_nil
+      chosen = cluster.runners[1]
+      chosen.bootstrap_cluster(false).should_not(be_nil).should contain "--use-existing-data"
+      chosen.bootstrap_cluster(true).should be_nil
+      cluster.next_leader.should eq chosen
+      chosen.bootstrap_cluster(true).should_not be_nil
+      chosen.node.membership.should_not(be_nil).voters.should eq Set{chosen.id}
     end
   end
 
@@ -578,7 +581,7 @@ describe LavinMQ::Clustering::RaftRunner do
       config = raft_config(data_dir)
       config.clustering_port = free_port
       config.clustering_coordination_port = free_port
-      config.clustering_seeds = "127.0.0.1:#{config.clustering_coordination_port}"
+      config.clustering_backend = LavinMQ::ClusteringBackend::Builtin
       config.clustering_advertised_uri = "tcp://127.0.0.1:#{config.clustering_port}"
       runner = LavinMQ::Clustering::RaftRunner.new(config, no_route)
       runner.bind
@@ -592,6 +595,7 @@ describe LavinMQ::Clustering::RaftRunner do
       ensure
         done.close
       end
+      runner.bootstrap_cluster(false).should be_nil
       select
       when served.receive?
       when timeout(10.seconds) then fail "didn't lead"
@@ -664,7 +668,7 @@ describe LavinMQ::Clustering::RaftRunner do
     end
   end
 
-  # Seeds use the presence of broker data to decide who can lead first.
+  # Bootstrap requires confirmation for an existing broker.
   it "doesn't count a leftover socket, schema backups or a volume's lost+found as broker data" do
     with_datadir do |data_dir|
       Dir.mkdir_p File.join(data_dir, "lost+found")
@@ -684,12 +688,13 @@ describe LavinMQ::Clustering::RaftRunner do
     end
   end
 
-  it "elects a node that was in the etcd backend's ISR first, after a migration", tags: %w[etcd slow] do
+  it "refuses to bootstrap an etcd replica outside the last ISR", tags: %w[etcd slow] do
     with_etcd do
-      # Not the lowest id, which leads among equals
       LavinMQ::Etcd.new("127.0.0.1:12379").put("lavinmq/isr", 200.to_s(36))
-      with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300]) do |cluster|
+      with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300], pending: true) do |cluster|
         cluster.start_all
+        cluster.runners[0].bootstrap_cluster(true).should_not(be_nil).should contain "not in the etcd ISR"
+        cluster.runners[1].bootstrap_cluster(true).should be_nil
         cluster.next_leader.should eq cluster.runners[1]
       end
     end
@@ -700,8 +705,9 @@ describe LavinMQ::Clustering::RaftRunner do
     with_etcd do
       etcd = LavinMQ::Etcd.new("127.0.0.1:12379")
       etcd.put("lavinmq/isr", 200.to_s(36))
-      with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300]) do |cluster|
+      with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300], pending: true) do |cluster|
         cluster.start_all
+        cluster.runners[1].bootstrap_cluster(true).should be_nil
         cluster.next_leader.should eq cluster.runners[1]
         wait_for { etcd.get("lavinmq/isr") == LavinMQ::Clustering::MIGRATED_ETCD_ISR }
       end
@@ -713,8 +719,9 @@ describe LavinMQ::Clustering::RaftRunner do
     tags: %w[etcd slow] do
     with_etcd do
       LavinMQ::Etcd.new("127.0.0.1:12379").put("lavinmq/isr", 200.to_s(36))
-      with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300]) do |cluster|
+      with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300], pending: true) do |cluster|
         cluster.runners.dup.each { |c| cluster.restart(c) }
+        cluster.runners[1].bootstrap_cluster(true).should be_nil
         cluster.next_leader.should eq cluster.runners[1]
       end
     end
@@ -722,38 +729,38 @@ describe LavinMQ::Clustering::RaftRunner do
 
   # A follower that switched to raft first saw itself in the etcd ISR, but the
   # etcd leader went on confirming without it
-  it "elects by the etcd backend's ISR as the seeds agree on the first leader, not as each started",
+  it "checks the etcd ISR at bootstrap, even if it changed after startup",
     tags: %w[etcd slow] do
     with_etcd do
       etcd = LavinMQ::Etcd.new("127.0.0.1:12379")
       etcd.put("lavinmq/isr", [100, 200].join(',', &.to_s(36)))
-      with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300]) do |cluster|
+      with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300], pending: true) do |cluster|
         etcd.put("lavinmq/isr", 200.to_s(36))
         cluster.start_all
+        cluster.runners[0].bootstrap_cluster(true).should_not be_nil
+        cluster.runners[1].bootstrap_cluster(true).should be_nil
         cluster.next_leader.should eq cluster.runners[1]
       end
     end
   end
 
-  it "reads the etcd backend's ISR again until etcd answers", tags: %w[etcd slow] do
-    with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300]) do |cluster|
+  it "can retry bootstrap when etcd becomes available", tags: %w[etcd slow] do
+    with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300], pending: true) do |cluster|
       cluster.start_all
-      sleep 1.second # the seeds agree on reading it, and etcd doesn't answer
+      cluster.runners[2].bootstrap_cluster(true).should_not(be_nil).should contain "Cannot read"
       with_etcd do
         LavinMQ::Etcd.new("127.0.0.1:12379").put("lavinmq/isr", 300.to_s(36))
+        cluster.runners[2].bootstrap_cluster(true).should be_nil
         cluster.next_leader(timeout: 15.seconds).should eq cluster.runners[2]
       end
     end
   end
 
   it "reports raft metrics without a leader and while following", tags: "slow" do
-    # Several nodes with data and no raft state can't elect a first leader.
-    # All nodes start at once, a node started later could find its port taken.
-    with_runners(data: [0, 1]) do |cluster|
+    with_runners(data: [0, 1], pending: true) do |cluster|
       with_metrics_of(cluster.runners[0]) do |scrape|
         cluster.start_all
-        peer = cluster.runners[1].id.to_s(36)
-        wait_for { scrape.call.includes? %(lavinmq_clustering_peer_connected{peer="#{peer}"} 1) }
+        wait_for { scrape.call.includes? "lavinmq_clustering_has_leader 0" }
         body = scrape.call
         body.should contain "lavinmq_clustering_has_leader 0"
         body.should contain "lavinmq_clustering_is_leader 0"
@@ -879,13 +886,11 @@ describe LavinMQ::Clustering::RaftRunner do
     with_runners(election_timeout: 1000) do |cluster|
       cluster.start_all
       a = cluster.next_leader
-      a_addr = cluster.address(a)
       wait_for(10.seconds) { a.node.committed_isr == cluster.runners.map(&.id).to_set }
 
-      # A new node starts with an existing member as its seed. It doesn't
-      # campaign, and doesn't get anything until it's added.
+      # A new node waits for admission without campaigning.
       port = cluster.reserve_port
-      d = cluster.add_node(port, a_addr)
+      d = cluster.add_node(port)
       cluster.start(d)
       d_addr = cluster.address(d)
       sleep 100.milliseconds

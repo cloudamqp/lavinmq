@@ -49,7 +49,9 @@ module LavinMQ
       # fiber
       @bind_lock = Mutex.new
 
-      def initialize(@path : String, @cluster_status : Proc(String?)? = nil)
+      def initialize(@path : String, @cluster_status : Proc(String?)? = nil,
+                     @bootstrap : Proc(Bool, String?)? = nil,
+                     @join : Proc(String, Bool, Time::Span, String?)? = nil)
         @http = ::HTTP::Server.new { |context| handle(context) }
       end
 
@@ -108,7 +110,38 @@ module LavinMQ
         end
       end
 
+      # Only exposed on the local, permission-restricted control socket.
+      private def formation_request(context) : Bool
+        request = context.request
+        return false unless request.method == "POST"
+        case request.path
+        when "/api/cluster/bootstrap"
+          bootstrap = @bootstrap || return false
+          error = bootstrap.call(request.query_params["use_existing_data"]? == "true")
+        when "/api/cluster/join"
+          join = @join || return false
+          params = request.query_params
+          timeout = params["timeout"]?.try(&.to_i?)
+          if (peer = params["address"]?) && timeout && timeout > 0
+            error = join.call(peer, params["learner"]? == "true", timeout.seconds)
+          else
+            error = "Expected an address and positive timeout"
+          end
+        else
+          return false
+        end
+        if error
+          context.response.status_code = 409
+          context.response.content_type = "application/json"
+          {error: "conflict", reason: error}.to_json(context.response)
+        else
+          context.response.status_code = 204
+        end
+        true
+      end
+
       private def handle(context : ::HTTP::Server::Context) : Nil
+        return if formation_request(context)
         api, starting = @api_lock.synchronize { {@api, @starting} }
         return api.call(context) if api
         if (status = @cluster_status) && context.request.method == "GET" &&

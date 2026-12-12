@@ -2,7 +2,7 @@ require "./spec_helper"
 require "../src/lavinmqctl/cli"
 
 # Helper to run lavinmqctl commands against test server
-def run_lavinmqctl(http_addr : String, argv : Array(String), stdin : String = "")
+def run_lavinmqctl(http_addr : String, argv : Array(String), stdin : String = "", *, local = false)
   stdout_capture = IO::Memory.new
   stderr_capture = IO::Memory.new
   stderr = ""
@@ -11,7 +11,8 @@ def run_lavinmqctl(http_addr : String, argv : Array(String), stdin : String = ""
   original_argv = ARGV.dup
   begin
     ARGV.clear
-    ARGV.concat(["--uri", "http://#{http_addr}", "--user", "guest", "--password", "guest"]).concat(argv)
+    ARGV.concat(["--uri", "http://#{http_addr}", "--user", "guest", "--password", "guest"]) unless local
+    ARGV.concat(argv)
 
     cli = LavinMQCtl.new(stdout_capture, stderr_capture, IO::Memory.new(stdin))
     cli.run_cmd
@@ -31,6 +32,42 @@ def run_lavinmqctl(http_addr : String, argv : Array(String), stdin : String = ""
 end
 
 describe "LavinMQCtl" do
+  it "bootstraps only over the local control socket with explicit confirmation" do
+    path = File.tempname("bootstrap", ".sock")
+    requests = Channel(String).new(1)
+    server = HTTP::Server.new do |context|
+      requests.send context.request.resource
+      context.response.status_code = 204
+    end
+    server.bind_unix(path)
+    spawn server.listen
+    args = ["--control-unix-path", path, "bootstrap_cluster", "--use-existing-data"]
+    run_lavinmqctl("", args, local: true)[:exit].should eq 0
+    requests.receive.should eq "/api/cluster/bootstrap?use_existing_data=true"
+  ensure
+    server.try &.close
+  end
+
+  it "asks the local broker to join using the coordination address without HTTP credentials" do
+    path = File.tempname("join", ".sock")
+    requests = Channel(String).new(1)
+    socket = HTTP::Server.new do |context|
+      requests.send context.request.resource
+      context.response.status_code = 204
+    end
+    socket.bind_unix(path)
+    spawn socket.listen
+    args = ["--control-unix-path", path, "join_cluster", "[::1]:5681", "--learner", "--timeout=15"]
+    run_lavinmqctl("", args, local: true)[:exit].should eq 0
+    request = URI.parse(requests.receive)
+    request.path.should eq "/api/cluster/join"
+    request.query_params["address"].should eq "[::1]:5681"
+    request.query_params["learner"].should eq "true"
+    request.query_params["timeout"].should eq "15"
+  ensure
+    socket.try &.close
+  end
+
   # Over a follower's control socket the answer is its own view, which knows
   # of the new leader before that serves
   it "waits for a transfer target that a follower knows of to serve" do

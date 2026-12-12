@@ -156,34 +156,9 @@ module LavinMQ
       if @clustering_heartbeat_interval * 2 > @clustering_election_timeout
         raise Error.new("clustering heartbeat_interval must be at most half the election_timeout")
       end
-      # Without it a node would silently form a cluster of its own, e.g. when
-      # it's left out of one node's config
-      if @clustering_seeds.strip.empty?
-        raise Error.new("clustering seeds is required with the builtin backend: the coordination addresses of the nodes to form " \
-                        "or join a cluster with (#{clustering_coordination_address} alone for a single node cluster)")
-      end
-      clustering_seed_addresses.each do |seed|
-        Config.coordination_address_error(seed).try { |e| raise Error.new("clustering seed '#{seed}' #{e}") }
-      end
-      validate_clustering_bind_reachable!
     end
 
-    # A node bound to loopback only can't be reached by any other node, so
-    # with a seed elsewhere it would never join or form the cluster.
-    private def validate_clustering_bind_reachable! : Nil
-      return unless loopback_host?(@clustering_bind)
-      remote = clustering_seed_addresses.find { |seed| !loopback_host?(seed.rpartition(':')[0]) } || return
-      raise Error.new("clustering bind is #{@clustering_bind}, so other nodes such as seed #{remote} can't reach " \
-                      "this node, set bind in [clustering] to 0.0.0.0, :: or an address they can reach")
-    end
-
-    private def loopback_host?(host : String) : Bool
-      host = host.lchop('[').rchop(']')
-      return true if host.compare("localhost", case_insensitive: true).zero?
-      Socket::IPAddress.valid?(host) && Socket::IPAddress.new(host, 0).loopback?
-    end
-
-    # A coordination address as given in seeds or when adding a cluster member: an
+    # When joining or adding a cluster member, an
     # omitted port defaults to 5680, whatever this node's coordination_port is
     def self.coordination_address(address : String) : String
       if !address.includes?(':') || address.ends_with?(']')
@@ -216,12 +191,6 @@ module LavinMQ
       raise Error.new("Cannot read clustering password_file: #{ex.message}")
     end
 
-    # The configured backend, or builtin when `seeds` are set, as they're required
-    # with builtin and ignored by etcd, so `backend` rarely needs to be set.
-    def clustering_backend : ClusteringBackend
-      @clustering_backend || (@clustering_seeds.strip.empty? ? ClusteringBackend::Etcd : ClusteringBackend::Builtin)
-    end
-
     # "etcd" or "builtin" when clustering, else nil
     def clustering_backend_name : String?
       clustering_backend.to_s.downcase if @clustering
@@ -249,17 +218,6 @@ module LavinMQ
 
     private def bracket_ipv6(host : String) : String
       host.includes?(':') && !host.starts_with?('[') ? "[#{host}]" : host
-    end
-
-    # Coordination addresses to form or join a cluster with. A new cluster's first
-    # leader makes them its voters, a joining node finds the cluster through
-    # them. Once there's a membership in the raft log it's used instead.
-    # Required with the builtin backend, see validate_builtin_clustering!.
-    # Omitted ports default to 5680, independently of this node's coordination_port.
-    def clustering_seed_addresses : Array(String)
-      seeds = @clustering_seeds.split(',').map(&.strip).reject(&.empty?)
-      seeds.map! { |seed| Config.coordination_address(seed) }
-      seeds.empty? ? [clustering_coordination_address] : seeds.uniq
     end
 
     # Builds every SNI host's TLS contexts, so an unreadable certificate or

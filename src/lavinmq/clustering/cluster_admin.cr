@@ -21,7 +21,7 @@ module LavinMQ
       abstract def status : Raft::Status?
 
       # Adds the node at `address` as a non-voting learner
-      abstract def add_learner(address : String) : Raft::MembershipError?
+      abstract def add_learner(address : String, expected_id : Int32? = nil) : Raft::MembershipError?
 
       # Makes the learner with clustering id `id` a voter
       abstract def promote(id : Int32) : Raft::MembershipError?

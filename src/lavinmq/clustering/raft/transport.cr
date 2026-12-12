@@ -13,10 +13,26 @@ module LavinMQ::Clustering::Raft
   record Connected, id : Int32, address : String
   # The peer's last connection to us closed
   record Disconnected, id : Int32, address : String
-  # We connected to `address` and the node there has clustering id `id`
-  record Identified, address : String, id : Int32
 
-  alias TransportEvent = Message | Connected | Disconnected | Identified
+  alias TransportEvent = Message | Connected | Disconnected
+
+  # A one-shot RPC on the coordination port, independent of the Raft log
+  # protocol. Only Add may admit a new member. A retry of Promote must
+  # never add back a node removed while it was syncing.
+  enum JoinAction : UInt8
+    Add
+    Discover
+    Promote
+  end
+
+  enum JoinResult : UInt8
+    Done
+    Redirect
+    Retry
+    Refused
+  end
+
+  record JoinResponse, result : JoinResult, detail : String = ""
 
   abstract class Transport
     # Best effort: may drop the message, raft retransmits.
@@ -32,9 +48,10 @@ module LavinMQ::Clustering::Raft
     end
   end
 
-  # One outbound connection per peer carries everything this node sends to
-  # it; what the peer sends back arrives on the peer's own outbound
-  # connection. Both sides authenticate with an HMAC keyed with the shared
+  # One outbound connection per peer carries this node's Raft messages.
+  # Replies arrive on the peer's own outbound connection. A join uses
+  # a separate request/response connection on the same port.
+  # Both sides authenticate with an HMAC keyed with the shared
   # clustering password: the client over both sides' nonces and its own
   # clustering id and address, the server over both nonces and its id, so
   # something listening at a peer's address that doesn't know the password
@@ -45,15 +62,12 @@ module LavinMQ::Clustering::Raft
   # (keepalive drops dead ones within seconds), a copy of a data dir running
   # next to the original is refused while the original is connected.
   #
-  # A connection that reached this very node, through a seed naming it
-  # differently than its own address, is recognized by the challenge: the
-  # nonce is one this transport just sent itself. It's reported as
-  # Identified with this node's own id, and not taken for a copy of the data
-  # dir.
+  # The challenge nonce distinguishes a connection to ourselves from a copied data directory.
   class TCPTransport < Transport
     Log = LavinMQ::Log.for "clustering.raft.transport"
 
     MAGIC      = "LMQRAFT3".to_slice
+    JOIN_MAGIC = "LMQJOIN1".to_slice
     NONCE_SIZE =  32
     MAC_SIZE   =  32 # HMAC-SHA256
     QUEUE_SIZE = 256
@@ -87,7 +101,8 @@ module LavinMQ::Clustering::Raft
     # Its fibers run in the execution context of the fiber that starts them:
     # outbound connections in that of #update_peers, inbound in #listen's
     def initialize(@password : String, @id : Int32, @address : String,
-                   @handler : TransportEvent ->, @connect_timeout = 1.second, @write_timeout = 2.seconds)
+                   @handler : TransportEvent ->, @connect_timeout = 1.second, @write_timeout = 2.seconds,
+                   @on_join : Proc(Int32, String, JoinAction, JoinResponse)? = nil)
     end
 
     def inspect(io : IO)
@@ -191,7 +206,6 @@ module LavinMQ::Clustering::Raft
             id = authenticate_client(socket)
             Log.debug { "Connected to #{peer} (#{id.to_s(36)})" }
             connected = true
-            @handler.call Identified.new(peer, id)
             closed_by_peer = watch_for_close(socket)
             frame = IO::Memory.new
             loop do
@@ -217,14 +231,11 @@ module LavinMQ::Clustering::Raft
       end
     end
 
-    # Logs why connecting to *peer* failed. When *peer* is this node itself
-    # that's reported as Identified with our own id, and raft stops asking
-    # for the address, closing its channel. Returns whether that was logged.
+    # Log a loopback connection only once per outbound loop.
     private def connection_failed(peer : String, ex : Exception, reported_self : Bool) : Bool
       case ex
       when SelfConnection
         Log.info { "#{peer} is this node (#{@address}), not connecting to it" } unless reported_self
-        @handler.call Identified.new(peer, @id)
         return true
       when AuthError
         Log.warn { "Connection to #{peer} refused: #{ex.message}" }
@@ -268,7 +279,8 @@ module LavinMQ::Clustering::Raft
       socket.sync = true
       socket.read_timeout = @connect_timeout
       socket.write_timeout = @write_timeout
-      id, address = authenticate_server(socket)
+      peer = authenticate_server(socket) || return # a join RPC has already been answered
+      id, address = peer
       begin
         # No read timeout: peers that aren't leader send each other nothing
         # between elections. Keepalive drops half-open connections instead.
@@ -347,8 +359,9 @@ module LavinMQ::Clustering::Raft
       io.write frame.to_slice
     end
 
-    # Returns the client's clustering id and address.
-    private def authenticate_server(socket : IO) : Tuple(Int32, String)
+    # Returns the client's clustering id and address for a Raft connection,
+    # or nil after handling a one-shot join request.
+    private def authenticate_server(socket : IO) : Tuple(Int32, String)?
       nonce = Random::Secure.random_bytes(NONCE_SIZE)
       @lock.synchronize { @issued_nonces << nonce }
       begin
@@ -359,10 +372,14 @@ module LavinMQ::Clustering::Raft
       end
     end
 
-    private def verify_client(socket : IO, nonce : Bytes) : Tuple(Int32, String)
+    private def verify_client(socket : IO, nonce : Bytes) : Tuple(Int32, String)?
       magic = Bytes.new(MAGIC.size)
       socket.read_fully(magic)
-      raise AuthError.new("Bad protocol header") unless magic == MAGIC
+      if magic == JOIN_MAGIC
+        action = JoinAction.from_value?(socket.read_byte || raise IO::EOFError.new) || raise AuthError.new("Unknown join action")
+      elsif magic != MAGIC
+        raise AuthError.new("Bad protocol header")
+      end
       client_nonce = Bytes.new(NONCE_SIZE)
       socket.read_fully(client_nonce)
       id = socket.read_bytes Int32, Codec::Format
@@ -371,7 +388,7 @@ module LavinMQ::Clustering::Raft
       address = socket.read_string(len)
       mac = Bytes.new(MAC_SIZE)
       socket.read_fully(mac)
-      unless Crypto::Subtle.constant_time_compare(mac, client_mac(nonce, client_nonce, id, address))
+      unless Crypto::Subtle.constant_time_compare(mac, client_mac(nonce, client_nonce, id, address, action))
         socket.write_byte Reply::BadPassword.value
         raise AuthError.new("Bad password")
       end
@@ -379,6 +396,12 @@ module LavinMQ::Clustering::Raft
         socket.write_byte Reply::SameId.value
         raise AuthError.new("#{address} has the same clustering id as this node, " \
                             "delete .raft_state on the node with a copied data dir")
+      end
+      if action
+        # A join does not establish a replication connection. In particular
+        # it must not trigger relocation by claiming a member's identity.
+        answer_join(socket, nonce, client_nonce, id, address, action)
+        return
       end
       if holder = claim(id, address)
         socket.write_byte Reply::IdConnected.value
@@ -400,27 +423,37 @@ module LavinMQ::Clustering::Raft
     # Returns the server's clustering id, once it has shown that it knows the
     # password too.
     private def authenticate_client(socket : IO) : Int32
+      nonce, client_nonce = send_identity(socket)
+      id = socket.read_bytes Int32, Codec::Format
+      mac = Bytes.new(MAC_SIZE)
+      socket.read_fully(mac)
+      unless Crypto::Subtle.constant_time_compare(mac, server_mac(client_nonce, nonce, id))
+        raise AuthError.new("The peer doesn't know the clustering password")
+      end
+      id
+    end
+
+    private def send_identity(socket : IO, action : JoinAction? = nil) : Tuple(Bytes, Bytes)
       nonce = Bytes.new(NONCE_SIZE)
       socket.read_fully(nonce)
       # Our own challenge: this connection reached ourselves. Hang up before
       # answering it, the server side just sees the connection close.
       raise SelfConnection.new if @lock.synchronize { @issued_nonces.includes?(nonce) }
       client_nonce = Random::Secure.random_bytes(NONCE_SIZE)
-      socket.write MAGIC
+      if action
+        socket.write JOIN_MAGIC
+        socket.write_byte action.value
+      else
+        socket.write MAGIC
+      end
       socket.write client_nonce
       socket.write_bytes @id, Codec::Format
       Codec.write_str socket, @address
-      socket.write client_mac(nonce, client_nonce, @id, @address)
+      socket.write client_mac(nonce, client_nonce, @id, @address, action)
       socket.flush
       case Reply.from_value?(socket.read_byte || raise IO::EOFError.new)
       when Reply::Ok
-        id = socket.read_bytes Int32, Codec::Format
-        mac = Bytes.new(MAC_SIZE)
-        socket.read_fully(mac)
-        unless Crypto::Subtle.constant_time_compare(mac, server_mac(client_nonce, nonce, id))
-          raise AuthError.new("The peer doesn't know the clustering password")
-        end
-        id
+        {nonce, client_nonce}
       when Reply::SameId
         raise AuthError.new("The peer has the same clustering id as this node")
       when Reply::IdConnected
@@ -430,10 +463,44 @@ module LavinMQ::Clustering::Raft
       end
     end
 
+    # Authenticate both the operation and its result (including redirects)
+    # against this connection's challenges. An ordinary Raft handshake cannot
+    # be repurposed as an admission or promotion request.
+    def request_join(peer : String, action : JoinAction, remaining : Time::Span) : JoinResponse
+      socket = connect(peer)
+      socket.read_timeout = Math.min(remaining, 5.seconds)
+      nonce, client_nonce = send_identity(socket, action)
+      result = JoinResult.from_value?(socket.read_byte || raise IO::EOFError.new) || raise IO::Error.new("Unknown join result")
+      len = socket.read_bytes Int32, Codec::Format
+      raise IO::Error.new("Invalid join reply length") unless 0 <= len <= MAX_ADDRESS
+      response = JoinResponse.new(result, socket.read_string(len))
+      mac = Bytes.new(MAC_SIZE)
+      socket.read_fully(mac)
+      unless Crypto::Subtle.constant_time_compare(mac, join_mac(nonce, client_nonce, @id, action, response))
+        raise AuthError.new("Invalid join response")
+      end
+      response
+    ensure
+      socket.try &.close rescue nil
+    end
+
+    private def answer_join(socket, nonce, client_nonce, id, address, action) : Nil
+      handler = @on_join || raise AuthError.new("Join unavailable")
+      response = handler.call(id, address, action)
+      socket.write_byte Reply::Ok.value
+      socket.write_byte response.result.value
+      Codec.write_str socket, response.detail
+      socket.write join_mac(nonce, client_nonce, id, action, response)
+    end
+
+    private def join_mac(nonce, client_nonce, id, action, response) : Bytes
+      mac("join-reply-#{action.value}-#{response.result.value}", nonce, client_nonce, id, response.detail)
+    end
+
     # The label keeps a client's MAC from being reflected as a server's, the
     # nonces bind both to this connection
-    private def client_mac(server_nonce : Bytes, client_nonce : Bytes, id : Int32, address : String) : Bytes
-      mac("client", server_nonce, client_nonce, id, address)
+    private def client_mac(server_nonce : Bytes, client_nonce : Bytes, id : Int32, address : String, action : JoinAction?) : Bytes
+      mac(action ? "join-#{action.value}" : "client", server_nonce, client_nonce, id, address)
     end
 
     private def server_mac(client_nonce : Bytes, server_nonce : Bytes, id : Int32) : Bytes

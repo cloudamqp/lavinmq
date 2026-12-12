@@ -11,7 +11,7 @@ private def with_cluster_api(&)
     config.clustering = true
     config.clustering_bind = "127.0.0.1"
     config.clustering_coordination_port = port
-    config.clustering_seeds = "127.0.0.1:#{port}"
+    config.clustering_backend = LavinMQ::ClusteringBackend::Builtin
     config.clustering_secret = "cluster-api-spec"
     config.clustering_election_timeout = 300
     config.clustering_heartbeat_interval = 50
@@ -23,6 +23,7 @@ private def with_cluster_api(&)
     service = SpecService.new { serving.send nil }
     runner.bind
     spawn(name: "cluster api spec") { runner.run(service) }
+    runner.bootstrap_cluster(false).should be_nil
     select
     when serving.receive
     when timeout(5.seconds)
@@ -96,6 +97,7 @@ describe LavinMQ::HTTP::ClusterController do
 
       http.post("/api/cluster/members", body: "{}").status_code.should eq 400
       http.post("/api/cluster/members", body: %({"address":"127.0.0.1:1"})).status_code.should eq 409 # unreachable
+      http.post("/api/cluster/members", body: %({"address":"#{learner}","node_id":"26"})).status_code.should eq 409
       http.post("/api/cluster/members", body: %({"address":"#{learner}"})).status_code.should eq 201
       http.post("/api/cluster/members", body: %({"address":"#{learner}"})).status_code.should eq 409
       members = JSON.parse(http.get("/api/cluster").body)["members"].as_a
@@ -114,7 +116,7 @@ describe LavinMQ::HTTP::ClusterController do
     end
   end
 
-  it "defaults a new member's port to 5680 like the seeds', and refuses a malformed address with 400" do
+  it "defaults a new member's port to 5680 and refuses a malformed address with 400" do
     with_cluster_api do |http, _|
       response = http.post("/api/cluster/members", body: %({"address":"127.0.0.1"}))
       response.status_code.should eq 409 # nothing answers the raft handshake there

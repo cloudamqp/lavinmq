@@ -440,16 +440,10 @@ module LavinMQ
       @[EnvOpt("LAVINMQ_CLUSTERING_BIND")]
       property clustering_bind = "127.0.0.1"
 
-      @[CliOpt("", "--clustering-backend=BACKEND", "Leader election backend, etcd or builtin (default: builtin when seeds are set, else etcd)", ->parse_clustering_backend(String), section: "clustering")]
+      @[CliOpt("", "--clustering-backend=BACKEND", "Leader election backend, etcd or builtin (default: etcd)", ->parse_clustering_backend(String), section: "clustering")]
       @[IniOpt(ini_name: backend, section: "clustering", transform: ->parse_clustering_backend(String), reloadable: false)]
       @[EnvOpt("LAVINMQ_CLUSTERING_BACKEND", ->parse_clustering_backend(String))]
-      # Nil when not configured, see Config#clustering_backend
-      property clustering_backend : ClusteringBackend? = nil
-
-      @[CliOpt("", "--clustering-seeds=ADDRESSES", "Comma separated coordination addresses (port defaults to 5680) to form or join a cluster with: all nodes of a new cluster, or any member when joining, builtin backend only", section: "clustering")]
-      @[IniOpt(ini_name: seeds, section: "clustering", reloadable: false)]
-      @[EnvOpt("LAVINMQ_CLUSTERING_SEEDS")]
-      property clustering_seeds = ""
+      property clustering_backend = ClusteringBackend::Etcd
 
       @[CliOpt("", "--clustering-coordination-port=PORT", "Listen for leader election traffic on this port, builtin backend only (default: 5680)", section: "clustering")]
       @[IniOpt(ini_name: coordination_port, section: "clustering", reloadable: false)]

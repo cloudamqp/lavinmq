@@ -27,7 +27,7 @@ member:
       description: Clustering id (base 36), what identifies the node. Its address may change.
     role:
       type: string
-      description: pending until the cluster has a membership, before its first leader.
+      description: A new node is pending until bootstrapped or added to a cluster.
       enum:
       - voter
       - learner
@@ -52,6 +52,9 @@ AddClusterMemberRequestBody:
     address:
       type: string
       description: Coordination address of the node to add, host:port; the port defaults to 5680.
+    node_id:
+      type: string
+      description: Optional expected clustering id (base 36). Refuse the change if another node answers at the address.
 TransferLeadershipRequestBody:
   type: object
   properties:

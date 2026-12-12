@@ -17,31 +17,26 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   @transfer_requests = Channel(Transfer).new(1)
   @transfer_target : Int32? = nil
   @transfer_lock = Mutex.new
+  @forming = Atomic(Bool).new(false)
   # Whether this node took its broker data over from the etcd backend, so it
   # retires the etcd backend's ISR once it leads, see #retire_etcd_isr
+  @etcd_id : Int32?
   @retire_etcd_isr = Atomic(Bool).new(false)
 
   def initialize(config : Config, client_listeners : ClientListeners)
     FileSystem.mkdir_p config.data_dir
     storage = Raft::Storage.new(config.data_dir)
     state = load_state(storage)
-    has_data = Clustering.broker_data?(config.data_dir)
-    # The first start persists the node id. The log stays empty until
-    # the cluster elects its first leader.
-    no_log = state.snapshot_index == 0 && state.entries.empty?
-    etcd_id = EtcdRunner.stored_clustering_id(config) if has_data && no_log
+    @has_data = Clustering.broker_data?(config.data_dir)
+    @etcd_id = EtcdRunner.stored_clustering_id(config) if state.snapshot_index.zero? && state.entries.empty?
     super(config, state.node_id, client_listeners)
-    @retire_etcd_isr.set(true) if etcd_id
+    @retire_etcd_isr.set(true) if @etcd_id && @has_data
     @node = Raft::Node.new(storage,
       state: state,
       address: @config.clustering_coordination_address,
       uri: @advertised_uri,
-      seeds: @config.clustering_seed_addresses,
       election_timeout: @config.clustering_election_timeout.milliseconds,
-      heartbeat_interval: @config.clustering_heartbeat_interval.milliseconds,
-      has_data: has_data,
-      etcd_id: etcd_id,
-      etcd_isr: -> { self.class.etcd_isr(config) })
+      heartbeat_interval: @config.clustering_heartbeat_interval.milliseconds)
     # Disconnect removed members even if the broker is already running.
     @node.on_member_removed { |id| @replicator.get.try &.drop_follower(id) }
   end
@@ -72,10 +67,8 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     return if @stopping.get
     server = @coordination_listener.get || raise "Raft port not bound"
     @node.run(server, @config.clustering_secret)
-    # The node is up once it takes part in the cluster, not once the cluster
-    # has a leader: the first leader needs every seed up, and a node waiting
-    # to be added, or for a quorum, may wait for long. Starting the nodes one
-    # by one would otherwise never get past the first.
+    # Pending nodes must be reachable before an operator can add them.
+    Log.info { "Waiting for bootstrap_cluster or admission by an existing cluster" } unless @node.membership
     SystemD.notify_ready
     role_loop(service)
   end
@@ -315,8 +308,8 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     @node.status
   end
 
-  def add_learner(address : String) : Raft::MembershipError?
-    @node.add_learner(address)
+  def add_learner(address : String, expected_id : Int32? = nil) : Raft::MembershipError?
+    @node.add_learner(address, expected_id)
   end
 
   def promote(id : Int32) : Raft::MembershipError?
@@ -351,9 +344,44 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     @node.member?(node_id)
   end
 
-  # When several seeds have broker data and no Raft log, use their old
-  # etcd ids to determine whose data is current. An empty set means no ISR
-  # was recorded. A nil result asks Raft to retry.
+  # Bootstrap and join are mutually exclusive local operator actions.
+  private def form_cluster(& : -> String?) : String?
+    return "Cluster formation already in progress" if @forming.swap(true)
+    begin
+      yield
+    ensure
+      @forming.set(false)
+    end
+  end
+
+  def join_cluster(address : String, learner : Bool, timeout : Time::Span) : String?
+    peer = Config.coordination_address(address)
+    if error = Config.coordination_address_error(peer)
+      return "Address '#{peer}' #{error}"
+    end
+    form_cluster { @node.join_cluster(peer, learner, timeout) }
+  end
+
+  def bootstrap_cluster(use_existing_data : Bool) : String?
+    form_cluster { bootstrap(use_existing_data) }
+  end
+
+  # Only an operator on this node may select its data as authoritative.
+  # Check the final etcd ISR at bootstrap, never a value cached at startup.
+  private def bootstrap(use_existing_data : Bool) : String?
+    return "This node already has Raft state" if @node.membership
+    if @has_data && !use_existing_data
+      return "Broker data exists. Use --use-existing-data only if this copy is authoritative"
+    end
+    if id = @etcd_id
+      return "Missing broker data for this etcd node" unless @has_data
+      isr = self.class.etcd_isr(@config) || return "Cannot read the etcd ISR, retry when etcd is available"
+      return "This node is not in the etcd ISR" unless isr.includes?(id)
+    end
+    return "Cannot bootstrap a stopped node or one with Raft state" unless @node.bootstrap
+    nil
+  end
+
   protected def self.etcd_isr(config : Config) : Set(Int32)?
     key = "#{config.clustering_etcd_prefix}/isr"
     raw = Etcd.new(config.clustering_etcd_endpoints).get_once(key) || return Set(Int32).new

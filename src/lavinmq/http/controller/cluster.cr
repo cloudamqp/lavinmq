@@ -28,12 +28,14 @@ module LavinMQ
           cluster = require_cluster(context)
           body = parse_body(context)
           address = body["address"]?.try(&.as_s?).presence || bad_request(context, "Field 'address' is required")
-          # Like a seed's, the port defaults to 5680
           address = Config.coordination_address(address)
           if error = Config.coordination_address_error(address)
             bad_request(context, "address '#{address}' #{error}")
           end
-          change(context, cluster.add_learner(address), 201, address)
+          if raw = body["node_id"]?
+            id = raw.as_s?.try(&.to_i?(36)) || bad_request(context, "Invalid node_id")
+          end
+          change(context, cluster.add_learner(address, id), 201, address)
           context
         end
 

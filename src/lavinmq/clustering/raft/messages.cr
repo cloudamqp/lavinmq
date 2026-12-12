@@ -49,17 +49,8 @@ module LavinMQ::Clustering::Raft
     snapshot_index : Int64, snapshot_term : Int64, snapshot_isr : Set(Int32)?, entries : Array(Entry),
     snapshot_membership : Membership? = nil
 
-  # What a node without a log tells the seeds while there's no cluster yet,
-  # so they can agree on the first leader, see Core#bootstrap_choice.
-  # `has_data`: it has broker data. `etcd_id`: the clustering id it had with
-  # the etcd backend before a migration, to look up in its ISR.
-  # `seeds`: the clustering ids of the sender's seeds, itself included,
-  # nil until it has identified them all
-  record SeedInfo, from : Int32, term : Int64, last_index : Int64, has_data : Bool, etcd_id : Int32?,
-    seeds : Set(Int32)?
-
   alias Message = RequestVote | VoteResponse | AppendEntries | AppendResponse | InstallSnapshot | TimeoutNow |
-                  CatchUp | SeedInfo
+                  CatchUp
 
   module Codec
     extend self
@@ -128,19 +119,6 @@ module LavinMQ::Clustering::Raft
         write_isr io, msg.snapshot_isr
         write_entries io, msg.entries
         write_membership io, msg.snapshot_membership
-      in SeedInfo
-        io.write_byte 8u8
-        io.write_bytes msg.from, Format
-        io.write_bytes msg.term, Format
-        io.write_bytes msg.last_index, Format
-        io.write_byte msg.has_data ? 1u8 : 0u8
-        if etcd_id = msg.etcd_id
-          io.write_byte 1u8
-          io.write_bytes etcd_id, Format
-        else
-          io.write_byte 0u8
-        end
-        write_isr io, msg.seeds
       end
     end
 
@@ -176,11 +154,6 @@ module LavinMQ::Clustering::Raft
       when 7
         CatchUp.new(from, term, io.read_bytes(Int64, Format),
           io.read_bytes(Int64, Format), read_isr(io), read_entries(io, size), read_membership(io))
-      when 8
-        last_index = io.read_bytes(Int64, Format)
-        has_data = read_bool(io)
-        etcd_id = read_bool(io) ? io.read_bytes(Int32, Format) : nil
-        SeedInfo.new(from, term, last_index, has_data, etcd_id, read_isr(io))
       else
         raise IO::Error.new("Unknown raft message type #{type}")
       end

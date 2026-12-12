@@ -720,6 +720,29 @@ class LavinMQCtl
     output JSON.parse(resp.body).as_h
   end
 
+  @[Cmd("Create a single-voter cluster on this pending node via its local control socket", "[--use-existing-data]", section: "Cluster")]
+  @[Opt("--use-existing-data", "Confirm this node holds the authoritative broker data", options: "use_existing_data", value: "true")]
+  private def bootstrap_cluster
+    abort @banner unless ARGV.empty?
+    abort "Bootstrap requires a local control socket" if @options["host"]? || @options["uri"]? || @options["hostname"]?
+    existing = @options.has_key?("use_existing_data")
+    resp = http.post "/api/cluster/bootstrap?use_existing_data=#{existing}", @headers
+    handle_response(resp, 204)
+  end
+
+  @[Cmd("Join a cluster or reconnect to a member at its Raft coordination address", "<address> [--learner] [--timeout=seconds]", section: "Cluster")]
+  @[Opt("--learner", "Leave this node as a non-voting learner", options: "learner", value: "true")]
+  @[Opt("--timeout=seconds", "How long to wait for synchronization (60)", options: "timeout")]
+  private def join_cluster
+    address = ARGV.shift?
+    abort @banner unless address && ARGV.empty?
+    abort "Join requires a local control socket" if @options["host"]? || @options["uri"]? || @options["hostname"]?
+    timeout = (@options["timeout"]? || "60").to_i?
+    abort "Expected a positive timeout" unless timeout && timeout > 0
+    params = URI::Params.encode({"address" => address, "learner" => @options.has_key?("learner").to_s, "timeout" => timeout.to_s})
+    handle_response(http.post("/api/cluster/join?#{params}", @headers), 204)
+  end
+
   @[Cmd("Add a node, by its coordination address, to the cluster as a non-voting learner", "<address>", section: "Cluster")]
   private def add_cluster_member
     address = ARGV.shift?

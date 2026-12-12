@@ -2,10 +2,10 @@
 
 LavinMQ supports multi-node clustering with leader-based replication. Leader election and the in-sync replica set (ISR) are kept by one of two backends:
 
-- **`builtin`** (when `seeds` are set) — the nodes elect the leader themselves with a built-in [Raft](https://raft.github.io/) implementation, no external coordination service is needed. Recommended for new clusters.
-- **`etcd`** (otherwise) — an external [etcd](https://etcd.io/) cluster does leader election and stores the ISR. Kept so that existing clusters keep working unchanged when upgraded; they can [migrate to the builtin backend](#migrating-from-etcd-to-the-builtin-backend) when convenient.
+- **`builtin`** — the nodes elect the leader themselves with a built-in [Raft](https://raft.github.io/) implementation, no external coordination service is needed. Recommended for new clusters.
+- **`etcd`** — an external [etcd](https://etcd.io/) cluster does leader election and stores the ISR. Kept so that existing clusters keep working unchanged when upgraded; they can [migrate to the builtin backend](#migrating-from-etcd-to-the-builtin-backend) when convenient.
 
-The backend follows from the config: setting `seeds`, which the builtin backend requires and etcd ignores, selects it. `backend = etcd` or `backend = builtin` in `[clustering]` overrides that, e.g. to keep etcd while `seeds` are already in place for a migration. A node never switches backend while it runs. The backend in effect is logged at startup (`Clustering backend: builtin`), shown as `clustering.backend` in `GET /api/overview`, and as the `clustering_backend` label of the `lavinmq_identity_info` metric.
+Set `backend = builtin` for new clusters. Omitting `backend` selects etcd. A node never switches backend while it runs. The backend in effect is logged at startup (`Clustering backend: builtin`), shown as `clustering.backend` in `GET /api/overview`, and as the `clustering_backend` label of the `lavinmq_identity_info` metric.
 
 ## Architecture
 
@@ -26,13 +26,12 @@ enabled = true
 bind = 0.0.0.0
 port = 5679
 advertised_uri = tcp://node1.example.com:5679
-seeds = node1.example.com,node2.example.com,node3.example.com
+backend = builtin
 password = replace-with-your-shared-secret
 ```
 
-- `seeds` are the coordination addresses to form or join a cluster with. The port defaults to `5680`; set it explicitly for a member using another port, e.g. `node1.example.com:5690`. IPv6 addresses use brackets, e.g. `[::1]` or `[::1]:5690`. The default seed port is independent of this node's `coordination_port`. When a new cluster is started, list every node: the first leader makes them its voters, so the list sets the quorum. A node joining an existing cluster only needs one member. A node can be listed under any name that reaches it, e.g. its short hostname or IP address: it recognizes itself when it connects to that seed, and doesn't count it as another voter. Once a node has the membership from the raft log, that is used, and `seeds` are only read again when starting from scratch. Three or five voters are recommended: a cluster of `N` voters keeps working with `(N - 1) / 2` of them down. `seeds` is required, so that a node left out of the config doesn't silently form a cluster of its own; a single node cluster lists only its own address.
 - `advertised_uri` is the URI followers replicate from, and its host is where they forward clients to: `tcp://hostname:port` when `bind` is all interfaces (`::` or `0.0.0.0`), otherwise `tcp://bind:port`.
-- Other nodes reach this node's coordination port at the host of `advertised_uri` with `coordination_port`, so nodes sharing a host each need their own `coordination_port`. Use a stable name in `advertised_uri`: if the address changes, e.g. with the hostname of a recreated container, and that happens to most nodes at once, the cluster is without a leader for a few election timeouts (see [Changing a node's address](#changing-a-nodes-address)).
+- Other nodes reach this node's coordination port at the host of `advertised_uri` with `coordination_port`, so nodes sharing a host each need their own `coordination_port`. Use a stable name in `advertised_uri`: if the address changes, e.g. with the hostname of a recreated container, and that happens to most nodes at once, you may need to reconnect the voters manually (see [Changing a node's address](#changing-a-nodes-address)).
 - A password shared by all nodes is required. It authenticates both election traffic and followers replicating from the leader. Set `password` in `[clustering]`, `LAVINMQ_CLUSTERING_PASSWORD`, or `--clustering-password`. CLI overrides environment, which overrides the config file. The password must be nonempty and at most 255 bytes. Protect any config file or environment containing the password; command-line passwords may be visible in process listings.
 - Alternatively, put the password in a file and point `password_file` at it. If both `password` and `password_file` are set, the file takes precedence. Mode `0600` is recommended; startup warns if the file is accessible by group or others, but still loads it. An unreadable or missing file still prevents startup.
 
@@ -40,8 +39,8 @@ password = replace-with-your-shared-secret
   openssl rand -base64 32 > /etc/lavinmq/clustering_password  # copy the same file to every node
   chown lavinmq: /etc/lavinmq/clustering_password && chmod 600 /etc/lavinmq/clustering_password
   ```
-- The coordination listener binds to the same address as `bind`. Since that defaults to `127.0.0.1`, set `bind` to `0.0.0.0`, `::` or an address the other nodes can reach: startup is refused when `bind` is a loopback address and a seed is on another host.
-- A new cluster elects its first leader once every node in `seeds` is up, see [Forming a cluster](#forming-a-cluster).
+- The coordination listener binds to the same address as `bind`. Since that defaults to `127.0.0.1`, set `bind` to `0.0.0.0`, `::` or an address the other nodes can reach.
+- Start the nodes in any order, then [form the cluster](#forming-a-cluster) once.
 
 ### etcd backend
 
@@ -55,7 +54,7 @@ etcd_endpoints = etcd1:2379,etcd2:2379,etcd3:2379
 etcd_prefix = lavinmq
 ```
 
-The builtin backend's options (`seeds`, `password`, `password_file`, `election_timeout`, ...) are ignored with the etcd backend.
+The builtin backend's options (`password`, `password_file`, `election_timeout`, ...) are ignored with the etcd backend.
 
 See [Configuration](configuration.md) for all clustering options.
 
@@ -128,19 +127,35 @@ A raft node keeps its clustering id in its election state (`.raft_state` in the 
 
 #### Forming a cluster
 
-A node without election state (`.raft_state` in the data dir) doesn't know whether its broker data is current, e.g. when the cluster is new or was just migrated from etcd. So the first leader is agreed on by the seeds, once every node in `seeds` is up and has told the others that it has no election state either:
+A new node starts **pending**. It listens for coordination traffic and reports ready to systemd, but it cannot vote, become leader or serve clients. This also applies to a single node and to a replacement with an empty data directory. Existing members restart from `.raft_state` without any provisioning commands.
 
-A data dir has broker data when it holds `schema_version`, `vhosts.json`, `users.json` or a vhost's directory. Other entries, like the `lost+found` of a newly formatted volume, don't count.
+**Bootstrap exactly one node.** On the machine chosen to hold the initial data, run the following over its local control socket. Give each node a distinct `control_unix_path` if they share a host and select it with `--control-unix-path`.
 
-- If no node has broker data, the one with the lowest clustering id becomes leader.
-- If one node has broker data, it becomes leader, and the others sync it.
-- If several have broker data, and any of them was on the etcd backend (it has a `.clustering_id` file), the seeds read the etcd backend's ISR, see [Migrating from etcd to the builtin backend](#migrating-from-etcd-to-the-builtin-backend), and one of those in it becomes leader. They read it once all of them are up, and again every 5 seconds while etcd doesn't answer. If none was on etcd, there's no ISR in etcd, or none of them is in it, nothing tells whose data is current, so no node becomes leader, and they log a warning. Keep the data dir of the node to lead and empty those of the others (they sync from the leader anyway), or point `etcd_endpoints` at the old etcd cluster.
+```sh
+lavinmqctl bootstrap_cluster
+```
 
-A node with election state never takes part, and while a seed is down, or has election state, no first leader is elected: the cluster may already exist. A node with an empty data dir never becomes leader while another seed has data, so replaced nodes can't outvote the one with the data and make it sync their empty state. A cluster of a single node elects itself right away.
+This persists a single-voter membership and starts the broker. A second bootstrap on that node is refused. Bootstrapping another pending node would create a separate cluster. Never bootstrap a replacement or use bootstrap on every deployment. For existing broker data, confirm the authoritative copy with `bootstrap_cluster --use-existing-data`. For an etcd cluster, follow the [migration procedure](#migrating-from-etcd-to-the-builtin-backend).
 
-A node tells systemd that it's ready (`Type=notify`) once it listens on the coordination port, not once the cluster has a leader, so `systemctl start lavinmq` returns on the first node of a new cluster while the other seeds are still down, and on a node that waits to be added or for a quorum. Whether it leads, follows a leader or waits for one is in its status line (`systemctl status lavinmq`) and in `cluster_status`.
+Once the first node serves, run the following on each joining machine, one at a time. Joining synchronizes broker data from the leader and can overwrite local data.
 
-Every node of a new cluster needs the same nodes in `seeds`. The seeds compare them, and while any node has others than the rest, also one that lists this node without being in its `seeds`, no first leader is elected, and they log a warning. Otherwise the nodes in the shorter list would form the cluster without the others, which would wait for a first leader forever. A node that was started after the cluster had formed can't be compared, so the members log a warning that it has them as a seed but isn't a member: add it with `add_cluster_member` (the warning is expected for a node joining that way). Until a node is in a cluster, `cluster_status` shows its role as `pending`.
+```sh
+lavinmqctl join_cluster node1.example.com
+```
+
+The command tells the local broker over its control socket to contact an existing member on its **coordination port** (default `5680`, or specify `node1.example.com:5690`). A follower directs it to the leader. Both sides authenticate with the shared clustering password. The HTTP management listener can be disabled and no administrator credentials are needed.
+
+The leader verifies the joining node at its advertised address and adds it as a learner. Once the learner is in the ISR and caught up in Raft, the leader promotes it. Use `--learner` to skip promotion or `--timeout=300` to allow more than the default 60 seconds for synchronization. Rerun the command to resume a pending promotion.
+
+Alternatively, manage each step from the leader over its control socket.
+
+```sh
+lavinmqctl add_cluster_member node2.example.com
+lavinmqctl cluster_status  # wait for in_isr and caught_up
+lavinmqctl promote_cluster_member node2.example.com
+```
+
+For high availability, provision three or five voters before routing client traffic. A single voter has no failover and a two-voter cluster needs both voters online. With three voters, the cluster can tolerate one failure once another voter is in sync.
 
 `lavinmqctl cluster_status` (or `GET /api/cluster`, followers proxy it to the leader) shows the leader, the ISR and how far each member has caught up. When there's no leader, `lavinmqctl cluster_status` run on a node without `--uri` answers over that node's control socket with its own view: its role and term, the leader if it has heard from one within the election timeout, and the committed ISR and membership it has.
 
@@ -152,10 +167,9 @@ Only an ISR member can become leader, so if all of them are lost for good, no le
 
 1. Check each remaining node's view with `lavinmqctl cluster_status` and pick the node with the most recent data, e.g. the one that was in the ISR most recently.
 2. Stop all remaining nodes.
-3. Set `seeds` on each of them to only the remaining nodes. The first leader needs all of them up, see [Forming a cluster](#forming-a-cluster).
-4. Delete `.raft_state` from the data dir of every remaining node, not only the chosen one: nodes with election state wouldn't vote for a node that isn't in their ISR.
-5. Empty the data dirs of the others, so the chosen node is the only one with broker data. They sync the broker data from it once it leads.
-6. Start them all, then add replacement nodes as described in [Relocating a replica](#relocating-a-replica).
+3. Isolate the lost nodes so they cannot return with old state. Back up the remaining data directories and keep the chosen broker data. Move its `.raft_state` and any old etcd `.clustering_id` out of the directory.
+4. Start only the chosen node with `backend = builtin` and run `lavinmqctl bootstrap_cluster --use-existing-data`.
+5. Start the others with empty data directories and add them as described in [Forming a cluster](#forming-a-cluster).
 
 ### etcd backend
 
@@ -166,28 +180,28 @@ If the leader fails, etcd coordinates leader election among ISR members. A faile
 The migration needs a short downtime: a cluster can't serve with both backends, so it's down from when the leader stops until the builtin backend has elected its first leader.
 
 1. Stop all nodes, the followers first and the leader last, so the etcd ISR lists only the node with the most recent data.
-2. Add `seeds` (every node, which selects the builtin backend) and `password` (or `password_file`) to every node's config and open the coordination port between the nodes. Keep `etcd_endpoints` and `etcd_prefix` on every node, and etcd running, until the cluster has elected its first leader.
-3. Start all nodes. Once all of them are up the seeds read `{etcd_prefix}/isr` from etcd, and a node in it becomes the first leader, see [Forming a cluster](#forming-a-cluster). The others sync from it.
-4. Remove `etcd_endpoints` and `etcd_prefix`, the builtin backend doesn't use them once it has a leader.
+2. Configure `backend = builtin` and the same `password` (or `password_file`) on every node. Open the coordination port between nodes. Keep `etcd_endpoints` and `etcd_prefix` configured and etcd running.
+3. Start the former leader and run `lavinmqctl bootstrap_cluster --use-existing-data` on it. The command checks its `.clustering_id` against the final ISR in etcd. If etcd is unavailable or the node is outside the ISR, bootstrap is refused. Resolve the cause and retry.
+4. Start the other nodes and join them one at a time as described in [Forming a cluster](#forming-a-cluster). After verifying the migration marker in etcd, remove `etcd_endpoints` and `etcd_prefix`.
 
 The first leader replaces `{etcd_prefix}/isr` with a marker, as the ISR in etcd is stale from then on. A node started with the etcd backend refuses to start while the marker is there, also on 2.11 and 2.12, instead of trusting that ISR and losing messages confirmed after the migration. While etcd doesn't answer, the leader retries every 5 seconds and logs a warning once.
 
 The followers can also be switched one at a time, each restarted with the builtin backend's config, and the leader last. They wait for the first leader without replicating, so until the leader is switched it's the only node with the latest data, and there's no failover. The downtime is the same: the leader's restart.
 
-Without etcd, empty the data dirs of all nodes but the former leader before starting them. Until the other nodes have synced, the first leader is the only one that can lead, so if it goes down the cluster waits for it to come back.
+Until another in-sync replica has been promoted, the first leader is the only node that can lead.
 
-To roll back to etcd, stop all nodes the same way, followers first and the leader last. Delete the marker in `{etcd_prefix}/isr` (`etcdctl del lavinmq/isr`). Remove `seeds`, or set `backend = etcd`, on every node and delete `.raft_state` from the data dirs: the etcd backend refuses to start with a `.raft_state` that has a coordination log, as a later migration back would trust the ISR in that log, which is stale once the etcd backend has served. Then start the former leader first, and the other nodes once it has been elected.
+To roll back to etcd, stop all nodes the same way, followers first and the leader last. Delete the marker in `{etcd_prefix}/isr` (`etcdctl del lavinmq/isr`). Set `backend = etcd` on every node and delete `.raft_state` from the data dirs: the etcd backend refuses to start with a `.raft_state` that has a coordination log, as a later migration back would trust the ISR in that log, which is stale once the etcd backend has served. Then start the former leader first, and the other nodes once it has been elected.
 
 ### Changing the cluster membership
 
-With the builtin backend the membership is kept in the coordination log, so nodes are added, promoted and removed at runtime with the operations below. Editing `seeds` doesn't change the membership: they're only used to start a new cluster and to let a joining node find it. If they differ from the committed membership, the node logs that it uses the membership.
+The builtin backend keeps membership in the coordination log. Add, promote and remove nodes at runtime with the operations below.
 
 Changes are made one server at a time and only on the leader, and the leader only has one uncommitted change at a time (a second one gets `409`). A node can be:
 
 - a **learner**: it gets the coordination log and replicates broker data like a follower, so it can end up in the ISR, but it doesn't vote, count towards commit or quorum, or campaign. Adding one doesn't change the quorum.
 - a **voter**: a promoted learner. It can only be promoted once it is in the ISR (has the broker data) and has caught up in the coordination log.
 
-Nodes are identified by the clustering id in their `.raft_state`, the membership records where to reach each of them. `add_cluster_member` takes the new node's coordination address (the port defaults to 5680, as in `seeds`) and asks the node for its id, so the node must be running. The other operations take either the address or the id (as shown by `cluster_status`).
+Nodes are identified by the clustering id in their `.raft_state`, the membership records where to reach each of them. `add_cluster_member` takes the new node's coordination address (the port defaults to 5680) and asks the node for its id, so the node must be running. The other operations take either the address or the id (as shown by `cluster_status`).
 
 Removing a node also removes it from the ISR in the same entry, so a removed node that missed it can still never win an election. The leader can't be removed, transfer leadership first. Non-members are refused when they try to replicate broker data, and a removed node's replication connection is closed.
 
@@ -201,7 +215,7 @@ The operations are available in `lavinmqctl` (`cluster_status`, `add_cluster_mem
 
 To move a replica from node A to a new node D:
 
-1. Start D with `seeds` listing at least one existing member and the same shared password. It doesn't campaign with an empty log, as the members have election state. **Don't** list only D in `seeds`, a node that is its only seed starts a new cluster of its own.
+1. Start D with `backend = builtin` and the same shared password. Leave it pending.
 2. `lavinmqctl add_cluster_member <D>`. D gets the coordination log and syncs the broker data. `cluster_status` shows `in_isr` for D when it is done.
 3. `lavinmqctl promote_cluster_member <D>`.
 4. `lavinmqctl transfer_leadership --target <D> --wait` if A is the leader. A continues as a follower.
@@ -211,9 +225,17 @@ To move a replica from node A to a new node D:
 
 To give a node a new address but keep its data dir, restart it with the new `advertised_uri`. When it connects from there, the leader makes it a learner at the new address and promotes it back once it has synced and caught up again. Meanwhile the cluster has one voter less: in a three node cluster the other two must both be up. A node at a new address doesn't campaign until the leader has moved it.
 
-Moving a voter takes a majority of the voters at their old addresses, so if most of them come back at new addresses together, e.g. after changing `coordination_port` on every node or when the hostnames change and `advertised_uri` isn't set, no leader can be elected the normal way. The nodes find each other through `seeds`, so set them to the new addresses on every node first. After three election timeouts without a leader the nodes count each other's votes wherever they are and log a warning that they do. The leader elected then records the new addresses in the membership, without demoting anyone, and the normal rules apply again. Until then the cluster is unavailable, about four election timeouts (6 s by default) plus the election itself, so prefer moving one node at a time.
+If most voters change addresses together, they may have no way to find each other. Keep each node's original data directory. Pick a voter in the ISR and run the following on every other voter, using the chosen voter's **new** coordination address.
 
-That shortcut trusts that a node connecting from a new address with a known clustering id is that node, moved, and not a copy of its data dir running next to the original. Never run a node and a copy of it at the same time; with a leader around the copy is refused, but without one for long enough both could be counted. If the cluster still doesn't elect a leader, for example because the nodes in the ISR are gone, see [Recovering when no ISR member can come back](#recovering-when-no-isr-member-can-come-back).
+```sh
+lavinmqctl join_cluster node1.example.com:5690
+```
+
+Existing voters can reconnect before there is a leader. Both nodes must recognize each other's clustering ids. The command supplies a temporary address and returns before the election completes. Repeat it after a restart if the new addresses haven't been committed yet.
+
+After three election timeouts without a leader, voters accept votes from known members at their new addresses. An election still requires a majority of the original voters and an eligible candidate. The elected leader records the new addresses in the coordination log. Check `lavinmqctl cluster_status` before resuming maintenance.
+
+Address recovery assumes that a node connecting from a new address with a known clustering id is that node, moved, and not a copy of its data dir running next to the original. Never run a node and a copy of it at the same time; with a leader around the copy is refused, but without one for long enough both could be counted. If the cluster still doesn't elect a leader, for example because the nodes in the ISR are gone, see [Recovering when no ISR member can come back](#recovering-when-no-isr-member-can-come-back).
 
 Copying a data dir to start another node also copies its clustering id. While the original is connected, the copy is refused with a log about a clustering id conflict. Delete `.raft_state` on the copy to give it an id of its own, then add it as a new node. If the original is down, the copy is taken for the node having moved, and the original is refused when it comes back.
 
@@ -257,6 +279,8 @@ A load balancer in front of every node can send its own PROXY header (e.g. HAPro
 The leader accepts the header from a follower that has authenticated for replication, whether or not the follower is listed in `proxy_protocol_trusted_sources`. A follower forwards as soon as it knows the leader, so until it has authenticated the leader closes the AMQP and MQTT connections it forwards, and their clients have to reconnect: after a failover until the follower has reconnected (a new leader accepts followers before clients), while a starting follower checksums its data files before it connects, and for as long as replication can't authenticate, e.g. with a wrong `password` or an unreachable replication port.
 
 ## Security
+
+The clustering password authorizes a node to request membership and promotion for itself through the coordination port. Use a unique secret per cluster and restrict access to that port to trusted nodes. Removing a member does not revoke its knowledge of the shared password.
 
 With the builtin backend, nodes authenticate each other with the shared password from `password` or `password_file`: both coordination connections and followers connecting to the leader's replication port answer an HMAC-SHA256 challenge, so the password is never sent over the network. A raft follower refuses to authenticate to a leader that only speaks the older replication protocol, which sent the password in clear text.
 

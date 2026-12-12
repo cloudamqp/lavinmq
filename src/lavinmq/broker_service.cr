@@ -39,7 +39,9 @@ module LavinMQ
     # connections to the local protocol servers or forward them to the leader.
     def initialize(@config : Config, @runner : Runner, @client_listeners : ClientListeners)
       runner = @runner
-      @control_socket = HTTP::ControlSocket.new(@config.control_unix_path, -> { runner.cluster_status })
+      @control_socket = HTTP::ControlSocket.new(@config.control_unix_path, -> { runner.cluster_status },
+        ->(existing : Bool) { runner.bootstrap_cluster(existing) },
+        ->(addr : String, learner : Bool, timeout : Time::Span) { runner.join_cluster(addr, learner, timeout) })
       @metrics_server = HTTP::MetricsServer.new(@runner) unless @config.metrics_http_port == -1
       if @config.tls_configured?
         @amqp_tls_context = create_tls_context
