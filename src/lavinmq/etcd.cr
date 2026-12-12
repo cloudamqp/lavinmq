@@ -11,7 +11,7 @@ module LavinMQ
 
     record Endpoint, host : String, port : Int32, auth : String?, tls : Bool
     record Connection, socket : IO, tcp : TCPSocket, address : String, auth : String?
-    record ElectionLeader, election : String, key : String, lease : Int64
+    record ElectionLeader, election : String, key : String, lease : Int64, rev : Int64
 
     @endpoints : Array(Endpoint)
 
@@ -63,7 +63,7 @@ module LavinMQ
     end
 
     def put_if_election_leader(key, value, leader : ElectionLeader) : String?
-      compare = %({"target":"LEASE","result":"EQUAL","key":"#{Base64.strict_encode leader.key}","lease":"#{leader.lease}"})
+      compare = %({"target":"CREATE","result":"EQUAL","key":"#{Base64.strict_encode leader.key}","create_revision":"#{leader.rev}"})
       put = %({"requestPut":{"key":"#{Base64.strict_encode key}","value":"#{Base64.strict_encode value}","prev_kv":true}})
       json = post("/v3/kv/txn", %({"compare":[#{compare}],"success":[#{put}]}))
       raise StaleLeadership.new(leader.election) unless json["succeeded"]?.try(&.as_bool)
@@ -136,7 +136,7 @@ module LavinMQ
     def election_campaign(name, value, lease = 0i64) : ElectionLeader
       body = %({"name":"#{Base64.strict_encode name}", "value":"#{Base64.strict_encode value}","lease":"#{lease}"})
       json = post("/v3/election/campaign", body: body)
-      ElectionLeader.new(name, Base64.decode_string(json.dig("leader", "key").as_s), json.dig("leader", "lease").as_s.to_i64)
+      ElectionLeader.new(name, Base64.decode_string(json.dig("leader", "key").as_s), json.dig("leader", "lease").as_s.to_i64, json.dig("leader", "rev").as_s.to_i64)
     end
 
     # Campaign for an election
