@@ -243,9 +243,11 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   end
 
   def schedule_transfer(transfer : Transfer) : Nil
-    return if stale?(transfer)
-    return if @transfer_requests.try_send?(transfer)
-    Log.warn { "A step down is already pending, not handing over to #{transfer.address}" }
+    unless stale?(transfer)
+      return if @transfer_requests.try_send?(transfer)
+      Log.warn { "A step down is already pending, not handing over to #{transfer.address}" }
+    end
+    # Not done, so its claim mustn't block the next request
     @transfer_lock.synchronize { @transfer_target = nil if @transfer_target == transfer.target }
   end
 

@@ -942,14 +942,16 @@ describe LavinMQ::Clustering::RaftRunner do
       cluster.start_all
       leader = cluster.next_leader
       other = cluster.runners.find! { |c| c != leader }
-      term = leader.node.status.should_not(be_nil).term
+      # The ISR the replicator keeps, as it would overwrite one set here while
+      # followers sync
+      wait_for(10.seconds) { leader.node.committed_isr == cluster.runners.map(&.id).to_set }
+      claimed = leader.request_transfer(cluster.address(other)).as(LavinMQ::Clustering::RaftRunner::Transfer)
       # As when a request raced with losing leadership and this node leads again
-      leader.schedule_transfer(LavinMQ::Clustering::RaftRunner::Transfer.new(other.id, cluster.address(other), term - 1))
+      leader.schedule_transfer(claimed.copy_with(term: claimed.term - 1))
       receive_within(cluster.demotions, 1.second).should be_nil
       leader.node.leader?.should be_true
-      # and it doesn't get in the way of one requested now. The ISR the
-      # replicator keeps, as it would overwrite one set here while followers sync.
-      wait_for(10.seconds) { leader.node.committed_isr == cluster.runners.map(&.id).to_set }
+      # and its claim is released, so it doesn't get in the way of one
+      # requested now
       plan = leader.request_transfer(cluster.address(other))
       plan.should be_a(LavinMQ::Clustering::RaftRunner::Transfer)
       plan = plan.as(LavinMQ::Clustering::RaftRunner::Transfer)
