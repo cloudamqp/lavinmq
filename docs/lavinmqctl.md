@@ -94,12 +94,23 @@ When the password is left out, `add_user`, `change_password` and `hash_password`
 | `export_definitions` | Export all definitions as JSON |
 | `import_definitions <file>` | Import definitions from a JSON file |
 
+### Cluster (builtin backend)
+
+Run against the leader, or any node with `--uri`, followers proxy the requests to the leader. Addresses are the nodes' coordination addresses (`host:port`). See [clustering](clustering.md#changing-the-cluster-membership).
+
+| Command | Description |
+|---------|-------------|
+| `cluster_status` | Show the leader and the members: role, whether in the ISR, how far they have caught up (with the etcd backend: the followers) |
+| `add_cluster_member <address>` | Add a running node, by its coordination address, as a non-voting learner |
+| `promote_cluster_member <address\|node_id>` | Make a learner that is in the ISR and has caught up a voter |
+| `remove_cluster_member <address\|node_id>` | Remove a node from the cluster |
+| `transfer_leadership [--target=<address\|node_id>] [--wait] [--timeout=<seconds>]` | Hand over leadership. `--wait` waits until the target is the serving leader, use `--uri` with a node that stays up |
+
 ### Server Control
 
 | Command | Description |
 |---------|-------------|
 | `status` | Display server status |
-| `cluster_status` | Display cluster status |
 | `stop_app` | Stop the AMQP broker |
 | `start_app` | Start the AMQP broker |
 | `definitions` | Generate definitions JSON from a data directory (offline, does not use API) |

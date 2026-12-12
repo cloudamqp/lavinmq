@@ -1,11 +1,48 @@
 require "lz4"
-require "../../src/lavinmq/clustering/client"
-require "../../src/lavinmq/clustering/server"
-require "../../src/lavinmq/clustering/etcd_coordinator"
+require "../../src/lavinmq/clustering/replication/client"
+require "../../src/lavinmq/clustering/replication/server"
+require "../../src/lavinmq/accept_loop"
+require "../../src/lavinmq/clustering/raft/node"
+
+# Specs that exercise replication without a runner own their TCP listeners.
+class LavinMQ::Clustering::Replication::Server
+  def listen(server : TCPServer) : Nil
+    spawn(name: "Close spec replication listener") do
+      when_fenced.receive
+      server.close
+    end
+    LavinMQ::AcceptLoop.each(server, "Spec replication listener") { |socket| accept(socket) }
+  end
+end
+
+class LavinMQ::Clustering::Raft::Node
+  def serving? : Bool
+    role.get.is_a?(Lead)
+  end
+end
+
+FREE_PORTS_HANDED_OUT = Set(Int32).new
+FREE_PORTS_LOCK       = Mutex.new
+
+# A TCP port that was free a moment ago, for something that binds it later.
+# Below the ephemeral port ranges (from 10000 on FreeBSD, 32768 on Linux,
+# 49152 on macOS), where the kernel picks ports for port 0 listeners and
+# outgoing connections, so that none of those takes it meanwhile.
+def free_port : Int32
+  loop do
+    port = Random.rand(2000..9999)
+    next unless FREE_PORTS_LOCK.synchronize { FREE_PORTS_HANDED_OUT.add?(port) }
+    begin
+      TCPServer.new("127.0.0.1", port).close
+      return port
+    rescue Socket::BindError
+    end
+  end
+end
 
 # Shared by the clustering client specs; `extend` it in the spec module.
 module ClusteringSpecHelper
-  class TestClient < LavinMQ::Clustering::Client
+  class TestClient < LavinMQ::Clustering::Replication::Client
     def sync_files_public(socket, lz4)
       sync_files(socket, lz4)
     end
@@ -93,7 +130,7 @@ module ClusteringSpecHelper
     config.data_dir = data_dir
     config.sync = sync
     config.metrics_http_port = -1
-    TestClient.new(config, 1, "password", proxy: false)
+    TestClient.new(config, 1, "password")
   end
 
   # Serve `rounds` passes of the file sync protocol (full_sync runs two).
@@ -140,11 +177,11 @@ class SpecClustering
   @stopped = false
 
   def initialize(@config : LavinMQ::Config, follower_data_dir : String)
-    @replicator = LavinMQ::Clustering::Server.new(config, NullCoordinator.new, 0)
+    @replicator = LavinMQ::Clustering::Replication::Server.new(config, NullCoordinator.new, 0)
     tcp_server = TCPServer.new("localhost", 0)
 
     @follower_config = @config.dup.tap &.data_dir = follower_data_dir
-    @repli = LavinMQ::Clustering::Client.new(@follower_config, 1, replicator.password, proxy: false)
+    @repli = LavinMQ::Clustering::Replication::Client.new(@follower_config, 1, replicator.password)
 
     spawn(replicator.listen(tcp_server), name: "repli server spec")
     spawn(name: "follow spec") do

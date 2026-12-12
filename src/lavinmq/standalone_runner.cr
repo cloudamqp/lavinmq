@@ -1,15 +1,25 @@
+require "./runner"
+
 module LavinMQ
-  class StandaloneRunner
-    # Yields to the block immediately, then blocks until stop is called.
-    def run(&)
-      yield
-      @stop_channel.receive?
+  class StandaloneRunner < Runner
+    @shutdown_done = Channel(Nil).new
+
+    def initialize(@client_listeners : ClientListeners)
     end
 
-    def stop
-      @stop_channel.close
+    def run(service : BrokerService) : Nil
+      return if @shutdown_done.closed?
+      if servers = service.start(nil)
+        @client_listeners.serve(*servers)
+      end
+      service.finish_startup
+      @shutdown_done.receive?
     end
 
-    @stop_channel = Channel(Nil).new
+    def shutdown(service : BrokerService) : Nil
+      service.close
+    ensure
+      @shutdown_done.close
+    end
   end
 end

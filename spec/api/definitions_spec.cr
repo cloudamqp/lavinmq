@@ -187,7 +187,7 @@ describe LavinMQ::GlobalDefinitions do
       begin
         with_amqp_server do |s|
           # Nothing has created an MQTT broker at this point, just like in
-          # Launcher#start where definitions are loaded before MQTT::Server
+          # BrokerService#start where definitions are loaded before MQTT::Server
           LavinMQ::GlobalDefinitions.import_from_file(tmpfile, s)
           exchange = s.vhosts["/"].mqtt_exchange
           exchange.bindings_details.map(&.binding_key.routing_key).should eq ["a/b"]

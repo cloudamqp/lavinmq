@@ -5,7 +5,7 @@ require "time"
 require "../src/lavinmq/message_store"
 
 class SpyReplicator
-  include LavinMQ::Clustering::Replicator
+  include LavinMQ::Clustering::Replication::Replicator
 
   getter registered_files = Hash(String, Symbol).new
   getter deleted_files = Set(String).new
@@ -47,16 +47,16 @@ class SpyReplicator
   def delete_dir(path : String)
   end
 
-  def followers : Array(LavinMQ::Clustering::Follower)
-    Array(LavinMQ::Clustering::Follower).new
+  def followers : Array(LavinMQ::Clustering::Replication::Follower)
+    Array(LavinMQ::Clustering::Replication::Follower).new
   end
 
-  def syncing_followers : Array(LavinMQ::Clustering::Follower)
-    Array(LavinMQ::Clustering::Follower).new
+  def syncing_followers : Array(LavinMQ::Clustering::Replication::Follower)
+    Array(LavinMQ::Clustering::Replication::Follower).new
   end
 
-  def all_followers : Array(LavinMQ::Clustering::Follower)
-    Array(LavinMQ::Clustering::Follower).new
+  def all_followers : Array(LavinMQ::Clustering::Replication::Follower)
+    Array(LavinMQ::Clustering::Replication::Follower).new
   end
 
   def isr_dirty? : Bool
@@ -76,9 +76,6 @@ class SpyReplicator
   end
 
   def close
-  end
-
-  def listen(server : TCPServer)
   end
 
   def clear
@@ -626,7 +623,7 @@ describe LavinMQ::MessageStore do
   end
 
   it "replicates a message written to a segment that was recreated at load" do
-    replicator = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, NullCoordinator.new, 0)
+    replicator = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, NullCoordinator.new, 0)
     begin
       # A zero-filled only segment, a zero-filled last segment, and two zero-filled last segments
       many = LavinMQ::Config.instance.segment_size * 5 // 2 // 1000
@@ -1112,7 +1109,7 @@ describe LavinMQ::MessageStore do
       File.open(File.join(dir, seg_file), "r+") { |f| f.write("abcd".to_slice) }
 
       # The store stays open, to be purged
-      replicator = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, NullCoordinator.new, 0)
+      replicator = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, NullCoordinator.new, 0)
       begin
         store = LavinMQ::MessageStore.new(dir, replicator)
         store.failed?.should be_true
@@ -1138,7 +1135,7 @@ describe LavinMQ::MessageStore do
       File.open(File.join(dir, seg_files[1]), "r+") { |f| f.write("abcd".to_slice) }
 
       # The store stays open, so that what was delivered can still be acked
-      replicator = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, NullCoordinator.new, 0)
+      replicator = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, NullCoordinator.new, 0)
       begin
         store = LavinMQ::MessageStore.new(dir, replicator)
         store.failed?.should be_true

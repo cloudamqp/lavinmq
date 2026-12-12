@@ -21,6 +21,7 @@ require "../src/lavinmq/amqp/server"
 require "../src/lavinmq/mqtt/server"
 require "../src/lavinmq/http/http_server"
 require "../src/lavinmq/http/metrics_server"
+require "../src/lavinmq/standalone_runner"
 require "http/client"
 require "amqp-client"
 require "./support/*"
@@ -60,16 +61,28 @@ class LavinMQ::Server
   # are collected with the (fresh per-spec) server, so no cleanup is needed.
   getter(amqp_server : LavinMQ::AMQP::Server) { LavinMQ::AMQP::Server.new(self, @config) }
   getter(mqtt_server : LavinMQ::MQTT::Server) { LavinMQ::MQTT::Server.new(self, @config) }
-  getter(http_server : LavinMQ::HTTP::Server) { LavinMQ::HTTP::Server.new(self, amqp_server, mqtt_server) }
+  getter(http_server : LavinMQ::HTTP::Server) { LavinMQ::HTTP::Server.new(self, amqp_server, mqtt_server, spec_runner) }
 
   # Close the spec-built servers (if any) before tearing down the stores, so
   # specs only have to close the server they were handed. HTTP first, since it
-  # holds references to the protocol servers (matches Launcher#stop order).
+  # holds references to the protocol servers (matches BrokerService#close_servers order).
   def close
     @http_server.try &.close
     @amqp_server.try &.close
     @mqtt_server.try &.close
     previous_def
+  end
+
+  # Closes the stores but leaves the protocol servers listening, for specs that
+  # reopen the stores with `restart_server`.
+  def stop
+    return if @closed.swap(true)
+    close_log_exchange
+    @persister.close
+    @vhosts.close
+    @replicator.try &.clear
+    @authenticator.cleanup
+    Fiber.yield
   end
 
   # Tear down the protocol servers so the next `#amqp_server`/`#mqtt_server`
@@ -373,10 +386,10 @@ def with_amqp_server(tls = false, replicator = nil,
   end
 end
 
-# Every method a Clustering::Replicator must answer, doing nothing. Specs that
+# Every method a Clustering::Replication::Replicator must answer, doing nothing. Specs that
 # need one behaviour subclass this and override that single method.
 class NoOpReplicator
-  include LavinMQ::Clustering::Replicator
+  include LavinMQ::Clustering::Replication::Replicator
 
   def register_file(path : String)
   end
@@ -408,16 +421,16 @@ class NoOpReplicator
   def delete_dir(path : String)
   end
 
-  def followers : Array(LavinMQ::Clustering::Follower)
-    Array(LavinMQ::Clustering::Follower).new
+  def followers : Array(LavinMQ::Clustering::Replication::Follower)
+    Array(LavinMQ::Clustering::Replication::Follower).new
   end
 
-  def syncing_followers : Array(LavinMQ::Clustering::Follower)
-    Array(LavinMQ::Clustering::Follower).new
+  def syncing_followers : Array(LavinMQ::Clustering::Replication::Follower)
+    Array(LavinMQ::Clustering::Replication::Follower).new
   end
 
-  def all_followers : Array(LavinMQ::Clustering::Follower)
-    Array(LavinMQ::Clustering::Follower).new
+  def all_followers : Array(LavinMQ::Clustering::Replication::Follower)
+    Array(LavinMQ::Clustering::Replication::Follower).new
   end
 
   def isr_dirty? : Bool
@@ -437,9 +450,6 @@ class NoOpReplicator
   end
 
   def close
-  end
-
-  def listen(server : TCPServer)
   end
 
   def clear
@@ -466,7 +476,7 @@ def with_http_server(authenticator : LavinMQ::Auth::Authenticator? = nil,
 end
 
 def serve_metrics(amqp_server, &)
-  h = LavinMQ::HTTP::MetricsServer.new(amqp_server)
+  h = LavinMQ::HTTP::MetricsServer.new(spec_runner, amqp_server)
   begin
     addr = h.bind_tcp("127.0.0.1", ENV.has_key?("NATIVE_PORTS") ? 15692 : 0)
     spawn(name: "metrics listen") { h.listen }
@@ -495,14 +505,72 @@ def with_metrics_server(file = __FILE__, line = __LINE__, &)
 end
 
 def with_follower_metrics_server(&)
-  # Passing nil for amqp_server wires up FollowerPrometheusController — the same path a real follower takes.
+  # Without a broker, the same as on a follower
   serve_metrics(nil) do |http|
     yield http
   end
 end
 
+# A runner for what only reads its cluster status and metrics
+def spec_runner : LavinMQ::StandaloneRunner
+  LavinMQ::StandaloneRunner.new(LavinMQ::ClientListeners.new(LavinMQ::Config.new))
+end
+
+# What a BrokerService that a spec stands in for is made with: it's never bound
+def spec_service_args : {LavinMQ::Config, LavinMQ::Runner, LavinMQ::ClientListeners}
+  config = LavinMQ::Config.new
+  {config, spec_runner, LavinMQ::ClientListeners.new(config)}
+end
+
+# A service that runs a block when started, *on_finish_startup* once
+# clients are handed to it, *on_stop* when stopped and *on_close* when closed.
+# It has no servers to hand clients to.
+class SpecService < LavinMQ::BrokerService
+  setter on_start : LavinMQ::Clustering::Replication::Replicator? -> Nil
+  property on_finish_startup : Proc(Nil)? = nil
+  property on_stop : Proc(Nil)? = nil
+  property on_close : Proc(Nil)? = nil
+
+  def initialize(&@on_start : LavinMQ::Clustering::Replication::Replicator? -> Nil)
+    super(*spec_service_args)
+  end
+
+  def start(replicator : LavinMQ::Clustering::Replication::Replicator?) : LavinMQ::ClientListeners::ProtocolServers?
+    @on_start.call(replicator)
+    nil
+  end
+
+  def finish_startup : Nil
+    @on_finish_startup.try &.call
+  end
+
+  def stop_broker : Nil
+    @on_stop.try &.call
+  end
+
+  def close : Nil
+    @on_close.try &.call
+  end
+end
+
+# A runner with only the replication client's metrics
+private class ClientMetricsRunner < LavinMQ::Runner
+  def initialize(@client : LavinMQ::Clustering::Replication::Client)
+  end
+
+  def run(service : LavinMQ::BrokerService) : Nil
+  end
+
+  def shutdown(service : LavinMQ::BrokerService) : Nil
+  end
+
+  def write_metrics(writer) : Nil
+    @client.write_metrics(writer)
+  end
+end
+
 def serve_follower_metrics(clustering_client, &)
-  h = LavinMQ::HTTP::MetricsServer.new(clustering_client: clustering_client)
+  h = LavinMQ::HTTP::MetricsServer.new(ClientMetricsRunner.new(clustering_client))
   begin
     addr = h.bind_tcp("127.0.0.1", ENV.has_key?("NATIVE_PORTS") ? 15692 : 0)
     spawn(name: "follower metrics listen") { h.listen }
