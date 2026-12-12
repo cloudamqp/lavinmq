@@ -17,6 +17,9 @@ module LavinMQ
     # Listed, but owned by ClientListeners, which accepts on them
     @adopted = Array(Socket::Server).new
     @tls_contexts = Hash(TCPServer, OpenSSL::SSL::Context::Server).new
+    # Guards @listeners, @adopted and @tls_contexts: a promotion adopts
+    # listeners while the HTTP API lists them
+    @listeners_lock = Mutex.new
     @closed = BoolChannel.new(false)
     @config : Config
     @listening = false
@@ -48,7 +51,7 @@ module LavinMQ
 
     def bind_tls(s : TCPServer, context : OpenSSL::SSL::Context::Server)
       bind(s)
-      @tls_contexts[s] = context
+      @listeners_lock.synchronize { @tls_contexts[s] = context }
       addr = s.local_address
       Log.info { "Bound #{@protocol} to #{addr} (TLS)" }
       addr
@@ -75,8 +78,11 @@ module LavinMQ
     # A listener ClientListeners owns, listed by #listeners. It hands this
     # server what it accepts, see #accept, and it's not closed with it.
     def adopt(s : Socket::Server) : Nil
-      @adopted << s
-      @listeners << s
+      @listeners_lock.synchronize do
+        return if closed? || @listeners.includes?(s)
+        @adopted << s
+        @listeners << s
+      end
     end
 
     # A connection accepted on an adopted listener, over TLS with *tls*
@@ -90,14 +96,14 @@ module LavinMQ
     end
 
     def listen : Nil
-      sockets = start_listening
+      sockets, tls_contexts = start_listening
       begin
         WaitGroup.wait do |wg|
           sockets.each do |socket|
             wg.spawn(name: "#{@protocol} listener") do
               case socket
               when TCPServer
-                if context = @tls_contexts[socket]?
+                if context = tls_contexts[socket]?
                   listen_tls(socket, context)
                 else
                   listen_tcp(socket)
@@ -116,19 +122,24 @@ module LavinMQ
     end
 
     private def bind(s : Socket::Server)
-      raise "Can't add socket to running #{@protocol} server" if listening?
-      raise "Can't add socket to closed #{@protocol} server" if closed?
+      @listeners_lock.synchronize do
+        raise "Can't add socket to running #{@protocol} server" if listening?
+        raise "Can't add socket to closed #{@protocol} server" if closed?
 
-      @listeners << s unless @listeners.includes?(s)
+        @listeners << s unless @listeners.includes?(s)
+      end
     end
 
+    # The sockets to accept on and their TLS contexts, as they are now
     private def start_listening
-      raise "Can't re-start closed #{@protocol} server" if closed?
-      raise "Can't start #{@protocol} server with no sockets to listen to, use bind first" if @listeners.empty?
-      raise "Can't start running #{@protocol} server" if listening?
+      @listeners_lock.synchronize do
+        raise "Can't re-start closed #{@protocol} server" if closed?
+        raise "Can't start #{@protocol} server with no sockets to listen to, use bind first" if @listeners.empty?
+        raise "Can't start running #{@protocol} server" if listening?
 
-      @listening = true
-      @listeners.dup
+        @listening = true
+        {@listeners.dup, @tls_contexts.dup}
+      end
     end
 
     private def listen_tcp(s : TCPServer)
@@ -162,7 +173,7 @@ module LavinMQ
     end
 
     def listeners
-      @listeners.map do |l|
+      @listeners_lock.synchronize { @listeners.dup }.map do |l|
         case l
         when UNIXServer
           addr = l.local_address
@@ -185,14 +196,16 @@ module LavinMQ
     def close
       return if @closed.swap(true)
       Log.debug { "Closing #{@protocol} listeners" }
-      @listeners.each do |listener|
-        next if @adopted.includes?(listener)
-        listener.close rescue nil
+      @listeners_lock.synchronize do
+        @listeners.each do |listener|
+          next if @adopted.includes?(listener)
+          listener.close rescue nil
+        end
+        @listeners.clear
+        @adopted.clear
+        @tls_contexts.clear
+        @listening = false
       end
-      @listeners.clear
-      @adopted.clear
-      @tls_contexts.clear
-      @listening = false
     end
 
     abstract def handle_connection(socket, connection_info)
