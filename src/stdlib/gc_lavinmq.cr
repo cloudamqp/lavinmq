@@ -145,7 +145,7 @@ module LavinGC
   NONE        = 0xFFFFFFFF_u32
   # Ranges are scanned in pieces of this many bytes, so markers can share big ones
   SCAN_CHUNK = 65536_u64
-  # What a collection scans before it wakes the other markers
+  # Wake the other markers when this much work is queued or has been scanned
   SOLO_BYTES = 2_u64 << 20
   # Minor collections in a row, before a full one frees the old objects no longer in use
   MAX_MINORS = 32
@@ -1429,14 +1429,30 @@ module LavinGC
     @@pool_lock.set(0, :release)
   end
 
+  # Roots and dirty ranges are already on the stack. Count from the top
+  # (fiber stacks first) and stop as soon as we know there's enough work.
+  private def self.parallel_work?(marker : LibLavinGC::Marker*) : Bool
+    top = marker.value.top
+    base = marker.value.base
+    bytes = 0_u64
+    while top > 0
+      top &-= 1
+      bytes &+= base[top &* 2 &+ 1]
+      return true if bytes >= SOLO_BYTES
+    end
+    false
+  end
+
   private def self.mark_parallel : Nil
     if @@nmarkers == 1
       drain(@@markers)
       return
     end
-    # A little work is done sooner alone than by waking the others, which
-    # takes long when the CPUs are busy
-    return if drain_some(@@markers, SOLO_BYTES)
+    # Small collections can finish before the helpers wake up. If tracing
+    # uncovers more work than expected, enlist them after the solo budget.
+    unless parallel_work?(@@markers)
+      return if drain_some(@@markers, SOLO_BYTES)
+    end
     pool_lock
     @@mark_done = false
     @@idle.set(0, :relaxed)
