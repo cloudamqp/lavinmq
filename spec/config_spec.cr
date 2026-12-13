@@ -52,7 +52,7 @@ describe LavinMQ::Config do
         config = LavinMQ::Config.new
         config.clustering_bind = bind
         config.clustering_advertised_uri_or_default.should eq "tcp://#{System.hostname}:5679"
-        config.clustering_coordination_address.should eq "#{System.hostname}:5679"
+        config.clustering_advertised_address.should eq "#{System.hostname}:5679"
       end
     end
 
@@ -62,7 +62,7 @@ describe LavinMQ::Config do
         config.clustering_backend = backend
         config.clustering_bind = "10.0.0.5"
         config.clustering_advertised_uri_or_default.should eq "tcp://10.0.0.5:5679"
-        config.clustering_coordination_address.should eq "10.0.0.5:5679"
+        config.clustering_advertised_address.should eq "10.0.0.5:5679"
       end
     end
 
@@ -70,14 +70,14 @@ describe LavinMQ::Config do
       config = LavinMQ::Config.new
       config.clustering_bind = "fd00::5"
       config.clustering_advertised_uri_or_default.should eq "tcp://[fd00::5]:5679"
-      config.clustering_coordination_address.should eq "[fd00::5]:5679"
+      config.clustering_advertised_address.should eq "[fd00::5]:5679"
     end
 
-    it "takes the coordination address host and port from the advertised URI" do
+    it "takes the cluster address host and port from the advertised URI" do
       config = LavinMQ::Config.new
       config.clustering_bind = "::"
       config.clustering_advertised_uri = "tcp://node1.example:5690?amqp=1111"
-      config.clustering_coordination_address.should eq "node1.example:5690"
+      config.clustering_advertised_address.should eq "node1.example:5690"
     end
   end
 
@@ -366,7 +366,7 @@ describe LavinMQ::Config do
     config.clustering_backend.should eq LavinMQ::ClusteringBackend::Builtin
     config.clustering_etcd_endpoints.should eq "localhost:2380,localhost:2381"
     config.clustering_etcd_prefix.should eq "test-lavinmq"
-    config.clustering_coordination_address.should eq "localhost:5680"
+    config.clustering_advertised_address.should eq "localhost:5680"
     config.clustering_election_timeout.should eq 2000
     config.clustering_heartbeat_interval.should eq 400
     config.clustering_secret.should eq "ini-secret"
@@ -469,7 +469,7 @@ describe LavinMQ::Config do
     config.clustering_backend.should eq LavinMQ::ClusteringBackend::Builtin
     config.clustering_etcd_endpoints.should eq "etcd1:2379,etcd2:2379"
     config.clustering_etcd_prefix.should eq "cli-prefix"
-    config.clustering_coordination_address.should eq "test:5679"
+    config.clustering_advertised_address.should eq "test:5679"
     config.clustering_election_timeout.should eq 3000
     config.clustering_heartbeat_interval.should eq 300
     config.clustering_etcd_lease_ttl.should eq 20
@@ -560,15 +560,15 @@ describe LavinMQ::Config do
       end
     end
 
-    it "defaults coordination ports for hostnames and bracketed IPv6 addresses" do
-      LavinMQ::Config.coordination_address("node1").should eq "node1:5679"
-      LavinMQ::Config.coordination_address("[::1]").should eq "[::1]:5679"
-      LavinMQ::Config.coordination_address("[::1]:5690").should eq "[::1]:5690"
+    it "defaults cluster ports for hostnames and bracketed IPv6 addresses" do
+      LavinMQ::Config.normalize_cluster_address("node1").should eq "node1:5679"
+      LavinMQ::Config.normalize_cluster_address("[::1]").should eq "[::1]:5679"
+      LavinMQ::Config.normalize_cluster_address("[::1]:5690").should eq "[::1]:5690"
     end
 
-    it "rejects malformed coordination ports and unbracketed IPv6 addresses" do
+    it "rejects malformed cluster ports and unbracketed IPv6 addresses" do
       {"node1:", "node1:abc", "node1:65536", "[::1]:", "::1", "fe80::1:5679"}.each do |address|
-        LavinMQ::Config.coordination_address_error(address).should_not be_nil
+        LavinMQ::Config.cluster_address_error(address).should_not be_nil
       end
     end
 

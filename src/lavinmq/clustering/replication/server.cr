@@ -340,7 +340,7 @@ module LavinMQ
         @coordinator.password
       end
 
-      # Serves a follower that connected to the runner's replication listener
+      # Serves a follower that connected to the runner's cluster listener
       def accept(socket : TCPSocket, header : Bytes? = nil) : Nil
         return socket.close if fenced?
         Fiber::ExecutionContext.default.spawn(name: "Replication follower") { handle_socket(socket, header) }

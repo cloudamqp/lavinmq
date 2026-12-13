@@ -245,7 +245,7 @@ lavinmq --data-dir /var/lib/lavinmq --clustering --clustering-bind :: --clusteri
   --clustering-advertised-uri=tcp://node1:5679 --clustering-backend=builtin
 ```
 
-Run `lavinmqctl bootstrap_cluster` on exactly one new node. On each other node, run `lavinmqctl join_cluster node1` to join through the coordination port using the shared clustering password. See [Forming a cluster](docs/clustering.md#forming-a-cluster) for the full procedure.
+Run `lavinmqctl bootstrap_cluster` on exactly one new node. On each other node, run `lavinmqctl join_cluster node1` to join through the cluster port (default `5679`) using the shared clustering password. See [Forming a cluster](docs/clustering.md#forming-a-cluster) for the full procedure.
 
 ### Stream Queues
 

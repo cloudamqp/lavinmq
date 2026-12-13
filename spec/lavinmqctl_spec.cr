@@ -48,7 +48,7 @@ describe "LavinMQCtl" do
     server.try &.close
   end
 
-  it "asks the local broker to join using the coordination address without HTTP credentials" do
+  it "asks the local broker to join using the cluster address without HTTP credentials" do
     path = File.tempname("join", ".sock")
     requests = Channel(String).new(1)
     socket = HTTP::Server.new do |context|

@@ -142,7 +142,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     end
   end
 
-  # Two nodes advertising the same replication address are the same node, even
+  # Two nodes advertising the same cluster address are the same node, even
   # if they advertise different client ports
   private def same_node?(a : String, b : String) : Bool
     a = URI.parse(a)

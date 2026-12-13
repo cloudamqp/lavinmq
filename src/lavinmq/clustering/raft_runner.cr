@@ -32,7 +32,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     @retire_etcd_isr.set(true) if @etcd_id && @has_data
     @node = Raft::Node.new(storage,
       state: state,
-      address: @config.clustering_coordination_address,
+      address: @config.clustering_advertised_address,
       uri: @advertised_uri,
       election_timeout: @config.clustering_election_timeout.milliseconds,
       heartbeat_interval: @config.clustering_heartbeat_interval.milliseconds)
@@ -352,8 +352,8 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   end
 
   def join_cluster(address : String, learner : Bool, timeout : Time::Span) : String?
-    peer = Config.coordination_address(address)
-    if error = Config.coordination_address_error(peer)
+    peer = Config.normalize_cluster_address(address)
+    if error = Config.cluster_address_error(peer)
       return "Address '#{peer}' #{error}"
     end
     form_cluster { @node.join_cluster(peer, learner, timeout) }

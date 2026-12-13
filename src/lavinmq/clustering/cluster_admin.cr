@@ -14,7 +14,7 @@ module LavinMQ
       # The clustering id of the member *ref* refers to: a clustering id or a
       # cluster address, whose port defaults to 5679 like when it was added
       def self.resolve(status : Raft::Status, ref : String) : Int32?
-        status.resolve(ref) || status.resolve(Config.coordination_address(ref))
+        status.resolve(ref) || status.resolve(Config.normalize_cluster_address(ref))
       end
 
       # The leader's view of the cluster, nil if it couldn't be told in time

@@ -240,7 +240,7 @@ private class RunnerCluster
   end
 
   def address(runner : LavinMQ::Clustering::RaftRunner) : String
-    @configs[@runners.index!(runner)].clustering_coordination_address
+    @configs[@runners.index!(runner)].clustering_advertised_address
   end
 
   # Starts a new runner with the config of a stopped one, like a

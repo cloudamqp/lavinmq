@@ -28,8 +28,8 @@ module LavinMQ
           cluster = require_cluster(context)
           body = parse_body(context)
           address = body["address"]?.try(&.as_s?).presence || bad_request(context, "Field 'address' is required")
-          address = Config.coordination_address(address)
-          if error = Config.coordination_address_error(address)
+          address = Config.normalize_cluster_address(address)
+          if error = Config.cluster_address_error(address)
             bad_request(context, "address '#{address}' #{error}")
           end
           if raw = body["node_id"]?

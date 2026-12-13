@@ -221,6 +221,6 @@ For a load balancer, enable `tcp_proxy_protocol` and list it in `proxy_protocol_
 
 Keep replication, coordination and forwarded traffic on a trusted network. **Clustering traffic is unencrypted.**
 
-Use a unique password per cluster and restrict coordination access to trusted nodes. The password lets a node request its own membership and promotion. Removing a node does not revoke its knowledge of the password.
+Use a unique password per cluster and restrict access to the cluster port to trusted nodes. The password lets a node request its own membership and promotion. Removing a node does not revoke its knowledge of the password.
 
 The builtin backend uses mutual HMAC-SHA256 challenges for coordination and replication. Replication protocol v3 keeps the password off the wire. Only etcd clusters allow fallback to older peers during rolling upgrades. Versions 1 and 2 send the secret in plaintext, and version 1 synchronizes the whole filesystem before each acknowledgment.

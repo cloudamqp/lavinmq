@@ -632,7 +632,7 @@ end
 
 describe Raft::TCPTransport do
   it "closes a listener it's given after it was closed" do
-    transport = Raft::TCPTransport.new("secret", 1, "node1:5680", ->(_e : Raft::TransportEvent) { })
+    transport = Raft::TCPTransport.new("secret", 1, "node1:5679", ->(_e : Raft::TransportEvent) { })
     transport.close
     server = TCPServer.new("127.0.0.1", 0)
     transport.listen(server) # returns instead of accepting
@@ -640,9 +640,9 @@ describe Raft::TCPTransport do
   end
 
   it "inspects without the password" do
-    transport = Raft::TCPTransport.new("hunter2", 1, "node1:5680", ->(_e : Raft::TransportEvent) { })
+    transport = Raft::TCPTransport.new("hunter2", 1, "node1:5679", ->(_e : Raft::TransportEvent) { })
     transport.inspect.should_not contain "hunter2"
-    transport.inspect.should contain "node1:5680"
+    transport.inspect.should contain "node1:5679"
   end
 
   it "keeps accepting after an accept fails" do
@@ -740,7 +740,7 @@ describe Raft::TCPTransport do
     events.receive.should eq Raft::Connected.new(2, "client:1")
     # Larger than the initial read buffer, with addresses that differ per size
     big = ->(n : Int32) do
-      addresses = (1..n).to_h { |i| {i, "node-#{n}-#{i}.example.com:5680"} }
+      addresses = (1..n).to_h { |i| {i, "node-#{n}-#{i}.example.com:5679"} }
       membership = Raft::Membership.new(addresses.keys.to_set, Set(Int32).new, addresses)
       Raft::InstallSnapshot.new(2, 3, "tcp://client:5679", 9, 2, Set{1, 2}, membership).as(Raft::Message)
     end
@@ -928,7 +928,7 @@ end
 
 describe Raft::Codec do
   it "round-trips every message type, with and without a membership" do
-    members = Raft::Membership.new(Set{1, 2}, Set{3}, {1 => "a:5680", 2 => "b:5680", 3 => "c:5680"}, Set{3})
+    members = Raft::Membership.new(Set{1, 2}, Set{3}, {1 => "a:5679", 2 => "b:5679", 3 => "c:5679"}, Set{3})
     entries = [Raft::Entry.new(3, nil, members), Raft::Entry.new(3, Set{1})]
     msgs = [
       Raft::AppendEntries.new(1, 3, "tcp://a:5679", 8, 2, entries, 7),

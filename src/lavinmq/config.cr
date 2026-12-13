@@ -160,7 +160,7 @@ module LavinMQ
 
     # When joining or adding a cluster member, an
     # omitted port defaults to 5679, independent of the local bind port
-    def self.coordination_address(address : String) : String
+    def self.normalize_cluster_address(address : String) : String
       if !address.includes?(':') || address.ends_with?(']')
         "#{address}:#{DEFAULT_CLUSTERING_PORT}"
       else
@@ -168,8 +168,8 @@ module LavinMQ
       end
     end
 
-    # Why *address* (see .coordination_address) isn't a valid coordination address, nil when it is
-    def self.coordination_address_error(address : String) : String?
+    # Why *address* (see .normalize_cluster_address) isn't a valid cluster address, nil when it is
+    def self.cluster_address_error(address : String) : String?
       host, sep, port = address.rpartition(':')
       return "must be host:port" if sep.empty? || host.empty? || port.to_u16?.nil?
       # "::1" would be taken for host ":" and port 1
@@ -203,7 +203,7 @@ module LavinMQ
     end
 
     # Raft and replication use the same advertised endpoint, including port mappings.
-    def clustering_coordination_address : String
+    def clustering_advertised_address : String
       uri = URI.parse(clustering_advertised_uri_or_default)
       host = uri.hostname.presence || default_clustering_host
       "#{bracket_ipv6(host)}:#{uri.port || DEFAULT_CLUSTERING_PORT}"

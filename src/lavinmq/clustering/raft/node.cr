@@ -13,7 +13,7 @@ module LavinMQ::Clustering::Raft
     leader : Int32?, membership : Membership?,
     match_index : Hash(Int32, Int64), last_index : Int64, caught_up : Set(Int32),
     committed_isr : Set(Int32)?, leader_heard_ago : Time::Span? = nil do
-    # The member a clustering id (base 36, as shown) or a raft address refers to
+    # The member a clustering id (base 36, as shown) or a cluster address refers to
     def resolve(ref : String) : Int32?
       members = addresses
       if id = ref.to_i?(36)
@@ -224,7 +224,7 @@ module LavinMQ::Clustering::Raft
     def run(server : TCPServer, password : String, on_replication : Proc(TCPSocket, Nil)? = nil) : Nil
       transport = TCPTransport.new(password, @id, @address, ->deliver(TransportEvent),
         on_replication: on_replication, on_join: ->handle_join(Int32, String, JoinAction))
-      execution_context.spawn(name: "Raft listener") { transport.listen(server) }
+      execution_context.spawn(name: "Cluster listener") { transport.listen(server) }
       run(transport)
     end
 
