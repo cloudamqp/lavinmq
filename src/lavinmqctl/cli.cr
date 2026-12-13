@@ -730,7 +730,7 @@ class LavinMQCtl
     handle_response(resp, 204)
   end
 
-  @[Cmd("Join a cluster or reconnect to a member at its Raft coordination address", "<address> [--learner] [--timeout=seconds]", section: "Cluster")]
+  @[Cmd("Join a cluster or reconnect to a member at its cluster address", "<address> [--learner] [--timeout=seconds]", section: "Cluster")]
   @[Opt("--learner", "Leave this node as a non-voting learner", options: "learner", value: "true")]
   @[Opt("--timeout=seconds", "How long to wait for synchronization (60)", options: "timeout")]
   private def join_cluster
@@ -743,7 +743,7 @@ class LavinMQCtl
     handle_response(http.post("/api/cluster/join?#{params}", @headers), 204)
   end
 
-  @[Cmd("Add a node, by its coordination address, to the cluster as a non-voting learner", "<address>", section: "Cluster")]
+  @[Cmd("Add a node, by its cluster address, to the cluster as a non-voting learner", "<address>", section: "Cluster")]
   private def add_cluster_member
     address = ARGV.shift?
     abort @banner unless address
@@ -768,7 +768,7 @@ class LavinMQCtl
   end
 
   @[Cmd("Hand over leadership to a node, the leader continues as a follower", "[--target=address|node_id] [--wait] [--timeout=seconds]", section: "Cluster")]
-  @[Opt("--target=address|node_id", "Coordination address or clustering id of the node to hand over to, default any caught up voter", options: "target")]
+  @[Opt("--target=address|node_id", "Cluster address or clustering id of the node to hand over to, default any caught up voter", options: "target")]
   @[Opt("--wait", "Wait until the target is the leader", options: "wait", value: "true")]
   @[Opt("--timeout=seconds", "How long to wait with --wait (60)", options: "timeout")]
   private def transfer_leadership

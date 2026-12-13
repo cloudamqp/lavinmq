@@ -68,9 +68,9 @@ module LavinMQ
       # Reads the follower's start header and checks its password, raises
       # AuthenticationError if it's wrong. The follower is told it's
       # authenticated by #accept!.
-      def authenticate!(password) : Nil
+      def authenticate!(password, header : Bytes? = nil) : Nil
         @socket.read_timeout = 5.seconds # prevent idling non-authed sockets
-        validate_header!
+        validate_header!(header)
         if @protocol_version < 3
           authenticate_password!(password)
         else
@@ -211,10 +211,10 @@ module LavinMQ
         false
       end
 
-      private def validate_header! : Nil
+      private def validate_header!(header : Bytes?) : Nil
         buf = uninitialized UInt8[8]
-        slice = buf.to_slice
-        @socket.read_fully(slice)
+        slice = header || buf.to_slice
+        @socket.read_fully(slice) unless header
         case slice
         when StartV3 then @protocol_version = 3
         when StartV2 then @protocol_version = 2

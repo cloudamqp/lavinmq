@@ -792,6 +792,8 @@ describe Raft::TCPTransport do
     peer = Raft::TCPTransport.new("secret", 1, addr, ->(e : Raft::TransportEvent) { events.send e })
     spawn peer.listen(server)
     socket = TCPSocket.new("127.0.0.1", server.local_address.port)
+    socket.write Raft::TCPTransport::MAGIC
+    socket.flush
     nonce = Bytes.new(Raft::TCPTransport::NONCE_SIZE)
     socket.read_fully(nonce)
     client_nonce = Bytes.new(Raft::TCPTransport::NONCE_SIZE, 7u8)
@@ -801,7 +803,6 @@ describe Raft::TCPTransport do
     signed.write client_nonce
     signed.write_bytes 2, Raft::Codec::Format
     signed.write "raw:1".to_slice
-    socket.write Raft::TCPTransport::MAGIC
     socket.write client_nonce
     socket.write_bytes 2, Raft::Codec::Format
     Raft::Codec.write_str socket, "raw:1"

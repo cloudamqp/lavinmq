@@ -33,12 +33,9 @@ chmod 600 /etc/lavinmq/clustering_password
 
 The password must be 1–255 bytes. An unreadable file prevents startup. The file takes precedence over `password`, `LAVINMQ_CLUSTERING_PASSWORD` and `--clustering-password`. Command-line secrets may appear in process listings.
 
-Allow other nodes to reach both ports on the host in `advertised_uri`.
+Replication, elections and membership changes use separate TCP connections on one cluster port (default `5679`). Allow other nodes to reach the host and port in `advertised_uri`. For port mappings, advertise the externally reachable port. Followers also use the advertised host to forward clients.
 
-- **Replication** uses `port` (default `5679`). Followers also use the advertised host to forward clients.
-- **Coordination** uses `coordination_port` (default `5680`) for elections and membership changes.
-
-Both listeners use `bind`, which defaults to loopback. Nodes sharing a host need distinct listener addresses or ports and separate control sockets. See [Configuration](configuration.md) for all options.
+The listener uses `bind`, which defaults to loopback. Nodes sharing a host need distinct listener addresses or ports and separate control sockets. See [Configuration](configuration.md) for all options.
 
 ### Forming a cluster
 
@@ -60,7 +57,7 @@ Once the first node serves clients, run this on each joining node, one at a time
 lavinmqctl join_cluster node1.example.com
 ```
 
-Give the coordination address of any member, including the port if nonstandard. The leader verifies the joining node at its advertised address, adds it as a learner and promotes it once it catches up. Use `--learner` to skip promotion or `--timeout=300` to extend the default 60-second timeout. Rerun the command to resume a pending promotion.
+Give the cluster address of any member, including the port if nonstandard. The leader verifies the joining node at its advertised address, adds it as a learner and promotes it once it catches up. Use `--learner` to skip promotion or `--timeout=300` to extend the default 60-second timeout. Rerun the command to resume a pending promotion.
 
 **Use three or five voters for high availability.** A majority must be reachable to elect a leader or change the ISR. Two voters require both online. Three can tolerate one failure if an eligible voter remains in sync.
 
@@ -132,12 +129,12 @@ on_leader_lost = /usr/local/bin/drain-connections.sh
 
 With the builtin backend, run membership commands on the leader or use the administrator HTTP API under `/api/cluster`. Change one member at a time. A concurrent change returns `409`.
 
-A **learner** replicates broker data and the coordination log without voting or affecting quorum. To add a running node manually, use its coordination address. Wait for both `in_isr` and `caught_up` before promoting it to a **voter**.
+A **learner** replicates broker data and the coordination log without voting or affecting quorum. To add a running node manually, use its cluster address. Wait for both `in_isr` and `caught_up` before promoting it to a **voter**.
 
 ```sh
 lavinmqctl add_cluster_member node2.example.com
 lavinmqctl cluster_status
-lavinmqctl promote_cluster_member node2.example.com:5680
+lavinmqctl promote_cluster_member node2.example.com:5679
 ```
 
 Promotion and removal accept either the address or the node ID. Removing a member also removes it from the ISR and disconnects replication. Transfer leadership before removing the leader.
@@ -145,7 +142,7 @@ Promotion and removal accept either the address or the node ID. Removing a membe
 ### Transferring leadership
 
 ```sh
-lavinmqctl transfer_leadership --target=node2.example.com:5680 --wait
+lavinmqctl transfer_leadership --target=node2.example.com:5679 --wait
 ```
 
 Choose a responsive ISR voter or omit `--target` to let the leader choose. The target must catch up before taking over. If it fails to take over within two election timeouts, the old leader resumes serving.
@@ -162,7 +159,7 @@ HTTP `202` means the transfer was accepted. Use `--wait` to check that the new l
 
 Keep the data directory and restart with the new `advertised_uri`. The leader temporarily makes the moved voter a learner until it catches up. Keep the other two voters online in a three-voter cluster.
 
-If most addresses change together, voters may lose contact. Pick an ISR voter and run the following on every other voter with the chosen voter's **new coordination address**.
+If most addresses change together, voters may lose contact. Pick an ISR voter and run the following on every other voter with the chosen voter's **new cluster address**.
 
 ```sh
 lavinmqctl join_cluster node1.example.com:5690
@@ -191,7 +188,7 @@ Use this procedure only if all ISR members are permanently lost. **You may lose 
 Plan for downtime while the leader restarts. Failover is unavailable until another in-sync voter is promoted.
 
 1. Stop all followers, then the leader, so the final etcd ISR identifies the latest data.
-2. Set `backend = builtin` and the same shared password on all nodes. Open the coordination port. Keep etcd running and retain `etcd_endpoints` and `etcd_prefix`.
+2. Set `backend = builtin` and the same shared password on all nodes. Ensure every node can reach every other node on its cluster port. Keep etcd running and retain `etcd_endpoints` and `etcd_prefix`.
 3. Start the former leader and run `lavinmqctl bootstrap_cluster --use-existing-data`. Bootstrap checks its `.clustering_id` against the final etcd ISR. If etcd is unavailable or the ID is missing from the ISR, resolve the cause and retry.
 4. Start and [join the followers](#forming-a-cluster) one at a time. Verify that the new leader has replaced `{etcd_prefix}/isr` with a migration marker before removing the etcd settings. The marker prevents etcd nodes from trusting stale ISR data.
 
@@ -216,7 +213,7 @@ Followers normally terminate TLS with their own certificates and forward plainte
 
 For AMQP and MQTT, followers preserve client addresses with PROXY v1, or v2 with TLS details when terminating TLS. For TLS passthrough the header precedes the handshake. HTTP and HTTPS receive no PROXY header.
 
-The leader accepts these headers from authenticated replication peers. Until replication authenticates, forwarded AMQP and MQTT connections close and clients must retry. Persistent failures can indicate a password mismatch or an unreachable replication port.
+The leader accepts these headers from authenticated replication peers. Until replication authenticates, forwarded AMQP and MQTT connections close and clients must retry. Persistent failures can indicate a password mismatch or an unreachable cluster port.
 
 For a load balancer, enable `tcp_proxy_protocol` and list it in `proxy_protocol_trusted_sources`. Send its header before TLS. The follower rejects untrusted headers and forwards a single trusted header, replacing SSL details when terminating TLS. For v2 `LOCAL`, it reports the load balancer's address.
 

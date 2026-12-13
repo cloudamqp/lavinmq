@@ -96,7 +96,7 @@ When the password is left out, `add_user`, `change_password` and `hash_password`
 
 ### Cluster (builtin backend)
 
-Run `bootstrap_cluster` and `join_cluster` on the node being configured. Both use the local control socket and reject `--uri` and `--host`. Use `--control-unix-path` to select the socket. Coordination addresses take the form `host[:port]` and default to port `5680`. See [Forming a cluster](clustering.md#forming-a-cluster).
+Run `bootstrap_cluster` and `join_cluster` on the node being configured. Both use the local control socket and reject `--uri` and `--host`. Use `--control-unix-path` to select the socket. Cluster addresses take the form `host[:port]` and default to port `5679`. See [Forming a cluster](clustering.md#forming-a-cluster).
 
 | Command | Description |
 |---------|-------------|
@@ -108,7 +108,7 @@ Run the following commands against the leader or use `--uri` with any node. Foll
 | Command | Description |
 |---------|-------------|
 | `cluster_status` | Show the leader and the members: role, whether in the ISR, how far they have caught up (with the etcd backend: the followers) |
-| `add_cluster_member <address>` | Add a running node, by its coordination address, as a non-voting learner |
+| `add_cluster_member <address>` | Add a running node, by its cluster address, as a non-voting learner |
 | `promote_cluster_member <address\|node_id>` | Make a learner that is in the ISR and has caught up a voter |
 | `remove_cluster_member <address\|node_id>` | Remove a node from the cluster |
 | `transfer_leadership [--target=<address\|node_id>] [--wait] [--timeout=<seconds>]` | Hand over leadership. `--wait` waits until the target is the serving leader, use `--uri` with a node that stays up |

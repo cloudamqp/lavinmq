@@ -221,9 +221,9 @@ module LavinMQ::Clustering::Raft
     end
 
     # Serves raft on *server*, and connects to the peers, with a TCPTransport
-    def run(server : TCPServer, password : String) : Nil
+    def run(server : TCPServer, password : String, on_replication : Proc(TCPSocket, Nil)? = nil) : Nil
       transport = TCPTransport.new(password, @id, @address, ->deliver(TransportEvent),
-        on_join: ->handle_join(Int32, String, JoinAction))
+        on_replication: on_replication, on_join: ->handle_join(Int32, String, JoinAction))
       execution_context.spawn(name: "Raft listener") { transport.listen(server) }
       run(transport)
     end

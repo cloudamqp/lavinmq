@@ -28,6 +28,13 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     super(config, EtcdRunner.clustering_id(config), client_listeners)
   end
 
+  def bind : Nil
+    super
+    if server = @cluster_listener.get
+      spawn(name: "Replication listener") { accept_followers(server) }
+    end
+  end
+
   # Follow the current leader while campaigning. After losing leadership,
   # stop the broker and start a fresh election with a new lease.
   def run(service : BrokerService) : Nil

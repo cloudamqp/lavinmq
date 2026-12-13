@@ -341,16 +341,16 @@ module LavinMQ
       end
 
       # Serves a follower that connected to the runner's replication listener
-      def accept(socket : TCPSocket) : Nil
+      def accept(socket : TCPSocket, header : Bytes? = nil) : Nil
         return socket.close if fenced?
-        spawn(name: "Replication follower") { handle_socket(socket) }
+        Fiber::ExecutionContext.default.spawn(name: "Replication follower") { handle_socket(socket, header) }
       end
 
-      private def handle_socket(socket : TCPSocket)
+      private def handle_socket(socket : TCPSocket, header : Bytes?)
         Log.context.set(follower: socket.remote_address.to_s)
         address = Replicator.plain_address(socket.remote_address.address)
         follower = Follower.new(socket, @data_dir, self)
-        follower.authenticate!(@password)
+        follower.authenticate!(@password, header)
         # The follower forwards client connections from when it knows the
         # leader, so their PROXY headers are trusted as soon as it has
         # authenticated, before the full sync of another follower, under

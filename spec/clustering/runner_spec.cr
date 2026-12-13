@@ -8,7 +8,6 @@ private def clustering_config(data_dir : String) : LavinMQ::Config
   config.clustering_bind = "127.0.0.1"
   config.clustering_port = free_port
   config.clustering_advertised_uri = "tcp://127.0.0.1:#{config.clustering_port}"
-  config.clustering_coordination_port = free_port
   config.clustering_secret = "runner-spec"
   config
 end

@@ -20,7 +20,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   @stopping = Atomic(Bool).new(false)
   @replication_client = Atomic(Replication::Client?).new(nil)
   @replicator = Atomic(Replication::Server?).new(nil)
-  @replication_listener = Atomic(TCPServer?).new(nil)
+  @cluster_listener = Atomic(TCPServer?).new(nil)
   @accepting_followers = BoolChannel.new(false)
   @demotion_timeout = 60.seconds
 
@@ -31,10 +31,9 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
 
   def bind : Nil
     server = TCPServer.new(@config.clustering_bind, @config.clustering_port)
-    Log.info { "Bound replication to #{server.local_address}" }
-    @replication_listener.set(server)
-    return close_replication_listener if @stopping.get
-    spawn(name: "Replication listener") { accept_followers(server) }
+    Log.info { "Bound clustering to #{server.local_address}" }
+    @cluster_listener.set(server)
+    close_cluster_listener if @stopping.get
   end
 
   def shutdown(service : BrokerService) : Nil
@@ -44,7 +43,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     ensure
       stop_coordination
       close_replicator
-      close_replication_listener
+      close_cluster_listener
     end
   end
 
@@ -113,8 +112,8 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     end
   end
 
-  private def close_replication_listener : Nil
-    @replication_listener.swap(nil).try &.close
+  private def close_cluster_listener : Nil
+    @cluster_listener.swap(nil).try &.close
     @accepting_followers.set(true) # so its accept loop sees it closed
   end
 
@@ -148,7 +147,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   private def same_node?(a : String, b : String) : Bool
     a = URI.parse(a)
     b = URI.parse(b)
-    a.hostname == b.hostname && (a.port || 5679) == (b.port || 5679)
+    a.hostname == b.hostname && (a.port || Config::DEFAULT_CLUSTERING_PORT) == (b.port || Config::DEFAULT_CLUSTERING_PORT)
   end
 
   private def handle_follow_errors(&)

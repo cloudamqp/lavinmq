@@ -164,7 +164,7 @@ private def should_not_have_exited(cluster) : Nil
   end
 end
 
-# Runners of a cluster, each with its own data dir and coordination port. The
+# Runners of a cluster, each with its own data dir and cluster port. The
 # service reports each startup so specs can see who is serving.
 private class RunnerCluster
   getter runners = Array(ExitRecordingRunner).new
@@ -174,11 +174,6 @@ private class RunnerCluster
   getter demotions = Channel(RunnerDemotion).new(8)
   getter dirs = Array(String).new
   getter configs = Array(LavinMQ::Config).new
-  # Replication ports of the nodes that haven't started, by config index,
-  # held bound until they do, like the coordination ports
-  @replication_listeners = Hash(Int32, TCPServer).new
-  # Raft ports picked for nodes that haven't started, held bound until they
-  # do so a listener bound meanwhile, e.g. a replication listener, can't get one
   @reserved_ports = Hash(Int32, TCPServer).new
   @closed = Channel(Nil).new
   # Shared by the runners, never bound
@@ -201,7 +196,7 @@ private class RunnerCluster
     end
   end
 
-  # A free port, kept bound until a node using it as its coordination port starts
+  # A free port, kept bound until a node using it as its cluster port starts
   def reserve_port : Int32
     listener = TCPServer.new("127.0.0.1", 0)
     port = listener.local_address.port
@@ -231,18 +226,11 @@ private class RunnerCluster
     config.data_dir = dir
     config.clustering = true
     config.clustering_bind = "127.0.0.1"
-    config.clustering_coordination_port = port
+    config.clustering_port = port
     config.clustering_backend = LavinMQ::ClusteringBackend::Builtin
     config.clustering_secret = @password
     config.clustering_election_timeout = @election_timeout
     config.clustering_heartbeat_interval = @election_timeout // 6
-    # Bound now and kept until the node starts: a port picked and bound only
-    # later could be taken by then, e.g. as the source port of one of the
-    # nodes' coordination connections
-    replication_listener = TCPServer.new("127.0.0.1", 0)
-    @replication_listeners[@configs.size - 1] = replication_listener
-    config.clustering_port = replication_listener.local_address.port
-    config.clustering_advertised_uri = "tcp://127.0.0.1:#{config.clustering_port}"
     config.metrics_http_port = -1
     config.amqp_port = config.http_port = config.mqtt_port = 0
     config.unix_path = config.http_unix_path = config.mqtt_unix_path = ""
@@ -268,8 +256,7 @@ private class RunnerCluster
   # *startup* runs as the leader's startup, after it's reported as serving.
   def start(runner, startup : Proc(Nil) = -> { })
     config = @configs[@runners.index!(runner)]
-    @reserved_ports.delete(config.clustering_coordination_port).try &.close
-    @replication_listeners.delete(@configs.index!(config)).try &.close
+    @reserved_ports.delete(config.clustering_port).try &.close
     runner.bind
     service = runner.service
     service.on_start = ->(_replicator : LavinMQ::Clustering::Replication::Replicator?) do
@@ -319,7 +306,6 @@ private class RunnerCluster
   def close
     @closed.close
     @reserved_ports.each_value &.close
-    @replication_listeners.each_value &.close
     @runners.each &.shutdown
     # The role loop stores follower checksums before returning.
     @runners.each &.running.wait
@@ -427,7 +413,7 @@ describe LavinMQ::Clustering::RaftRunner do
       runner.while_running(service) do
         wait_for { log.to_a.includes?("started") }
         # The scripted node has no peers and stays in the same role.
-        runner.schedule_transfer(LavinMQ::Clustering::RaftRunner::Transfer.new(2, "peer:5680", term))
+        runner.schedule_transfer(LavinMQ::Clustering::RaftRunner::Transfer.new(2, "peer:5679", term))
         wait_for { log.to_a.count("started") == 2 }
         log.to_a.reject { |event| event == "hold" }.should eq ["start", "started", "stop", "start", "started"]
       end
@@ -548,32 +534,54 @@ describe LavinMQ::Clustering::RaftRunner do
     end
   end
 
-  it "refuses to start when the replication port is in use, before joining raft" do
+  it "serves Raft while pending even with a stalled handshake on the same port" do
+    with_runners(size: 1, pending: true) do |cluster|
+      cluster.start_all
+      port = cluster.configs.first.clustering_port
+      TCPSocket.open("127.0.0.1", port) do |stalled|
+        stalled.read_timeout = 3.seconds
+        stalled.write "LMQ".to_slice
+        stalled.flush
+        {LavinMQ::Clustering::StartV3, "unknown!".to_slice}.each do |header|
+          TCPSocket.open("127.0.0.1", port) do |socket|
+            socket.read_timeout = 2.seconds
+            socket.write header
+            socket.flush
+            socket.read_byte.should be_nil
+          end
+        end
+        TCPSocket.open("127.0.0.1", port) do |socket|
+          socket.read_timeout = 2.seconds
+          socket.write LavinMQ::Clustering::Raft::TCPTransport::MAGIC
+          socket.flush
+          socket.read_fully(Bytes.new(LavinMQ::Clustering::Raft::TCPTransport::NONCE_SIZE))
+        end
+        stalled.read_byte.should be_nil
+      end
+    end
+  end
+
+  it "refuses to start when the cluster port is in use, before joining raft" do
     with_datadir do |data_dir|
       blocker = TCPServer.new("127.0.0.1", 0)
       config = raft_config(data_dir)
       config.clustering_port = blocker.local_address.port
-      config.clustering_coordination_port = free_port
       runner = LavinMQ::Clustering::RaftRunner.new(config, no_route)
       expect_raises(Socket::BindError) { runner.bind }
-      # Not bound, so not joined
-      TCPServer.new("127.0.0.1", config.clustering_coordination_port).close
     ensure
       blocker.try &.close
     end
   end
 
-  it "binds its ports once, and leads with them", tags: "slow" do
+  it "binds its cluster port once and releases it on shutdown", tags: "slow" do
     with_datadir do |data_dir|
       config = raft_config(data_dir)
       config.clustering_port = free_port
-      config.clustering_coordination_port = free_port
       config.clustering_backend = LavinMQ::ClusteringBackend::Builtin
       config.clustering_advertised_uri = "tcp://127.0.0.1:#{config.clustering_port}"
       runner = LavinMQ::Clustering::RaftRunner.new(config, no_route)
       runner.bind
       expect_raises(Socket::BindError) { TCPServer.new("127.0.0.1", config.clustering_port).close }
-      expect_raises(Socket::BindError) { TCPServer.new("127.0.0.1", config.clustering_coordination_port).close }
       served = Channel(Nil).new
       done = Channel(Nil).new
       service = SpecService.new { served.close }
@@ -587,7 +595,6 @@ describe LavinMQ::Clustering::RaftRunner do
       runner.shutdown(service)
       done.receive?
       TCPServer.new("127.0.0.1", config.clustering_port).close
-      TCPServer.new("127.0.0.1", config.clustering_coordination_port).close
     end
   end
 
@@ -917,7 +924,7 @@ describe LavinMQ::Clustering::RaftRunner do
     end
   end
 
-  it "takes a follower back at a new coordination address with its data dir", tags: "slow" do
+  it "takes a follower back at a new cluster address with its data dir", tags: "slow" do
     with_runners do |cluster|
       cluster.start_all
       a = cluster.next_leader
@@ -926,7 +933,7 @@ describe LavinMQ::Clustering::RaftRunner do
       b.shutdown
       port = cluster.reserve_port
       config = cluster.configs[cluster.runners.index!(b)]
-      config.clustering_coordination_port = port
+      config.clustering_port = port
       cluster.restart(b)
       wait_for(10.seconds) do
         m = a.node.membership

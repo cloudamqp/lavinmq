@@ -12,7 +12,6 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
 
   getter node : Raft::Node
 
-  @coordination_listener = Atomic(TCPServer?).new(nil)
   @stop_signal = Channel(Nil).new
   @transfer_requests = Channel(Transfer).new(1)
   @transfer_target : Int32? = nil
@@ -51,22 +50,21 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
           "membership\" in docs/clustering.md"
   end
 
-  def bind : Nil
-    super
-    server = TCPServer.new(@config.clustering_bind, @config.clustering_coordination_port)
-    @coordination_listener.set(server)
-    server.close if @stopping.get
-  rescue ex
-    close_replication_listener
-    raise ex
+  # Called on the Raft thread after the protocol header has been read.
+  private def accept_replication(socket : TCPSocket) : Nil
+    if (server = @replicator.get) && @accepting_followers.value && !@stopping.get
+      server.accept(socket, StartV3)
+    else
+      socket.close
+    end
   end
 
   # Raft keeps running across role changes so a former leader still
   # counts towards the new leader's quorum.
   def run(service : BrokerService) : Nil
     return if @stopping.get
-    server = @coordination_listener.get || raise "Raft port not bound"
-    @node.run(server, @config.clustering_secret)
+    server = @cluster_listener.get || raise "Cluster port not bound"
+    @node.run(server, @config.clustering_secret, ->accept_replication(TCPSocket))
     # Pending nodes must be reachable before an operator can add them.
     Log.info { "Waiting for bootstrap_cluster or admission by an existing cluster" } unless @node.membership
     SystemD.notify_ready
@@ -77,7 +75,6 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     hand_over_leadership
     @stop_signal.close
     @node.close
-    @coordination_listener.get.try &.close # if the node never ran
   end
 
   # Serialize broker and replication changes here. If the role changes

@@ -30,13 +30,13 @@ test.describe('nodes', _ => {
 
   test('show the cluster members, and let administrators manage them', async ({ page }) => {
     const cluster = {
-      leader: '10.0.0.1:5680',
+      leader: '10.0.0.1:5679',
       term: 3,
       isr: ['aaa', 'bbb'],
       members: [
-        { address: '10.0.0.1:5680', node_id: 'aaa', role: 'voter', in_isr: true, match_index: 7, caught_up: true, leader: true },
-        { address: '10.0.0.2:5680', node_id: 'bbb', role: 'voter', in_isr: true, match_index: 7, caught_up: true, leader: false },
-        { address: '10.0.0.3:5680', node_id: 'ccc', role: 'learner', in_isr: false, match_index: 5, caught_up: false, leader: false }
+        { address: '10.0.0.1:5679', node_id: 'aaa', role: 'voter', in_isr: true, match_index: 7, caught_up: true, leader: true },
+        { address: '10.0.0.2:5679', node_id: 'bbb', role: 'voter', in_isr: true, match_index: 7, caught_up: true, leader: false },
+        { address: '10.0.0.3:5679', node_id: 'ccc', role: 'learner', in_isr: false, match_index: 5, caught_up: false, leader: false }
       ]
     }
     await page.route('**/api/cluster', route => route.fulfill({ json: cluster }))
@@ -57,8 +57,8 @@ test.describe('nodes', _ => {
     await rows.nth(1).getByRole('button', { name: 'Remove' }).click()
     await expect(remove).toBeRequested()
 
-    const add = helpers.waitForPathRequest(page, '/api/cluster/members', { method: 'POST', body: { address: '10.0.0.4:5680' } })
-    await page.locator('#addClusterMember input[name=address]').fill('10.0.0.4:5680')
+    const add = helpers.waitForPathRequest(page, '/api/cluster/members', { method: 'POST', body: { address: '10.0.0.4:5679' } })
+    await page.locator('#addClusterMember input[name=address]').fill('10.0.0.4:5679')
     await page.getByRole('button', { name: 'Add member' }).click()
     await expect(add).toBeRequested()
   })

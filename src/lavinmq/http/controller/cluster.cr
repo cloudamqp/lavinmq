@@ -64,7 +64,7 @@ module LavinMQ
           # Absent or null is any caught up voter, anything else must name one
           target = nil
           if (t = body["target"]?) && !t.raw.nil?
-            target = t.as_s?.presence || bad_request(context, "target must be a coordination address or clustering id")
+            target = t.as_s?.presence || bad_request(context, "target must be a cluster address or clustering id")
           end
           case plan = cluster.request_transfer(target)
           in Clustering::ClusterAdmin::Transfer
@@ -104,7 +104,7 @@ module LavinMQ
         status
       end
 
-      # The clustering id of the member `ref` (a clustering id or coordination address)
+      # The clustering id of the member `ref` (a clustering id or cluster address)
       # refers to.
       private def require_member(context, cluster : Clustering::ClusterAdmin, ref : String) : Int32
         status = require_status(context, cluster)

@@ -159,10 +159,10 @@ module LavinMQ
     end
 
     # When joining or adding a cluster member, an
-    # omitted port defaults to 5680, whatever this node's coordination_port is
+    # omitted port defaults to 5679, independent of the local bind port
     def self.coordination_address(address : String) : String
       if !address.includes?(':') || address.ends_with?(']')
-        "#{address}:#{DEFAULT_CLUSTERING_COORDINATION_PORT}"
+        "#{address}:#{DEFAULT_CLUSTERING_PORT}"
       else
         address
       end
@@ -174,7 +174,7 @@ module LavinMQ
       return "must be host:port" if sep.empty? || host.empty? || port.to_u16?.nil?
       # "::1" would be taken for host ":" and port 1
       if host.includes?(':') && !(host.starts_with?('[') && host.ends_with?(']'))
-        "looks like an IPv6 address, put it in brackets, e.g. [::1] or [::1]:5680"
+        "looks like an IPv6 address, put it in brackets, e.g. [::1] or [::1]:5679"
       end
     end
 
@@ -202,11 +202,11 @@ module LavinMQ
       @clustering_advertised_uri || "tcp://#{bracket_ipv6(default_clustering_host)}:#{@clustering_port}"
     end
 
-    # This node's coordination address as it appears in the peer list: the host of
-    # the advertised URI with the coordination port.
+    # Raft and replication use the same advertised endpoint, including port mappings.
     def clustering_coordination_address : String
-      host = URI.parse(clustering_advertised_uri_or_default).hostname.presence || default_clustering_host
-      "#{bracket_ipv6(host)}:#{@clustering_coordination_port}"
+      uri = URI.parse(clustering_advertised_uri_or_default)
+      host = uri.hostname.presence || default_clustering_host
+      "#{bracket_ipv6(host)}:#{uri.port || DEFAULT_CLUSTERING_PORT}"
     end
 
     private def default_clustering_host : String

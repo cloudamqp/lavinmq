@@ -3,6 +3,7 @@ require "crypto/subtle"
 require "openssl/hmac"
 require "random/secure"
 require "uri"
+require "../../clustering"
 require "./messages"
 require "../../logger"
 require "../../accept_loop"
@@ -16,7 +17,7 @@ module LavinMQ::Clustering::Raft
 
   alias TransportEvent = Message | Connected | Disconnected
 
-  # A one-shot RPC on the coordination port, independent of the Raft log
+  # A one-shot RPC on the cluster port, independent of the Raft log
   # protocol. Only Add may admit a new member. A retry of Promote must
   # never add back a node removed while it was syncing.
   enum JoinAction : UInt8
@@ -103,6 +104,7 @@ module LavinMQ::Clustering::Raft
     # outbound connections in that of #update_peers, inbound in #listen's
     def initialize(@password : String, @id : Int32, @address : String,
                    @handler : TransportEvent ->, @connect_timeout = 1.second, @write_timeout = 2.seconds,
+                   @on_replication : Proc(TCPSocket, Nil)? = nil,
                    @on_join : Proc(Int32, String, JoinAction, JoinResponse)? = nil)
     end
 
@@ -137,7 +139,7 @@ module LavinMQ::Clustering::Raft
         !@closed.get
       end
       return server.close unless listening
-      AcceptLoop.each(server, "Raft listener") do |socket|
+      AcceptLoop.each(server, "Cluster listener") do |socket|
         spawn_inbound(socket)
       end
     end
@@ -280,7 +282,10 @@ module LavinMQ::Clustering::Raft
       socket.sync = true
       socket.read_timeout = @connect_timeout
       socket.write_timeout = @write_timeout
-      peer = authenticate_server(socket) || return # a join RPC has already been answered
+      magic = Bytes.new(MAGIC.size)
+      socket.read_fully(magic)
+      return hand_off_replication(socket) if magic == StartV3
+      peer = authenticate_server(socket, magic) || return # a join RPC has already been answered
       id, address = peer
       begin
         # No read timeout: peers that aren't leader send each other nothing
@@ -306,8 +311,19 @@ module LavinMQ::Clustering::Raft
     rescue ex : IO::Error | Socket::Error
       Log.debug { "Raft inbound connection closed: #{ex.message}" }
     ensure
-      @lock.synchronize { @inbound.delete(socket) }
+      if @lock.synchronize { @inbound.delete(socket) }
+        socket.close rescue nil
+      end
+    end
+
+    # Once removed from @inbound, only the replication server owns the socket.
+    private def hand_off_replication(socket : TCPSocket) : Nil
+      accept = @on_replication || return
+      return unless @lock.synchronize { @inbound.delete(socket) }
+      accept.call(socket)
+    rescue ex
       socket.close rescue nil
+      raise ex
     end
 
     # Registers a connection from `id` at `address`. Returns the address that
@@ -362,24 +378,21 @@ module LavinMQ::Clustering::Raft
 
     # Returns the client's clustering id and address for a Raft connection,
     # or nil after handling a one-shot join request.
-    private def authenticate_server(socket : IO) : Tuple(Int32, String)?
+    private def authenticate_server(socket : IO, magic : Bytes) : Tuple(Int32, String)?
+      raise AuthError.new("Bad protocol header") unless magic == MAGIC || magic == JOIN_MAGIC
       nonce = Random::Secure.random_bytes(NONCE_SIZE)
       @lock.synchronize { @issued_nonces << nonce }
       begin
         socket.write nonce
-        verify_client(socket, nonce)
+        verify_client(socket, nonce, magic)
       ensure
         @lock.synchronize { @issued_nonces.delete(nonce) }
       end
     end
 
-    private def verify_client(socket : IO, nonce : Bytes) : Tuple(Int32, String)?
-      magic = Bytes.new(MAGIC.size)
-      socket.read_fully(magic)
+    private def verify_client(socket : IO, nonce : Bytes, magic : Bytes) : Tuple(Int32, String)?
       if magic == JOIN_MAGIC
         action = JoinAction.from_value?(socket.read_byte || raise IO::EOFError.new) || raise AuthError.new("Unknown join action")
-      elsif magic != MAGIC
-        raise AuthError.new("Bad protocol header")
       end
       client_nonce = Bytes.new(NONCE_SIZE)
       socket.read_fully(client_nonce)
@@ -435,18 +448,15 @@ module LavinMQ::Clustering::Raft
     end
 
     private def send_identity(socket : IO, action : JoinAction? = nil) : Tuple(Bytes, Bytes)
+      socket.write(action ? JOIN_MAGIC : MAGIC)
+      socket.flush
       nonce = Bytes.new(NONCE_SIZE)
       socket.read_fully(nonce)
       # Our own challenge: this connection reached ourselves. Hang up before
       # answering it, the server side just sees the connection close.
       raise SelfConnection.new if @lock.synchronize { @issued_nonces.includes?(nonce) }
       client_nonce = Random::Secure.random_bytes(NONCE_SIZE)
-      if action
-        socket.write JOIN_MAGIC
-        socket.write_byte action.value
-      else
-        socket.write MAGIC
-      end
+      socket.write_byte action.value if action
       socket.write client_nonce
       socket.write_bytes @id, Codec::Format
       Codec.write_str socket, @address

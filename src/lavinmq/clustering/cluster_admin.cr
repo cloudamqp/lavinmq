@@ -12,7 +12,7 @@ module LavinMQ
       record Transfer, target : Int32, address : String, term : Int64
 
       # The clustering id of the member *ref* refers to: a clustering id or a
-      # coordination address, whose port defaults to 5680 like when it was added
+      # cluster address, whose port defaults to 5679 like when it was added
       def self.resolve(status : Raft::Status, ref : String) : Int32?
         status.resolve(ref) || status.resolve(Config.coordination_address(ref))
       end

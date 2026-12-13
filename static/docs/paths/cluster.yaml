@@ -85,7 +85,7 @@
     required: true
     schema:
       type: string
-      description: Clustering id (base 36) or coordination address (host:port, the colon may be URL encoded) of the member.
+      description: Clustering id (base 36) or cluster address (host:port, the colon may be URL encoded) of the member.
   post:
     tags:
     - cluster
@@ -123,7 +123,7 @@
     required: true
     schema:
       type: string
-      description: Clustering id (base 36) or coordination address (host:port, the colon may be URL encoded) of the member.
+      description: Clustering id (base 36) or cluster address (host:port, the colon may be URL encoded) of the member.
   delete:
     tags:
     - cluster

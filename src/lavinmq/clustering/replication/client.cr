@@ -52,7 +52,7 @@ module LavinMQ
             port = value.to_i? || next
             ports[name] = port if 0 < port <= 65535
           end
-          new(host, uri.port || 5679, ports)
+          new(host, uri.port || Config::DEFAULT_CLUSTERING_PORT, ports)
         end
 
         def_equals @host, @port, @ports

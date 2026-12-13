@@ -120,12 +120,11 @@ Not every setting takes effect on reload. The log level, TLS certificates, `auth
 |---------|----------|---------|------|---------|-------------|
 | `enabled` | `--clustering` | `LAVINMQ_CLUSTERING` | Bool | `false` | Enable clustering |
 | `bind` | `--clustering-bind` | `LAVINMQ_CLUSTERING_BIND` | String | `127.0.0.1` | Clustering bind address |
-| `port` | `--clustering-port` | `LAVINMQ_CLUSTERING_PORT` | Int | `5679` | Clustering port |
+| `port` | `--clustering-port` | `LAVINMQ_CLUSTERING_PORT` | Int | `5679` | TCP port for replication and, with the builtin backend, Raft elections and membership changes |
 | `advertised_uri` | `--clustering-advertised-uri` | `LAVINMQ_CLUSTERING_ADVERTISED_URI` | String | `tcp://hostname:port` when bound to all interfaces, else `tcp://bind:port` | Advertised URI for peers. The node adds the client ports it listens on to the query, e.g. `?amqp=5672&http=15672`; ports given here take precedence (see [Clustering](clustering.md)) |
 | `backend` | `--clustering-backend` | `LAVINMQ_CLUSTERING_BACKEND` | String | `etcd` | Leader election backend, `builtin` (recommended for new clusters) or `etcd`. |
 | `etcd_endpoints` | `--clustering-etcd-endpoints` | `LAVINMQ_CLUSTERING_ETCD_ENDPOINTS` | String | `localhost:2379` | etcd endpoints (comma-separated), etcd backend only |
 | `etcd_prefix` | `--clustering-etcd-prefix` | `LAVINMQ_CLUSTERING_ETCD_PREFIX` | String | `lavinmq` | etcd key prefix, etcd backend only |
-| `coordination_port` | `--clustering-coordination-port` | `LAVINMQ_CLUSTERING_COORDINATION_PORT` | Int | `5680` | Port for leader election traffic, bound on `bind`. Other nodes reach it at the host of `advertised_uri`. Builtin backend only |
 | `password` | `--clustering-password` | `LAVINMQ_CLUSTERING_PASSWORD` | String | (empty) | Shared secret authenticating nodes to each other, at most 255 bytes. Either this or `password_file` is required, builtin backend only |
 | `password_file` | `--clustering-password-file` | `LAVINMQ_CLUSTERING_PASSWORD_FILE` | String | (empty) | File with the shared secret, overrides `password`. Mode `0600` recommended; group or other access produces a warning. Builtin backend only |
 | `election_timeout` | `--clustering-election-timeout` | `LAVINMQ_CLUSTERING_ELECTION_TIMEOUT` | Int | `1500` | Milliseconds without a leader heartbeat before an election starts, builtin backend only |

@@ -122,9 +122,9 @@ module LavinMQ
     # organized in one place, while config.cr contains the parsing and validation logic.
     # Config class includes this module to inherit all annotated properties.
     module Options
-      DEFAULT_LOG_LEVEL                    = ::Log::Severity::Info
-      DEFAULT_PASSWORD_HASH                = Auth::Password::SHA256Password.new("+pHuxkR9fCyrrwXjOD4BP4XbzO3l8LJr8YkThMgJ0yVHFRE+") # Hash of 'guest'
-      DEFAULT_CLUSTERING_COORDINATION_PORT = 5680
+      DEFAULT_LOG_LEVEL       = ::Log::Severity::Info
+      DEFAULT_PASSWORD_HASH   = Auth::Password::SHA256Password.new("+pHuxkR9fCyrrwXjOD4BP4XbzO3l8LJr8YkThMgJ0yVHFRE+") # Hash of 'guest'
+      DEFAULT_CLUSTERING_PORT = 5679
 
       @[CliOpt("-c CONFIG", "--config=CONFIG", "Path to config file", section: "options")]
       property config_file = ""
@@ -435,7 +435,7 @@ module LavinMQ
       @[EnvOpt("LAVINMQ_CLUSTERING_ADVERTISED_URI")]
       property clustering_advertised_uri : String? = nil
 
-      @[CliOpt("", "--clustering-bind=BIND", "Listen for clustering followers on this address (default: localhost)", section: "clustering")]
+      @[CliOpt("", "--clustering-bind=BIND", "Listen for cluster connections on this address (default: localhost)", section: "clustering")]
       @[IniOpt(ini_name: bind, section: "clustering", reloadable: false)]
       @[EnvOpt("LAVINMQ_CLUSTERING_BIND")]
       property clustering_bind = "127.0.0.1"
@@ -444,11 +444,6 @@ module LavinMQ
       @[IniOpt(ini_name: backend, section: "clustering", transform: ->parse_clustering_backend(String), reloadable: false)]
       @[EnvOpt("LAVINMQ_CLUSTERING_BACKEND", ->parse_clustering_backend(String))]
       property clustering_backend = ClusteringBackend::Etcd
-
-      @[CliOpt("", "--clustering-coordination-port=PORT", "Listen for leader election traffic on this port, builtin backend only (default: 5680)", section: "clustering")]
-      @[IniOpt(ini_name: coordination_port, section: "clustering", reloadable: false)]
-      @[EnvOpt("LAVINMQ_CLUSTERING_COORDINATION_PORT")]
-      property clustering_coordination_port = DEFAULT_CLUSTERING_COORDINATION_PORT
 
       @[CliOpt("", "--clustering-election-timeout=MS", "Leader election timeout in milliseconds, builtin backend only (default: 1500)", section: "clustering")]
       @[IniOpt(ini_name: election_timeout, section: "clustering", reloadable: false)]
@@ -497,10 +492,10 @@ module LavinMQ
       @[EnvOpt("LAVINMQ_CLUSTERING_MAX_UNSYNCED_ACTIONS")]
       @clustering_max_unsynced_actions = 8192 # deprecated, no longer used
 
-      @[CliOpt("", "--clustering-port=PORT", "Listen for clustering followers on this port (default: 5679)", section: "clustering")]
+      @[CliOpt("", "--clustering-port=PORT", "Listen for cluster connections on this port (default: 5679)", section: "clustering")]
       @[IniOpt(ini_name: port, section: "clustering", reloadable: false)]
       @[EnvOpt("LAVINMQ_CLUSTERING_PORT")]
-      property clustering_port = 5679
+      property clustering_port = DEFAULT_CLUSTERING_PORT
 
       @[IniOpt(section: "amqp")]
       property max_consumers_per_channel = 0
