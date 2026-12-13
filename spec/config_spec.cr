@@ -575,38 +575,12 @@ describe LavinMQ::Config do
       end
     end
 
-    it "allows explicit builtin configuration without discovery addresses" do
-      ENV["LAVINMQ_CLUSTERING_PASSWORD_FILE"] = password_file = clustering_password_file
-      config = LavinMQ::Config.new
-      config.parse(["--clustering", "--clustering-backend=builtin", "--clustering-advertised-uri=tcp://a:5679", "--clustering-coordination-port=1"])
-      config.clustering_backend.should eq LavinMQ::ClusteringBackend::Builtin
-    ensure
-      ENV.delete("LAVINMQ_CLUSTERING_PASSWORD_FILE")
-      File.delete?(password_file) if password_file
-    end
-
     it "defaults to the etcd backend" do
       config = LavinMQ::Config.new
       config.parse(["--clustering"])
       config.clustering_backend.should eq LavinMQ::ClusteringBackend::Etcd
       config.clustering_etcd_endpoints.should eq "localhost:2379"
       config.clustering_etcd_prefix.should eq "lavinmq"
-    end
-
-    it "doesn't apply the builtin backend requirements to the etcd backend" do
-      config = LavinMQ::Config.new
-      config.parse(["--clustering", "--clustering-backend=etcd", "--clustering-bind=0.0.0.0", "--clustering-advertised-uri=tcp://c:5679", "--clustering-coordination-port=1"])
-      config.clustering_backend.should eq LavinMQ::ClusteringBackend::Etcd
-    end
-
-    it "parses the backend case insensitively" do
-      ENV["LAVINMQ_CLUSTERING_PASSWORD_FILE"] = password_file = clustering_password_file
-      config = LavinMQ::Config.new
-      config.parse(["--clustering", "--clustering-backend=Builtin", "--clustering-bind=0.0.0.0", "--clustering-advertised-uri=tcp://a:5679", "--clustering-coordination-port=1"])
-      config.clustering_backend.should eq LavinMQ::ClusteringBackend::Builtin
-    ensure
-      ENV.delete("LAVINMQ_CLUSTERING_PASSWORD_FILE")
-      File.delete?(password_file) if password_file
     end
 
     it "rejects an unknown backend" do

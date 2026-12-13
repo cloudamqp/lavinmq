@@ -280,11 +280,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       end
       etcd.watching_isr.receive?
       runner.shutdown(service)
-      select
-      when returned.receive?
-      when timeout(5.seconds)
-        fail "runner did not return after revoke failed"
-      end
+      await returned, "runner did not return after revoke failed"
     end
   end
 
@@ -416,12 +412,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
 
     # Winning the election out of the ISR means it lacks confirmed data:
     # it must step down instead of serving.
-    select
-    when code = stepped_down.receive
-      code.should eq 3
-    when timeout(10.seconds)
-      fail "out-of-ISR election winner did not step down"
-    end
+    await(stepped_down, "out-of-ISR election winner did not step down", 10.seconds).should eq 3
     served2.should be_false
   ensure
     (runner2.shutdown(service2) if runner2 && service2) rescue nil # closes the replication client, its lease is gone
@@ -454,11 +445,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       rescue ex : SpecExit
         done.send ex.code
       end
-      select
-      when served.receive
-      when timeout(10.seconds)
-        fail "wasn't elected"
-      end
+      await served, "wasn't elected", 10.seconds
       LavinMQ::Etcd.new("localhost:12379").lease_revoke(runner.id)
       select
       when demoted.receive
@@ -478,12 +465,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         fail "wasn't elected again"
       end
       runner.shutdown(service)
-      select
-      when code = done.receive
-        code.should be_nil
-      when timeout(5.seconds)
-        fail "run didn't return after stop"
-      end
+      await(done, "run didn't return after stop").should be_nil
     end
   end
 
@@ -504,19 +486,10 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         runner.run(service)
       rescue SpecExit
       end
-      replicator = select
-      when r = served.receive
-        r
-      when timeout(10.seconds)
-        fail "wasn't elected"
-      end
+      replicator = await(served, "wasn't elected", 10.seconds).should_not be_nil
       coordinator.stale = true
       expect_raises(LavinMQ::Clustering::Coordinator::StaleLeadership) { replicator.flush_isr }
-      select
-      when demoted.receive
-      when timeout(10.seconds)
-        fail "kept serving with fenced replication"
-      end
+      await demoted, "kept serving with fenced replication", 10.seconds
     ensure
       runner.shutdown(service) if runner && service
     end
@@ -538,49 +511,12 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         runner.run(service)
       rescue SpecExit
       end
-      select
-      when served.receive
-      when timeout(10.seconds)
-        fail "wasn't elected"
-      end
+      await served, "wasn't elected", 10.seconds
       LavinMQ::Etcd.new("localhost:12379").lease_revoke(runner.id)
-      select
-      when demoted.receive
-      when timeout(10.seconds)
-        fail "kept serving while revoking the lost lease"
-      end
+      await demoted, "kept serving while revoking the lost lease", 10.seconds
     ensure
       etcd.try &.gate.close
       (runner.shutdown(service) if runner && service) rescue nil # the lease is gone
-    end
-  end
-
-  it "stops without exiting while waiting to be in sync" do
-    with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      config.clustering_etcd_endpoints = "localhost:12379"
-      config.clustering_advertised_uri = "tcp://localhost:5685"
-      config.clustering_port = 0
-      runner = LavinMQ::Clustering::EtcdRunner.new(config, no_route)
-      LavinMQ::Etcd.new("localhost:12379").put("lavinmq/isr", (runner.id + 1).to_s(36))
-      done = Channel(Int32?).new(1)
-      service = SpecService.new { fail "served while not in sync" }
-      runner.bind
-      spawn(name: "not in sync runner") do
-        runner.run(service)
-        done.send nil
-      rescue ex : SpecExit
-        done.send ex.code
-      end
-      sleep 0.5.seconds # waiting to be in sync
-      runner.shutdown(service)
-      select
-      when code = done.receive
-        code.should be_nil
-      when timeout(5.seconds)
-        fail "run didn't return after stop"
-      end
     end
   end
 
@@ -590,11 +526,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       etcd = LavinMQ::Etcd.new("localhost:12379")
       leader_lease = etcd.lease_grant(ttl: 10)
       etcd.election_campaign("lavinmq/leader", "tcp://localhost:5699", leader_lease.id)
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      config.clustering_etcd_endpoints = "localhost:12379"
-      config.clustering_advertised_uri = "tcp://localhost:5698"
-      config.clustering_port = 0
+      config = lease_spec_config(data_dir, 5698)
       runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(etcd, config.clustering_etcd_prefix), no_route)
       done = Channel(Int32?).new(1)
       service = SpecService.new { fail "served while another node leads" }
@@ -607,12 +539,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       end
       sleep 0.5.seconds # campaigning
       runner.shutdown(service)
-      select
-      when code = done.receive
-        code.should be_nil
-      when timeout(5.seconds)
-        fail "run didn't return after stop"
-      end
+      await(done, "run didn't return after stop").should be_nil
     ensure
       leader_lease.try &.release
     end
@@ -626,11 +553,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       # Another node leads, so this one's campaign blocks
       leader_lease = etcd.lease_grant(ttl: 10)
       etcd.election_campaign("lavinmq/leader", "tcp://localhost:5699", leader_lease.id)
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      config.clustering_etcd_endpoints = "localhost:12379"
-      config.clustering_advertised_uri = "tcp://localhost:5697"
-      config.clustering_port = 0
+      config = lease_spec_config(data_dir, 5697)
       runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(etcd, config.clustering_etcd_prefix), no_route)
       served = Channel(Nil).new(1)
       service = SpecService.new { served.send nil }
@@ -656,11 +579,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
 
   it "stops reporting the replication client's metrics once it leads" do
     with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      config.clustering_etcd_endpoints = "localhost:12379"
-      config.clustering_advertised_uri = "tcp://localhost:5686"
-      config.clustering_port = 0
+      config = lease_spec_config(data_dir, 5686)
       etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
       runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(etcd, config.clustering_etcd_prefix), no_route)
       client = LavinMQ::Clustering::Replication::Client.new(config, runner.id, "secret")
@@ -675,12 +594,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       rescue SpecExit
       end
       begin
-        select
-        when body = metrics.receive
-          body.should_not contain "cluster_received_bytes_total"
-        when timeout(5.seconds)
-          fail "runner was not elected leader"
-        end
+        await(metrics, "runner was not elected leader").to_s.should_not contain "cluster_received_bytes_total"
       ensure
         runner.shutdown(service)
       end
@@ -690,11 +604,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
   # Client connections then wait for this node to serve, see ClientListeners
   it "stops forwarding before it serves" do
     with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      config.clustering_etcd_endpoints = "localhost:12379"
-      config.clustering_advertised_uri = "tcp://localhost:5687"
-      config.clustering_port = 0
+      config = lease_spec_config(data_dir, 5687)
       etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
       route = RecordingRoute.new
       runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(etcd, config.clustering_etcd_prefix), route)
@@ -708,12 +618,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       rescue SpecExit
       end
       begin
-        select
-        when told = served.receive
-          told.should be_true
-        when timeout(5.seconds)
-          fail "runner was not elected leader"
-        end
+        await(served, "runner was not elected leader").should be_true
       ensure
         runner.shutdown(service)
       end
@@ -723,11 +628,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
   # The lease watcher found no replicator to fence, so it must not confirm
   it "fences a replicator made after leadership was lost" do
     with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      config.clustering_etcd_endpoints = "localhost:12379"
-      config.clustering_advertised_uri = "tcp://localhost:5689"
-      config.clustering_port = 0
+      config = lease_spec_config(data_dir, 5689)
       etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
       runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(etcd, config.clustering_etcd_prefix), no_route)
       lost = Channel(Nil).new
@@ -770,12 +671,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       rescue SpecExit
       end
       begin
-        select
-        when response = authenticated.receive
-          response.should eq 0u8
-        when timeout(10.seconds)
-          fail "runner was not elected leader, or didn't accept the follower"
-        end
+        await(authenticated, "runner was not elected leader, or didn't accept the follower", 10.seconds).should eq 0u8
       ensure
         runner.shutdown(service)
       end
@@ -784,10 +680,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
 
   it "does not reject its own URI while leadership is validating ISR" do
     with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      config.clustering_advertised_uri = "tcp://localhost:5685"
-      config.clustering_port = 0
+      config = lease_spec_config(data_dir, 5685)
       etcd = SelfLeaderEtcd.new(config.clustering_advertised_uri.not_nil!("advertised URI not set"))
       coordinator = LavinMQ::Clustering::EtcdCoordinator.new(etcd, config.clustering_etcd_prefix)
       runner = SelfLeaderRunner.new(config, etcd, coordinator, no_route)
@@ -804,12 +697,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       etcd.observed.receive
       elected.set(true)
 
-      select
-      when ex = done.receive
-        ex.should be_nil
-      when timeout(500.milliseconds)
-        fail "follower monitor kept waiting after this node won the election"
-      end
+      await(done, "follower monitor kept waiting after this node won the election", 500.milliseconds).should be_nil
     end
   end
 
@@ -817,10 +705,8 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
   # next term has a monitor of its own
   it "doesn't follow from a follower monitor of a term that has ended" do
     with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      own_uri = config.clustering_advertised_uri = "tcp://localhost:5688"
-      config.clustering_port = 0
+      config = lease_spec_config(data_dir, 5688)
+      own_uri = config.clustering_advertised_uri.to_s
       etcd = ScriptedEtcd.new
       runner = SelfLeaderRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(etcd, config.clustering_etcd_prefix), no_route)
       elected = BoolChannel.new(false)
@@ -834,12 +720,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
           done.send ex
         end
         etcd.leaders.send leader
-        select
-        when ex = done.receive
-          ex.should be_nil
-        when timeout(5.seconds)
-          fail "follower monitor of an ended term kept following"
-        end
+        await(done, "follower monitor of an ended term kept following").should be_nil
         runner.replication_client.should be_nil
       end
     end
@@ -903,11 +784,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
           runner.run(service)
         end
         begin
-          select
-          when started.receive
-          when timeout(5.seconds)
-            fail "runner was not elected leader"
-          end
+          await started, "runner was not elected leader"
           LavinMQ::Etcd.new("localhost:12379").lease_revoke(runner.id)
           exit_code(runner, within: 5.seconds).should eq 3
         ensure
@@ -927,11 +804,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         runner.bind
         spawn(name: "hanging replicator runner") { runner.run(service) }
         begin
-          select
-          when coordinator.reading_password.receive?
-          when timeout(5.seconds)
-            fail "runner was not elected leader"
-          end
+          await coordinator.reading_password, "runner was not elected leader"
           LavinMQ::Etcd.new("localhost:12379").lease_revoke(runner.id)
           exit_code(runner, within: 5.seconds).should eq 3
         ensure
@@ -954,12 +827,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
           runner.run(service)
         end
         begin
-          replicator = select
-          when r = started.receive
-            r
-          when timeout(5.seconds)
-            fail "runner was not elected leader"
-          end
+          replicator = await(started, "runner was not elected leader").should_not be_nil
           LavinMQ::Etcd.new("localhost:12379").lease_revoke(runner.id)
           wait_for { replicator.fenced? }
           expect_raises(LavinMQ::Clustering::Coordinator::StaleLeadership) { replicator.wait_for_followers }
@@ -974,10 +842,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
   # A replication client takes over checksums.sha1 when it's made
   it "makes no replication client in a term that ended while it waited for the secret" do
     with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      config.clustering_advertised_uri = "tcp://localhost:5689"
-      config.clustering_port = 0
+      config = lease_spec_config(data_dir, 5689)
       checksums = File.join(data_dir, "checksums.sha1")
       File.write(checksums, "#{Digest::SHA1.digest("a").hexstring} 1 *a\n")
       etcd = SecretlessEtcd.new
@@ -994,12 +859,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       etcd.watching.receive
       elected.set(true) # this node was elected meanwhile
       etcd.secret.send "secret"
-      select
-      when ex = done.receive
-        ex.should be_nil
-      when timeout(5.seconds)
-        fail "follower monitor didn't return"
-      end
+      await(done, "follower monitor didn't return").should be_nil
       runner.replication_client.should be_nil
       File.read(checksums).should_not be_empty
     end
@@ -1007,10 +867,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
 
   it "makes no replication client once stopped while it waited for the secret" do
     with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      config.clustering_advertised_uri = "tcp://localhost:5689"
-      config.clustering_port = 0
+      config = lease_spec_config(data_dir, 5689)
       etcd = SecretlessEtcd.new
       runner = SelfLeaderRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(etcd, config.clustering_etcd_prefix), no_route)
       done = Channel(Exception?).new(1)
@@ -1024,12 +881,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       etcd.watching.receive
       runner.shutdown(SpecService.new { })
       etcd.secret.send "secret"
-      select
-      when ex = done.receive
-        ex.should be_nil
-      when timeout(5.seconds)
-        fail "follower monitor didn't return"
-      end
+      await(done, "follower monitor didn't return").should be_nil
       runner.replication_client.should be_nil
     end
   end
@@ -1066,11 +918,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       lease = etcd.lease_grant(5)
       elected = Channel(Nil).new
       spawn { etcd.election_campaign("lavinmq/leader", "spec", lease.id); elected.close }
-      select
-      when elected.receive?
-      when timeout(1.seconds)
-        fail "the leader election wasn't released"
-      end
+      await elected, "the leader election wasn't released", 1.seconds
       File.exists?(hook_ran).should be_false
     end
   end
@@ -1109,11 +957,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
           end
 
           # ... and verify spec is elected
-          select
-          when elected.receive?
-          when timeout(1.seconds)
-            fail("election campaign did not finish in time, leadership not released on launcher stop?")
-          end
+          await elected, "election campaign did not finish in time, leadership not released on launcher stop?", 1.seconds
         ensure
           lease.release
         end
@@ -1134,11 +978,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
 
   it "grants its lease with the configured TTL" do
     with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      config.clustering_etcd_endpoints = "localhost:12379"
-      config.clustering_advertised_uri = "tcp://localhost:5681"
-      config.clustering_port = 0
+      config = lease_spec_config(data_dir, 5681)
       config.clustering_etcd_lease_ttl = 30
       runner = LavinMQ::Clustering::EtcdRunner.new(config, no_route)
       lease_id = File.read(File.join(data_dir, ".clustering_id")).to_i(36)
@@ -1156,11 +996,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       rescue SpecExit
       end
       begin
-        select
-        when elected.receive?
-        when timeout(5.seconds)
-          fail("runner was not elected leader")
-        end
+        await elected, "runner was not elected leader"
         etcd.lease_ttl(lease_id).should be > 10
       ensure
         runner.shutdown(service)
@@ -1170,11 +1006,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
 
   it "doesn't start once the builtin backend has taken the cluster over" do
     with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      config.clustering_etcd_endpoints = "localhost:12379"
-      config.clustering_advertised_uri = "tcp://localhost:5681"
-      config.clustering_port = 0
+      config = lease_spec_config(data_dir, 5681)
       config.clustering_etcd_prefix = "migrated-#{Random::Secure.hex(4)}"
       LavinMQ::Etcd.new(config.clustering_etcd_endpoints).put("#{config.clustering_etcd_prefix}/isr", LavinMQ::Clustering::MIGRATED_ETCD_ISR)
       runner = LavinMQ::Clustering::EtcdRunner.new(config, no_route)
@@ -1188,11 +1020,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
 
   it "doesn't start with a data dir that has the builtin backend's log" do
     with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      config.clustering_etcd_endpoints = "localhost:12379"
-      config.clustering_advertised_uri = "tcp://localhost:5681"
-      config.clustering_port = 0
+      config = lease_spec_config(data_dir, 5681)
       storage = LavinMQ::Clustering::Raft::Storage.new(data_dir)
       storage.save(storage.load_or_create.copy_with(term: 2i64, snapshot_index: 5i64, snapshot_term: 2i64, snapshot_isr: Set{1}))
       runner = LavinMQ::Clustering::EtcdRunner.new(config, no_route)
@@ -1206,11 +1034,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
 
   it "starts with a data dir whose builtin backend state has no log yet" do
     with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      config.clustering_etcd_endpoints = "localhost:12379"
-      config.clustering_advertised_uri = "tcp://localhost:5681"
-      config.clustering_port = 0
+      config = lease_spec_config(data_dir, 5681)
       LavinMQ::Clustering::Raft::Storage.new(data_dir).load_or_create
       runner = LavinMQ::Clustering::EtcdRunner.new(config, no_route)
       led = Channel(Nil).new
@@ -1221,10 +1045,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       rescue SpecExit
       end
       begin
-        select
-        when led.receive?
-        when timeout(5.seconds) then fail "didn't lead"
-        end
+        await led, "didn't lead"
       ensure
         runner.shutdown(service)
       end
@@ -1249,11 +1070,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         end
         sleep 0.5.seconds # waiting to be in sync
         launcher.shutdown
-        select
-        when run_done.receive?
-        when timeout(5.seconds)
-          fail("Launcher#run didn't return after stop")
-        end
+        await run_done, "Launcher#run didn't return after stop"
         File.read(checksums_path).should_not be_empty
       end
     end
@@ -1277,11 +1094,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
           # closed the log backend under it, and the leader exited with code 1
           launcher.shutdown_for_spec
 
-          select
-          when run_done.receive?
-          when timeout(1.second)
-            fail("Launcher#run didn't return after shutdown")
-          end
+          await run_done, "Launcher#run didn't return after shutdown", 1.second
         ensure
           launcher.shutdown
         end

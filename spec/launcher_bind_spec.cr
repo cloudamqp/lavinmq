@@ -109,11 +109,7 @@ private def run_until_stopped(launcher : LavinMQ::Launcher) : Nil
   ensure
     done.close
   end
-  select
-  when done.receive?
-  when timeout(10.seconds)
-    fail "launcher didn't stop"
-  end
+  await done, "launcher didn't stop", 10.seconds
 end
 
 # Returns from #run once a shutdown starts, as when its lease expires
@@ -237,11 +233,7 @@ describe LavinMQ::Launcher do
         false
       end
       launcher.shutdown
-      select
-      when done.receive?
-      when timeout(10.seconds)
-        fail "launcher didn't stop"
-      end
+      await done, "launcher didn't stop", 10.seconds
       File.exists?(config.control_unix_path).should be_false
     end
   end
@@ -270,11 +262,7 @@ describe LavinMQ::Launcher do
       end
       runner.started.receive?
       spawn(name: "shutdown") { launcher.shutdown }
-      select
-      when done.receive?
-      when timeout(5.seconds)
-        fail "run didn't return"
-      end
+      await done, "run didn't return"
       runner.stopped?.should be_true
     end
   end

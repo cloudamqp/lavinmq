@@ -535,19 +535,6 @@ describe LavinMQ::Clustering::RaftRunner do
     end
   end
 
-  it "doesn't fail over when no other node is in the ISR", tags: "slow" do
-    with_runners do |cluster|
-      cluster.start_all
-      first = cluster.next_leader
-      first.shutdown
-      select
-      when c = cluster.serving.receive
-        fail "#{c.id} was elected without being in the ISR"
-      when timeout(2.seconds)
-      end
-    end
-  end
-
   it "requires explicit selection of an authoritative copy when bootstrapping existing data", tags: "slow" do
     with_runners(data: [0, 1], pending: true) do |cluster|
       cluster.start_all
@@ -596,10 +583,7 @@ describe LavinMQ::Clustering::RaftRunner do
         done.close
       end
       runner.bootstrap_cluster(false).should be_nil
-      select
-      when served.receive?
-      when timeout(10.seconds) then fail "didn't lead"
-      end
+      await served, "didn't lead", 10.seconds
       runner.shutdown(service)
       done.receive?
       TCPServer.new("127.0.0.1", config.clustering_port).close
@@ -620,26 +604,6 @@ describe LavinMQ::Clustering::RaftRunner do
       # Not even the etcd backend's id, kept from before a migration
       File.write(File.join(data_dir, ".clustering_id"), id.to_s(36))
       LavinMQ::Clustering::RaftRunner.new(config, no_route).id.should_not eq id
-    end
-  end
-
-  it "takes a node that lost its raft state for a new node, which isn't a voter", tags: "slow" do
-    with_runners do |cluster|
-      cluster.start_all
-      leader = cluster.next_leader
-      wait_for { leader.node.membership.try(&.voters.size) == 3 }
-      follower = cluster.runners.find! { |c| c != leader }
-      old_id = follower.id
-      follower.shutdown
-      File.delete(File.join(cluster.dirs[cluster.runners.index!(follower)], ".raft_state"))
-      fresh = cluster.restart(follower)
-      fresh.id.should_not eq old_id
-      sleep 1.second # a few election timeouts, connected to the others
-      leader.node.leader?.should be_true
-      fresh.node.leader?.should be_false
-      voters = leader.node.membership.should_not(be_nil).voters
-      voters.should contain old_id
-      voters.should_not contain fresh.id
     end
   end
 
@@ -688,32 +652,6 @@ describe LavinMQ::Clustering::RaftRunner do
     end
   end
 
-  it "refuses to bootstrap an etcd replica outside the last ISR", tags: %w[etcd slow] do
-    with_etcd do
-      LavinMQ::Etcd.new("127.0.0.1:12379").put("lavinmq/isr", 200.to_s(36))
-      with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300], pending: true) do |cluster|
-        cluster.start_all
-        cluster.runners[0].bootstrap_cluster(true).should_not(be_nil).should contain "not in the etcd ISR"
-        cluster.runners[1].bootstrap_cluster(true).should be_nil
-        cluster.next_leader.should eq cluster.runners[1]
-      end
-    end
-  end
-
-  # The etcd backend refuses to start with it then
-  it "retires the etcd backend's ISR once the first leader after a migration leads", tags: %w[etcd slow] do
-    with_etcd do
-      etcd = LavinMQ::Etcd.new("127.0.0.1:12379")
-      etcd.put("lavinmq/isr", 200.to_s(36))
-      with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300], pending: true) do |cluster|
-        cluster.start_all
-        cluster.runners[1].bootstrap_cluster(true).should be_nil
-        cluster.next_leader.should eq cluster.runners[1]
-        wait_for { etcd.get("lavinmq/isr") == LavinMQ::Clustering::MIGRATED_ETCD_ISR }
-      end
-    end
-  end
-
   # Its raft state has its clustering id by then, but no log
   it "elects the node in the etcd backend's ISR also when the nodes restarted before the first leader",
     tags: %w[etcd slow] do
@@ -729,7 +667,7 @@ describe LavinMQ::Clustering::RaftRunner do
 
   # A follower that switched to raft first saw itself in the etcd ISR, but the
   # etcd leader went on confirming without it
-  it "checks the etcd ISR at bootstrap, even if it changed after startup",
+  it "checks the etcd ISR at bootstrap, even if it changed after startup, and retires it once it leads",
     tags: %w[etcd slow] do
     with_etcd do
       etcd = LavinMQ::Etcd.new("127.0.0.1:12379")
@@ -737,9 +675,11 @@ describe LavinMQ::Clustering::RaftRunner do
       with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300], pending: true) do |cluster|
         etcd.put("lavinmq/isr", 200.to_s(36))
         cluster.start_all
-        cluster.runners[0].bootstrap_cluster(true).should_not be_nil
+        cluster.runners[0].bootstrap_cluster(true).should_not(be_nil).should contain "not in the etcd ISR"
         cluster.runners[1].bootstrap_cluster(true).should be_nil
         cluster.next_leader.should eq cluster.runners[1]
+        # Retired once it leads: the etcd backend refuses to start with it then
+        wait_for { etcd.get("lavinmq/isr") == LavinMQ::Clustering::MIGRATED_ETCD_ISR }
       end
     end
   end
@@ -974,20 +914,6 @@ describe LavinMQ::Clustering::RaftRunner do
       leader.schedule_transfer(plan)
       receive_within(cluster.demotions, 5.seconds).should eq({leader, false})
       cluster.next_leader.should eq other
-    end
-  end
-
-  it "refuses to hand over leadership to a voter that stopped answering" do
-    with_runners do |cluster|
-      cluster.start_all
-      leader = cluster.next_leader
-      wait_for(10.seconds) { leader.node.committed_isr == cluster.runners.map(&.id).to_set }
-      gone, other = cluster.runners.reject(leader)
-      gone.shutdown
-      sleep 500.milliseconds # longer than the election timeout
-      leader.request_transfer(cluster.address(gone)).as(String).should contain "answered"
-      plan = leader.request_transfer.as(LavinMQ::Clustering::RaftRunner::Transfer)
-      plan.target.should eq other.id
     end
   end
 

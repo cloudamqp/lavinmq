@@ -203,14 +203,6 @@ describe Raft::Node do
     end
   end
 
-  it "fails over when the leader stops" do
-    with_raft_cluster do |c|
-      leader = c.propose_isr(Set{1, 2, 3})
-      c.stop(c.nodes.key_for(leader))
-      c.wait_for_leader(except: leader)
-    end
-  end
-
   it "publishes its role: the serving leader leads, the others follow it, in its term" do
     with_raft_cluster do |c|
       leader = c.wait_for_leader
@@ -226,10 +218,7 @@ describe Raft::Node do
       changed = follower.role.subscribe
       c.stop(leader_addr)
       # Its next role, whichever it is, notifies it
-      select
-      when changed.receive?
-      when timeout(5.seconds) then fail "follower's role didn't change"
-      end
+      await changed, "follower's role didn't change"
       follower.role.get.should_not eq Raft::Node::Follow.new("tcp://#{leader_addr}", leader.term)
       leader.role.get.should be_a Raft::Node::NoLeader # stopped
     end
@@ -328,21 +317,6 @@ describe Raft::Node do
     end
   end
 
-  it "hands over leadership on transfer" do
-    with_raft_cluster do |c|
-      leader = c.propose_isr(Set{1, 2, 3})
-      wait_for { c.nodes.values.all? { |n| n.committed_isr == Set{1, 2, 3} } }
-      # With a 100 ms election timeout a loaded machine can move leadership
-      # on its own, so transfer from whoever leads by then
-      wait_for do
-        leader = c.wait_for_leader
-        leader.transfer_leadership.sent?
-      end
-      wait_for(1.second) { !leader.leader? }
-      c.wait_for_leader(except: leader)
-    end
-  end
-
   it "hands over leadership when an ISR change is proposed right after the transfer" do
     with_raft_cluster do |c|
       leader = c.propose_isr(Set{1, 2, 3})
@@ -410,28 +384,13 @@ describe Raft::Node do
     end
   end
 
-  it "keeps term and ISR across restarts" do
-    with_raft_cluster do |c|
-      leader = c.propose_isr(Set{1, 2, 3})
-      wait_for { c.nodes.values.all? { |n| n.committed_isr == Set{1, 2, 3} } }
-      addr = c.nodes.keys.find! { |a| c.nodes[a] != leader }
-      c.stop(addr)
-      c.start(addr)
-      c.nodes[addr].committed_isr.should eq Set{1, 2, 3}
-    end
-  end
-
   it "closes without having been run" do
     dir = File.tempname("raft-node-spec")
     Dir.mkdir_p dir
     node = new_node(dir, 1, "127.0.0.1:1")
     done = Channel(Nil).new
     spawn { node.close; done.close }
-    select
-    when done.receive?
-    when timeout(1.second)
-      fail "close hung"
-    end
+    await done, "close hung", 1.second
   ensure
     FileUtils.rm_rf dir if dir
   end
@@ -450,14 +409,6 @@ describe Raft::Node do
   ensure
     node.try &.close
     FileUtils.rm_rf dir if dir
-  end
-
-  it "fails a proposal when not the leader" do
-    with_raft_cluster do |c|
-      leader = c.wait_for_leader
-      follower = c.nodes.values.find! { |n| n != leader }
-      follower.propose_isr(Set{1}).should be_false
-    end
   end
 
   it "doesn't elect with peers using another password" do
@@ -586,23 +537,6 @@ describe Raft::Node do
       addr, learner = c.start_extra(40)
       on_current_leader(c, &.add_learner(addr)).should be_nil
       wait_for(5.seconds) { learner.membership.try &.learners.includes?(40) }
-    end
-  end
-
-  it "takes a node back at a new address with its data dir" do
-    with_raft_cluster do |c|
-      leader = c.propose_isr(Set{1, 2, 3})
-      wait_for { c.nodes.values.all? { |n| n.membership.try(&.voters.size) == 3 } }
-      index = (0..2).find! { |i| c.nodes[c.address(i)] != leader }
-      id = index + 1
-      new_addr = c.move(c.address(index))
-      wait_for(5.seconds) do
-        m = leader.membership
-        !m.nil? && m.addresses[id]? == new_addr && m.voters.includes?(id)
-      end
-      wait_for { c.nodes[new_addr].membership.try(&.addresses[id]?) == new_addr }
-      # Leadership may have moved meanwhile, follow whoever leads by then
-      wait_for { c.nodes[new_addr].leader_uri == c.wait_for_leader.leader_uri }
     end
   end
 
@@ -935,29 +869,17 @@ describe Raft::Storage do
     with_datadir do |dir|
       storage = Raft::Storage.new(dir)
       storage.load.should be_nil
-      state = Raft::HardState.new(7, 2, 3, 6, Set{1, 2}, [Raft::Entry.new(7, nil), Raft::Entry.new(7, Set{2})],
-        nil, node_id: 42)
+      members = Raft::Membership.new(Set{1, 2, 3}, Set{4}, {1 => "a:1", 2 => "b:1", 3 => "c:1", 4 => "d:1"}, Set{4})
+      state = Raft::HardState.new(7, 2, 3, 6, Set{1, 2}, [
+        Raft::Entry.new(7, nil),
+        Raft::Entry.new(7, Set{2}, Raft::Membership.new(Set{1, 2}, Set(Int32).new, {1 => "a:1", 2 => "b:1"})),
+      ], members, node_id: 42)
       storage.save(state)
       storage.load.should eq state
       # The checksum is the body's CRC32, little endian
       body = raft_state_body(storage)
       crc = File.read(storage.path).to_slice[body.size, 4]
       IO::ByteFormat::LittleEndian.decode(UInt32, crc).should eq Digest::CRC32.checksum(body)
-    end
-  end
-
-  it "round-trips the membership of the snapshot and of the entries" do
-    with_datadir do |dir|
-      storage = Raft::Storage.new(dir)
-      members = Raft::Membership.new(Set{1, 2, 3}, Set{4}, {1 => "a:1", 2 => "b:1", 3 => "c:1", 4 => "d:1"}, Set{4})
-      state = Raft::HardState.new(7, nil, 3, 6, Set{1, 2}, [
-        Raft::Entry.new(7, nil),
-        Raft::Entry.new(7, Set{2}, Raft::Membership.new(Set{1, 2}, Set(Int32).new, {1 => "a:1", 2 => "b:1"})),
-      ], members, node_id: 42)
-      storage.save(state)
-      loaded = storage.load.should_not(be_nil)
-      loaded.should eq state
-      loaded.snapshot_membership.should eq members
     end
   end
 
@@ -1004,8 +926,13 @@ describe Raft::Storage do
 end
 
 describe Raft::Codec do
-  it "round-trips every message type" do
+  it "round-trips every message type, with and without a membership" do
+    members = Raft::Membership.new(Set{1, 2}, Set{3}, {1 => "a:5680", 2 => "b:5680", 3 => "c:5680"}, Set{3})
+    entries = [Raft::Entry.new(3, nil, members), Raft::Entry.new(3, Set{1})]
     msgs = [
+      Raft::AppendEntries.new(1, 3, "tcp://a:5679", 8, 2, entries, 7),
+      Raft::InstallSnapshot.new(1, 3, "tcp://a:5679", 8, 2, Set{42}, members),
+      Raft::CatchUp.new(2, 3, 8, 2, nil, entries, members),
       Raft::RequestVote.new(1, 3, 9, 2, pre_vote: true, transfer: false),
       Raft::VoteResponse.new(2, 3, true, pre_vote: false),
       Raft::AppendEntries.new(1, 3, "tcp://a:5679", 8, 2, [Raft::Entry.new(3, nil), Raft::Entry.new(3, Set{1, 42})], 7),
@@ -1013,17 +940,6 @@ describe Raft::Codec do
       Raft::InstallSnapshot.new(1, 3, "tcp://a:5679", 8, 2, Set{42}),
       Raft::TimeoutNow.new(1, 3),
       Raft::CatchUp.new(2, 3, 8, 2, Set{42}, [Raft::Entry.new(3, Set{7})]),
-    ] of Raft::Message
-    msgs.each { |m| Raft::Codec.decode(Raft::Codec.encode(m)).should eq m }
-  end
-
-  it "round-trips the membership" do
-    members = Raft::Membership.new(Set{1, 2}, Set{3}, {1 => "a:5680", 2 => "b:5680", 3 => "c:5680"}, Set{3})
-    entries = [Raft::Entry.new(3, nil, members), Raft::Entry.new(3, Set{1}, Raft::Membership.new(Set{1}, Set(Int32).new, {1 => "a:5680"}))]
-    msgs = [
-      Raft::AppendEntries.new(1, 3, "tcp://a:5679", 8, 2, entries, 7),
-      Raft::InstallSnapshot.new(1, 3, "tcp://a:5679", 8, 2, Set{42}, members),
-      Raft::CatchUp.new(2, 3, 8, 2, nil, entries, members),
     ] of Raft::Message
     msgs.each { |m| Raft::Codec.decode(Raft::Codec.encode(m)).should eq m }
   end

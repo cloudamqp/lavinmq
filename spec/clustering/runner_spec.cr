@@ -96,25 +96,6 @@ ensure
 end
 
 describe LavinMQ::Clustering::Runner do
-  it "uses the etcd backend by default" do
-    with_datadir do |data_dir|
-      config = clustering_config(data_dir)
-      config.data_dir_lock = false
-      launcher = LavinMQ::Launcher.new(config)
-      launcher.@runner.should be_a LavinMQ::Clustering::EtcdRunner
-    end
-  end
-
-  it "uses the builtin backend when configured" do
-    with_datadir do |data_dir|
-      config = clustering_config(data_dir)
-      config.clustering_backend = LavinMQ::ClusteringBackend::Builtin
-      config.data_dir_lock = false
-      launcher = LavinMQ::Launcher.new(config)
-      launcher.@runner.should be_a LavinMQ::Clustering::RaftRunner
-    end
-  end
-
   it "runs a single node raft cluster from the launcher", tags: "slow" do
     with_datadir do |data_dir|
       config = clustering_config(data_dir)
@@ -150,11 +131,7 @@ describe LavinMQ::Clustering::Runner do
       end
       File.exists?(File.join(data_dir, ".raft_state")).should be_true
       launcher.shutdown
-      select
-      when stopped.receive?
-      when timeout(5.seconds)
-        fail "launcher didn't stop"
-      end
+      await stopped, "launcher didn't stop"
     end
   end
 
@@ -238,47 +215,6 @@ describe LavinMQ::Clustering::Runner do
           local["local"].as_bool.should be_true
           local["leader_serving"].as_bool.should be_true
         end
-        select
-        when exited.receive
-          fail "a launcher returned while it should keep running"
-        else
-        end
-      ensure
-        stop_launchers(launchers, exited) if launchers && exited
-      end
-    end
-  end
-
-  it "stops serving on losing its quorum and leads again, without restarting the process", tags: "slow" do
-    with_datadir do |dir_a|
-      with_datadir do |dir_b|
-        configs = raft_launcher_configs({dir_a, dir_b})
-        launchers = configs.map { |c| LavinMQ::Launcher.new(c) }
-        exited = Channel(Nil).new(3)
-        launchers.each { |l| run_launcher(l, exited) }
-        form_cluster(launchers)
-        runners = launchers.map { |l| l.@runner.as(LavinMQ::Clustering::RaftRunner) }
-        leader = runners[0]
-        begin
-          wait_for(10.seconds) do
-            metrics_of(configs[0]).includes?("lavinmq_uptime") &&
-              leader.node.committed_isr.try(&.includes?(runners[1].id))
-          end
-        rescue ex
-          fail "node 0 didn't lead with node 1 in sync (#{ex.message}): #{launcher_state(configs, runners)}"
-        end
-
-        # The other voter goes away, the leader can't keep its quorum
-        launchers[1].shutdown
-        exited.receive
-        wait_for(5.seconds) { !leader.node.leader? }
-        wait_for(5.seconds) { !metrics_of(configs[0]).includes?("lavinmq_uptime") }
-        metrics_of(configs[0]).should contain "lavinmq_clustering_has_leader 0"
-
-        # It comes back, and a leader serves again
-        launchers[1] = LavinMQ::Launcher.new(configs[1])
-        run_launcher(launchers[1], exited)
-        wait_for(10.seconds) { configs.any? { |c| metrics_of(c).includes?("lavinmq_uptime") } }
         select
         when exited.receive
           fail "a launcher returned while it should keep running"

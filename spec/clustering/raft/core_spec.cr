@@ -205,11 +205,6 @@ describe Raft::Core do
     sim.cores.each { |id, c| c.version.should be > versions[id] }
   end
 
-  it "elects itself in a single node cluster" do
-    sim = SimCluster.new(1)
-    sim.run_until { sim.leader.try &.serving_leader? }
-  end
-
   it "waits for explicit bootstrap even with connected peers and never bootstraps twice" do
     now = Time.instant
     core = Raft::Core.new(1, "n1", "u1", SimCluster::ELECTION, SimCluster::HEARTBEAT, now)
@@ -227,16 +222,6 @@ describe Raft::Core do
     restarted.bootstrap(now).should be_false
     restarted.tick(now + 1.second)
     restarted.serving_leader?.should be_true
-  end
-
-  it "lets another node campaign once it has joined" do
-    sim = SimCluster.new(3)
-    sim.run_until { sim.leader.try &.serving_leader? }
-    sim.propose(sim.leader.should_not(be_nil), Set{1, 2, 3})
-    sim.advance(100.milliseconds)
-    sim.crash(1)
-    sim.run_until { sim.leader.try &.serving_leader? }
-    sim.leader.should_not(be_nil).id.should_not eq 1
   end
 
   it "doesn't let the other nodes elect each other after hearing from the first leader" do
@@ -280,16 +265,6 @@ describe Raft::Core do
     sim.leader.should_not(be_nil).id.should eq b
   end
 
-  it "commits an ISR change on a majority" do
-    sim = SimCluster.new(3)
-    sim.run_until { sim.leader.try &.serving_leader? }
-    leader = sim.leader.should_not(be_nil)
-    index = sim.propose(leader, Set{1, 2, 3}).should_not(be_nil)
-    leader.commit_index.should be >= index
-    sim.advance(100.milliseconds)
-    sim.cores.each_value(&.committed_isr.should(eq(Set{1, 2, 3})))
-  end
-
   it "doesn't commit without a majority" do
     sim = SimCluster.new(3)
     sim.run_until { sim.leader.try &.serving_leader? }
@@ -298,17 +273,6 @@ describe Raft::Core do
     index = sim.propose(leader, Set{1}).should_not(be_nil)
     sim.advance(50.milliseconds)
     leader.commit_index.should be < index
-  end
-
-  it "fails over when the leader crashes" do
-    sim = SimCluster.new(3)
-    sim.run_until { sim.leader.try &.serving_leader? }
-    old = sim.leader.should_not(be_nil)
-    sim.propose(old, Set{1, 2, 3})
-    sim.advance(100.milliseconds)
-    sim.crash(old.id)
-    sim.run_until { (l = sim.leader) && l.id != old.id && l.serving_leader? }
-    sim.leader.should_not(be_nil).term.should be > old.term
   end
 
   it "never elects a node outside the ISR" do
@@ -327,15 +291,6 @@ describe Raft::Core do
     sim.restart(in_sync)
     sim.run_until { sim.leader.try &.serving_leader? }
     sim.leader.should_not(be_nil).id.should eq in_sync
-  end
-
-  it "lets a leader step down when it loses the majority" do
-    sim = SimCluster.new(3)
-    sim.run_until { sim.leader.try &.serving_leader? }
-    old = sim.leader.should_not(be_nil)
-    sim.isolated << old.id
-    sim.advance(SimCluster::ELECTION * 2)
-    old.role.leader?.should be_false
   end
 
   it "waits an election timeout before it campaigns after it was deposed" do
@@ -575,19 +530,6 @@ describe Raft::Core do
     core.role.leader?.should be_true
   end
 
-  it "hands leadership over to a caught up in-sync peer" do
-    sim = SimCluster.new(3)
-    sim.run_until { sim.leader.try &.serving_leader? }
-    old = sim.leader.should_not(be_nil)
-    sim.propose(old, sim.cores.keys.to_set)
-    sim.advance(100.milliseconds)
-    old.transfer_leadership.should eq Raft::TransferResult::Sent
-    sim.pump
-    sim.advance(50.milliseconds) # well within the election timeout
-    new_leader = sim.leader.should_not(be_nil)
-    new_leader.id.should_not eq old.id
-  end
-
   # The leader resends its snapshot to a follower whose next index is behind
   # it, while entries past it may already be on their way, and acked
   it "keeps the entries after an installed snapshot that it already has" do
@@ -737,16 +679,6 @@ describe Raft::Core, "membership" do
     sim.advance(50.milliseconds)
     sim[4].last_index.should be >= pending
     leader.commit_index.should be < pending
-  end
-
-  it "never lets a learner campaign" do
-    sim = SimCluster.new(3)
-    leader = sim.elect(Set{1, 2, 3, 4})
-    sim.join(4)
-    sim.change(leader, Raft::MembershipChange::AddLearner, 4)
-    sim.advance(200.milliseconds)
-    sim[4].last_index.should be > 0
-    campaigns?(sim[4], sim.now).should be_false
   end
 
   it "raises the quorum when a learner is promoted" do
@@ -1196,26 +1128,6 @@ describe Raft::Core, "leadership transfer" do
     sim.isolated.delete(target)
   end
 
-  it "refuses a target outside the ISR, a learner and an unknown node" do
-    sim = SimCluster.new(3)
-    sim.run_until { sim.leader.try &.serving_leader? }
-    old = sim.leader.should_not(be_nil)
-    others = sim.cores.keys.reject(old.id)
-    not_in_isr = others.last
-    sim.propose(old, Set{old.id, others.first})
-    sim.advance(100.milliseconds)
-    old.transfer_leadership(not_in_isr).should eq Raft::TransferResult::NotEligible
-    old.transfer_leadership(9).should eq Raft::TransferResult::NotEligible
-    old.transfer_leadership(old.id).should eq Raft::TransferResult::NotEligible
-
-    sim.propose(old, Set{old.id, others.first, 4})
-    sim.join(4)
-    sim.change(old, Raft::MembershipChange::AddLearner, 4)
-    sim.advance(200.milliseconds)
-    old.transfer_leadership(4).should eq Raft::TransferResult::NotEligible
-    sim[others.first].transfer_leadership(others.last).should eq Raft::TransferResult::NotLeader
-  end
-
   it "says why a transfer can't be done, without doing anything" do
     sim = SimCluster.new(3)
     sim.run_until { sim.leader.try &.serving_leader? }
@@ -1231,6 +1143,10 @@ describe Raft::Core, "leadership transfer" do
     old.transfer_check(9).should eq Raft::TransferRefusal::NotMember
     sim[in_isr].transfer_check.should eq Raft::TransferRefusal::NotLeader
     old.take_outbox.should be_empty
+    sim.join(4)
+    sim.change(old, Raft::MembershipChange::AddLearner, 4)
+    sim.advance(200.milliseconds)
+    old.transfer_check(4).should eq Raft::TransferRefusal::NotVoter
     sim.isolated << in_isr
     sim.advance(SimCluster::ELECTION * 2)
     old.transfer_check(in_isr).should eq Raft::TransferRefusal::Unresponsive

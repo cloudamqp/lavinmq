@@ -311,6 +311,16 @@ def wait_for(timeout = WAIT_FOR_TIMEOUT, file = __FILE__, line = __LINE__, &)
   fail "Execution expired", file: file, line: line
 end
 
+# Receives from *channel*, also once it's closed, or fails with *message*
+def await(channel : Channel, message : String, within = 5.seconds, file = __FILE__, line = __LINE__)
+  select
+  when value = channel.receive?
+    value
+  when timeout(within)
+    fail message, file: file, line: line
+  end
+end
+
 # Lowers the soft limit on open files to 0 until the block returns, so that
 # opening another file or socket fails with EMFILE, while open ones still work.
 # Unlike a limit at the lowest free descriptor, it holds when a descriptor is
