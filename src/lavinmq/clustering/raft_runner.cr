@@ -19,7 +19,6 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   @forming = Atomic(Bool).new(false)
   # Whether this node took its broker data over from the etcd backend, so it
   # retires the etcd backend's ISR once it leads, see #retire_etcd_isr
-  @etcd_id : Int32?
   @retire_etcd_isr = Atomic(Bool).new(false)
 
   def initialize(config : Config, client_listeners : ClientListeners)
@@ -27,9 +26,10 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     storage = Raft::Storage.new(config.data_dir)
     state = load_state(storage)
     @has_data = Clustering.broker_data?(config.data_dir)
-    @etcd_id = EtcdRunner.stored_clustering_id(config) if state.snapshot_index.zero? && state.entries.empty?
     super(config, state.node_id, client_listeners)
-    @retire_etcd_isr.set(true) if @etcd_id && @has_data
+    if @has_data && state.snapshot_index.zero? && state.entries.empty? && EtcdRunner.stored_clustering_id(config)
+      @retire_etcd_isr.set(true)
+    end
     @node = Raft::Node.new(storage,
       state: state,
       address: @config.clustering_advertised_address,
@@ -363,33 +363,15 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     form_cluster { bootstrap(use_existing_data) }
   end
 
-  # Only an operator on this node may select its data as authoritative.
-  # Check the final etcd ISR at bootstrap, never a value cached at startup.
+  # Only an operator on this node may select its data as authoritative,
+  # also when it comes from the etcd backend: its ISR isn't consulted.
   private def bootstrap(use_existing_data : Bool) : String?
     return "This node already has Raft state" if @node.membership
     if @has_data && !use_existing_data
       return "Broker data exists. Use --use-existing-data only if this copy is authoritative"
     end
-    if id = @etcd_id
-      return "Missing broker data for this etcd node" unless @has_data
-      isr = self.class.etcd_isr(@config) || return "Cannot read the etcd ISR, retry when etcd is available"
-      return "This node is not in the etcd ISR" unless isr.includes?(id)
-    end
     return "Cannot bootstrap a stopped node or one with Raft state" unless @node.bootstrap
     nil
-  end
-
-  protected def self.etcd_isr(config : Config) : Set(Int32)?
-    key = "#{config.clustering_etcd_prefix}/isr"
-    raw = Etcd.new(config.clustering_etcd_endpoints).get_once(key) || return Set(Int32).new
-    Log.info { "The etcd backend's ISR: #{raw}" }
-    raw.split(',').compact_map(&.to_i?(36)).to_set
-  rescue ex : Etcd::Error
-    Log.warn { "Can't read the etcd backend's ISR: #{ex.message}" }
-    nil
-  rescue ex : ArgumentError # invalid etcd_endpoints, won't get better
-    Log.warn { "Can't read the etcd backend's ISR: #{ex.message}" }
-    Set(Int32).new
   end
 
   # After committing the first Raft ISR, mark the old etcd ISR as migrated.

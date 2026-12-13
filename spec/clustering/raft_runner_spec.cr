@@ -659,47 +659,28 @@ describe LavinMQ::Clustering::RaftRunner do
     end
   end
 
-  # Its raft state has its clustering id by then, but no log
-  it "elects the node in the etcd backend's ISR also when the nodes restarted before the first leader",
-    tags: %w[etcd slow] do
-    with_etcd do
-      LavinMQ::Etcd.new("127.0.0.1:12379").put("lavinmq/isr", 200.to_s(36))
-      with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300], pending: true) do |cluster|
-        cluster.runners.dup.each { |c| cluster.restart(c) }
-        cluster.runners[1].bootstrap_cluster(true).should be_nil
-        cluster.next_leader.should eq cluster.runners[1]
-      end
-    end
-  end
-
-  # A follower that switched to raft first saw itself in the etcd ISR, but the
-  # etcd leader went on confirming without it
-  it "checks the etcd ISR at bootstrap, even if it changed after startup, and retires it once it leads",
+  # The operator selects the authoritative copy, the etcd ISR isn't consulted.
+  # Its raft state has its clustering id after a restart, but no log
+  it "bootstraps a node from the etcd backend whatever the etcd ISR says and retires it once it leads",
     tags: %w[etcd slow] do
     with_etcd do
       etcd = LavinMQ::Etcd.new("127.0.0.1:12379")
-      etcd.put("lavinmq/isr", [100, 200].join(',', &.to_s(36)))
+      etcd.put("lavinmq/isr", 200.to_s(36))
       with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300], pending: true) do |cluster|
-        etcd.put("lavinmq/isr", 200.to_s(36))
-        cluster.start_all
-        cluster.runners[0].bootstrap_cluster(true).should_not(be_nil).should contain "not in the etcd ISR"
-        cluster.runners[1].bootstrap_cluster(true).should be_nil
-        cluster.next_leader.should eq cluster.runners[1]
+        cluster.runners.dup.each { |c| cluster.restart(c) }
+        cluster.runners[0].bootstrap_cluster(true).should be_nil
+        cluster.next_leader.should eq cluster.runners[0]
         # Retired once it leads: the etcd backend refuses to start with it then
         wait_for { etcd.get("lavinmq/isr") == LavinMQ::Clustering::MIGRATED_ETCD_ISR }
       end
     end
   end
 
-  it "can retry bootstrap when etcd becomes available", tags: %w[etcd slow] do
-    with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300], pending: true) do |cluster|
+  it "bootstraps a node from the etcd backend when etcd is unavailable", tags: "slow" do
+    with_runners(data: [0, 1, 2], ids: [100, 200, 300], pending: true) do |cluster|
       cluster.start_all
-      cluster.runners[2].bootstrap_cluster(true).should_not(be_nil).should contain "Cannot read"
-      with_etcd do
-        LavinMQ::Etcd.new("127.0.0.1:12379").put("lavinmq/isr", 300.to_s(36))
-        cluster.runners[2].bootstrap_cluster(true).should be_nil
-        cluster.next_leader(timeout: 15.seconds).should eq cluster.runners[2]
-      end
+      cluster.runners[2].bootstrap_cluster(true).should be_nil
+      cluster.next_leader.should eq cluster.runners[2]
     end
   end
 

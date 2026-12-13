@@ -47,31 +47,9 @@ module LavinMQ
       raise Error.new("key #{key} not set")
     end
 
-    # Like #get, but asks each endpoint once and raises Error when none
-    # answers, where #get retries and exits the process. For a lookup when
-    # etcd may be gone.
-    def get_once(key) : String?
-      body = %({"key":"#{Base64.strict_encode key}"})
-      @endpoints.shuffle.each do |e|
-        address = "#{e.host}:#{e.port}"
-        tcp = create_tcp_socket(e.host, e.port)
-        begin
-          tcp.read_timeout = tcp.write_timeout = 5.seconds
-          socket = e.tls ? wrap_with_tls(tcp, e.host) : tcp
-          json = post_request(socket, address, e.auth, "/v3/kv/range", body)
-          return json.dig?("kvs", 0, "value").try { |v| Base64.decode_string(v.as_s) }
-        ensure
-          # The TLS wrap may have failed, so close the TCP socket itself
-          tcp.close rescue nil
-        end
-      rescue ex : IO::Error | Error | OpenSSL::SSL::Error
-        Log.debug { "Could not read #{key} from #{address}: #{ex.message}" }
-      end
-      raise Error.new("No etcd endpoint answered")
-    end
-
     # Like #put, but asks each endpoint once and raises Error when none
-    # answers, see #get_once
+    # answers, where #put retries and exits the process. For a write when
+    # etcd may be gone.
     def put_once(key, value) : Nil
       body = %({"key":"#{Base64.strict_encode key}","value":"#{Base64.strict_encode value}"})
       @endpoints.shuffle.each do |e|

@@ -187,9 +187,9 @@ Use this procedure only if all ISR members are permanently lost. **You may lose 
 
 Plan for downtime while the leader restarts. Failover is unavailable until another in-sync voter is promoted.
 
-1. Stop all followers, then the leader, so the final etcd ISR identifies the latest data.
+1. Stop all followers, then the leader, so the former leader holds the latest data.
 2. Set `backend = builtin` and the same shared password on all nodes. Ensure every node can reach every other node on its cluster port. Keep etcd running and retain `etcd_endpoints` and `etcd_prefix`.
-3. Start the former leader and run `lavinmqctl bootstrap_cluster --use-existing-data`. Bootstrap checks its `.clustering_id` against the final etcd ISR. If etcd is unavailable or the ID is missing from the ISR, resolve the cause and retry.
+3. Start the former leader and run `lavinmqctl bootstrap_cluster --use-existing-data`. LavinMQ does not check the etcd ISR, so make sure this is the node that led last.
 4. Start and [join the followers](#forming-a-cluster) one at a time. Verify that the new leader has replaced `{etcd_prefix}/isr` with a migration marker before removing the etcd settings. The marker prevents etcd nodes from trusting stale ISR data.
 
 To roll back, stop followers first and the leader last. Delete the marker (`etcdctl del lavinmq/isr` with the default prefix). Restore the etcd settings, set `backend = etcd` everywhere and delete `.raft_state` from each data directory to prevent reuse of stale coordination logs. Start the former leader and wait for its election before starting followers.
