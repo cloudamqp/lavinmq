@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Since 2.11.0, `tcp_send_timeout` also disconnected clients that kept reading, only slower than about a third of the socket's send buffer per timeout, about 90 KB/s with the default 15 seconds, e.g. a consumer on a slow link receiving large messages, or an MQTT subscriber getting a large QoS 1 message. Client sockets now set `TCP_NOTSENT_LOWAT` to 512 KiB, so a blocked write resumes once the client has read about 256 KB, about 17 KB/s with the default. A client that reads nothing is disconnected with less undelivered data than before, as less of it fits in the socket's send buffer [#2737](https://github.com/cloudamqp/lavinmq/pull/2737)
+- Since 2.11.0, `tcp_send_timeout` also disconnected clients that kept reading, only slower than about a third of the socket's send buffer per timeout, about 90 KB/s with the default 15 seconds, e.g. a consumer on a slow link receiving large messages, or an MQTT subscriber getting a large QoS 1 message. Client sockets now set `TCP_NOTSENT_LOWAT` to 512 KiB, so a blocked write resumes once the client has read about 256 KB, about 17 KB/s with the default. A client that reads nothing is disconnected with less undelivered data than before, as less of it fits in the socket's send buffer. The AMQP disconnect is now logged as "Timeout while sending" at info level, where it was logged as a lost connection at debug level [#2737](https://github.com/cloudamqp/lavinmq/pull/2737)
 
 ## [2.12.1] - 2026-12-07
 
