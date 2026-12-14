@@ -45,9 +45,8 @@ describe LavinMQ::MQTT::PermissionGroup do
 
     it "replaces a rule with the same identifier and returns the old rule" do
       g = group(rules: [rule("r", "a/#", read: true)])
-      old = g.put_rule(rule("r", "b/#", write: true))
-      old.should_not be_nil
-      old.not_nil!.pattern.should eq "a/#"
+      old = g.put_rule(rule("r", "b/#", write: true)).should_not be_nil
+      old.pattern.should eq "a/#"
       g.rules.size.should eq 1
       g.rules["r"].pattern.should eq "b/#"
     end
@@ -70,7 +69,8 @@ describe LavinMQ::MQTT::PermissionGroup do
   describe "#delete_rule" do
     it "removes a rule and returns it" do
       g = group(rules: [rule("r", "a/#", read: true)])
-      g.delete_rule("r").not_nil!.pattern.should eq "a/#"
+      deleted = g.delete_rule("r").should_not be_nil
+      deleted.pattern.should eq "a/#"
       g.rules.should be_empty
     end
 

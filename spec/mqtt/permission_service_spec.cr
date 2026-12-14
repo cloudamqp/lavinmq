@@ -188,15 +188,16 @@ describe LavinMQ::MQTT::PermissionService do
   it "never mutates a group a reader already holds" do
     with_service do |service|
       service.put(group("g", ["c1"], [rule("a/#", read: true)]))
-      held = service["g"]?.not_nil!
+      held = service["g"]?.should_not be_nil
       service.update("g") do |current|
         current.put_rule(rule("b/#", read: true))
         current.add_member?("c2")
       end
       held.rules.keys.should eq ["a--"]
       held.members.should eq ["c1"]
-      service["g"]?.not_nil!.rules.keys.should eq ["a--", "b--"]
-      service["g"]?.not_nil!.members.should eq ["c1", "c2"]
+      current = service["g"]?.should_not be_nil
+      current.rules.keys.should eq ["a--", "b--"]
+      current.members.should eq ["c1", "c2"]
     end
   end
 
