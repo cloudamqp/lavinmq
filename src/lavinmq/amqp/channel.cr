@@ -59,7 +59,7 @@ module LavinMQ
       getter prefetch_count : UInt16 = Config.instance.default_consumer_prefetch
       getter global_prefetch_count = 0_u16
       getter has_capacity = BoolChannel.new(true)
-      getter unacked = Deque(Unack).new
+      @unacked = Deque(Unack).new
       @basic_get_unacked_count = Atomic(UInt32).new(0)
       # Messages basic.recover has taken out of @unacked to deliver again
       @recover_pending = Atomic(Int32).new(0)
@@ -107,7 +107,7 @@ module LavinMQ
           global_prefetch_count:   @global_prefetch_count,
           confirm:                 @confirm,
           transactional:           @tx,
-          messages_unacknowledged: @unacked.size,
+          messages_unacknowledged: @unack_lock.synchronize { @unacked.size },
           connection_details:      @client.connection_details,
           state:                   state,
           message_stats:           current_stats_details,
@@ -887,15 +887,15 @@ module LavinMQ
       # under the lock while the channel is still running is always requeued
       # by close.
       protected def next_delivery_tag(queue : Queue, sp, no_ack, consumer) : UInt64
-        tag = @delivery_tag.add(1, :relaxed)
-        unless no_ack
-          notify_has_capacity do
-            raise UnrecordedError.new("Channel is closed") unless @running
-            @unacked.push Unack.new(tag, queue, sp, consumer, RoughTime.instant)
-            @basic_get_unacked_count.add(1u32, :relaxed) unless consumer
-          end
+        return @delivery_tag.add(1, :relaxed) if no_ack
+        notify_has_capacity do
+          raise UnrecordedError.new("Channel is closed") unless @running
+          # Allocated under the lock, so that @unacked stays sorted by tag
+          tag = @delivery_tag.add(1, :relaxed)
+          @unacked.push Unack.new(tag, queue, sp, consumer, RoughTime.instant)
+          @basic_get_unacked_count.add(1u32, :relaxed) unless consumer
+          tag
         end
-        tag
       end
 
       # Iterate over all unacked messages and see if any has been unacked longer than the queue's consumer timeout
@@ -913,7 +913,17 @@ module LavinMQ
         send AMQP::Frame::Channel::Close.new(@id, code.value, ReplyText.build(code, "consumer timeout"), 60_u16, 20_u16)
       end
 
+      # A copy, as other fibers read it, such as the management API
+      def unacked : Array(Unack)
+        @unack_lock.synchronize { @unacked.to_a }
+      end
+
+      # The signal is only set under @unack_lock, so it's safe to read without it
       def has_capacity? : Bool
+        @has_capacity.value
+      end
+
+      private def calculate_capacity : Bool
         return true if @global_prefetch_count.zero?
         consumer_unacked = @unacked.size + @recover_pending.get(:relaxed) - @basic_get_unacked_count.get(:relaxed)
         consumer_unacked < @global_prefetch_count
@@ -922,11 +932,11 @@ module LavinMQ
       # Notify has capcity if no capcity before the block but after
       private def notify_has_capacity(&)
         @unack_lock.synchronize do
-          had_capacity = has_capacity?
+          had_capacity = calculate_capacity
           begin
             yield
           ensure
-            capacity = has_capacity?
+            capacity = calculate_capacity
             @has_capacity.set(capacity) unless capacity == had_capacity
           end
         end
