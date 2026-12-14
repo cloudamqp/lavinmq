@@ -86,7 +86,8 @@ describe LavinMQ::MQTT::PermissionService do
     end
   end
 
-  it "does not activate a new grant when saving fails" do
+  # Memory changes first, like in the other stores; a failed save leaves disk behind.
+  it "keeps a new grant in memory when saving fails" do
     with_data_dir do |data_dir|
       service = lock_down(LavinMQ::MQTT::PermissionService.new("/", data_dir, nil))
       path = File.join(data_dir, "mqtt_permissions.json")
@@ -95,14 +96,14 @@ describe LavinMQ::MQTT::PermissionService do
       expect_raises(LavinMQ::MQTT::PermissionService::SaveError) do
         service.put(group("g", ["c1"], [rule("a/#", read: true, write: true)]))
       end
-      service["g"]?.should be_nil
-      service.can_read?(ctx("c1"), "a/b").should be_false
-      service.can_write?(ctx("c1"), "a/b").should be_false
+      service["g"]?.should_not be_nil
+      service.can_read?(ctx("c1"), "a/b").should be_true
+      service.can_write?(ctx("c1"), "a/b").should be_true
       File.read(path).should eq original
     end
   end
 
-  it "keeps a deleted group's grants when saving the deletion fails" do
+  it "revokes a deleted group's grants in memory when saving the deletion fails" do
     with_data_dir do |data_dir|
       service = lock_down(LavinMQ::MQTT::PermissionService.new("/", data_dir, nil))
       service.put(group("g", ["c1"], [rule("a/#", read: true, write: true)]))
@@ -110,9 +111,9 @@ describe LavinMQ::MQTT::PermissionService do
       original = File.read(path)
       Dir.mkdir("#{path}.tmp")
       expect_raises(LavinMQ::MQTT::PermissionService::SaveError) { service.delete("g") }
-      service["g"]?.should_not be_nil
-      service.can_read?(ctx("c1"), "a/b").should be_true
-      service.can_write?(ctx("c1"), "a/b").should be_true
+      service["g"]?.should be_nil
+      service.can_read?(ctx("c1"), "a/b").should be_false
+      service.can_write?(ctx("c1"), "a/b").should be_false
       File.read(path).should eq original
     end
   end
@@ -158,16 +159,19 @@ describe LavinMQ::MQTT::PermissionService do
 
   # The block runs under the same lock as the commit, so it always sees the
   # group as it is at commit time.
-  it "updates a group from its state at commit time" do
-    with_service do |service|
+  it "commits a mutation made by the update block" do
+    with_data_dir do |data_dir|
+      service = lock_down(LavinMQ::MQTT::PermissionService.new("/", data_dir, nil))
       service.put(group("g", ["c1"], [rule("a/#", read: true)]))
-      changed = service.update("g") do |current|
-        LavinMQ::MQTT::PermissionGroup.new(current.name, current.vhost, current.members,
-          current.rules + [rule("b/#", read: true)])
+      found = service.update("g") do |current|
+        current.put_rule(rule("b/#", read: true))
+        true
       end
-      changed.should be_true
+      found.should be_true
       service.can_read?(ctx("c1"), "a/x").should be_true
       service.can_read?(ctx("c1"), "b/x").should be_true
+      reloaded = LavinMQ::MQTT::PermissionService.new("/", data_dir, nil)
+      reloaded.can_read?(ctx("c1"), "b/x").should be_true
     end
   end
 
@@ -180,28 +184,49 @@ describe LavinMQ::MQTT::PermissionService do
     end
   end
 
+  # A reader streaming a group to a slow socket must not see a concurrent update.
+  it "never mutates a group a reader already holds" do
+    with_service do |service|
+      service.put(group("g", ["c1"], [rule("a/#", read: true)]))
+      held = service["g"]?.should_not be_nil
+      service.update("g") do |current|
+        current.put_rule(rule("b/#", read: true))
+        current.add_member?("c2")
+      end
+      held.rules.keys.should eq ["a--"]
+      held.members.should eq ["c1"]
+      current = service["g"]?.should_not be_nil
+      current.rules.keys.should eq ["a--", "b--"]
+      current.members.should eq ["c1", "c2"]
+    end
+  end
+
   it "reports a missing group on update" do
     with_service do |service|
-      service.update("nope") { |current| current }.should be_false
+      service.update("nope") { true }.should be_false
       service.size.should eq 0
     end
   end
 
-  it "keeps the group as it is when the update block returns nil" do
-    with_service do |service|
+  it "does not save when the update block returns false" do
+    with_data_dir do |data_dir|
+      service = lock_down(LavinMQ::MQTT::PermissionService.new("/", data_dir, nil))
       service.put(group("g", ["c1"], [rule("a/#", read: true)]))
-      service.update("g") { nil }.should be_true
+      path = File.join(data_dir, "mqtt_permissions.json")
+      saved = File.read(path)
+      service.update("g") { false }.should be_true
       service.can_read?(ctx("c1"), "a/x").should be_true
+      File.read(path).should eq saved
     end
   end
 
-  it "rejects an invalid group on update" do
+  it "rejects an invalid rule on update" do
     with_service do |service|
       service.put(group("g", ["c1"], [rule("a/#", read: true)]))
       expect_raises(ArgumentError, /Invalid MQTT topic filter/) do
         service.update("g") do |current|
-          LavinMQ::MQTT::PermissionGroup.new(current.name, current.vhost, current.members,
-            [rule("a/#/b", read: true)])
+          current.put_rule(rule("a/#/b", read: true))
+          true
         end
       end
       service.can_read?(ctx("c1"), "a/x").should be_true
@@ -364,6 +389,60 @@ describe LavinMQ::MQTT::PermissionService do
       service.can_write?(ctx("c1"), "b/x").should be_true
       service.can_write?(ctx("c2"), "b/x").should be_false
       service.can_read?(ctx("c2"), "a/x").should be_true
+    end
+  end
+end
+
+describe "LavinMQ::MQTT::PermissionService concurrent readers" do
+  # Readers on other threads must never see the groups mid-edit: a lookup of a
+  # group that is always there must find it, and iteration must not raise.
+  it "serves readers on other threads while groups are edited" do
+    with_service do |service|
+      service.put(group("stable", ["c1"], [rule("a/#", read: true)]))
+      stop = Atomic(Bool).new(false)
+      errors = Atomic(Int32).new(0)
+      missing = Atomic(Int32).new(0)
+      reads = Atomic(Int64).new(0)
+      readers = Fiber::ExecutionContext::Parallel.new("permission-readers", 4)
+      wg = WaitGroup.new
+      begin
+        4.times do
+          wg.add(1)
+          readers.spawn do
+            until stop.get(:relaxed)
+              begin
+                missing.add(1) if service["stable"]?.nil?
+                missing.add(1) unless service.values.any?(&.name.== "stable")
+                found = false
+                service.each_value { |g| found = true if g.name == "stable" }
+                missing.add(1) unless found
+                missing.add(1) unless service.can_read?(ctx("c1"), "a/x")
+                reads.add(1, :relaxed)
+              rescue
+                errors.add(1)
+              end
+            end
+          ensure
+            wg.done
+          end
+        end
+
+        # Adding and deleting other groups makes the hash compact and grow.
+        deadline = Time.instant + 1.second
+        i = 0
+        until Time.instant >= deadline
+          i += 1
+          service.put(group("churn-#{i % 64}", ["c#{i}"], [rule("t/#{i}/#", read: true)]))
+          service.delete("churn-#{(i + 32) % 64}")
+          service.update("stable") { |g| g.add_member?("u#{i}") && g.delete_member("u#{i - 1}") }
+        end
+      ensure
+        stop.set(true)
+        wg.wait
+      end
+      errors.get.should eq 0
+      missing.get.should eq 0
+      reads.get.should be > 0
     end
   end
 end

@@ -243,7 +243,7 @@ curl -u admin:pw -X PUT localhost:15672/api/mqtt/permission-groups/%2f/devices/r
   -d '{"pattern": "chat/{client_id}/#", "read": true, "write": true}'
 ```
 
-Permission changes are saved to disk before becoming active. If saving fails, the request fails and the previous permissions remain active, including when attempting to revoke access.
+Permission changes take effect at once and are then saved to disk. If saving fails, the request answers 500 but the change stays active, like for users and parameters, so a failed save never leaves revoked access in place. The next successful save writes the change to disk; a restart before that loses it.
 
 ### Definitions
 
@@ -253,7 +253,7 @@ An import adds groups and replaces groups with the same name. It never deletes a
 
 A vhost created by an import only gets the `default` group if the definitions have no `mqtt_permissions` key. With the key, which every export has, the vhost gets only the groups the definitions list for it, so a vhost exported without groups is imported locked down. Definitions from before topic permissions have no such key, and their vhosts stay open.
 
-Definitions imports save and apply permission groups together per vhost; a failure on one vhost does not undo changes already saved for another.
+A definitions import applies and saves permission groups per vhost. A failed save on one vhost leaves the imported groups active there until the next successful save, and does not undo changes already saved for another vhost.
 
 Definitions generated from a data directory include the groups in `mqtt_permissions.json`. If the file is missing, the generator includes the `default` group, which the server creates when it loads the vhost.
 
