@@ -1,9 +1,12 @@
 # Base layer
-FROM 84codes/crystal:latest-ubuntu-24.04 AS base
+FROM 84codes/crystal:1.22.2-debian-13 AS base
 RUN apt-get update && apt-get install -y liblz4-dev dpkg-dev
 WORKDIR /usr/src/lavinmq
 COPY shard.yml shard.lock .
 RUN shards install --production
+COPY Makefile .
+COPY packaging/libgc packaging/libgc
+RUN make ext/libgc.a
 COPY ./static ./static
 COPY ./views ./views
 COPY ./src ./src
@@ -13,7 +16,7 @@ FROM base AS spec
 RUN apt-get install -y etcd-server
 COPY ./spec ./spec
 ARG spec_args="--order random"
-RUN crystal spec ${spec_args}
+RUN CRYSTAL_LIBRARY_PATH=$PWD/ext:$(crystal env CRYSTAL_LIBRARY_PATH) crystal spec -Dpatched_libgc ${spec_args}
 
 # Lint in another layer
 FROM base AS lint
@@ -24,15 +27,14 @@ RUN crystal tool format --check
 
 # Build
 FROM base AS builder
-COPY Makefile .
 RUN make js lib
 ARG MAKEFLAGS=-j2
 RUN make all
 
 # Resulting image with minimal layers
-FROM ubuntu:24.04
+FROM debian:13-slim
 RUN apt-get update && \
-    apt-get install -y libssl3 ca-certificates liblz4-1 && \
+    apt-get install -y libssl3t64 ca-certificates liblz4-1 && \
     rm -rf /var/lib/apt/lists/* /var/cache/debconf/* /var/log/*
 COPY --from=builder /usr/src/lavinmq/bin/* /usr/bin/
 EXPOSE 5672 15672

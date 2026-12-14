@@ -6,6 +6,9 @@ def ensure_etcd_in_path!
         "Install etcd or exclude these specs with --tag=~etcd"
 end
 
+# Faster Raft timing for single member clusters; with more members, a stalled member would trigger elections
+ETCD_SPEC_TIMING_FLAGS = {"--heartbeat-interval=25", "--election-timeout=250"}
+
 def with_etcd(&)
   ensure_etcd_in_path!
   p = Process.new("etcd", {
@@ -14,35 +17,37 @@ def with_etcd(&)
     "--log-level=error",
     "--unsafe-no-fsync=true",
     "--force-new-cluster=true",
+    *ETCD_SPEC_TIMING_FLAGS,
     "--listen-peer-urls=http://127.0.0.1:12380",
     "--listen-client-urls=http://127.0.0.1:12379",
     "--advertise-client-urls=http://127.0.0.1:12379",
   }, output: STDOUT, error: STDERR)
 
-  client = HTTP::Client.new("127.0.0.1", 12379)
-  i = 0
-  loop do
-    sleep 0.02.seconds
-    response = client.get("/version")
-    if response.status.ok?
-      next if response.body.includes? "not_decided"
-      break
-    end
-  rescue e : Socket::ConnectError
-    i += 1
-    raise "Can't connect to etcd on port 12379. Giving up after 100 tries. (#{e.message})" if i >= 100
-    next
-  end
-  client.close
   begin
+    client = HTTP::Client.new("127.0.0.1", 12379)
+    i = 0
+    loop do
+      sleep 0.02.seconds
+      response = client.get("/version")
+      if response.status.ok?
+        next if response.body.includes? "not_decided"
+        break
+      end
+    rescue e : IO::Error
+      client.close
+      i += 1
+      raise "Can't connect to etcd on port 12379. Giving up after 100 tries. (#{e.message})" if i >= 100
+      next
+    end
+    client.close
     yield
   ensure
     p.terminate(graceful: false) rescue nil
     FileUtils.rm_rf "/tmp/clustering-spec.etcd"
     i = 0
     until p.terminated?
-      break if (i &+= 1) > 20
-      sleep 0.1.seconds
+      break if (i &+= 1) > 200
+      sleep 10.milliseconds
     end
   end
 end

@@ -5,6 +5,7 @@ require "./follower"
 require "./checksums"
 require "./coordinator"
 require "../config"
+require "../accept_loop"
 require "../message"
 require "../mfile"
 require "crypto/subtle"
@@ -43,12 +44,19 @@ module LavinMQ
       # disk via fresh File handles; only the append hot path reads the mmap.
       @file_index : Sync::Shared(Tuple(Hash(String, MFile?), Checksums))
 
-      def initialize(config : Config, @coordinator : Coordinator, @id : Int32)
+      # ack_timeout and isr_retry_interval are only lowered by specs
+      def initialize(config : Config, @coordinator : Coordinator, @id : Int32,
+                     @ack_timeout : Time::Span = Follower::ACK_TIMEOUT,
+                     @isr_retry_interval : Time::Span = 0.5.seconds)
         Log.info { "ID: #{@id.to_s(36)}" }
         @config = config
         @data_dir = @config.data_dir
         @password = password
         @file_index = Sync::Shared.new({Hash(String, MFile?).new, Checksums.new(@data_dir)}, :unchecked)
+      end
+
+      def inspect(io : IO)
+        io << "#<" << self.class << ": " << "@id=" << @id.to_s(36) << ">"
       end
 
       def clear
@@ -332,8 +340,7 @@ module LavinMQ
         Log.info { "Listening on #{server.local_address}" }
         @listeners << server
 
-        loop do
-          socket = server.accept? || break
+        AcceptLoop.each(server, "Clustering listener") do |socket|
           spawn(name: "Clustering follower") { handle_socket(socket) }
         end
       end
@@ -391,7 +398,7 @@ module LavinMQ
           end
         end
         # Wait for follower to disconnect or be closed
-        follower.ack_loop
+        follower.ack_loop(@ack_timeout)
       ensure
         # Covers everything after registration, including a full_sync that
         # raised or an update_isr that failed right after mark_synced! — a
@@ -460,7 +467,7 @@ module LavinMQ
           return
         rescue ex
           Log.warn(exception: ex) { "Failed to update ISR, retrying" }
-          sleep 0.5.seconds
+          sleep @isr_retry_interval
         end
       end
 

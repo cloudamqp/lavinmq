@@ -80,7 +80,6 @@ html.theme-light {
   .dark {
     display: none;
   }
-
 }
 
 html.theme-dark {
@@ -214,6 +213,10 @@ main.main-grid {
   grid-column: auto / span 6;
 }
 
+.grid-break {
+  grid-column-start: 1;
+}
+
 .cols-7 {
   grid-column: auto / span 7;
 }
@@ -270,6 +273,11 @@ body.login main {
     background-repeat: no-repeat;
     background-size: cover;
   }
+}
+
+/* A bordered card without a header, padded all around */
+.tb-card.tb-card-padded {
+  padding: 1.5rem;
 }
 
 .login-card {
@@ -670,6 +678,10 @@ button {
   padding: 1rem 1.5rem;
 }
 
+.form-card-inner.form-card-inner-sm {
+  padding: 1rem;
+}
+
 .card-desc {
   color: var(--color-text-secondary);
   font-size: 0.875rem;
@@ -849,15 +861,17 @@ footer .logo {
   height: 20px;
 }
 
+/* Each column is a subgrid over the same three rows (header, counter,
+   footer), so counters and footers line up even when only some footer
+   links wrap. */
 .overview-card {
-  justify-content: space-around;
-  display: flex;
-  flex-direction: row;
+  display: grid;
+  grid-template-columns: repeat(7, auto);
+  grid-auto-rows: auto 1fr auto;
   font-size: 14px;
   line-height: 24px;
   border-radius: 0.75rem;
   padding: 0;
-  align-items: stretch;
   background-color: var(--color-bg-secondary);
   border: 1px solid var(--color-border-separator);
   overflow: hidden;
@@ -867,10 +881,9 @@ footer .logo {
   text-align: left;
   padding: 1rem;
   border-right: 1px solid var(--color-border-separator);
-  flex-grow: 1;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
+  display: grid;
+  grid-row: span 3;
+  grid-template-rows: subgrid;
 }
 
 #overview>div:last-child {
@@ -885,12 +898,7 @@ footer .logo {
   padding: 0.75rem 1rem;
   background: var(--color-bg-tr-hover);
   border-top: 1px solid var(--color-border-separator);
-  margin: auto -1rem -1rem -1rem;
-  margin-top: 1.5rem;
-
-  &.uptime-footer {
-    margin-top: 1rem;
-  }
+  margin: 1.5rem -1rem -1rem -1rem;
 }
 
 #overview .counter {
@@ -900,8 +908,9 @@ footer .logo {
   font-weight: 600;
 }
 
+/* Uptime has no header, so it takes the header and counter rows. */
 #overview #uptime {
-  flex-grow: 1;
+  grid-row: span 2;
   align-content: center;
 }
 
@@ -1297,7 +1306,6 @@ footer .logo {
       opacity: 1;
     }
 
-
     #menu {
       width: auto;
       ul {
@@ -1374,6 +1382,7 @@ footer .logo {
   border: 1px solid var(--color-border-separator);
   border-top-left-radius: 0.75rem;
   border-top-right-radius: 0.75rem;
+  min-height: 76px;
 
   h2 {
     order: -1;
@@ -1421,6 +1430,58 @@ footer .logo {
   }
 }
 
+/* While rows are selected the bulk actions take the place of the page info */
+.table-subheader:has(.bulk-actions:not(.hide)) .table-page-info {
+  display: none;
+}
+
+.bulk-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+
+  .btn-small {
+    margin-right: 0;
+  }
+
+  .btn-small[data-action] {
+    padding-left: 0.5rem;
+    padding-right: 0.5rem;
+  }
+}
+
+.bulk-actions-selection {
+  display: flex;
+  align-items: stretch;
+}
+
+.bulk-actions-count {
+  padding: 0.375rem 0.5rem;
+  border: 1px dashed var(--color-border-primary);
+  border-radius: 0.5rem 0 0 0.5rem;
+  color: var(--color-text-primary);
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.bulk-actions .bulk-actions-clear {
+  padding: 0.375rem 0.5rem;
+  border-style: dashed;
+  border-left-width: 0;
+  border-radius: 0 0.5rem 0.5rem 0;
+}
+
+.bulk-actions-divider {
+  align-self: center;
+  width: 1px;
+  height: 1rem;
+  margin: 0 0.25rem;
+  background-color: var(--color-border-separator);
+}
+
 .table-subheader {
   position: relative;
   padding: 0.875rem 1.5rem;
@@ -1440,6 +1501,9 @@ footer .logo {
     border: 1px solid var(--color-border-primary);
     top: auto;
     right: auto;
+    min-height: 30px;
+    display: inline-flex;
+    align-items: center;
     padding: .4rem .4rem .4rem 1.4rem;
     border-radius: .5rem;
     font-size: 12px;
@@ -1683,6 +1747,242 @@ th.group.last {
   color: var(--color-text-muted);
 }
 
+.details-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+}
+
+.details-cell {
+  padding: 1rem;
+  min-width: 0;
+  border-right: 1px solid var(--color-border-separator);
+  border-bottom: 1px solid var(--color-border-separator);
+
+  &:nth-child(3n of :not(.hide)) {
+    border-right: 0;
+  }
+
+  &:nth-last-child(-n + 3 of :not(.hide)) {
+    border-bottom: 0;
+  }
+}
+
+.details-label {
+  color: var(--color-text-secondary);
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  margin-bottom: 0.75rem;
+}
+
+.details-value {
+  color: var(--color-text-primary);
+  font-size: 1rem;
+  line-height: 1.5rem;
+  min-height: 1.5rem;
+  overflow-wrap: anywhere;
+
+  &:empty::before {
+    content: "-";
+  }
+}
+
+/* Below 1520px the three columns get cramped: one row per field, label left
+   and value right */
+@media (max-width: 1519.98px) {
+  .details-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .details-cell {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 1rem;
+    border-right: 0;
+    border-bottom: 1px solid var(--color-border-separator);
+
+    &:nth-last-child(-n + 3 of :not(.hide)) {
+      border-bottom: 1px solid var(--color-border-separator);
+    }
+
+    &:nth-last-child(1 of :not(.hide)) {
+      border-bottom: 0;
+    }
+  }
+
+  .details-label {
+    flex-shrink: 0;
+    margin-bottom: 0;
+  }
+
+  .details-value {
+    text-align: right;
+  }
+}
+
+.state-badge {
+  display: inline-block;
+  padding: 0 0.5rem;
+  font-size: 0.8125rem;
+  line-height: 1.375rem;
+  border-radius: 0.375rem;
+  border: 1px solid currentColor;
+  color: var(--color-success);
+  background-color: color-mix(in srgb, currentColor 15%, transparent);
+  text-transform: capitalize;
+
+  &.state-badge-paused,
+  &.state-badge-closed,
+  &.state-badge-failed,
+  &.state-badge-deleted {
+    color: #ff6b6b;
+  }
+
+  &.state-badge-flow {
+    color: #e5c07b;
+  }
+}
+
+.messages-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.875rem;
+
+  th,
+  td {
+    text-align: left;
+    vertical-align: middle;
+    padding: 1rem;
+    border-top: 1px solid var(--color-border-separator);
+  }
+
+  tr:first-child > * {
+    border-top: 0;
+  }
+
+  th {
+    font-weight: 400;
+    color: var(--color-text-secondary);
+  }
+
+  td {
+    font-weight: 600;
+    color: var(--color-text-primary);
+  }
+
+  th a {
+    color: var(--color-success);
+    text-decoration: underline;
+  }
+}
+
+.actionbar-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+}
+
+.actionbar-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.75rem;
+  text-align: center;
+  /* Controls start at the top so the buttons line up across the columns */
+  justify-content: flex-start;
+  min-height: 10rem;
+  padding: 2rem 1rem;
+  min-width: 0;
+  border-right: 1px solid var(--color-border-separator);
+
+  &:last-child {
+    border-right: 0;
+  }
+
+  .btn {
+    min-width: 0;
+    margin: 0;
+    color: var(--color-btn-outlined);
+  }
+
+  .card-desc {
+    margin: 0;
+  }
+
+  > form {
+    max-width: 100%;
+    margin: 0;
+  }
+
+  /* Cancel the 154px label-column offset that forms apply to submit buttons */
+  .btn[type="submit"]:not(.btn-inline) {
+    margin-left: 0;
+  }
+
+  .icon-warning {
+    color: var(--color-warning);
+  }
+}
+
+.actionbar-purge {
+  display: flex;
+  max-width: 100%;
+  align-items: stretch;
+  border: 1px solid var(--color-border-primary);
+  border-radius: 0.75rem;
+  overflow: hidden;
+
+  label {
+    display: flex;
+    flex: 1 1 auto;
+    min-width: 0;
+    align-items: center;
+    gap: 0.5rem;
+    margin: 0;
+    padding: 0 0.75rem;
+    background-color: var(--color-bg-secondary);
+  }
+
+  label > span {
+    width: auto;
+    padding: 0;
+    color: var(--color-text-secondary);
+    font-size: 0.875rem;
+  }
+
+  input {
+    flex: 1;
+    min-width: 0;
+    width: 7rem;
+    border: 0;
+    background: transparent;
+    color: var(--color-btn-outlined);
+    font-size: 0.875rem;
+  }
+
+  .btn {
+    flex-shrink: 0;
+    border: 0;
+    border-left: 1px solid var(--color-border-primary);
+    border-radius: 0;
+  }
+}
+
+@media (max-width: 1000px) {
+  .actionbar-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .actionbar-box {
+    min-height: 0;
+    border-right: 0;
+    border-bottom: 1px solid var(--color-border-separator);
+
+    &:last-child {
+      border-bottom: 0;
+    }
+  }
+}
+
 #cp-capabilities {
   white-space: pre-line;
   margin: 0
@@ -1752,10 +2052,6 @@ a[data-tag] {
 
 .form label input[type="checkbox"] {
   margin: 10px 0;
-}
-
-.form .label {
-  margin: 0.5em 0;
 }
 
 .form legend {
@@ -1881,6 +2177,11 @@ a:visited {
   color: red;
 }
 
+.state-failed:after {
+  content: "✕";
+  color: red;
+}
+
 pre {
   white-space: pre-wrap;
 }
@@ -1963,12 +2264,144 @@ fieldset.inline {
 }
 
 .chart-container {
-  margin-right: 10px;
   position: relative;
 }
 
 .chart-container .graph {
   grid-column: 1 / span 1;
+}
+
+.chart-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+
+.chart-container .uplot {
+  width: 100%;
+}
+
+.chart-collecting {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 0.8rem;
+  color: var(--color-text-secondary);
+  pointer-events: none;
+}
+
+.chart-collecting[hidden] {
+  display: none;
+}
+
+/* Legend beside the plot on wide screens, opt in with .chart-legend-right.
+   Below the breakpoint it stays under the plot as usual. */
+@media (min-width: 1200px) {
+  .chart-legend-right .graph {
+    display: flex;
+    align-items: flex-start;
+    gap: 1.5rem;
+  }
+
+  .chart-legend-right .graph-plot {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .chart-legend-right .u-legend-custom {
+    flex: 0 0 20rem;
+    /* alignLegend sets an inline left padding to line the legend up under
+       the plot, which doesn't apply when it is beside it */
+    padding-left: 0 !important;
+  }
+
+  .chart-legend-right .u-legend-table {
+    margin-top: 0;
+  }
+}
+
+.u-legend-custom {
+  font-size: 0.75rem;
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+  padding: 2px 0 4px 0;
+}
+
+.u-legend-time {
+  font-size: 0.7rem;
+  font-weight: normal;
+  opacity: 0.5;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.u-legend-marker {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.u-legend-hidden {
+  opacity: 0.3;
+}
+
+.u-legend-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 6px;
+  font-variant-numeric: tabular-nums;
+  border-top: 1px solid var(--color-border-primary);
+}
+
+.u-legend-table tr.u-legend-item:hover {
+  background: var(--color-bg-hover);
+}
+
+.u-legend-table tr.u-legend-item + tr.u-legend-item td {
+  border-top: 1px solid var(--color-border-primary);
+}
+
+.u-legend-table td {
+  padding: 5px 8px;
+  vertical-align: middle;
+}
+
+.u-legend-table .u-legend-marker-cell {
+  width: 22px;
+  padding-left: 0;
+  padding-right: 0;
+}
+
+/* The label takes what the values leave, and ellipsizes past that. */
+.u-legend-table .u-legend-label {
+  width: 100%;
+  max-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--color-text-secondary);
+}
+
+.u-legend-table .u-legend-value {
+  text-align: right;
+  font-weight: 500;
+  white-space: nowrap;
+  padding-right: 0;
+}
+
+/* --legend-value-width holds the widest value so far, see holdValueWidth.
+   It sits on the span since the label's width: 100% squeezes the cell to
+   its min-content width, which a width on the cell doesn't raise. */
+.u-legend-table .u-legend-value > span {
+  display: inline-block;
+  min-width: var(--legend-value-width, 0);
+}
+
+.u-legend-hidden .u-legend-marker {
+  opacity: 0.4;
 }
 
 .pagination {
@@ -2096,44 +2529,86 @@ fieldset.inline {
   }
 }
 
-pre.arguments>div {
-  padding-left: 1em;
-  text-indent: -1em;
-  padding-top: 2px;
+pre.arguments {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.5rem;
+  margin: 0;
 }
 
+pre.arguments > div {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  max-width: 100%;
+  padding: 0.125rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  overflow-wrap: anywhere;
+}
+
+/* Active: dark pill with a green dot */
 pre.arguments .active-argument {
+  background-color: var(--color-bg-input);
   color: var(--color-text-primary);
 }
 
-pre.arguments .active-argument:before,
-pre.arguments .inactive-argument:before {
-  padding-right: 5px;
+pre.arguments .active-argument::before {
+  content: "";
+  flex-shrink: 0;
+  width: 0.375rem;
+  height: 0.375rem;
+  border-radius: 50%;
+  background-color: var(--color-success-bright);
 }
 
-pre.arguments .active-argument:before {
-  content: "●";
-  color: var(--color-success-bright);
+/* Inactive: the active colours, faded, with an empty circle */
+pre.arguments .inactive-argument {
+  background-color: color-mix(in srgb, var(--color-bg-input) 40%, transparent);
+  color: color-mix(in srgb, var(--color-text-primary) 50%, transparent);
 }
 
-pre.arguments .inactive-argument:before {
-  content: "○";
+pre.arguments .inactive-argument::before {
+  content: "";
+  flex-shrink: 0;
+  box-sizing: border-box;
+  width: 0.375rem;
+  height: 0.375rem;
+  border-radius: 50%;
+  border: 1px solid currentColor;
 }
 
-#dataTags {
-  margin-left: 150px;
+.form-hint {
+  margin-left: 20px;
+  padding: 7px;
+}
+
+.arg-helpers {
+  margin: 0 0 0.5em 150px;
   padding: 7px;
   max-width: 400px;
-  margin-top: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
 }
 
-#dataTags a {
+.arg-helpers a {
+  border: 1px solid var(--color-border-separator);
+  border-radius: 999px;
+  padding: 0.125rem 0.5rem;
   color: var(--color-text-secondary);
-  font-size: 14px;
+  font-size: 0.75rem;
   line-height: 20px;
 }
 
-#dataTags a:hover {
+/* An empty data-tag clears the field, so "+" would be wrong */
+.arg-helpers a:not([data-tag=""])::before {
+  content: "+ ";
+}
+
+.arg-helpers a:hover {
   color: var(--color-text-primary);
 }
 
@@ -2187,23 +2662,6 @@ pre.arguments .inactive-argument:before {
 .dialog form label+label {
   border-top: 1px solid var(--color-border-separator);
   padding-top: 1rem;
-}
-
-.dialog #dataTags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem;
-}
-
-.dialog #dataTags .arg-tooltip {
-  border: 1px solid var(--color-border-separator);
-  border-radius: 999px;
-  padding: 0.125rem 0.375rem;
-  font-size: 0.75rem;
-}
-
-.dialog #dataTags .arg-tooltip::before {
-  content: "+ ";
 }
 
 .dialog-footer {
@@ -2500,7 +2958,6 @@ pre.arguments .inactive-argument:before {
   opacity: 0.7;
 }
 
-
 /* Hover states */
 #theme-switcher button:hover {
   background: var(--color-bg-hover);
@@ -2528,7 +2985,6 @@ pre.arguments .inactive-argument:before {
     html.theme-light & { display: block }
     html.theme-dark & { display: none }
   }
-
 }
 
 #theme-switcher button:focus {
@@ -2779,7 +3235,8 @@ html[data-reachability="stale"] .refresh-ring {
     margin-top: 4px;
   }
 
-  #dataTags {
+  .arg-helpers,
+  .form-hint {
     margin-left: 0;
     padding-left: 0;
   }
@@ -3006,11 +3463,10 @@ html[data-reachability="stale"] .refresh-ring {
   }
 
   #overview {
-    flex-wrap: wrap;
+    grid-template-columns: repeat(2, 1fr);
   }
 
   #overview>div {
-    flex: 50%;
     font-size: 12px;
     text-align: left;
 
@@ -3020,6 +3476,7 @@ html[data-reachability="stale"] .refresh-ring {
   }
 
   #overview>div:last-child {
+    grid-column: span 2;
     text-align: center;
   }
 
@@ -3104,6 +3561,24 @@ html[data-reachability="stale"] .refresh-ring {
     &:has(.col-toggle) {
       padding: .5rem 1rem;
     }
+
+    /* Icon-only Columns button */
+    .col-toggle {
+      justify-content: center;
+      width: 30px;
+      height: 30px;
+      padding: 0;
+      background-position: center;
+
+      span {
+        display: none;
+      }
+    }
+  }
+
+  /* Just the number in the selected count */
+  .bulk-actions-count-label {
+    display: none;
   }
 
   .login-col {

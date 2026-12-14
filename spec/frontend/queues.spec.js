@@ -110,11 +110,91 @@ test.describe("queues", _ => {
       }
     })
 
-    test('header checkbox action dialog opens and closes', async ({ page }) => {
+    test('bulk actions show while rows are selected', async ({ page }) => {
+      const controls = page.locator('#multiselect-controls')
+      await expect(controls).toBeHidden()
       await page.locator('#multi-check-all').check()
+      await expect(controls).toBeVisible()
+      await expect(page.locator('#multi-queue-count')).toHaveText('10')
+      await page.locator('#multi-check-all').uncheck()
+      await expect(controls).toBeHidden()
+    })
+
+    test('clear button deselects all rows', async ({ page }) => {
+      await page.locator('#multi-check-all').check()
+      await page.locator('#multi-clear').click()
+      await expect(page.locator('#multiselect-controls')).toBeHidden()
+      await expect(page.locator('#multi-check-all')).not.toBeChecked()
+      await expect(page.locator('#table tbody').getByRole('checkbox').first()).not.toBeChecked()
+    })
+
+    test('clicking the icon in a bulk action button performs the action', async ({ page }) => {
+      page.on('dialog', async dialog => await dialog.accept())
+      await page.locator('#table tbody').getByRole('checkbox').first().check()
+      const purgeRequest = helpers.waitForPathRequest(page, '/api/queues/%2F/queue-0/contents', { method: 'DELETE' })
+      // The click lands on the <img>, not on the button carrying data-action
+      await page.locator('#multiselect-controls [data-action="purge"] img').click()
+      await expect(purgeRequest).toBeRequested()
+    })
+
+    test('bulk actions hide when the last row is unchecked', async ({ page }) => {
+      const rows = page.locator('#table tbody').getByRole('checkbox')
+      await rows.first().check()
       await expect(page.locator('#multiselect-controls')).toBeVisible()
-      await page.locator('#multiselect-controls .popup-close').click()
+      await expect(page.locator('#multi-queue-count')).toHaveText('1')
+      await rows.first().uncheck()
       await expect(page.locator('#multiselect-controls')).toBeHidden()
     })
+  })
+})
+
+test.describe('queues with automatic retries', _ => {
+  const retryQueues = [
+    qHelpers.queue('orders', {
+      arguments: { 'x-delayed-retry-min': 500 },
+      delayed_retry: { min: 500, multiplier: null, max: null, delivery_limit: null, messages_delayed: 0, retry_queue: 'amq.retry-orders' }
+    }),
+    qHelpers.queue('amq.retry-orders', { durable: false, internal: true, primary_queue: 'orders' }),
+    qHelpers.queue('plain')
+  ]
+
+  test.beforeEach(async ({ apimap, page }) => {
+    const queuesLoaded = apimap.get('/api/queues', qHelpers.response(retryQueues))
+    await page.goto('/queues')
+    await queuesLoaded
+  })
+
+  test('marks retry-enabled queues with a badge', async ({ page }) => {
+    const row = page.locator('#table tbody tr').filter({ has: page.getByRole('link', { name: 'orders', exact: true }) })
+    await expect(row.locator('.features .delayed-retry')).toHaveAttribute('title', 'Automatic retries')
+    const plain = page.locator('#table tbody tr').filter({ has: page.getByRole('link', { name: 'plain', exact: true }) })
+    await expect(plain.locator('.features .delayed-retry')).toHaveCount(0)
+  })
+
+  test('links the retry queue to its primary queue', async ({ page }) => {
+    const row = page.locator('#table tbody tr').filter({ has: page.getByRole('link', { name: 'amq.retry-orders', exact: true }) })
+    const badge = row.locator('.features .retry-queue-of')
+    await expect(badge).toHaveAttribute('title', 'Retry queue of orders')
+    await expect(badge.getByRole('link')).toHaveAttribute('href', /queue#vhost=%2F&name=orders$/)
+  })
+})
+
+test.describe('queue states', _ => {
+  const marks = { running: '●', flow: '●', paused: '||', closed: '●', failed: '✕' }
+  const states = Object.keys(marks)
+  const stateQueues = states.map(state => qHelpers.queue(`q-${state}`, { state }))
+
+  test.beforeEach(async ({ apimap, page }) => {
+    const queuesLoaded = apimap.get('/api/queues', qHelpers.response(stateQueues))
+    await page.goto('/queues')
+    await queuesLoaded
+  })
+
+  test('shows a mark for each state', async ({ page }) => {
+    for (const state of states) {
+      const row = page.locator('#table tbody tr').filter({ has: page.getByRole('link', { name: `q-${state}`, exact: true }) })
+      const mark = await row.locator(`td.state-${state}`).evaluate(td => getComputedStyle(td, '::after').content)
+      expect(mark, state).toBe(`"${marks[state]}"`)
+    }
   })
 })

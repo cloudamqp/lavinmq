@@ -42,6 +42,9 @@ module LavinMQ::AMQP
             filters << XStreamFilter.new(v.strip)
           end
         end
+      when "x-stream-offset"
+        # The broker adds this header at delivery, after filtering
+        raise LavinMQ::Error::PreconditionFailed.new("x-stream-offset can't be used as a stream filter key")
       when "geo-within-radius"
         table_value = validate_table_value(value, key)
         filters << GISFilter.parse_radius_filter(table_value)

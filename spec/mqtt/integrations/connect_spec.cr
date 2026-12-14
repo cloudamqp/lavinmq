@@ -241,8 +241,36 @@ module MqttSpecs
               connack.should be_a(MQTT::Protocol::Connack)
               connack = connack.as(MQTT::Protocol::Connack)
               connack.return_code.should eq(MQTT::Protocol::Connack::ReturnCode::Accepted)
+              ping(io) # answered unless the connection is closed
               io.should_not be_closed
             end
+          end
+        end
+
+        it "for a client id too long to name its session" do
+          with_server do |server|
+            with_client_io(server) do |io|
+              connack = connect(io, client_id: "a" * 251, clean_session: false)
+              connack.should be_a(MQTT::Protocol::Connack)
+              connack = connack.as(MQTT::Protocol::Connack)
+              connack.return_code.should eq(MQTT::Protocol::Connack::ReturnCode::IdentifierRejected)
+              io.should be_closed
+            end
+            server.vhosts["/"].sessions_size.should eq 0
+          end
+        end
+
+        it "for the longest client id that can name its session" do
+          with_server do |server|
+            with_client_io(server) do |io|
+              connack = connect(io, client_id: "a" * 250, clean_session: false)
+              connack.should be_a(MQTT::Protocol::Connack)
+              connack = connack.as(MQTT::Protocol::Connack)
+              connack.return_code.should eq(MQTT::Protocol::Connack::ReturnCode::Accepted)
+              suback = subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
+              suback.as(MQTT::Protocol::SubAck).return_codes.should eq [MQTT::Protocol::SubAck::ReturnCode::QoS1]
+            end
+            server.vhosts["/"].session?("mqtt.#{"a" * 250}").should_not be_nil
           end
         end
 
@@ -358,6 +386,17 @@ module MqttSpecs
               io.write_bytes_raw connect
 
               io.should be_closed
+            end
+          end
+        end
+
+        it "refuses a CONNECT with a will topic longer than 255 bytes" do
+          with_server do |server|
+            with_client_io(server) do |io|
+              will = MQTT::Protocol::Will.new(topic: "a/#{"x" * 300}", payload: "dead".to_slice, qos: 0u8, retain: false)
+              expect_raises(IO::Error) do
+                connect(io, will: will)
+              end
             end
           end
         end

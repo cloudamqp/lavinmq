@@ -14,7 +14,6 @@ module LavinMQ
     abstract class Exchange < LavinMQ::Exchange
       include PolicyTarget
       include Stats
-      include SortableJSON
 
       getter name, arguments, vhost, type, alternate_exchange
       getter? durable, internal, auto_delete
@@ -24,67 +23,102 @@ module LavinMQ
       @delayed_queue : DelayedExchangeQueue?
       @deleted = false
       @deduper : Deduplication::Deduper?
-      @effective_args = Array(String).new
+      # Replaced, never mutated, and published with release ordering
+      @effective_args = Atomic(Array(String)).new(Array(String).new)
+      # Built by stage_arguments/apply_policy_argument, published by
+      # commit_policy_arguments. A published array is never mutated.
+      @staged_effective_args = Array(String).new
+      @staged_alternate_exchange : String?
+      @staged_federation_upstream : String?
+      @staged_federation_upstream_set : String?
+      # Set by clear_policy_arguments so that only policy passes reconcile
+      # federation links, not the handle_arguments commit in initialize
+      @federation_staged = false
 
       rate_stats({"publish_in", "publish_out", "unroutable", "dedup"})
 
       def initialize(@vhost : VHost, @name : String, @durable = false,
                      @auto_delete = false, @internal = false,
                      @arguments = AMQP::Table.new)
-        handle_arguments
+        # Dispatch through Exchange+ so the compiler instantiates it once, not per subclass
+        # The cast hides self from the ivar initialization check: keep this last
+        self.as(Exchange).handle_arguments
+      end
+
+      def to_s(io : IO) : Nil
+        io << @name
+      end
+
+      def inspect(io : IO) : Nil
+        io << "#<" << self.class << ": @name="
+        @name.inspect(io)
+        io << ", @vhost="
+        @vhost.name.inspect(io)
+        io << ", @durable=" << @durable << ">"
       end
 
       private def apply_policy_argument(key : String, value : JSON::Any) : Bool
         case key
         when "alternate-exchange"
-          if @alternate_exchange.nil?
-            @alternate_exchange = value.as_s?
-            @effective_args.delete("x-alternate-exchange")
-            @effective_args.delete("alternate-exchange")
-            return true
-          end
-        when "delayed-message"
-          if value.as?(Bool) == true
-            @effective_args.delete("x-delayed-message")
-            @delayed = true
-            init_delayed_queue
+          if @staged_alternate_exchange.nil?
+            @staged_alternate_exchange = value.as_s?
+            @staged_effective_args.delete("x-alternate-exchange")
+            @staged_effective_args.delete("alternate-exchange")
             return true
           end
         when "federation-upstream"
-          @vhost.upstreams.try &.link(value.as_s, self) unless internal?
+          @staged_federation_upstream = value.as_s unless internal?
           return true
         when "federation-upstream-set"
-          @vhost.upstreams.try &.link_set(value.as_s, self) unless internal?
+          @staged_federation_upstream_set = value.as_s unless internal?
           return true
         end
         false
       end
 
       private def clear_policy_arguments
-        handle_arguments
-        @vhost.upstreams.try &.stop_link(self)
+        stage_arguments
+        @staged_federation_upstream = nil
+        @staged_federation_upstream_set = nil
+        @federation_staged = true
       end
 
       def handle_arguments
-        @effective_args = Array(String).new
-        if @alternate_exchange = @arguments["x-alternate-exchange"]?.try &.to_s
-          @effective_args << "x-alternate-exchange"
-        elsif @alternate_exchange = @arguments["alternate-exchange"]?.try &.to_s
-          @effective_args << "alternate-exchange"
+        @policy_lock.synchronize do
+          stage_arguments
+          commit_policy_arguments
+        end
+      end
+
+      private def commit_policy_arguments
+        @alternate_exchange = @staged_alternate_exchange
+        @effective_args.set(@staged_effective_args, :release)
+        if @federation_staged
+          @federation_staged = false
+          @vhost.upstreams.try &.reconcile_link(self, @staged_federation_upstream, @staged_federation_upstream_set)
+        end
+      end
+
+      private def stage_arguments
+        @staged_effective_args = effective_args = Array(String).new
+        if @staged_alternate_exchange = @arguments["x-alternate-exchange"]?.try &.to_s
+          effective_args << "x-alternate-exchange"
+        elsif @staged_alternate_exchange = @arguments["alternate-exchange"]?.try &.to_s
+          effective_args << "alternate-exchange"
         end
         if @arguments["x-delayed-exchange"]?.try &.as?(Bool)
           @delayed = true
           init_delayed_queue
-          @effective_args << "x-delayed-exchange"
+          effective_args << "x-delayed-exchange"
         end
         if @arguments["x-message-deduplication"]?.try(&.as?(Bool))
-          @effective_args << "x-message-deduplication"
+          effective_args << "x-message-deduplication"
           ttl = parse_header("x-cache-ttl", Int).try(&.to_u32)
-          @effective_args << "x-cache-ttl" if ttl
+          effective_args << "x-cache-ttl" if ttl
           size = parse_header("x-cache-size", Int).try(&.to_u32)
-          @effective_args << "x-cache-size" if size
+          effective_args << "x-cache-size" if size
           header_key = parse_header("x-deduplication-header", String)
-          @effective_args << "x-deduplication-header" if header_key
+          effective_args << "x-deduplication-header" if header_key
           @deduper ||= begin
             cache = Deduplication::MemoryCache(AMQ::Protocol::Field).new(size)
             Deduplication::Deduper.new(cache, ttl, header_key)
@@ -106,7 +140,7 @@ module LavinMQ
           operator_policy: operator_policy.try &.name,
           effective_policy_definition: Policy.merge_definitions(policy, operator_policy),
           message_stats: current_stats_details,
-          effective_arguments: @effective_args,
+          effective_arguments: @effective_args.get(:acquire),
         }
       end
 
@@ -126,6 +160,12 @@ module LavinMQ
           @auto_delete == auto_delete &&
           @internal == internal &&
           @arguments == frame_args
+      end
+
+      # True only for the nameless AMQP default exchange, not the
+      # pre-declared `amq.*` exchanges.
+      def default_exchange? : Bool
+        false
       end
 
       def in_use?
@@ -179,7 +219,10 @@ module LavinMQ
           \{% if (m = @type.methods.find(&.name.== "bind"))  %}
             def bind(\{{ m.args.map(&.id).join(",").id}}) : Bool
               unless \{{m.args[0].name.id}}.class.name.starts_with?("LavinMQ::AMQP::")
-                raise AccessRefused.new(self)
+                # Names the destination when it's an exchange, e.g.
+                # mqtt.default: binding to it is what's refused, not this one
+                refused = \{{m.args[0].name.id}}.as?(LavinMQ::Exchange) || self
+                raise AccessRefused.new(refused)
               end
               \{{ m.body }}
           end
@@ -205,6 +248,13 @@ module LavinMQ
       end
 
       abstract def type : String
+
+      # Whether messages routed in from AMQP, e.g. dead-lettered, reach
+      # destinations. MQTT exchanges only route MQTT publishes.
+      def routes_amqp_messages? : Bool
+        true
+      end
+
       abstract def bind(destination : AMQP::Destination, routing_key : String, arguments : AMQP::Table?)
       abstract def unbind(destination : AMQP::Destination, routing_key : String, arguments : AMQP::Table?)
       # No return-type restriction: AMQP exchanges return `Array(AMQP::BindingDetails)`
@@ -242,9 +292,12 @@ module LavinMQ
         end
         if should_delay_message?(msg.properties.headers)
           if q = @delayed_queue
-            q.delay(msg)
-            @publish_out_count.add(1, :relaxed)
-            return PublishResult::Routed
+            if q.delay(msg)
+              @publish_out_count.add(1, :relaxed)
+              return PublishResult::Routed
+            else # Closed, e.g. on a corrupt segment at start, so a confirm is a nack
+              return PublishResult::Rejected
+            end
           else
             @unroutable_count.add(1, :relaxed)
             return PublishResult::None
@@ -254,7 +307,14 @@ module LavinMQ
       end
 
       def route_msg(msg : Message) : PublishResult
-        route_msg(msg, false, Set(AMQP::Queue).new, Set(AMQP::Exchange).new)
+        route_msg(msg, Set(AMQP::Queue).new, Set(AMQP::Exchange).new)
+      end
+
+      def route_msg(msg : Message, queues : Set(AMQP::Queue), exchanges : Set(AMQP::Exchange)) : PublishResult
+        route_msg(msg, false, queues, exchanges)
+      ensure
+        queues.clear
+        exchanges.clear
       end
 
       private def route_msg(msg : Message, immediate : Bool, queues : Set(AMQP::Queue), exchanges : Set(AMQP::Exchange)) : PublishResult
@@ -272,7 +332,7 @@ module LavinMQ
           in .ok?
             count += 1
             msg.body_io.seek(-msg.bodysize.to_i64, IO::Seek::Current) # rewind
-          in .overflow?, .closed?
+          in .overflow?, .closed?, .failed?
             rejected = true
           in .dropped?
             # message was a duplicate; nothing to do

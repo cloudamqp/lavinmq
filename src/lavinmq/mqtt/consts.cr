@@ -8,6 +8,14 @@ module LavinMQ
 
     SESSION_PREFIX = "mqtt."
 
+    # Topics become routing keys and topic filters binding keys, both stored as
+    # AMQP short strings, so longer ones can't be written to a queue. MQTT itself
+    # allows topics up to 65535 bytes.
+    MAX_TOPIC_BYTESIZE = UInt8::MAX
+
+    # Session names are queue names, which are AMQP short strings
+    MAX_CLIENT_ID_BYTESIZE = UInt8::MAX - SESSION_PREFIX.bytesize
+
     RETAIN_HEADERS = AMQP::Table.new({RETAIN_HEADER => true})
 
     QOS0_ARGUMENTS = AMQP::Table.new({QOS_HEADER => 0u8})

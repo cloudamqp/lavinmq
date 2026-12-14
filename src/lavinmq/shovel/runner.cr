@@ -14,6 +14,14 @@ module LavinMQ
       @message_count : UInt64 = 0
       @retries : Int64 = 0
       @stop_generation = Atomic(UInt64).new(0_u64)
+      # Keeps the state, the paused file and its replication in step when
+      # #pause, #resume and #delete race
+      @pause_lock = Mutex.new
+      # Held while the source and destination stop, which can take long: a
+      # stalled source connection never answers its close. #pause stops them
+      # outside @pause_lock, so #resume doesn't wait for it, and a run started
+      # meanwhile starts them only once they are stopped.
+      @stop_lock = Mutex.new
       # Consecutive failing rounds of transient (Retry) deliveries (see
       # extend_backoff), written by the outcome handler (confirm fiber) and
       # read by the consuming loop for backoff.
@@ -33,12 +41,27 @@ module LavinMQ
       getter name, vhost
 
       def initialize(@source : Source, @destination : Destination,
-                     @name : String, @vhost : VHost, @reconnect_delay : Time::Span = DEFAULT_RECONNECT_DELAY)
+                     @name : String, @vhost : VHost, @reconnect_delay : Time::Span = DEFAULT_RECONNECT_DELAY,
+                     @delivery_backoff : Time::Span = DEFAULT_DELIVERY_BACKOFF)
         filename = "shovels.#{Digest::SHA1.hexdigest @name}.paused"
         @paused_file_path = File.join(Config.instance.data_dir, filename)
         if File.exists?(@paused_file_path)
           @state = State::Paused
+          @vhost.replicator.try &.register_file(@paused_file_path)
         end
+      end
+
+      def to_s(io : IO) : Nil
+        io << @name
+      end
+
+      # Leaves out the source and destination, whose URIs hold passwords
+      def inspect(io : IO) : Nil
+        io << "#<" << self.class << ": @name="
+        @name.inspect(io)
+        io << ", @vhost="
+        @vhost.name.inspect(io)
+        io << ", @state=" << @state << ">"
       end
 
       def state
@@ -53,6 +76,8 @@ module LavinMQ
         loop do
           break if should_stop_loop?(run_generation)
           @state = State::Starting
+          @stop_lock.synchronize { } # until a #pause has stopped both ends
+          break if should_stop_loop?(run_generation)
           @source.start
           @destination.start
 
@@ -151,7 +176,7 @@ module LavinMQ
         now = monotonic_ns
         return if now < @backoff_deadline.get
         failures = @delivery_failures.add(1) + 1
-        @backoff_deadline.set(now + self.class.delivery_backoff(failures).total_nanoseconds.to_i64)
+        @backoff_deadline.set(now + self.class.delivery_backoff(failures, @delivery_backoff).total_nanoseconds.to_i64)
       end
 
       private def clear_backoff
@@ -184,12 +209,10 @@ module LavinMQ
         sleep wait unless wait.zero?
       end
 
-      # Backoff before the next delivery attempt after `failures` consecutive
-      # transient failures: 0.5s, 1s, 2s, 4s, … doubling, capped at
-      # MAX_DELIVERY_DELAY, then holding there.
-      def self.delivery_backoff(failures : Int32) : Time::Span
+      # Delay after `failures` consecutive transient failures: `base`, doubling, capped at MAX_DELIVERY_DELAY
+      protected def self.delivery_backoff(failures : Int32, base : Time::Span = DEFAULT_DELIVERY_BACKOFF) : Time::Span
         return 0.seconds if failures <= 0
-        secs = Math.min(MAX_DELIVERY_DELAY.to_f, 0.5 * 2.0 ** Math.min(failures - 1, 6))
+        secs = Math.min(MAX_DELIVERY_DELAY.to_f, base.total_seconds * 2.0 ** Math.min(failures - 1, 6))
         secs.seconds
       end
 
@@ -230,11 +253,18 @@ module LavinMQ
 
       def exponential_reconnect_delay
         @retries += 1
-        if @retries > RETRY_THRESHOLD
-          sleep Math.min(MAX_DELAY, @reconnect_delay.seconds ** (@retries - RETRY_THRESHOLD)).seconds
-        else
-          sleep @reconnect_delay
-        end
+        sleep self.class.reconnect_backoff(@reconnect_delay, @retries)
+      end
+
+      # `delay`, then past RETRY_THRESHOLD attempts `delay` in seconds (at least
+      # 2, so 0 and 1 second grow) to the power of the extra attempts, capped at
+      # MAX_DELAY seconds but never below `delay`. Float math, as the power
+      # keeps growing past the cap and would overflow an Int.
+      protected def self.reconnect_backoff(delay : Time::Span, retries : Int) : Time::Span
+        return delay if retries <= RETRY_THRESHOLD
+        base = Math.max(2.0, delay.total_seconds)
+        backoff = Math.min(MAX_DELAY.to_f, base ** (retries - RETRY_THRESHOLD))
+        Math.max(delay, backoff.seconds)
       end
 
       def details_tuple
@@ -256,24 +286,38 @@ module LavinMQ
 
       # Start a new run for a paused or aborted shovel.
       def resume
-        return unless paused? || aborted?
-        delete_paused_file
-        @state = State::Starting
+        @pause_lock.synchronize do
+          return unless paused? || aborted?
+          delete_paused_file
+          @state = State::Starting
+        end
         Log.info { "Resuming shovel #{@name} vhost=#{@vhost.name}" }
         spawn(run, name: "Shovel name=#{@name} vhost=#{@vhost.name}")
       end
 
       def pause
-        return if terminated?
-        File.write(@paused_file_path, @name)
-        Log.info { "Pausing shovel #{@name} vhost=#{@vhost.name}" }
-        halt(State::Paused)
+        @pause_lock.synchronize do
+          return if terminated?
+          File.write(@paused_file_path, @name)
+          @vhost.replicator.try &.replace_file(@paused_file_path)
+          Log.info { "Pausing shovel #{@name} vhost=#{@vhost.name}" }
+          stop_run(State::Paused)
+          @stop_lock.lock # before a #resume can start a run
+        end
+        begin
+          @source.stop
+          @destination.stop
+        ensure
+          @stop_lock.unlock
+        end
         Log.info &.emit("Paused", name: @name, vhost: @vhost.name)
       end
 
       def delete
-        terminate
-        delete_paused_file
+        @pause_lock.synchronize do
+          terminate
+          delete_paused_file
+        end
       end
 
       # Does not trigger reconnect, but a graceful close
@@ -287,14 +331,26 @@ module LavinMQ
       # generation makes the run loop exit without deleting the parameter or
       # terminating, and stops it from reconnecting.
       private def halt(state : State)
-        @state = state
-        @stop_generation.add(1_u64, :release)
-        @source.stop
-        @destination.stop
+        stop_run(state)
+        stop_ends
       end
 
-      def delete_paused_file
-        FileUtils.rm(@paused_file_path) if File.exists?(@paused_file_path)
+      private def stop_run(state : State)
+        @state = state
+        @stop_generation.add(1_u64, :release)
+      end
+
+      private def stop_ends
+        @stop_lock.synchronize do
+          @source.stop
+          @destination.stop
+        end
+      end
+
+      private def delete_paused_file
+        return unless File.exists?(@paused_file_path)
+        FileUtils.rm(@paused_file_path)
+        @vhost.replicator.try &.delete_file(@paused_file_path)
       end
 
       def should_stop_loop?(run_generation)

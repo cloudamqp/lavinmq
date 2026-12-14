@@ -471,6 +471,22 @@ module FollowerSpec
       end
     end
 
+    # ack_loop flushes on each read timeout, before anything started the LZ4
+    # frame here, which liblz4 1.11 refused before lz4.cr handled it
+    it "keeps a follower that is idle before anything is written to it" do
+      with_datadir do |data_dir|
+        follower_socket, client_socket = FakeSocket.pair
+        file_index = FakeFileIndex.new(data_dir)
+        follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
+        spawn { follower.ack_loop(50.milliseconds) }
+        sleep 250.milliseconds # a couple of read timeouts
+        follower.dead?.should be_false
+      ensure
+        follower_socket.try &.close
+        client_socket.try &.close
+      end
+    end
+
     it "does not disconnect a follower that was idle longer than the ack deadline" do
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
@@ -483,9 +499,14 @@ module FollowerSpec
         rescue IO::Error
         end
 
+        # A real follower's full_sync writes before ack_loop runs
+        follower.append("#{data_dir}/file", "first".to_slice)
+        spawn { follower.ack_loop(50.milliseconds) }
+        client_socket.write_bytes follower.lag_in_bytes, IO::ByteFormat::LittleEndian
+        wait_for { follower.lag_in_bytes.zero? }
+
         # Stay idle (no outstanding data) for well over the ack deadline: the
         # deadline must not start ticking until data is actually outstanding.
-        spawn { follower.ack_loop(50.milliseconds) }
         sleep 200.milliseconds
 
         # Now publish; a healthy follower acking promptly must NOT be dropped.
@@ -525,9 +546,8 @@ module FollowerSpec
         # flush must now write to the socket.
         follower.append("#{data_dir}/file", Bytes.new(1024))
 
-        # Fill the socket buffers (the client side never reads), then stop at
-        # the first blocked write, so a later flush of the pending LZ4 data
-        # must block on the event loop.
+        # Fill the socket buffers until a write times out, so a later flush of the pending LZ4 data blocks
+        follower_socket.write_timeout = 200.milliseconds
         filled = Channel(Nil).new(1)
         spawn(name: "socket filler") do
           junk = Bytes.new(65536)
@@ -543,8 +563,8 @@ module FollowerSpec
           fail "socket buffers never filled"
         end
 
-        # ack_loop on the default context keeps a read pending on the fd.
-        spawn { follower.ack_loop }
+        # ack_loop on the default context keeps a read pending on the fd, and its ack timeout bounds its writes
+        spawn { follower.ack_loop(200.milliseconds) }
         sleep 20.milliseconds
 
         result = Channel(Bool | Exception).new(1)
@@ -554,11 +574,7 @@ module FollowerSpec
           result.send ex
         end
 
-        # The follower never acks; eventually ack_loop gives up (its own
-        # blocked flush times out) and unblocks the waiter with false. The
-        # old direct flush instead raised RuntimeError here: the blocked
-        # write tried to move the fd to the isolated context's event loop
-        # while ack_loop's read was pending on the default one.
+        # ack_loop gives up and unblocks the waiter with false, where the old direct flush raised RuntimeError
         select
         when r = result.receive
           r.should be_false # never acked — and no cross-context IO error raised
@@ -617,7 +633,8 @@ module FollowerSpec
         file_index = FakeFileIndex.new(data_dir)
         follower = LavinMQ::Clustering::Follower.new(follower_socket, data_dir, file_index)
 
-        spawn { follower.ack_loop }
+        # A fallback flush far out, so bytes arriving at all prove flush_loop sent them
+        spawn { follower.ack_loop(fallback_flush_interval: 1.minute) }
 
         # A small append stays in the LZ4 writer's buffer (auto_flush is
         # off); only a flush moves it to the socket.
@@ -636,11 +653,10 @@ module FollowerSpec
         end
 
         follower.request_flush
-        # Must arrive via flush_loop, well before ack_loop's 100ms fallback
         select
         when payload = received.receive
           payload.should eq "hello world"
-        when timeout(50.milliseconds)
+        when timeout(10.seconds)
           fail "request_flush did not flush buffered bytes to the follower"
         end
       ensure

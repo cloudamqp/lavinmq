@@ -1,4 +1,5 @@
 require "../spec_helper"
+require "../mqtt/spec_helper"
 require "../sqs/spec_helper"
 require "string_scanner"
 
@@ -144,6 +145,24 @@ describe LavinMQ::HTTP::PrometheusController do
       end
     end
 
+    it "should expose gc pause time as a histogram" do
+      with_metrics_server do |http, _|
+        GC.collect
+        lines = http.get("/metrics").body.lines
+        lines.should contain "# TYPE lavinmq_gc_pause_seconds histogram"
+        value = ->(prefix : String) do
+          lines.find!(&.starts_with?(prefix)).split(' ').last.to_f
+        end
+        count = value.call("lavinmq_gc_pause_seconds_count ")
+        count.should be > 0
+        value.call("lavinmq_gc_pause_seconds_sum ").should be > 0
+        value.call(%(lavinmq_gc_pause_seconds_bucket{le="+Inf"} )).should eq count
+        buckets = lines.select(&.starts_with?("lavinmq_gc_pause_seconds_bucket"))
+          .map(&.split(' ').last.to_f)
+        buckets.should eq buckets.sort
+      end
+    end
+
     it "should expose socket buffer pool stats" do
       with_metrics_server do |http, s|
         with_channel(s) do |ch|
@@ -222,6 +241,19 @@ describe LavinMQ::HTTP::PrometheusController do
   end
 
   describe "GET /metrics/detailed" do
+    it "writes a body larger than the writer buffer completely" do
+      with_metrics_server do |http, s|
+        vhost = s.vhosts.create("chunked")
+        200.times { |i| vhost.declare_queue("q-#{i}", false, false) }
+        body = http.get("/metrics/detailed?family=queue_coarse_metrics").body
+        body.bytesize.should be > LavinMQ::HTTP::PrometheusWriter::BUFFER_SIZE
+        lines = body.lines
+        ready = lines.select(&.starts_with?("lavinmq_detailed_queue_messages_ready{"))
+        ready.count(&.includes?(%(vhost="chunked"))).should eq 200
+        lines.last.should start_with "telemetry_scrape_mem"
+      end
+    end
+
     it "should support specifying families" do
       with_metrics_server do |http, _|
         response = http.get("/metrics/detailed?family=connection_churn_metrics")
@@ -404,6 +436,89 @@ describe LavinMQ::HTTP::PrometheusController do
   end
 end
 
+describe "LavinMQ::HTTP::PrometheusController dead-lettered metrics" do
+  it "counts messages rejected or nacked without requeue" do
+    with_metrics_server do |http, s|
+      with_channel(s) do |ch|
+        plain, dlx = declare_dead_letter_queues(ch, {} of String => AMQ::Protocol::Field)
+        plain.publish_confirm "m"
+        dlx.publish_confirm "m"
+        plain.get(no_ack: false).should_not(be_nil).reject(requeue: false)
+        dlx.get(no_ack: false).should_not(be_nil).nack(requeue: false)
+
+        should_eventually(eq(1)) { dead_lettered_counter(http, "rejected", "disabled") }
+        should_eventually(eq(1)) { dead_lettered_counter(http, "rejected", "at_most_once") }
+        dead_lettered_counter(http, "expired", "disabled").should eq 0
+      end
+    end
+  end
+
+  it "counts messages expired by TTL" do
+    with_metrics_server do |http, s|
+      with_channel(s) do |ch|
+        plain, dlx = declare_dead_letter_queues(ch, {"x-message-ttl" => 1} of String => AMQ::Protocol::Field)
+        plain.publish_confirm "m"
+        dlx.publish_confirm "m"
+
+        should_eventually(eq(1)) { dead_lettered_counter(http, "expired", "disabled") }
+        should_eventually(eq(1)) { dead_lettered_counter(http, "expired", "at_most_once") }
+      end
+    end
+  end
+
+  it "counts messages dropped by max-length and max-length-bytes as maxlen" do
+    with_metrics_server do |http, s|
+      with_channel(s) do |ch|
+        plain, _ = declare_dead_letter_queues(ch, {"x-max-length" => 1} of String => AMQ::Protocol::Field)
+        _, dlx = declare_dead_letter_queues(ch, {"x-max-length-bytes" => 1} of String => AMQ::Protocol::Field, suffix: "bytes")
+        3.times { plain.publish_confirm "m" }
+        2.times { dlx.publish_confirm "m" }
+
+        should_eventually(eq(2)) { dead_lettered_counter(http, "maxlen", "disabled") }
+        should_eventually(eq(2)) { dead_lettered_counter(http, "maxlen", "at_most_once") }
+      end
+    end
+  end
+
+  it "counts messages exceeding the delivery limit" do
+    with_metrics_server do |http, s|
+      with_channel(s) do |ch|
+        plain, dlx = declare_dead_letter_queues(ch, {"x-delivery-limit" => 1} of String => AMQ::Protocol::Field)
+        {plain, dlx}.each do |q|
+          q.publish_confirm "m"
+          2.times { wait_for { q.get(no_ack: false) }.should_not(be_nil).reject(requeue: true) }
+        end
+
+        should_eventually(eq(1)) { dead_lettered_counter(http, "delivery_limit", "disabled") }
+        should_eventually(eq(1)) { dead_lettered_counter(http, "delivery_limit", "at_most_once") }
+      end
+    end
+  end
+
+  it "keeps counters when queues and vhosts are deleted" do
+    with_metrics_server do |http, s|
+      vhost = s.vhosts.create("dl_mono")
+      s.users.add_permission("guest", vhost.name, /.*/, /.*/, /.*/)
+      with_channel(s, vhost: vhost.name) do |ch|
+        plain, dlx = declare_dead_letter_queues(ch, {"x-max-length" => 1} of String => AMQ::Protocol::Field)
+        2.times { plain.publish_confirm "m" }
+        2.times { dlx.publish_confirm "m" }
+      end
+      should_eventually(eq(1)) { dead_lettered_counter(http, "maxlen", "disabled") }
+      should_eventually(eq(1)) { dead_lettered_counter(http, "maxlen", "at_most_once") }
+
+      vhost.delete_queue("dl_plain")
+      vhost.delete_queue("dl_dlx")
+      dead_lettered_counter(http, "maxlen", "disabled").should eq 1
+      dead_lettered_counter(http, "maxlen", "at_most_once").should eq 1
+
+      s.vhosts.delete("dl_mono")
+      dead_lettered_counter(http, "maxlen", "disabled").should eq 1
+      dead_lettered_counter(http, "maxlen", "at_most_once").should eq 1
+    end
+  end
+end
+
 describe "LavinMQ::HTTP::PrometheusController counter monotonicity" do
   # Counter series must never decrease: rate()/increase() read a drop as a reset
   # and fabricate a spike. These exercise the queue/vhost churn that caused it.
@@ -463,6 +578,23 @@ describe "LavinMQ::HTTP::PrometheusController counter monotonicity" do
 
       after = prometheus_counter(http, "lavinmq_global_messages_delivered_total")
       after.should be >= before
+    end
+  end
+
+  it "keeps global_messages_published_total when the vhost is deleted" do
+    with_metrics_server do |http, s|
+      vhost = s.vhosts.create("published_vdel")
+      s.users.add_permission("guest", vhost.name, /.*/, /.*/, /.*/)
+      with_channel(s, vhost: vhost.name) do |ch|
+        q = ch.queue("q")
+        3.times { q.publish_confirm "m" }
+      end
+
+      prometheus_counter(http, "lavinmq_global_messages_published_total").should eq 3
+
+      s.vhosts.delete("published_vdel")
+
+      prometheus_counter(http, "lavinmq_global_messages_published_total").should eq 3
     end
   end
 
@@ -606,6 +738,7 @@ describe LavinMQ::HTTP::FollowerPrometheusController do
       response.status_code.should eq 200
       response.body.lines.any?(&.starts_with? "telemetry_scrape_duration_seconds").should be_true
       response.body.lines.any?(&.starts_with? "lavinmq_gc_heap_size_bytes").should be_true
+      response.body.lines.any?(&.starts_with? "lavinmq_gc_pause_seconds_count").should be_true
     end
   end
 
@@ -646,6 +779,22 @@ end
 def prometheus_counter(http, key : String) : Float64
   raw = http.get("/metrics").body
   PrometheusSpecHelper.parse_prometheus(raw).find! { |m| m[:key] == key }[:value]
+end
+
+def dead_lettered_counter(http, reason : String, strategy : String) : Float64
+  raw = http.get("/metrics").body
+  PrometheusSpecHelper.parse_prometheus(raw).find! do |m|
+    m[:key] == "lavinmq_global_messages_dead_lettered_#{reason}_total" &&
+      m[:attrs]["dead_letter_strategy"]? == strategy
+  end[:value]
+end
+
+def declare_dead_letter_queues(ch, args : Hash(String, AMQ::Protocol::Field), *, suffix = "")
+  ch.queue("dl_target#{suffix}")
+  plain = ch.queue("dl_plain#{suffix}", args: AMQP::Client::Arguments.new(args))
+  dlx_args = args.merge({"x-dead-letter-exchange" => "", "x-dead-letter-routing-key" => "dl_target#{suffix}"} of String => AMQ::Protocol::Field)
+  dlx = ch.queue("dl_dlx#{suffix}", args: AMQP::Client::Arguments.new(dlx_args))
+  {plain, dlx}
 end
 
 class PrometheusSpecHelper
@@ -702,5 +851,113 @@ class PrometheusSpecHelper
       s.scan(/\s/)
     end
     attrs
+  end
+end
+
+describe LavinMQ::GCPauseRecorder do
+  it "adds recorded nanoseconds to the sum in seconds" do
+    GC.disable # no real pauses may land between the snapshots
+    begin
+      sum_before = LavinMQ::GCPauseRecorder.sum
+      1000.times { LavinMQ::GCPauseRecorder.record(1_u64) }
+      LavinMQ::GCPauseRecorder.record(1_500_000_u64)
+      (LavinMQ::GCPauseRecorder.sum - sum_before).should be_close(0.001501, 1e-12)
+    ensure
+      GC.enable
+    end
+  end
+end
+
+module PrometheusMqttSpecs
+  extend MqttHelpers
+
+  def self.metric_value(http, key, attrs = {} of String => String) : Float64
+    PrometheusSpecHelper.parse_prometheus(http.get("/metrics").body)
+      .find! { |m| m[:key] == key && m[:attrs] == attrs }[:value]
+  end
+
+  describe "LavinMQ::HTTP::PrometheusController MQTT metrics" do
+    it "leaves out MQTT series until an MQTT client has connected" do
+      with_server do |s|
+        serve_metrics(s) do |http|
+          port = s.amqp_server.@listeners.select(TCPServer).first.local_address.port
+          amqp = AMQP::Client.new(port: port, name: "prometheus-spec").connect
+          http.get("/metrics").body.should_not contain("mqtt")
+          amqp.close
+        end
+      end
+    end
+
+    it "writes all MQTT series once an MQTT client has connected, before any publish" do
+      with_server do |s|
+        serve_metrics(s) do |http|
+          with_client_io(s) do |io|
+            connect(io, client_id: "metrics")
+            disconnect(io)
+          end
+          should_eventually(eq(0)) { metric_value(http, "lavinmq_mqtt_connections") }
+          %w[0 1 2].each do |qos|
+            metric_value(http, "lavinmq_global_mqtt_messages_published_total", {"qos" => qos}).should eq 0
+          end
+        end
+      end
+    end
+
+    it "counts open MQTT connections and leaves out AMQP ones" do
+      with_server do |s|
+        serve_metrics(s) do |http|
+          port = s.amqp_server.@listeners.select(TCPServer).first.local_address.port
+          amqp = AMQP::Client.new(port: port, name: "prometheus-spec").connect
+          with_client_io(s) do |io|
+            connect(io, client_id: "metrics")
+            # The server registers the connection after sending CONNACK
+            should_eventually(eq(2)) { metric_value(http, "lavinmq_connections") }
+            should_eventually(eq(1)) { metric_value(http, "lavinmq_mqtt_connections") }
+            disconnect(io)
+          end
+          should_eventually(eq(0)) { metric_value(http, "lavinmq_mqtt_connections") }
+          amqp.close
+        end
+      end
+    end
+
+    it "keeps the MQTT series and counts when the vhost that had the MQTT client is deleted" do
+      with_server do |s|
+        serve_metrics(s) do |http|
+          s.vhosts.create("mqtt_gone")
+          s.users.add_permission("guest", "mqtt_gone", /.*/, /.*/, /.*/)
+          with_client_io(s) do |io|
+            connect(io, username: "mqtt_gone:guest", client_id: "metrics")
+            # Its PUBACK means the publish is counted
+            publish(io, topic: "a/b", qos: 1u8)
+            disconnect(io)
+          end
+          s.vhosts.delete("mqtt_gone")
+          metric_value(http, "lavinmq_mqtt_connections").should eq 0
+          metric_value(http, "lavinmq_global_mqtt_messages_published_total", {"qos" => "1"}).should eq 1
+          metric_value(http, "lavinmq_global_messages_published_total").should eq 1
+        end
+      end
+    end
+
+    it "counts MQTT publishes by QoS" do
+      with_server do |s|
+        serve_metrics(s) do |http|
+          key = "lavinmq_global_mqtt_messages_published_total"
+          with_client_io(s) do |io|
+            connect(io, client_id: "metrics")
+            2.times { publish(io, topic: "a/b", qos: 0u8) }
+            # QoS 2 is answered with a PUBACK like QoS 1 (#2314)
+            publish(io, topic: "a/b", qos: 2u8)
+            # Its PUBACK means the publishes before it are counted
+            publish(io, topic: "a/b", qos: 1u8)
+            metric_value(http, key, {"qos" => "0"}).should eq 2
+            metric_value(http, key, {"qos" => "1"}).should eq 1
+            metric_value(http, key, {"qos" => "2"}).should eq 1
+            disconnect(io)
+          end
+        end
+      end
+    end
   end
 end

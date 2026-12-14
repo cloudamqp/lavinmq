@@ -67,7 +67,7 @@ module LavinMQ
       itr.each do |p|
         yield p
       rescue ex : Exception
-        @log.error { "Parameter #{p.component_name}/#{p.parameter_name} could not be applied with value=#{p.value} error='#{ex.message}'" }
+        @log.error { "Parameter #{p.component_name}/#{p.parameter_name} could not be applied: #{ex.message}" }
         delete(p.name)
         raise ex unless parameter.nil?
       end

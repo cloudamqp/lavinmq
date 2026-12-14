@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "log/spec"
 
 # AMQP::Client is too good at handling errors, so we need to make it unsafe
 class AMQP::Client::UnsafeConnection < AMQP::Client::Connection
@@ -198,7 +199,102 @@ describe LavinMQ::Server do
     end
   end
 
+  describe "connection close" do
+    it "cancels the consumers before confirming the close" do
+      with_amqp_server do |s|
+        with_channel(s, &.queue("q"))
+        q = s.vhosts["/"].queue("q")
+        with_raw_amqp_connection(s) do |io, stream|
+          io.write_bytes AMQ::Protocol::Frame::Channel::Open.new(1_u16), IO::ByteFormat::NetworkEndian
+          io.flush
+          stream.next_frame.as(AMQ::Protocol::Frame::Channel::OpenOk)
+          io.write_bytes AMQ::Protocol::Frame::Basic::Consume.new(1_u16, 0_u16, "q", "", false, true, false, false,
+            AMQ::Protocol::Table.new), IO::ByteFormat::NetworkEndian
+          io.flush
+          stream.next_frame.as(AMQ::Protocol::Frame::Basic::ConsumeOk)
+          q.consumers.size.should eq 1
+
+          io.write_bytes AMQ::Protocol::Frame::Connection::Close.new(200_u16, "bye", 0_u16, 0_u16),
+            IO::ByteFormat::NetworkEndian
+          io.flush
+          stream.next_frame.as(AMQ::Protocol::Frame::Connection::CloseOk)
+          q.consumers.should be_empty
+          with_channel(s, &.basic_publish_confirm("msg", "", "q"))
+          q.message_count.should eq 1
+        end
+      end
+    end
+
+    it "keeps the other connections in the order they were opened" do
+      with_amqp_server do |s|
+        conns = [] of AMQP::Client::Connection
+        clients = Array.new(4) do |i|
+          conns << AMQP::Client.new(port: amqp_port(s)).connect
+          wait_for { s.connections.size == i + 1 }
+          s.connections.last
+        end
+        conns[1].close(no_wait: false)
+        wait_for { s.connections.size == 3 }
+        s.connections.should eq [clients[0], clients[2], clients[3]]
+        conns.each &.close
+      end
+    end
+  end
+
   describe "unexpected frames" do
+    it "doesn't time out a client whose frames never start at a socket read" do
+      LavinMQ::Config.instance.heartbeat_timeout_grace = 1.second
+      heartbeat_timeout = 2.seconds # 1 s heartbeat + 1 s grace
+      with_amqp_server do |s|
+        with_raw_amqp_connection(s, heartbeat: 1_u16) do |io, _stream|
+          wait_for { s.connections.size == 1 }
+          client = s.connections.first.as(LavinMQ::AMQP::Client)
+          frame = IO::Memory.new
+          frame.write_bytes AMQ::Protocol::Frame::Heartbeat.new, IO::ByteFormat::NetworkEndian
+          bytes = frame.to_slice
+          # Every write ends in the middle of a frame, for longer than the
+          # heartbeat timeout, then the client goes quiet
+          straddling = IO::Memory.new
+          straddling.write bytes[4, 4]
+          straddling.write bytes[0, 4]
+          io.write bytes[0, 4]
+          io.flush
+          deadline = Time.instant + heartbeat_timeout + 0.5.seconds
+          while Time.instant < deadline
+            io.write straddling.to_slice
+            io.flush
+            sleep 100.milliseconds
+          end
+          # The server's clock, which it stamps the reads with
+          last_write = RoughTime.instant
+          io.write bytes[4, 4]
+          io.flush
+          # Closed only after a whole heartbeat timeout without reads, not at the first 0.5 s read timeout
+          wait_for { client.closed? }
+          (RoughTime.instant - last_write).should be >= heartbeat_timeout
+        end
+      end
+    end
+
+    it "doesn't time out a client that sends heartbeats when socket_buffer_size is 0" do
+      config = LavinMQ::Config.new
+      config.socket_buffer_size = 0
+      with_amqp_server(config: config) do |s|
+        with_raw_amqp_connection(s, heartbeat: 1_u16) do |io, _stream|
+          wait_for { s.connections.size == 1 }
+          client = s.connections.first.as(LavinMQ::AMQP::Client)
+          # Longer than the heartbeat timeout (1 s + 5 s), with a pause
+          # between heartbeats that lets the server's read time out
+          8.times do
+            io.write_bytes AMQ::Protocol::Frame::Heartbeat.new, IO::ByteFormat::NetworkEndian
+            io.flush
+            sleep 1.second
+          end
+          client.closed?.should be_false
+        end
+      end
+    end
+
     it "closes the connection with unexpected frame for heartbeat on non-zero channel" do
       with_amqp_server do |s|
         with_raw_amqp_connection(s) do |io, stream|
@@ -263,6 +359,37 @@ describe LavinMQ::Server do
         s.connections.first.channel_count.should eq 2
         s.connections.first.as(LavinMQ::AMQP::Client).channel_max.should eq 0
       end
+    end
+  end
+
+  it "doesn't log the password of a second StartOk" do
+    with_amqp_server do |s|
+      io = TCPSocket.new("localhost", amqp_port(s))
+      io.read_timeout = 5.seconds
+      io.write AMQ::Protocol::PROTOCOL_START_0_9_1.to_slice
+      io.flush
+      stream = AMQ::Protocol::Stream.new(io)
+      stream.next_frame.as(AMQ::Protocol::Frame::Connection::Start)
+      start_ok = AMQ::Protocol::Frame::Connection::StartOk.new(
+        AMQ::Protocol::Table.new, "PLAIN", "\u0000guest\u0000guest", "")
+      io.write_bytes start_ok, IO::ByteFormat::NetworkEndian
+      io.flush
+      tune = stream.next_frame.as(AMQ::Protocol::Frame::Connection::Tune)
+      io.write_bytes AMQ::Protocol::Frame::Connection::TuneOk.new(
+        channel_max: tune.channel_max, frame_max: tune.frame_max, heartbeat: 0_u16),
+        IO::ByteFormat::NetworkEndian
+      io.write_bytes AMQ::Protocol::Frame::Connection::Open.new("/"), IO::ByteFormat::NetworkEndian
+      io.flush
+      stream.next_frame.as(AMQ::Protocol::Frame::Connection::OpenOk)
+
+      Log.capture("lmq.amqp.client", :error) do |logs|
+        io.write_bytes start_ok, IO::ByteFormat::NetworkEndian
+        io.flush
+        stream.next_frame.as(AMQ::Protocol::Frame::Connection::Close)
+        logs.check(:error, "Not implemented frame=AMQ::Protocol::Frame::Connection::StartOk channel=0 reason=\"\"")
+      end
+    ensure
+      io.try &.close
     end
   end
 
@@ -382,7 +509,7 @@ describe LavinMQ::Server do
       with_amqp_server do |s|
         # small messages go through the socket's write buffer
         with_stuck_consumer(s, "tcp_send_timeout_resend", body_size: 100, count: 100_000) do |client, io, stream|
-          sleep 1.5.seconds # the first write has timed out, the connection is closing
+          wait_for { client.closed? } # the first write has timed out, the connection is closing
           io.read_timeout = 10.seconds
           frames = 0
           loop do
@@ -416,21 +543,83 @@ describe LavinMQ::Server do
       end
     end
 
+    it "closes a connection within force_close_timeout while a delivery to it is blocked" do
+      LavinMQ::Config.instance.tcp_send_timeout = 30
+      with_amqp_server do |s|
+        with_stuck_consumer(s, "tcp_send_timeout_close") do |client|
+          Log.capture("lmq.amqp.client", :info) do |logs|
+            closed = Channel(Nil).new
+            spawn do
+              client.close("Closed via management plugin", force_close_timeout: 100.milliseconds)
+              closed.send nil
+            end
+            select
+            when closed.receive
+            when timeout(5.seconds)
+              fail "close didn't complete within force_close_timeout"
+            end
+            client.closed?.should be_true
+            logs.check(:info, /Sending the Close frame didn't complete within 0.1s/)
+          end
+        end
+      end
+    end
+
+    it "closes a connection through the HTTP API while a delivery to it is blocked" do
+      LavinMQ::Config.instance.tcp_send_timeout = 30
+      LavinMQ::Config.instance.http_api_force_close_timeout = 100.milliseconds
+      with_http_server do |http, s|
+        with_stuck_consumer(s, "tcp_send_timeout_api_close") do |client|
+          name = URI.encode_path(client.name)
+          deleted = Channel(Int32).new
+          spawn { deleted.send http.delete("/api/connections/#{name}").status_code }
+          select
+          when status = deleted.receive
+            status.should eq 204
+          when timeout(7.seconds)
+            fail "DELETE /api/connections didn't complete within force_close_timeout"
+          end
+          client.closed?.should be_true
+        end
+      end
+    end
+
+    it "gets the Close frame to a client that resumes reading when closed without force_close_timeout" do
+      LavinMQ::Config.instance.tcp_send_timeout = 30
+      with_amqp_server do |s|
+        with_stuck_consumer(s, "tcp_send_timeout_close_resumed_reader") do |client, io|
+          # Like ConnectionStore#close_all, without force_close_timeout
+          spawn { client.close("Server shutdown", timeout: 500.milliseconds) }
+          # The delivery holds the write lock past the close timeout
+          sleep 1.second
+          io.read_timeout = 10.seconds
+          stream = AMQ::Protocol::Stream.new(io, frame_max: LavinMQ::Config.instance.frame_max)
+          loop do
+            break if stream.next_frame.is_a?(AMQ::Protocol::Frame::Connection::Close)
+          end
+        end
+      end
+    end
+
     it "can force close a connection while a large message is delivered to a slow reader" do
       LavinMQ::Config.instance.tcp_send_timeout = 30
       with_amqp_server do |s|
         with_stuck_consumer(s, "tcp_send_timeout_slow_reader", body_size: 32 * 1024 * 1024, count: 2) do |client, io|
           # reads too slowly for the delivery to finish, but fast enough for
           # the write not to time out
+          read_bytes = 0
           spawn do
             buf = Bytes.new(1024)
             loop do
-              break if io.read(buf).zero?
+              count = io.read(buf)
+              break if count.zero?
+              read_bytes += count
               sleep 10.milliseconds
             end
           rescue IO::Error
           end
-          sleep 0.5.seconds # the delivery is in progress, holding the write lock
+          # A delivery has started, and is in progress, holding the write lock
+          wait_for { read_bytes > 0 }
           closed = Channel(Nil).new
           spawn do
             client.force_close

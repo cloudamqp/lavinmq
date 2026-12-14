@@ -218,21 +218,19 @@ module DeadLetteringSpec
 
       it "should dead letter when ttl expires while unacked and reject(requeue=true)", tags: "slow" do
         with_dead_lettering_setup do |q, dlq, ch, _|
-          # Generous TTL so the message is still alive when we get it: the gap
-          # between publish_confirm and q.get is two AMQP round-trips, which can
-          # exceed a tight TTL on a loaded runner and expire the message in the
-          # queue before we receive it (q.get would then return nil). The sleep
-          # below still outlasts the TTL, so it expires while unacked.
-          props = AMQP::Client::Properties.new(expiration: "1000")
-          ch.default_exchange.publish_confirm("ttl-msg", q.name, props: props)
+          # With the clock paused, the message expires only when moved past its TTL, while unacked
+          RoughTime.paused do |t|
+            props = AMQP::Client::Properties.new(expiration: "1000")
+            ch.default_exchange.publish_confirm("ttl-msg", q.name, props: props)
 
-          msg = q.get(no_ack: false).should_not be_nil
-          sleep 1020.milliseconds
-          msg.reject(requeue: true)
+            msg = q.get(no_ack: false).should_not be_nil
+            t.travel 1020.milliseconds
+            msg.reject(requeue: true)
 
-          dlq_msg = wait_for { dlq.get }.should_not be_nil
-          dlq_msg.body_io.to_s.should eq "ttl-msg"
-          q.message_count.should eq 0
+            dlq_msg = wait_for { dlq.get }.should_not be_nil
+            dlq_msg.body_io.to_s.should eq "ttl-msg"
+            q.message_count.should eq 0
+          end
         end
       end
 
@@ -295,6 +293,32 @@ module DeadLetteringSpec
 
           q_msg = q.get.should_not be_nil
           q_msg.body_io.to_s.should eq "msg3"
+        end
+      end
+    end
+
+    describe "segment leases" do
+      # q dead-letters into "middle", whose max-length drops its head into
+      # "last" as part of q's chain: middle's route only queues that publish,
+      # q's drain does it after middle's route has returned, so middle's
+      # segment must stay leased until then, and be released afterwards
+      it "keeps a dead-lettered message mapped until a nested chain publishes it" do
+        with_dead_lettering_setup(qargs: {"x-dead-letter-exchange" => "", "x-dead-letter-routing-key" => "middle"}) do |q, _, ch, s|
+          middle = ch.queue("middle", args: AMQP::Client::Arguments.new({
+            "x-max-length" => 1, "x-dead-letter-exchange" => "", "x-dead-letter-routing-key" => "last",
+          }))
+          last = ch.queue("last")
+          ch.default_exchange.publish_confirm("head of middle", middle.name)
+          vhost = s.vhosts["/"]
+          segment = vhost.queue(middle.name).@msg_store.@segments.first_value
+
+          ch.default_exchange.publish_confirm("from q", q.name)
+          get1(q, no_ack: false, &.reject(requeue: false))
+
+          get1(last).body_io.to_s.should eq "head of middle"
+          get1(middle).body_io.to_s.should eq "from q"
+          vhost.delete_queue(middle.name)
+          segment.closed?.should be_true
         end
       end
     end
@@ -748,6 +772,23 @@ module DeadLetteringSpec
         end
       end
 
+      # Regression: cycle detection raised KeyError on an x-death entry for a
+      # destination queue without a "reason", so the message was never routed
+      it "should dead letter a message with an x-death entry without reason" do
+        qargs = {
+          "x-message-ttl"             => 1,
+          "x-dead-letter-exchange"    => "",
+          "x-dead-letter-routing-key" => DLQ_NAME,
+        }
+        with_dead_lettering_setup(qargs: qargs) do |q, dlq, ch, _|
+          xdeath = [AMQ::Protocol::Table.new({"queue" => DLQ_NAME})] of AMQ::Protocol::Field
+          props = AMQ::Protocol::Properties.new(headers: AMQ::Protocol::Table.new({"x-death" => xdeath}))
+          ch.default_exchange.publish_confirm("msg1", q.name, props: props)
+
+          get1(dlq).body_io.to_s.should eq "msg1"
+        end
+      end
+
       it "should add x-death for message expiration" do
         with_dead_lettering_setup do |q, dlq, ch, _|
           props = AMQ::Protocol::Properties.new(expiration: "1")
@@ -1099,6 +1140,52 @@ module DeadLetteringSpec
         end
       end
 
+      it "restores the source message when the vhost closes the dead letter destination" do
+        with_amqp_server do |s|
+          with_channel(s) do |ch|
+            ch.queue("src", args: AMQP::Client::Arguments.new({
+              "x-dead-letter-exchange"    => "",
+              "x-dead-letter-routing-key" => "dst",
+            }))
+            ch.queue("dst")
+            ch.default_exchange.publish_confirm("msg", "src")
+            vhost = s.vhosts["/"]
+            vhost.queue("dst").close
+            vhost.@closed.@value.set(true) # closed? as in VHost#close, without waking its waiters
+            begin
+              get_n(1, ch.queue("src", passive: true), &.reject(requeue: false))
+              ch.queue("src", passive: true) # round trip: the server has handled the reject
+            ensure
+              vhost.@closed.@value.set(false)
+            end
+          end
+          restart_server(s)
+          with_channel(s) do |ch|
+            ch.queue("src", passive: true).message_count.should eq 1
+          end
+        end
+      end
+
+      # A queue closed on an error stays bound, so keeping messages for it would fill the disk
+      it "drops the dead-lettered copy when a destination closes while the vhost runs" do
+        with_amqp_server do |s|
+          with_channel(s) do |ch|
+            ch.queue("src", args: AMQP::Client::Arguments.new({
+              "x-dead-letter-exchange"    => "",
+              "x-dead-letter-routing-key" => "dst",
+            }))
+            ch.queue("dst")
+            ch.default_exchange.publish_confirm("msg", "src")
+            s.vhosts["/"].queue("dst").close
+            get_n(1, ch.queue("src", passive: true), &.reject(requeue: false))
+          end
+          restart_server(s)
+          with_channel(s) do |ch|
+            ch.queue("src", passive: true).message_count.should eq 0
+          end
+        end
+      end
+
       # Regression for "Unexpected error in dead letter routed callback"
       # caused by MessageStore::ClosedError. The stress driver churns
       # queues while publishing into max-length+DLX configs, so close()
@@ -1118,6 +1205,43 @@ module DeadLetteringSpec
             # Before the fix this re-entered @msg_store.delete on a closed
             # store and raised MessageStore::ClosedError.
             queue.ack(env.segment_position)
+          end
+        end
+      end
+
+      # Regression: every dead lettering from a queue shared one task queue,
+      # so rejects on several threads drained it concurrently, corrupting it
+      # and running each other's publishes and routed callbacks
+      it "dead letters rejects from several threads", tags: "slow" do
+        with_amqp_server do |s|
+          vhost = s.vhosts["/"]
+          vhost.declare_queue("dlq", durable: true, auto_delete: false)
+          vhost.declare_queue("src", durable: true, auto_delete: false,
+            arguments: LavinMQ::AMQP::Table.new({
+              "x-dead-letter-exchange"    => "",
+              "x-dead-letter-routing-key" => "dlq",
+            }))
+          src = vhost.queue("src").as(LavinMQ::AMQP::Queue)
+          dlq = vhost.queue("dlq").as(LavinMQ::AMQP::Queue)
+          ctx = Fiber::ExecutionContext::Parallel.new("dlx-reject", 4)
+          per_fiber = 500
+          30.times do |round|
+            (4 * per_fiber).times { src.publish(LavinMQ::Message.new("", "src", "body")) }
+            sps = Array(LavinMQ::SegmentPosition).new(4 * per_fiber)
+            while src.basic_get(false) { |env| sps << env.segment_position }
+            end
+            wg = WaitGroup.new(4)
+            4.times do |i|
+              ctx.spawn do
+                sps[i * per_fiber, per_fiber].each { |sp| src.reject(sp, requeue: false) }
+              ensure
+                wg.done
+              end
+            end
+            wg.wait
+            src.message_count.should eq 0
+            src.unacked_count.should eq 0
+            dlq.message_count.should eq (round + 1) * 4 * per_fiber
           end
         end
       end
@@ -1146,6 +1270,62 @@ module DeadLetteringSpec
             q.message_count.should eq 0
           end
         end
+      end
+    end
+
+    it "never pairs a new dead letter exchange with an old routing key", tags: "slow" do
+      with_amqp_server do |s|
+        vhost = s.vhosts["/"]
+        {"dlx-a", "dlx-b"}.each { |ex| vhost.declare_exchange(ex, "direct", false, false) }
+        {"dl-a", "dl-b", "dl-torn"}.each do |q|
+          vhost.declare_queue(q, false, false, LavinMQ::AMQP::Table.new({"x-max-length" => 1}))
+        end
+        vhost.bind_queue("dl-a", "dlx-a", "rk-a")
+        vhost.bind_queue("dl-torn", "dlx-a", "rk-b")
+        vhost.bind_queue("dl-b", "dlx-b", "rk-b")
+        vhost.bind_queue("dl-torn", "dlx-b", "rk-a")
+        # Every publish overflows and is dead lettered
+        vhost.declare_queue("dl-src", false, false, LavinMQ::AMQP::Table.new({"x-max-length" => 0}))
+        src = vhost.queue("dl-src").as(LavinMQ::AMQP::Queue)
+        dead_letter = src.@dead_letter
+        stop = Atomic(Bool).new(false)
+        # Runs for both a publish count and a minimum time, so a fast runner
+        # doesn't cut the race short; the deadline only caps a slow runner
+        published = Atomic(Int32).new(0)
+        publish_target = 10_000
+        start = Time.instant
+        min_until = start + 500.milliseconds
+        deadline = start + 2.seconds
+        ctx = Fiber::ExecutionContext::Parallel.new("dlx-dlrk-race", 4)
+        wg = WaitGroup.new
+        wg.add(1)
+        ctx.spawn do
+          until stop.get || Time.instant >= deadline
+            dead_letter.set_target("dlx-a", "rk-a")
+            dead_letter.set_target("dlx-b", "rk-b")
+            Fiber.yield
+          end
+        ensure
+          stop.set(true)
+          wg.done
+        end
+        3.times do
+          wg.add(1)
+          ctx.spawn do
+            # Yield, and stop at the deadline, so that the target switcher
+            # isn't starved on a runner with fewer cores than threads
+            until stop.get || Time.instant >= deadline
+              src.publish(LavinMQ::Message.new("", src.name, "body"))
+              stop.set(true) if published.add(1) + 1 >= publish_target && Time.instant >= min_until
+              Fiber.yield
+            end
+          ensure
+            wg.done
+          end
+        end
+        wg.wait
+        vhost.queue("dl-torn").message_count.should eq 0
+        (vhost.queue("dl-a").message_count + vhost.queue("dl-b").message_count).should be > 0
       end
     end
   end

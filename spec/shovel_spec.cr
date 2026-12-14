@@ -3,6 +3,16 @@ require "../src/lavinmq/shovel"
 require "http/server"
 require "wait_group"
 
+class LavinMQ::Shovel::Runner
+  def self.delivery_backoff_for_spec(failures : Int32) : Time::Span
+    delivery_backoff(failures)
+  end
+
+  def self.reconnect_backoff_for_spec(delay : Time::Span, retries : Int) : Time::Span
+    reconnect_backoff(delay, retries)
+  end
+end
+
 module ShovelSpecHelpers
   def self.setup_qs(ch, prefix = "") : {AMQP::Client::Exchange, AMQP::Client::Queue}
     x = ch.exchange("", "direct", passive: true)
@@ -90,6 +100,45 @@ module ShovelSpecHelpers
         @release_delivery.receive
         blk.call(@msg)
       end
+      @stopped.receive?
+    end
+  end
+
+  # A source whose first stop stalls until released, as closing a connection
+  # does when the peer stops answering. Each run blocks until stopped.
+  class StallingStopSource < LavinMQ::Shovel::Source
+    @stopped = Channel(Nil).new
+    @stops = Atomic(UInt32).new(0_u32)
+
+    getter delete_after = LavinMQ::Shovel::DeleteAfter::Never
+    getter stop_entered = Channel(Nil).new(1)
+    getter release_stop = Channel(Nil).new
+    getter starts = Atomic(UInt32).new(0_u32)
+
+    def start
+      @starts.add(1_u32, :relaxed)
+      @stopped = Channel(Nil).new
+    end
+
+    def stop
+      if @stops.add(1_u32, :relaxed).zero?
+        @stop_entered.send nil
+        @release_stop.receive?
+      end
+      @stopped.close
+    end
+
+    def started? : Bool
+      true
+    end
+
+    def ack(delivery_tag, batch = true)
+    end
+
+    def reject(delivery_tag, requeue)
+    end
+
+    def each(&_blk : ::AMQP::Client::DeliverMessage -> Nil)
       @stopped.receive?
     end
   end
@@ -548,7 +597,7 @@ describe LavinMQ::Shovel do
           delete_after: LavinMQ::Shovel::DeleteAfter::QueueLength,
           direct_user: s.users.direct_user)
         dest = LavinMQ::Shovel::HTTPDestination.new("spec", URI.parse("http://#{addr}/"))
-        shovel = LavinMQ::Shovel::Runner.new(source, dest, "qf_shovel", vhost)
+        shovel = LavinMQ::Shovel::Runner.new(source, dest, "qf_shovel", vhost, delivery_backoff: 10.milliseconds)
         with_channel(s) do |ch|
           x = ch.exchange("", "direct", passive: true)
           q1 = ch.queue("qf_q1")
@@ -598,7 +647,7 @@ describe LavinMQ::Shovel do
           addr = server.bind_unused_port
           spawn server.listen
           dest = LavinMQ::Shovel::HTTPDestination.new("spec", URI.parse("http://#{addr}/"))
-          shovel = LavinMQ::Shovel::Runner.new(source, dest, "nw_shovel", vhost)
+          shovel = LavinMQ::Shovel::Runner.new(source, dest, "nw_shovel", vhost, delivery_backoff: 10.milliseconds)
           x.publish_confirm "m1", "nw_q1"
           x.publish_confirm "m2", "nw_q1"
           shovel.run
@@ -751,7 +800,7 @@ describe LavinMQ::Shovel do
           delete_after: LavinMQ::Shovel::DeleteAfter::QueueLength,
           direct_user: s.users.direct_user)
         dest = LavinMQ::Shovel::HTTPDestination.new("spec", URI.parse("http://#{addr}/"))
-        shovel = LavinMQ::Shovel::Runner.new(source, dest, "qr_shovel", vhost)
+        shovel = LavinMQ::Shovel::Runner.new(source, dest, "qr_shovel", vhost, delivery_backoff: 10.milliseconds)
         with_channel(s) do |ch|
           x = ch.exchange("", "direct", passive: true)
           q1 = ch.queue("qr_q1")
@@ -841,6 +890,56 @@ describe LavinMQ::Shovel do
         10.times { Fiber.yield }
         shovel.running?.should be_true
       ensure
+        shovel.try &.terminate
+      end
+    end
+
+    it "resumes a shovel while its pause waits for a stalled source to stop" do
+      with_amqp_server do |s|
+        source = ShovelSpecHelpers::StallingStopSource.new
+        dest = ShovelSpecHelpers::PauseRaceDestination.new
+        shovel = LavinMQ::Shovel::Runner.new(source, dest, "stalled-pause", s.vhosts["/"])
+        spawn shovel.run
+        wait_for { shovel.running? }
+        spawn shovel.pause
+        source.stop_entered.receive
+        resumed = Channel(Nil).new(1)
+        spawn { shovel.resume; resumed.send nil }
+        select
+        when resumed.receive
+        when timeout(1.second)
+          fail "resume waited for the stalled pause"
+        end
+        File.exists?(shovel.@paused_file_path).should be_false
+        # The resumed run starts the source only once the stalled stop is done
+        source.starts.get.should eq 1
+        source.release_stop.close
+        wait_for { shovel.running? }
+        source.starts.get.should eq 2
+      ensure
+        source.try &.release_stop.close
+        shovel.try &.terminate
+      end
+    end
+
+    it "doesn't start a resumed run that is deleted while a pause waits for a stalled source" do
+      with_amqp_server do |s|
+        source = ShovelSpecHelpers::StallingStopSource.new
+        dest = ShovelSpecHelpers::PauseRaceDestination.new
+        shovel = LavinMQ::Shovel::Runner.new(source, dest, "stalled-delete", s.vhosts["/"])
+        spawn shovel.run
+        wait_for { shovel.running? }
+        spawn shovel.pause
+        source.stop_entered.receive
+        shovel.resume
+        deleted = Channel(Nil).new(1)
+        spawn { shovel.delete; deleted.send nil }
+        wait_for { shovel.terminated? }
+        source.release_stop.close
+        deleted.receive
+        source.starts.get.should eq 1
+      ensure
+        source.try &.release_stop.close
         shovel.try &.terminate
       end
     end
@@ -1274,7 +1373,8 @@ describe LavinMQ::Shovel do
           [URI.parse(s.amqp_server.url)],
           "#{queue_name}q1",
           delete_after: LavinMQ::Shovel::DeleteAfter::Never,
-          direct_user: s.users.direct_user
+          direct_user: s.users.direct_user,
+          batch_ack_timeout: 50.milliseconds # flush the acks waited for below sooner
         )
         dest = LavinMQ::Shovel::AMQPDestination.new(
           "#{queue_name}q2",
@@ -1847,10 +1947,12 @@ describe LavinMQ::Shovel do
     it "stops delivering once the shovel is paused, mid-stream (#1612 part 2 / #5.4)" do
       with_amqp_server do |s|
         received = Atomic(Int32).new(0)
+        answered = Atomic(Int32).new(0)
         server = HTTP::Server.new do |context|
           received.add(1)
           sleep 0.3.seconds
           context.response.print "ok"
+          answered.add(1)
           context
         end
         addr = server.bind_unused_port
@@ -1860,7 +1962,8 @@ describe LavinMQ::Shovel do
         source = LavinMQ::Shovel::AMQPSource.new(
           "spec", [URI.parse(s.amqp_server.url)], "pf_q1", direct_user: s.users.direct_user)
         dest = LavinMQ::Shovel::HTTPDestination.new("spec", URI.parse("http://#{addr}/"))
-        shovel = LavinMQ::Shovel::Runner.new(source, dest, "pf_shovel", vhost)
+        # A short backoff makes a retry after the pause (the bug) come quickly
+        shovel = LavinMQ::Shovel::Runner.new(source, dest, "pf_shovel", vhost, delivery_backoff: 50.milliseconds)
         with_channel(s) do |ch|
           x = ch.exchange("", "direct", passive: true)
           ch.queue("pf_q1")
@@ -1871,9 +1974,9 @@ describe LavinMQ::Shovel do
           shovel.state.paused?.should be_true
           # Delivery must halt promptly: at most an in-flight/buffered straggler
           # drains, then it stops. The bug let retries continue after pause.
-          sleep 1.second
+          wait_for { answered.get == received.get }
           settled = received.get
-          sleep 1.second
+          sleep 0.5.seconds              # 10x the delivery backoff a retry would wait out
           received.get.should eq settled # no ongoing retries after pause
           settled.should be < 6          # halted mid-stream, didn't drain
         end
@@ -2123,17 +2226,52 @@ describe LavinMQ::Shovel do
     end
   end
 
+  describe "reconnect backoff" do
+    it "waits the delay, then the delay to the power of the attempts past the threshold" do
+      LavinMQ::Shovel::Runner.reconnect_backoff_for_spec(5.seconds, 1).should eq 5.seconds
+      LavinMQ::Shovel::Runner.reconnect_backoff_for_spec(5.seconds, 10).should eq 5.seconds
+      LavinMQ::Shovel::Runner.reconnect_backoff_for_spec(5.seconds, 11).should eq 5.seconds
+      LavinMQ::Shovel::Runner.reconnect_backoff_for_spec(5.seconds, 12).should eq 25.seconds
+      LavinMQ::Shovel::Runner.reconnect_backoff_for_spec(5.seconds, 13).should eq 125.seconds
+      LavinMQ::Shovel::Runner.reconnect_backoff_for_spec(5.seconds, 14).should eq 300.seconds
+    end
+
+    it "uses the whole delay when it is a minute or longer" do
+      LavinMQ::Shovel::Runner.reconnect_backoff_for_spec(60.seconds, 11).should eq 60.seconds
+      LavinMQ::Shovel::Runner.reconnect_backoff_for_spec(90.seconds, 11).should eq 90.seconds
+      LavinMQ::Shovel::Runner.reconnect_backoff_for_spec(90.seconds, 12).should eq 300.seconds
+    end
+
+    it "stays at the cap instead of overflowing" do
+      LavinMQ::Shovel::Runner.reconnect_backoff_for_spec(5.seconds, 24).should eq 300.seconds
+      LavinMQ::Shovel::Runner.reconnect_backoff_for_spec(5.seconds, 1000).should eq 300.seconds
+    end
+
+    it "grows from 2s when the delay is shorter" do
+      LavinMQ::Shovel::Runner.reconnect_backoff_for_spec(1.second, 10).should eq 1.second
+      LavinMQ::Shovel::Runner.reconnect_backoff_for_spec(1.second, 11).should eq 2.seconds
+      LavinMQ::Shovel::Runner.reconnect_backoff_for_spec(1.second, 12).should eq 4.seconds
+      LavinMQ::Shovel::Runner.reconnect_backoff_for_spec(1.second, 18).should eq 256.seconds
+      LavinMQ::Shovel::Runner.reconnect_backoff_for_spec(1.second, 19).should eq 300.seconds
+      LavinMQ::Shovel::Runner.reconnect_backoff_for_spec(0.seconds, 12).should eq 4.seconds
+    end
+
+    it "never waits less than the delay" do
+      LavinMQ::Shovel::Runner.reconnect_backoff_for_spec(600.seconds, 11).should eq 600.seconds
+    end
+  end
+
   describe "delivery backoff" do
     it "ramps 0.5s, doubling, capped at 30s" do
-      LavinMQ::Shovel::Runner.delivery_backoff(0).should eq 0.seconds
-      LavinMQ::Shovel::Runner.delivery_backoff(1).should eq 0.5.seconds
-      LavinMQ::Shovel::Runner.delivery_backoff(2).should eq 1.second
-      LavinMQ::Shovel::Runner.delivery_backoff(3).should eq 2.seconds
-      LavinMQ::Shovel::Runner.delivery_backoff(4).should eq 4.seconds
-      LavinMQ::Shovel::Runner.delivery_backoff(5).should eq 8.seconds
-      LavinMQ::Shovel::Runner.delivery_backoff(6).should eq 16.seconds
-      LavinMQ::Shovel::Runner.delivery_backoff(7).should eq 30.seconds
-      LavinMQ::Shovel::Runner.delivery_backoff(50).should eq 30.seconds
+      LavinMQ::Shovel::Runner.delivery_backoff_for_spec(0).should eq 0.seconds
+      LavinMQ::Shovel::Runner.delivery_backoff_for_spec(1).should eq 0.5.seconds
+      LavinMQ::Shovel::Runner.delivery_backoff_for_spec(2).should eq 1.second
+      LavinMQ::Shovel::Runner.delivery_backoff_for_spec(3).should eq 2.seconds
+      LavinMQ::Shovel::Runner.delivery_backoff_for_spec(4).should eq 4.seconds
+      LavinMQ::Shovel::Runner.delivery_backoff_for_spec(5).should eq 8.seconds
+      LavinMQ::Shovel::Runner.delivery_backoff_for_spec(6).should eq 16.seconds
+      LavinMQ::Shovel::Runner.delivery_backoff_for_spec(7).should eq 30.seconds
+      LavinMQ::Shovel::Runner.delivery_backoff_for_spec(50).should eq 30.seconds
     end
 
     it "counts a burst of Retry outcomes as one failing round" do
@@ -2454,6 +2592,30 @@ describe LavinMQ::Shovel do
         end
       ensure
         dead.try &.close
+      end
+    end
+  end
+
+  describe "rejected parameter update" do
+    it "keeps the old shovel running when a shovel update is rejected" do
+      with_amqp_server do |s|
+        vhost = s.vhosts["/"]
+        vhost.declare_queue("sr_q1", true, false)
+        vhost.declare_queue("sr_q2", true, false)
+        good = JSON.parse(%({"src-uri": "#{s.amqp_server.url}", "src-queue": "sr_q1", "dest-uri": "#{s.amqp_server.url}", "dest-queue": "sr_q2"}))
+        vhost.add_parameter(LavinMQ::Parameter.new("shovel", "sr_shovel", good))
+        shovel = vhost.shovels["sr_shovel"]
+        wait_for { shovel.running? }
+
+        # Passes validate_config! but fails to parse; the update must be a no-op
+        bad = JSON.parse(%({"src-uri": "#{s.amqp_server.url}", "src-queue": "sr_q1", "dest-uri": "#{s.amqp_server.url}", "dest-queue": "sr_q2", "reconnect-delay": "5"}))
+        expect_raises(TypeCastError) do
+          vhost.add_parameter(LavinMQ::Parameter.new("shovel", "sr_shovel", bad))
+        end
+
+        vhost.parameters[{"shovel", "sr_shovel"}]?.should_not(be_nil).value.should eq good
+        vhost.shovels["sr_shovel"].should be shovel
+        shovel.running?.should be_true
       end
     end
   end

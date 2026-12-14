@@ -65,12 +65,7 @@ module LavinMQ
         validate_header!
         authenticate!(password)
         @id = @socket.read_bytes Int32, IO::ByteFormat::LittleEndian
-        if keepalive = Config.instance.tcp_keepalive
-          @socket.keepalive = true
-          @socket.tcp_keepalive_idle = keepalive[0]
-          @socket.tcp_keepalive_interval = keepalive[1]
-          @socket.tcp_keepalive_count = keepalive[2]
-        end
+        Config.instance.apply_tcp_keepalive(@socket)
         @socket.read_timeout = nil # assumed authed followers are well behaving
         Log.info { "Accepted ID #{@id.to_s(36)}" }
       end
@@ -86,13 +81,12 @@ module LavinMQ
         send_requested_files(caps: caps)
       end
 
-      def ack_loop(ack_timeout : Time::Span = ACK_TIMEOUT)
+      def ack_loop(ack_timeout : Time::Span = ACK_TIMEOUT, fallback_flush_interval : Time::Span = 100.milliseconds)
         @running.add
         @running.spawn(name: "Clustering follower flush loop") { flush_loop }
-        # Tighten the write timeout for the streaming phase; full_sync relaxed it
-        # to SYNC_WRITE_TIMEOUT for the bulk transfer.
-        @socket.write_timeout = ACK_TIMEOUT
-        @socket.read_timeout = 100.milliseconds # Wait for an ack max this time, otherwise flush the buffer to trigger acks
+        # The ack deadline as write timeout while streaming; full_sync used SYNC_WRITE_TIMEOUT
+        @socket.write_timeout = ack_timeout
+        @socket.read_timeout = fallback_flush_interval # Wait for an ack max this time, otherwise flush the buffer to trigger acks
         # When data is outstanding and unacked, the time we first noticed it.
         # Reset to nil on any ack (progress) or when fully caught up, so the
         # deadline measures time-since-data-became-outstanding, not since the

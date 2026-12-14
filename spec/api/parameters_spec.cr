@@ -1,4 +1,5 @@
 require "../spec_helper"
+require "log/spec"
 
 describe LavinMQ::HTTP::ParametersController do
   describe "GET /api/parameters" do
@@ -423,6 +424,27 @@ describe LavinMQ::HTTP::ParametersController do
         response.status_code.should eq 201
       end
     end
+
+    it "should not log the URI credentials of a shovel it can't apply" do
+      with_http_server do |http, _s|
+        body = <<-JSON
+          {
+            "value": {
+              "src-uri": "amqp://someuser:hunter2@external-host",
+              "dest-uri": "amqp://someuser:hunter2@external-host",
+              "src-queue": "source-queue",
+              "dest-queue": "dest-queue",
+              "reconnect-delay": "soon"
+            }
+          }
+          JSON
+        Log.capture("lmq.*", :error) do |logs|
+          response = http.put("/api/parameters/shovel/%2f/test-shovel", body: body)
+          response.status_code.should eq 400
+          logs.check(:error, /could not be applied/).entry.message.should_not contain("hunter2")
+        end
+      end
+    end
   end
 
   describe "GET /api/global-parameters" do
@@ -691,6 +713,35 @@ describe LavinMQ::HTTP::ParametersController do
         response.status_code.should eq 400
       end
     end
+
+    it "should accept keys it doesn't support, of any type" do
+      with_http_server do |http, _|
+        body = %({"pattern": ".*", "definition": {"ha-mode": "exactly", "ha-params": 2, "ha-sync-batch-size": 5}})
+        response = http.put("/api/policies/%2f/name", body: body)
+        response.status_code.should eq 201
+      end
+    end
+
+    it "should validate every delayed retry key" do
+      with_http_server do |http, s|
+        {"\"0\"", "0", "-1"}.each do |value|
+          body = %({"pattern": ".*", "definition": {"delayed-retry-min": #{value}}})
+          response = http.put("/api/policies/%2f/name", body: body)
+          response.status_code.should eq 400
+        end
+        # The invalid key follows a valid one, so validation must not stop at the first key
+        body = %({"pattern": ".*", "definition": {"delayed-retry-min": 1, "delayed-retry-max": 0}})
+        response = http.put("/api/policies/%2f/name", body: body)
+        response.status_code.should eq 400
+        body = %({"pattern": ".*", "definition": {"delayed-retry-min": 1, "delayed-retry-multiplier": 3000000000}})
+        response = http.put("/api/policies/%2f/name", body: body)
+        response.status_code.should eq 400
+        body = %({"pattern": ".*", "definition": {"delayed-retry-min": 1, "delayed-retry-multiplier": 2, "delayed-retry-max": 1000}})
+        response = http.put("/api/policies/%2f/name", body: body)
+        response.status_code.should eq 201
+        s.vhosts["/"].policies["name"].definition["delayed-retry-max"].as_i.should eq 1000
+      end
+    end
   end
 
   describe "PUT /api/operator-policies/vhost/name" do
@@ -706,6 +757,23 @@ describe LavinMQ::HTTP::ParametersController do
           JSON
         response = http.put("/api/operator-policies/%2f/name", body: body)
         response.status_code.should eq 400
+      end
+    end
+
+    it "should validate every definition key" do
+      with_http_server do |http, _|
+        body = %({"pattern": ".*", "definition": {"max-length": 10, "expires": "String"}})
+        response = http.put("/api/operator-policies/%2f/name", body: body)
+        response.status_code.should eq 400
+      end
+    end
+
+    it "should refuse keys not allowed in operator policies" do
+      with_http_server do |http, _|
+        body = %({"pattern": ".*", "definition": {"max-length": 100, "ha-params": 2}})
+        response = http.put("/api/operator-policies/%2f/name", body: body)
+        response.status_code.should eq 400
+        JSON.parse(response.body)["reason"].as_s.should contain "'ha-params'"
       end
     end
   end

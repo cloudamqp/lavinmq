@@ -26,7 +26,7 @@ function updateExchange (signal) {
       if (item.durable) features.push('Durable')
       if (item.auto_delete) features.push('Auto delete')
       if (item.internal) features.push('Internal')
-      if (item.arguments['x-delayed-exchange']) features.push('Delayed')
+      if (item.arguments['x-delayed-exchange'] === true) features.push('Delayed')
       document.getElementById('e-features').innerText = features.join(', ')
       document.getElementById('e-type').textContent = item.type
       document.querySelector('#pagename-label').textContent = exchange + ' in virtual host ' + item.vhost
@@ -52,6 +52,11 @@ function updateExchange (signal) {
         policyLink.href = HTTP.url`policies#name=${item.policy}&vhost=${item.vhost}`
         policyLink.textContent = item.policy
         document.getElementById('e-policy').appendChild(policyLink)
+      }
+      if (item.type === 'x-mqtt-topic') {
+        document.getElementById('e-policy').textContent = 'Not supported'
+        document.getElementById('e-arguments').textContent = 'Not supported by this exchange type'
+        document.querySelector('#addBinding [name="routing_key"]').placeholder = 'MQTT topic filter, e.g. sensors/+/temp'
       }
     }
   }).catch(() => {})
@@ -155,10 +160,6 @@ function updateAutocomplete (val) {
 }
 updateAutocomplete('q')
 document.getElementById('dest-type').addEventListener('change', (e) => updateAutocomplete(e.target.value))
-
-document.querySelector('#dataTags').addEventListener('click', e => {
-  Helpers.argumentHelperJSON('publishMessage', 'properties', e)
-})
 
 // Handle navigation to another exchange via hash change
 window.addEventListener('hashchange', () => {

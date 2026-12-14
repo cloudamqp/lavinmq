@@ -9,6 +9,13 @@ describe LavinMQ::HTTP::Server do
       end
     end
 
+    it "advertises the stats interval on API responses" do
+      with_http_server do |http, _|
+        response = http.get("/api/whoami")
+        response.headers["LavinMQ-Stats-Interval"].should eq LavinMQ::Config.instance.stats_interval.to_s
+      end
+    end
+
     it "is not set on static/HTML responses" do
       with_http_server do |http, _|
         response = ::HTTP::Client.get("#{http.addr}/login")
@@ -17,7 +24,33 @@ describe LavinMQ::HTTP::Server do
     end
   end
 
+  describe "GET /api/livelog" do
+    it "sends the response headers before the event stream" do
+      with_http_server do |http, _|
+        ::HTTP::Client.new(URI.parse http.test_uri("")) do |client|
+          client.read_timeout = 5.seconds
+          client.get("/api/livelog", headers: http.test_headers) do |response|
+            response.status_code.should eq 200
+            response.headers["Content-Type"].should eq "text/event-stream"
+            entry = ::Log::Entry.new("spec", :warn, "livelog", ::Log::Metadata.empty, nil)
+            ::Log::InMemoryBackend.instance.write(entry)
+            response.body_io.read_line.should start_with "id: "
+          end
+        end
+      end
+    end
+  end
+
   describe "GET /api/overview" do
+    it "is sent with Content-Length instead of chunked" do
+      with_http_server do |http, _|
+        response = http.get("/api/overview")
+        response.status_code.should eq 200
+        response.headers["Content-Length"]?.should_not be_nil
+        response.headers["Transfer-Encoding"]?.should be_nil
+      end
+    end
+
     it "should refuse access if no basic auth header" do
       with_http_server do |http, _|
         response = ::HTTP::Client.get("#{http.addr}/api/overview")
@@ -89,6 +122,21 @@ describe LavinMQ::HTTP::Server do
         response = http.get("/api/overview")
         count = JSON.parse(response.body).dig("message_stats", "publish")
         count.should eq(before_count.as_i + 10)
+      end
+    end
+
+    it "should log queue totals over the same window as the rates" do
+      with_http_server do |http, s|
+        3.times { s.update_stats_rates }
+        with_channel(s) do |ch|
+          ch.queue("totals_q", exclusive: true)
+          s.update_stats_rates
+          body = JSON.parse(http.get("/api/overview").body)
+          rates_size = body.dig("recv_oct_details", "log").size
+          body.dig("queue_totals", "messages_ready_log").size.should eq rates_size
+          body.dig("queue_totals", "messages_unacknowledged_log").size.should eq rates_size
+          body.dig("queue_totals", "messages_log").size.should eq rates_size
+        end
       end
     end
 
@@ -248,13 +296,50 @@ describe LavinMQ::HTTP::Server do
     end
   end
 
+  describe "PUT /api/vhost-limits/vhost/type" do
+    it "clears max-connections with a negative value" do
+      with_http_server do |http, s|
+        s.vhosts["/"].max_connections = 100
+        response = http.put("/api/vhost-limits/%2f/max-connections", body: %({"value": -1}))
+        response.status_code.should eq 204
+        s.vhosts["/"].max_connections.should be_nil
+        restart_server(s)
+        s.vhosts["/"].max_connections.should be_nil
+      end
+    end
+
+    it "clears max-queues with a negative value" do
+      with_http_server do |http, s|
+        s.vhosts["/"].max_queues = 100
+        response = http.put("/api/vhost-limits/%2f/max-queues", body: %({"value": -1}))
+        response.status_code.should eq 204
+        s.vhosts["/"].max_queues.should be_nil
+        restart_server(s)
+        s.vhosts["/"].max_queues.should be_nil
+      end
+    end
+  end
+
   describe "DELETE /api/vhost-limits/vhost/type" do
-    it "clears the limit" do
+    it "clears max-connections" do
       with_http_server do |http, s|
         s.vhosts["/"].max_connections = 100
         response = http.delete("/api/vhost-limits/%2f/max-connections")
         response.status_code.should eq 204
         s.vhosts["/"].max_connections.should be_nil
+        restart_server(s)
+        s.vhosts["/"].max_connections.should be_nil
+      end
+    end
+
+    it "clears max-queues" do
+      with_http_server do |http, s|
+        s.vhosts["/"].max_queues = 100
+        response = http.delete("/api/vhost-limits/%2f/max-queues")
+        response.status_code.should eq 204
+        s.vhosts["/"].max_queues.should be_nil
+        restart_server(s)
+        s.vhosts["/"].max_queues.should be_nil
       end
     end
   end
@@ -330,9 +415,9 @@ describe LavinMQ::HTTP::Server do
       end
     end
 
-    it "should sort results by nested keys", tags: "slow" do
-      stats_interval = LavinMQ::Config.instance.stats_interval
-      LavinMQ::Config.instance.stats_interval = 1000
+    it "should sort results by nested keys" do
+      # Keeps the stats loop from zeroing the rates set below
+      LavinMQ::Config.instance.stats_interval = 60_000
       with_http_server do |http, s|
         vhost = s.vhosts["/"]
         vhost.declare_exchange "b-exchange", "direct", durable: true, auto_delete: false
@@ -346,7 +431,10 @@ describe LavinMQ::HTTP::Server do
             100.times { x.publish("msg", q.name) }
           end
         end
-        wait_for { vhost.exchange("b-exchange").details_tuple["message_stats"]["publish_in_details"]["rate"] > 0 }
+        exchange = vhost.exchange("b-exchange")
+        wait_for { exchange.details_tuple["message_stats"]["publish_in"] == 100 }
+        s.update_stats_rates
+        exchange.details_tuple["message_stats"]["publish_in_details"]["rate"].should be > 0
         response = http.get("/api/exchanges?page=1&sort=message_stats.publish_in_details.rate&sort_reverse=false")
         response.status_code.should eq 200
         items = JSON.parse(response.body).as_h["items"].as_a
@@ -357,8 +445,6 @@ describe LavinMQ::HTTP::Server do
         items = JSON.parse(response.body).as_h["items"].as_a
         items.first["name"].should eq "b-exchange"
       end
-    ensure
-      LavinMQ::Config.instance.stats_interval = stats_interval if stats_interval
     end
   end
 end

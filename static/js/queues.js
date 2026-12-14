@@ -19,7 +19,7 @@ const tableOptions = {
   search: true
 }
 const performMultiAction = (el) => {
-  const action = el.target.dataset.action
+  const action = el.currentTarget.dataset.action
   const elems = document.querySelectorAll('input[data-name]:checked')
   const totalCount = elems.length
   let performed = 0
@@ -52,7 +52,9 @@ const performMultiAction = (el) => {
 const multiSelectControls = document.getElementById('multiselect-controls')
 document.querySelectorAll('#multiselect-controls [data-action]')
   .forEach(e => e.addEventListener('click', performMultiAction))
-document.querySelector('#multiselect-controls .popup-close').addEventListener('click', () => {
+document.getElementById('multi-clear').addEventListener('click', () => {
+  document.querySelectorAll('input[data-name]:checked').forEach(el => { el.checked = false })
+  document.getElementById('multi-check-all').checked = false
   toggleMultiActionControls(false, 0)
 })
 const toggleMultiActionControls = (show, count) => {
@@ -66,7 +68,7 @@ const toggleMultiActionControls = (show, count) => {
 }
 const rowCheckboxChanged = (e) => {
   const checked = document.querySelectorAll('input[data-name]:checked')
-  toggleMultiActionControls(true, checked.length)
+  toggleMultiActionControls(checked.length > 0, checked.length)
 }
 document.getElementById('multi-check-all').addEventListener('change', (el) => {
   const checked = el.target.checked
@@ -92,6 +94,16 @@ const queuesTable = Table.renderTable('table', tableOptions, function (tr, item,
       internal.textContent = 'I'
       internal.title = 'Internal'
       features.appendChild(internal)
+      if (item.primary_queue) {
+        const primaryLink = document.createElement('a')
+        primaryLink.href = HTTP.url`queue#vhost=${item.vhost}&name=${item.primary_queue}`
+        primaryLink.textContent = 'R'
+        const primary = document.createElement('span')
+        primary.className = 'retry-queue-of'
+        primary.title = `Retry queue of ${item.primary_queue}`
+        primary.appendChild(primaryLink)
+        features.appendChild(primary)
+      }
     } else {
       if (item.durable) {
         const durable = document.createElement('span')
@@ -110,6 +122,13 @@ const queuesTable = Table.renderTable('table', tableOptions, function (tr, item,
         exclusive.textContent = 'E '
         exclusive.title = 'Exclusive'
         features.appendChild(exclusive)
+      }
+      if (item.delayed_retry) {
+        const retry = document.createElement('span')
+        retry.textContent = 'R '
+        retry.className = 'delayed-retry'
+        retry.title = 'Automatic retries'
+        features.appendChild(retry)
       }
       if (Object.keys(item.arguments).length > 0) {
         const argsTooltip = Object.entries(item.arguments)
@@ -186,8 +205,4 @@ document.querySelector('#declare').addEventListener('submit', function (evt) {
 queuesTable.on('updated', _ => {
   const checked = document.querySelectorAll('input[data-name]:checked')
   document.getElementById('multi-queue-count').textContent = checked.length
-})
-
-document.querySelector('#dataTags').addEventListener('click', e => {
-  Helpers.argumentHelperJSON('declare', 'arguments', e)
 })

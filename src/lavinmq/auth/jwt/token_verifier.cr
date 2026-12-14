@@ -1,6 +1,7 @@
-require "./../../config"
+require "../../config/oauth_provider_config"
 require "./jwt"
 require "./public_keys"
+require "./jwks_fetcher"
 require "openssl"
 require "http/client"
 require "./lib_crypto_ext"
@@ -32,26 +33,82 @@ module LavinMQ
       # validation prevents accepting tokens from untrusted or unintended sources, fails
       # closed on any error.
       class TokenVerifier
-        getter :fetcher
+        Log = LavinMQ::Log.for "oauth2"
 
-        def initialize(@config : Config, @fetcher : JWKSFetcher)
-          @expected_issuer = @config.oauth_issuer_url.to_s.chomp("/")
-          @parser = TokenParser.new(@config)
+        # Everything a verification depends on. A verification reads @state
+        # once, so each token is checked entirely against either the old or the
+        # new provider settings, even when ensure_keys blocks while a reload
+        # runs. State is a struct: swapping it is a multi-word write, which is
+        # safe only because it doesn't yield and auth runs on the
+        # single-threaded default context.
+        private record State, provider : OAuthProviderConfig, parser : TokenParser,
+          fetcher : JWKSFetcher, expected_issuer : String do
+          def self.new(provider : OAuthProviderConfig, fetcher : JWKSFetcher)
+            new(provider, TokenParser.new(provider), fetcher, provider.issuer_url.to_s.chomp("/"))
+          end
+        end
+
+        @disabled = false
+
+        def initialize(provider : OAuthProviderConfig, fetcher : JWKSFetcher)
+          @state = State.new(provider, fetcher)
+        end
+
+        def fetcher : JWKSFetcher
+          @state.fetcher
+        end
+
+        # Applies reloaded provider settings. The issuer is bound to the
+        # fetcher, so it's replaced when the issuer changes. A changed JWKS cache
+        # TTL is applied to the current fetcher, keeping its keys, and takes
+        # effect at the next refresh. The verifier itself is kept, as OAuthUsers
+        # hold it for UpdateSecret. Without a provider (the issuer was removed
+        # from the config) the current settings are kept.
+        def reload(provider : OAuthProviderConfig?) : Nil
+          state = @state
+          unless provider
+            Log.warn { "oauth issuer removed from the config, keeping the current OAuth settings" }
+            return
+          end
+          if provider.issuer_url.to_s.chomp("/") == state.fetcher.issuer_url
+            state.fetcher.default_cache_ttl = provider.jwks_cache_ttl
+            @state = State.new(provider, state.fetcher)
+            return
+          end
+          Log.info { "OAuth issuer changed, refetching JWKS from #{provider.issuer_url}" }
+          fetcher = JWKSFetcher.new(provider.issuer_url, provider.jwks_cache_ttl)
+          fetcher.start_refresh_loop
+          @state = State.new(provider, fetcher)
+          state.fetcher.cleanup
         end
 
         def parse_token(token : String) : TokenClaim
-          token = verify_token(token)
-          @parser.parse(token)
+          state = @state
+          state.parser.parse(verify_token(token, state))
+        end
+
+        # Stops the JWKS fetcher and rejects all tokens from now on, e.g. token
+        # refreshes from connections authenticated before OAuth was disabled.
+        def disable : Nil
+          @disabled = true
+          @state.fetcher.cleanup
         end
 
         def verify_token(token : String) : Token
+          verify_token(token, @state)
+        end
+
+        private def verify_token(token : String, state : State) : Token
+          raise JWT::VerificationError.new("OAuth authentication is disabled") if @disabled
           prevalidate_token(token)
           # After prevalidation so malformed tokens can't trigger network fetches
-          @fetcher.ensure_keys
-          verified_token = @fetcher.public_keys.decode(token)
+          state.fetcher.ensure_keys
+          # ensure_keys can block on a fetch, during which OAuth may be disabled
+          raise JWT::VerificationError.new("OAuth authentication is disabled") if @disabled
+          verified_token = state.fetcher.public_keys.decode(token)
           payload = verified_token.payload
-          validate_issuer(payload)
-          validate_audience(payload) if @config.oauth_verify_aud?
+          validate_issuer(payload, state.expected_issuer)
+          validate_audience(payload, state.provider) if state.provider.verify_aud?
           verified_token
         end
 
@@ -84,23 +141,23 @@ module LavinMQ
           end
         end
 
-        protected def validate_issuer(payload : JWT::Payload)
+        protected def validate_issuer(payload : JWT::Payload, expected_issuer = @state.expected_issuer)
           issuer = payload.iss
           raise JWT::DecodeError.new("Missing or invalid iss claim in token") unless issuer
 
-          if issuer.chomp("/") != @expected_issuer
+          if issuer.chomp("/") != expected_issuer
             raise JWT::VerificationError.new("Token issuer does not match the expected issuer")
           end
         end
 
-        private def validate_audience(payload : JWT::Payload)
+        private def validate_audience(payload : JWT::Payload, provider = @state.provider)
           aud = payload.aud
           raise JWT::VerificationError.new("Missing aud claim in token") unless aud
 
           audiences = payload.audiences
           raise JWT::DecodeError.new("Invalid aud claim format") unless audiences
 
-          expected = @config.oauth_audience || @config.oauth_resource_server_id
+          expected = provider.audience || provider.resource_server_id
 
           # RFC 7519 Section 4.1.3: if the token has an audience claim and we have
           # no expected audience configured, reject it

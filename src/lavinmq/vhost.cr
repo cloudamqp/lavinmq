@@ -19,6 +19,8 @@ require "./stats"
 require "./queue_factory"
 require "./mqtt/session"
 require "./mqtt/broker"
+require "./mqtt/subscription_tree"
+require "./mqtt/subscriber"
 require "./sqs/broker"
 require "./mqtt/permission_service"
 require "./connection_store"
@@ -35,16 +37,62 @@ module LavinMQ
     STATS_KEYS = {"channel_closed", "channel_created", "connection_closed", "connection_created",
                   "queue_declared", "queue_deleted", "ack", "deliver", "deliver_no_ack", "deliver_get", "get", "get_no_ack", "publish", "confirm",
                   "redeliver", "reject", "return_unroutable", "consumer_added", "consumer_removed", "recv_oct", "send_oct"}
-    rate_stats(STATS_KEYS)
+    rate_stats(STATS_KEYS, {"messages_ready", "messages_unacknowledged"}, UInt64)
+
+    # Ready and unacked messages in all queues and sessions, as of the last stats tick
+    @messages_ready = 0_u64
+    @messages_unacknowledged = 0_u64
+    private getter messages_ready, messages_unacknowledged
+
+    # Updates every object's rates, then the vhost's own and the message totals they summed
+    def update_rates(interval : Float64 = Config.instance.stats_interval / 1000.0) : Nil
+      ready = unacked = 0_u64
+      each_queue do |q|
+        q.update_rates(interval)
+        ready += q.message_count
+        unacked += q.unacked_count
+      end
+      each_exchange(&.update_rates(interval))
+      each_session do |s|
+        s.update_rates(interval)
+        ready += s.message_count
+        unacked += s.unacked_count
+      end
+      each_connection do |c|
+        c.update_rates(interval)
+        c.each_channel(&.update_rates(interval))
+      end
+      @messages_ready = ready
+      @messages_unacknowledged = unacked
+      previous_def
+    end
+
+    DEAD_LETTER_KEYS = {"dead_lettered_delivery_limit_disabled", "dead_lettered_delivery_limit_at_most_once",
+                        "dead_lettered_expired_disabled", "dead_lettered_expired_at_most_once",
+                        "dead_lettered_maxlen_disabled", "dead_lettered_maxlen_at_most_once",
+                        "dead_lettered_rejected_disabled", "dead_lettered_rejected_at_most_once"}
+    MQTT_PUBLISHED_KEYS = {"mqtt_published_qos0", "mqtt_published_qos1", "mqtt_published_qos2"}
+    {% for key in DEAD_LETTER_KEYS + MQTT_PUBLISHED_KEYS %}
+      @{{ key.id }}_count = Atomic(UInt64).new(0_u64)
+
+      def {{ key.id }}_count : UInt64
+        @{{ key.id }}_count.get(:relaxed)
+      end
+    {% end %}
 
     getter name, data_dir, operator_policies, policies, parameters, shovels, dir, users, replicator, persister
     getter mqtt_permission_service : MQTT::PermissionService
+    # Routing index for MQTT publishes. Owned by the vhost so that it exists
+    # before definitions replay; entries are sessions and x-mqtt-topic exchanges.
+    getter mqtt_subscription_tree = MQTT::SubscriptionTree(MQTT::Subscriber).new
     getter closed = BoolChannel.new(true)
-    property max_connections : Int32?
-    property max_queues : Int32?
+    getter max_connections : Int32?
+    getter max_queues : Int32?
 
     # Set by the server's disk space monitor, read by every publishing client
     @flow = Atomic(Bool).new(true)
+    @policy_snapshot_lock = Mutex.new
+    @policy_generation = 0_u64
     @direct_reply_consumers = DirectReplyConsumerStore.new
     @definitions : DefinitionsStore?
     @shovels : Shovel::Store?
@@ -140,6 +188,10 @@ module LavinMQ
 
     def register_queue(queue : AMQP::Queue) : Nil
       definitions.register_queue(queue)
+    end
+
+    def synchronize_definitions(&)
+      definitions.synchronize { yield }
     end
 
     def queues_clear : Nil
@@ -251,7 +303,9 @@ module LavinMQ
         when closed.when_true.receive?
           return
         end
-        each_connection do |c|
+        # A copy, as a timed out channel is closed by writing to its socket,
+        # which can block
+        connections.each do |c|
           c.each_channel do |ch|
             ch.check_consumer_timeout
           end
@@ -263,8 +317,8 @@ module LavinMQ
       @persister.enqueue_ack(target, id)
     end
 
-    def max_connections=(value : Int32) : Nil
-      value = nil if value < 0
+    def max_connections=(value : Int32?) : Nil
+      value = nil if value && value < 0
       @max_connections = value
       store_limits
     end
@@ -273,8 +327,8 @@ module LavinMQ
       @max_connections.try { |max| connections_size >= max } || false
     end
 
-    def max_queues=(value : Int32) : Nil
-      value = nil if value < 0
+    def max_queues=(value : Int32?) : Nil
+      value = nil if value && value < 0
       @max_queues = value
       store_limits
     end
@@ -305,8 +359,14 @@ module LavinMQ
       @replicator.try &.replace_file(File.join(@data_dir, "limits.json"))
     end
 
-    def inspect(io : IO)
-      io << "#<" << self.class << ": " << "@name=" << @name << ">"
+    def to_s(io : IO) : Nil
+      io << @name
+    end
+
+    def inspect(io : IO) : Nil
+      io << "#<" << self.class << ": @name="
+      @name.inspect(io)
+      io << ">"
     end
 
     # Routes a message through the named exchange.
@@ -341,7 +401,8 @@ module LavinMQ
       }
     end
 
-    def message_details
+    # Ready and unacked messages in all queues and sessions right now
+    def count_messages : {UInt64, UInt64}
       ready = unacked = 0_u64
       each_queue do |q|
         ready += q.message_count
@@ -351,7 +412,11 @@ module LavinMQ
         ready += s.message_count
         unacked += s.unacked_count
       end
+      {ready, unacked}
+    end
 
+    def message_details
+      ready, unacked = count_messages
       {
         messages:                ready + unacked,
         messages_unacknowledged: unacked,
@@ -372,50 +437,78 @@ module LavinMQ
     end
 
     def declare_queue(name, durable, auto_delete, arguments = AMQP::Table.new, fsync = true)
-      apply AMQP::Frame::Queue::Declare.new(0_u16, 0_u16, name, false, durable, false,
+      declare_queue AMQP::Frame::Queue::Declare.new(0_u16, 0_u16, name, false, durable, false,
         auto_delete, false, arguments), fsync: fsync
       @log.info { "Created queue: #{name} (durable=#{durable} auto_delete=#{auto_delete} arguments=#{arguments})" }
     end
 
-    def delete_queue(name)
-      apply AMQP::Frame::Queue::Delete.new(0_u16, 0_u16, name, false, false, false)
+    def declare_queue(frame : AMQP::Frame::Queue::Declare, *, fsync = true) : Bool
+      definitions.declare_queue(frame, fsync: fsync)
+    end
+
+    def delete_queue(name : String)
+      delete_queue AMQP::Frame::Queue::Delete.new(0_u16, 0_u16, name, false, false, false)
       @log.debug { "Deleted queue: #{name}" }
+    end
+
+    def delete_queue(frame : AMQP::Frame::Queue::Delete) : Bool
+      definitions.delete_queue(frame)
     end
 
     def declare_exchange(name, type, durable, auto_delete, internal = false,
                          arguments = AMQP::Table.new, fsync = true)
-      apply AMQP::Frame::Exchange::Declare.new(0_u16, 0_u16, name, type, false, durable,
+      declare_exchange AMQP::Frame::Exchange::Declare.new(0_u16, 0_u16, name, type, false, durable,
         auto_delete, internal, false, arguments), fsync: fsync
       @log.info { "Created exchange: #{name} (type=#{type} durable=#{durable} auto_delete=#{auto_delete} arguments=#{arguments})" }
     end
 
-    def delete_exchange(name)
-      apply AMQP::Frame::Exchange::Delete.new(0_u16, 0_u16, name, false, false)
+    def declare_exchange(frame : AMQP::Frame::Exchange::Declare, *, fsync = true) : Bool
+      definitions.declare_exchange(frame, fsync: fsync)
+    end
+
+    def delete_exchange(name : String)
+      delete_exchange AMQP::Frame::Exchange::Delete.new(0_u16, 0_u16, name, false, false)
       @log.info { "Deleted exchange: #{name}" }
     end
 
+    def delete_exchange(frame : AMQP::Frame::Exchange::Delete) : Bool
+      definitions.delete_exchange(frame)
+    end
+
     def bind_queue(destination, source, routing_key, arguments = AMQP::Table.new, fsync = true)
-      apply AMQP::Frame::Queue::Bind.new(0_u16, 0_u16, destination, source,
+      bind_queue AMQP::Frame::Queue::Bind.new(0_u16, 0_u16, destination, source,
         routing_key, false, arguments), fsync: fsync
+    end
+
+    def bind_queue(frame : AMQP::Frame::Queue::Bind, *, fsync = true) : Bool
+      definitions.bind_queue(frame, fsync: fsync)
     end
 
     def bind_exchange(destination, source, routing_key, arguments = AMQP::Table.new, fsync = true)
-      apply AMQP::Frame::Exchange::Bind.new(0_u16, 0_u16, destination, source,
+      bind_exchange AMQP::Frame::Exchange::Bind.new(0_u16, 0_u16, destination, source,
         routing_key, false, arguments), fsync: fsync
     end
 
+    def bind_exchange(frame : AMQP::Frame::Exchange::Bind, *, fsync = true) : Bool
+      definitions.bind_exchange(frame, fsync: fsync)
+    end
+
     def unbind_queue(destination, source, routing_key, arguments = AMQP::Table.new)
-      apply AMQP::Frame::Queue::Unbind.new(0_u16, 0_u16, destination, source,
+      unbind_queue AMQP::Frame::Queue::Unbind.new(0_u16, 0_u16, destination, source,
         routing_key, arguments)
     end
 
+    def unbind_queue(frame : AMQP::Frame::Queue::Unbind) : Bool
+      definitions.unbind_queue(frame)
+    end
+
     def unbind_exchange(destination, source, routing_key, arguments = AMQP::Table.new)
-      apply AMQP::Frame::Exchange::Unbind.new(0_u16, 0_u16, destination, source,
+      unbind_exchange AMQP::Frame::Exchange::Unbind.new(0_u16, 0_u16, destination, source,
         routing_key, false, arguments)
     end
 
-    def apply(f, loading = false, fsync = true) : Bool
-      definitions.apply(f, loading, fsync)
+    def unbind_exchange(frame : AMQP::Frame::Exchange::Unbind) : Bool
+      definitions.unbind_exchange(frame)
     end
 
     # Flush definitions written with fsync: false (e.g. during bulk import).
@@ -479,8 +572,15 @@ module LavinMQ
 
     def add_parameter(p : Parameter, save = true, apply = true)
       @log.debug { "Add parameter #{p.name}" }
+      previous = @parameters[p.name]?
       @parameters.create(p, save: save)
-      apply_parameters(p)
+      begin
+        apply_parameters(p)
+      rescue ex
+        # The old config still runs in memory, so put its parameter back
+        previous.try { |prev| @parameters.create(prev, save: save) }
+        raise ex
+      end
       spawn apply_policies, name: "ApplyPolicies (add parameter) #{@name}" if apply
     end
 
@@ -549,20 +649,29 @@ module LavinMQ
       FileUtils.rm_rf @data_dir
     end
 
+    # Each policy change spawns its own run, and runs can overlap. Each run
+    # takes a generation along with its snapshot of the policies, and a
+    # resource skips a run older than the newest one it has applied, so a run
+    # that read the policies before a later change can't overwrite that
+    # change's run. No lock is held while applying: applying a policy can
+    # take other locks, e.g. a federation-upstream policy reconciles its link.
     def apply_policies(resources : Array(Queue | Exchange)? = nil)
-      policies = @policies.values.sort_by!(&.priority).reverse
-      operator_policies = @operator_policies.values.sort_by!(&.priority).reverse
+      policies, operator_policies, generation = @policy_snapshot_lock.synchronize do
+        {@policies.values.sort_by!(&.priority).reverse,
+         @operator_policies.values.sort_by!(&.priority).reverse,
+         @policy_generation += 1}
+      end
       if r = resources
         r.each do |resource|
           policy = policies.find &.match?(resource)
           operator_policy = operator_policies.find &.match?(resource)
-          resource.apply_policy(policy, operator_policy)
+          resource.apply_policy(policy, operator_policy, generation)
         end
       else
         each_policy_target do |resource|
           policy = policies.find &.match?(resource)
           operator_policy = operator_policies.find &.match?(resource)
-          resource.apply_policy(policy, operator_policy)
+          resource.apply_policy(policy, operator_policy, generation)
         end
       end
     rescue ex : TypeCastError
@@ -641,16 +750,33 @@ module LavinMQ
       in EventType::ClientReturnUnroutable then @return_unroutable_count.add(1, :relaxed)
       in EventType::ClientGet
         @get_count.add(1, :relaxed)
-        @deliver_get_count.add(1, :relaxed)
       in EventType::ClientGetNoAck
         @get_no_ack_count.add(1, :relaxed)
-        @deliver_get_count.add(1, :relaxed)
       in EventType::ClientDeliver
         @deliver_count.add(1, :relaxed)
-        @deliver_get_count.add(1, :relaxed)
       in EventType::ClientDeliverNoAck
         @deliver_no_ack_count.add(1, :relaxed)
-        @deliver_get_count.add(1, :relaxed)
+      end
+    end
+
+    def count_dead_lettered(reason : Symbol, *, dlx : Bool) : Nil
+      case reason
+      when :delivery_limit
+        dlx ? @dead_lettered_delivery_limit_at_most_once_count.add(1, :relaxed) : @dead_lettered_delivery_limit_disabled_count.add(1, :relaxed)
+      when :expired
+        dlx ? @dead_lettered_expired_at_most_once_count.add(1, :relaxed) : @dead_lettered_expired_disabled_count.add(1, :relaxed)
+      when :maxlen, :maxlenbytes
+        dlx ? @dead_lettered_maxlen_at_most_once_count.add(1, :relaxed) : @dead_lettered_maxlen_disabled_count.add(1, :relaxed)
+      when :rejected
+        dlx ? @dead_lettered_rejected_at_most_once_count.add(1, :relaxed) : @dead_lettered_rejected_disabled_count.add(1, :relaxed)
+      end
+    end
+
+    def count_mqtt_published(qos : UInt8) : Nil
+      case qos
+      when 0 then @mqtt_published_qos0_count.add(1, :relaxed)
+      when 1 then @mqtt_published_qos1_count.add(1, :relaxed)
+      when 2 then @mqtt_published_qos2_count.add(1, :relaxed)
       end
     end
 
