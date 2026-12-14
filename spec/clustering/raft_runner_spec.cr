@@ -283,9 +283,8 @@ private class RunnerCluster
     @runners.each { |c| start(c, startup) }
   end
 
-  # The next runner that serves and still leads. A leader can serve
-  # again in the same process after losing leadership, so a node that has
-  # stopped leading since, e.g. one a spec stopped, is skipped.
+  # Skip stale startup events. A runner may lose and regain leadership in the
+  # same process.
   def next_leader(timeout = 5.seconds) : ExitRecordingRunner
     deadline = Time.instant + timeout
     loop do
@@ -614,9 +613,8 @@ describe LavinMQ::Clustering::RaftRunner do
     end
   end
 
-  # Asked over the lavinmqctl socket only while the node doesn't serve, also
-  # by a leader that hasn't finished its startup, which `transfer_leadership
-  # --wait` mustn't take for the serving leader's own answer
+  # During startup the leader still reports local status. That mustn't satisfy
+  # `transfer_leadership --wait`.
   it "reports its own view, not serving, also as a leader", tags: "slow" do
     with_runners(size: 1) do |cluster|
       cluster.start_all

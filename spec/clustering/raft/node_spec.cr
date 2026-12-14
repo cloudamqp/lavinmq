@@ -102,9 +102,8 @@ private class TCPRaftCluster
     node.should_not(be_nil)
   end
 
-  # Commits `isr` from whoever leads by then: with a 100 ms election timeout
-  # a loaded machine can move leadership between finding the leader and the
-  # commit. Returns the leader that committed it.
+  # Leadership may change during the 100 ms timeout. Return the leader that
+  # actually committed the ISR.
   def propose_isr(isr : Set(Int32)) : Raft::Node
     node = nil
     wait_for(5.seconds) { (node = wait_for_leader).propose_isr(isr) }
@@ -117,9 +116,8 @@ private class TCPRaftCluster
   end
 end
 
-# Answers for every peer as an up to date follower that grants all votes.
-# When stalling, the next replicated entries make the node's fiber block past
-# the election timeout, with a stale message queued ahead of the acks.
+# Simulate peers that grant every vote. A stall delays the node past the
+# election timeout with a stale message queued ahead of the acks.
 private class StallingTransport < Raft::Transport
   property stall : Time::Span? = nil
   # When false, followers answer appends without taking any entries

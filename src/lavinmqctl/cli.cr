@@ -669,9 +669,8 @@ class LavinMQCtl
 
   @[Cmd("Display cluster status", "", section: "Cluster")]
   private def cluster_status
-    # The builtin backend has members, leader and replication progress to show.
-    # Without it the answer is 400, or 404 without clustering or from a
-    # server that doesn't have the endpoint. Any other error is the answer.
+    # Fall back to the follower list only for 400 (unsupported backend) or 404
+    # (clustering disabled or endpoint unavailable).
     resp = http.get "/api/cluster", @headers
     unless resp.status_code.in?(400, 404)
       handle_response(resp, 200)
@@ -781,11 +780,8 @@ class LavinMQCtl
     wait_for_leader(target, (@options["timeout"]?.try(&.to_f?) || 60.0).seconds)
   end
 
-  # The old leader stops serving before it hands over, and followers proxy to
-  # the leader, so the cluster answers with the target as leader once the
-  # target is up and serving. Over a follower's control socket the answer is
-  # that node's own view (`local`), which knows of the target as leader
-  # before it serves, so then it also has to have seen it serving.
+  # The management API identifies the new leader once it serves. Local status
+  # can report the election earlier, so also check leader_serving.
   private def wait_for_leader(target : String, timeout : Time::Span) : Nil
     deadline = Time.instant + timeout
     loop do

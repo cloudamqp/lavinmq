@@ -4,9 +4,8 @@ module LavinMQ::Clustering
   #
   # All methods are safe to call from any thread.
   module Coordinator
-    # This node isn't the leader anymore, so it can't change the ISR. That's
-    # final: the new leader decides the ISR from then on, so nothing waiting
-    # for an ISR change may be acknowledged.
+    # Only the new leader can change the ISR. Fail acknowledgments waiting on
+    # the old leader's change.
     class StaleLeadership < Exception
     end
 

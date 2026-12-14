@@ -239,9 +239,8 @@ module LavinMQ
       end
     end
 
-    # Writes the runner's own metrics (see Runner#write_metrics), and the
-    # broker's while there is one: the metrics port is served for the life of
-    # the process, also while this node isn't serving
+    # Report runner metrics throughout the process lifetime and broker metrics
+    # while serving.
     class PrometheusController
       include Router
       include Prometheus

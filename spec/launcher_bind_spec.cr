@@ -83,9 +83,8 @@ private class StoppingRunner < ReplicatingRunner
   end
 end
 
-# Stops the launcher in a fiber of its own from the broker's startup, when
-# the HTTP API asks for the raft cluster, and records whether that closed
-# the broker under the startup
+# Trigger shutdown from another fiber during HTTP API startup and check whether
+# it closes the broker prematurely.
 private class StoppingMidStartRunner < LavinMQ::StandaloneRunner
   getter closed_under_startup : Bool? = nil
 

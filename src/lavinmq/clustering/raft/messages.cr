@@ -1,10 +1,6 @@
 module LavinMQ::Clustering::Raft
-  # The cluster configuration. Nodes are known by their clustering id, the
-  # address is where to reach them, so a node that moves keeps its identity.
-  # Voters count towards quorum, commit and elections. Learners only receive
-  # the log, they are added first and promoted once they've caught up.
-  # `relocated` are learners that were voters until they showed up at a new
-  # address, the leader promotes them back once they're eligible.
+  # IDs survive address changes. Only voters count toward quorum.
+  # Relocated voters rejoin as learners until caught up and in sync.
   record Membership, voters : Set(Int32), learners : Set(Int32), addresses : Hash(Int32, String),
     relocated = Set(Int32).new do
     def members : Set(Int32)
@@ -16,11 +12,8 @@ module LavinMQ::Clustering::Raft
     end
   end
 
-  # A log entry. The replicated state machine is the ISR and the membership,
-  # and every entry carries the full value of whichever it changes (nil for
-  # the other, and for both in the no-op a new leader appends, unless it's the
-  # first leader), so the latest non-nil value is the whole state and
-  # compaction is trivial.
+  # Each non-nil field replaces the entire ISR or membership. A no-op changes
+  # neither, so compaction only needs the latest value of each.
   record Entry, term : Int64, isr : Set(Int32)?, membership : Membership? = nil
 
   # `from` is the sender's clustering id. Messages are one-way: replies are

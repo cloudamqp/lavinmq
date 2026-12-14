@@ -4,9 +4,8 @@ require "./config"
 require "./proxy_protocol"
 
 module LavinMQ
-  # Forwards what the client ports accept to the leader while this node
-  # follows, for ClientListeners. This node terminates TLS itself, with its
-  # own certificate, and forwards the plaintext to the leader's plain port.
+  # Forward client connections to the leader. Normally the follower terminates
+  # TLS and forwards plaintext.
   class ClientForwarder
     Log = LavinMQ::Log.for "listeners"
 
@@ -20,13 +19,9 @@ module LavinMQ
     def initialize(@config : Config)
     end
 
-    # Forwards *client*, accepted on *l*, to *leader*, as soon as the runner
-    # knows the leader, not once the replication client has authenticated
-    # with it, so this doesn't depend on replication. The leader only trusts
-    # the PROXY header of an authenticated follower, so until then it refuses
-    # forwarded AMQP and MQTT connections: while the follower hashes its
-    # files on startup, after a replication reconnect, or for as long as
-    # replication can't authenticate.
+    # Forward as soon as the leader is known. Until replication authenticates,
+    # the leader rejects forwarded AMQP and MQTT connections because it cannot
+    # yet trust the follower's PROXY headers.
     def forward(l : ClientListeners::Listener, client : Socket, leader : Clustering::Replication::Client::Leader) : Nil
       @lock.synchronize do
         return client.close if @closed
@@ -53,9 +48,8 @@ module LavinMQ
         Log.debug { "Closing a #{l.kind} connection to #{l.address}, no port to forward it to" }
         return client.close
       end
-      # A client that stops reading must not keep the connection open: the
-      # copy from the leader would block in its write forever, and never see
-      # that the leader closed the connection after its own tcp_send_timeout
+      # Bound writes to slow clients so a blocked copy can't hide the leader
+      # closing its connection.
       client.write_timeout = @config.tcp_send_timeout.seconds
       set_socket_options(client) if client.is_a?(TCPSocket)
       forward(l, client, host, port)
@@ -96,17 +90,13 @@ module LavinMQ
       downstream.try &.close rescue nil
     end
 
-    # The leader reads a single PROXY header, so a header the client sent
-    # (e.g. from a load balancer) can't be forwarded in front of ours. With
-    # tcp_proxy_protocol it's consumed here and forwarded instead of ours. One
-    # from an untrusted source closes the connection, as the leader would.
+    # The leader expects one PROXY header. Reuse a trusted incoming header when
+    # enabled and reject untrusted sources.
     private def inbound_proxy_header(client : TCPSocket) : (ProxyProtocol::V1 | ProxyProtocol::V2)?
       return unless @config.tcp_proxy_protocol?
-      # Peeking for the header fills the read buffer, which would be the
-      # default 32 KiB, kept for the life of the connection. The header
-      # doesn't need more: the peek only matches the start of a signature, a
-      # v1 header is at most 107 bytes and a v2 header is read with
-      # read_fully. Reads are unbuffered once what's buffered is drained.
+      # Peeking allocates a buffer for the connection's lifetime. Keep it small
+      # since v1 fits in 107 bytes and v2 uses read_fully. Resume unbuffered
+      # reads after draining it.
       client.buffer_size = 128
       ProxyProtocol.read_trusted(client, client.remote_address, @config)
     end
@@ -126,10 +116,8 @@ module LavinMQ
       ssl
     end
 
-    # The load balancer's header, else one for the client. When this node
-    # terminated TLS it's a v2 header with the TLS session in an SSL TLV, so
-    # that the leader lists the connection as over TLS. A v2 header keeps its
-    # other TLVs.
+    # Reuse the load balancer's header or build one for the client. After TLS
+    # termination, add an SSL TLV to a v2 header and preserve other TLVs.
     private def proxy_header(client : TCPSocket, inbound, downstream : IO) : ProxyProtocol::V1 | ProxyProtocol::V2
       header = inbound || ProxyProtocol::V1.new(client.remote_address, client.local_address)
       return header unless downstream.is_a?(OpenSSL::SSL::Socket::Server)

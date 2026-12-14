@@ -4,8 +4,8 @@
     tags:
     - cluster
     description: |
-      The leader, the members of the cluster and how far they have caught up. Only available with the builtin clustering backend.
-      Requests to a follower are proxied to the leader, which is the node that knows how far the others have caught up.
+      Returns the leader, members and replication progress for a builtin cluster.
+      Followers forward management requests to the leader.
       Requires administrator permission.
     summary: Cluster status
     operationId: GetCluster
@@ -45,9 +45,8 @@
     tags:
     - cluster
     description: |
-      Add a node to the cluster as a non-voting learner. The node must be running, the leader connects to it to learn its
-      clustering id. The learner gets the coordination log and starts replicating broker data,
-      but doesn't count towards quorum until it is promoted. The request returns when the change is committed.
+      The leader contacts the running node for its ID and commits its admission as a learner.
+      Learners replicate the Raft log and broker data but do not count toward quorum until promoted.
       Requires administrator permission.
     summary: Add a cluster member
     operationId: AddClusterMember
@@ -90,8 +89,8 @@
     tags:
     - cluster
     description: |
-      Make a learner a voter. The learner must be in the in-sync replica set, i.e. have the broker data,
-      and must have caught up with the leader's coordination log. The request returns when the change is committed.
+      Promote a learner once it joins the in-sync replica set and catches up with the leader's Raft log.
+      The request returns after commit.
       Requires administrator permission.
     summary: Promote a learner
     operationId: PromoteClusterMember
@@ -128,9 +127,9 @@
     tags:
     - cluster
     description: |
-      Remove a member from the cluster, which also takes it out of the in-sync replica set.
-      The leader can't be removed, transfer leadership first. Shut the removed node down afterwards.
-      The request returns when the change is committed. Requires administrator permission.
+      Transfer leadership before removing the leader. Removal also clears the member from the in-sync replica set.
+      Shut down the removed node after the request returns and the change is committed.
+      Requires administrator permission.
     summary: Remove a cluster member
     operationId: RemoveClusterMember
     responses:
@@ -165,9 +164,8 @@
     tags:
     - cluster
     description: |
-      Hand over leadership. The leader stops serving clients, lets the target take over and continues as a follower,
-      without restarting. The response is sent before that. The transfer is complete when
-      `GET /api/cluster` answers with the target as `leader`, which is only the case once it is up and serving.
+      The leader responds before stepping down and becoming a follower.
+      To confirm the transfer, poll `GET /api/cluster` over management HTTP until `leader` identifies the target.
       Requires administrator permission.
     summary: Transfer leadership
     operationId: TransferLeadership

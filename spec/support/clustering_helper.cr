@@ -24,10 +24,8 @@ end
 FREE_PORTS_HANDED_OUT = Set(Int32).new
 FREE_PORTS_LOCK       = Mutex.new
 
-# A TCP port that was free a moment ago, for something that binds it later.
-# Below the ephemeral port ranges (from 10000 on FreeBSD, 32768 on Linux,
-# 49152 on macOS), where the kernel picks ports for port 0 listeners and
-# outgoing connections, so that none of those takes it meanwhile.
+# Pick below the ephemeral range so outgoing connections and port 0 listeners
+# won't take the port before the test binds it.
 def free_port : Int32
   loop do
     port = Random.rand(2000..9999)

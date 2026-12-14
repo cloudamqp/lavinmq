@@ -9,9 +9,7 @@ require "./controller/prometheus"
 
 module LavinMQ
   module HTTP
-    # Serves Prometheus metrics for the whole life of the process. It reports
-    # the broker's metrics once this node serves (see #broker=), and
-    # the runner's own (see Runner#write_metrics) throughout.
+    # Expose runner metrics continuously and broker metrics while serving.
     class MetricsServer
       Log = LavinMQ::Log.for "metrics.server"
 

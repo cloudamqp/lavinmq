@@ -9,9 +9,7 @@ LavinMQ exposes metrics in Prometheus format on a dedicated HTTP endpoint at `ht
 | `metrics_http_bind` | `[main]` | `127.0.0.1` | Bind address for the metrics endpoint |
 | `metrics_http_port` | `[main]` | `15692` | Port for the metrics endpoint |
 
-The endpoint is served as soon as the node holds the data directory lock,
-whatever its role: a follower and a node without a leader report runtime and
-clustering metrics, and the leader adds the broker's once it serves clients.
+Runtime and clustering metrics are available once the node locks its data directory, even without a leader. The leader adds broker metrics when it starts serving clients.
 
 Metrics are prefixed with `lavinmq_`. Both `/metrics` and `/metrics/detailed` accept a `prefix` query parameter (defaults to `lavinmq`) and a `vhost` parameter (repeatable) to filter by vhost.
 
@@ -102,13 +100,11 @@ follower, bulk transfer included.
 
 #### Clustering
 
-Leader election state, on every node of a cluster that uses the builtin backend
-(`backend = builtin`), also while there's no leader, so a cluster that can't elect
-one can still be monitored.
+Every node with `backend = builtin` reports election metrics, even without a leader.
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `clustering_has_leader` | gauge | 1 if this node knows of a leader. A node forgets a leader it hasn't heard from for an election timeout, also when it can't elect another |
+| `clustering_has_leader` | gauge | 1 if this node knows the leader. Drops to 0 after one election timeout without contact |
 | `clustering_is_leader` | gauge | 1 if this node is the leader |
 | `clustering_leader_changes_seen_total` | counter | Leader changes this node has seen since it started, including the same node elected again in a later term |
 | `clustering_term` | gauge | Current election term |
@@ -118,10 +114,7 @@ one can still be monitored.
 | `clustering_peer_connected` | gauge | 1 if this node is connected to the cluster member `peer` (its clustering id) |
 | `clustering_storage_save_duration_seconds` | histogram | Time to persist the election state (term, vote and log) to disk, with an fsync |
 
-Alert on `clustering_has_leader == 0`, and on a fast-growing
-`clustering_leader_changes_seen_total`, which means unstable leadership, often slow
-disks (see `clustering_storage_save_duration_seconds`) or a network that delays
-heartbeats past the election timeout.
+Alert when `clustering_has_leader == 0` or `clustering_leader_changes_seen_total` rises rapidly. Check for slow disk writes (`clustering_storage_save_duration_seconds`) and network delays that push heartbeats past the election timeout.
 
 #### Socket buffer pool
 

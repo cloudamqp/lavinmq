@@ -277,9 +277,8 @@ Table.renderTable('followers', followersTableOpts, (tr, item, firstRender) => {
 
 let followersById = {}
 
-// Cluster members, only with the builtin clustering backend. The cluster API
-// answers 400/404 otherwise, so use fetch directly instead of HTTP.request
-// to not alert about that.
+// Use fetch to avoid alerts for expected 400/404 responses when builtin
+// clustering is unavailable.
 const clusterDataSource = new StaticDataSource()
 const clusterTableOpts = {
   dataSource: clusterDataSource,

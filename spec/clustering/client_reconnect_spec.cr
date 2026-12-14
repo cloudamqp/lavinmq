@@ -152,9 +152,7 @@ module ClientReconnectSpec
       end
     end
 
-    # The leader refuses a node that isn't a member, and both log it, so a
-    # removed node mustn't reconnect every second, forever. It should once
-    # it's added back though.
+    # Removed nodes should back off until readmitted. Both ends log each retry.
     it "reconnects to a leader that refuses it only when it's a member again" do
       with_datadir do |data_dir|
         client = make_client(data_dir, sync: false)
@@ -187,10 +185,8 @@ module ClientReconnectSpec
       end
     end
 
-    # A leader that fails the handshake, here one that can't prove it knows
-    # the password, mustn't end replication for good: the runner still
-    # thinks this client follows it and won't replace it while that node
-    # leads. Both sides log each attempt, so the client waits longer each time.
+    # Retry failed handshakes with backoff. The runner keeps this client as long
+    # as the same node leads.
     it "keeps reconnecting, waiting longer each time, to a leader that fails the handshake" do
       with_datadir do |data_dir|
         client = make_client(data_dir, sync: false)

@@ -168,9 +168,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     retire_etcd_isr
   end
 
-  # Votes are only granted to ISR members, so this can't trip unless the
-  # raft state was tampered with. Serving without confirmed messages would
-  # lose them cluster-wide, so refuse.
+  # Never serve without confirmed messages, even after state corruption.
   private def ensure_in_isr! : Nil
     isr = @node.committed_isr
     return if isr.nil? || isr.includes?(@id)
@@ -224,9 +222,8 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     @transfer_lock.synchronize { @transfer_target = nil }
   end
 
-  # Reserve a target before the API accepts a transfer. The caller must
-  # schedule it once the response is sent, since we close client connections
-  # during handover. Concurrent requests cannot replace a reserved target.
+  # Reserve the target until handover. Schedule after replying because handover
+  # closes client connections.
   def request_transfer(target : String? = nil) : Transfer | String
     @transfer_lock.synchronize do
       return "A leadership transfer is already in progress" if @transfer_target
@@ -374,9 +371,8 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     nil
   end
 
-  # After committing the first Raft ISR, mark the old etcd ISR as migrated.
-  # Until this succeeds a node started with the etcd backend could still
-  # trust stale data and become leader.
+  # Mark the etcd ISR stale after the first Raft ISR commits. Until then an etcd
+  # node could still lead with outdated data.
   private def retire_etcd_isr : Nil
     return unless @retire_etcd_isr.swap(false)
     spawn(name: "Retire the etcd ISR") do

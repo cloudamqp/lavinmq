@@ -3,10 +3,8 @@ require "../../clustering/cluster_admin"
 
 module LavinMQ
   module HTTP
-    # Operator API for a cluster that keeps its own membership (the raft
-    # backend, see Clustering::ClusterAdmin): the membership and leadership
-    # transfer. The requests are handled by the leader, a follower proxies
-    # them to it.
+    # The builtin leader handles membership and transfer requests. Followers
+    # forward them to the leader.
     class ClusterController < Controller
       def initialize(server : LavinMQ::Server, @cluster : Clustering::ClusterAdmin?)
         super(server)

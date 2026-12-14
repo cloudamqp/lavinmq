@@ -11,11 +11,8 @@ module LavinMQ
     # length), and syncfs on a bare `$`. Like version 1 they send the
     # password, as 2.11.0-rc.1 does.
     StartV2 = Bytes['R'.ord, 'E'.ord, 'P'.ord, 'L'.ord, 'I'.ord, 2, 0, 0]
-    # Version 3 is version 2, but instead of sending the password both sides
-    # prove they know it, see `challenge_response`: the leader sends a nonce,
-    # the follower its own nonce and its MAC over both, and the leader
-    # accepts with its MAC over both, which the follower checks before it
-    # sends its id.
+    # Version 3 keeps v2 replication but authenticates both peers with MACs over
+    # both nonces. The follower verifies the leader before sending its ID.
     StartV3        = Bytes['R'.ord, 'E'.ord, 'P'.ord, 'L'.ord, 'I'.ord, 3, 0, 0]
     FSYNC_PREFIX   = '$'
     CHALLENGE_SIZE = 32
@@ -26,16 +23,12 @@ module LavinMQ
     # or rolling back .raft_state could let the node vote twice in a term.
     NODE_LOCAL_FILES = {".lock", ".clustering_id", ".raft_state", ".raft_state.tmp"}
 
-    # What the builtin backend writes to the etcd backend's ISR key once it
-    # has taken a cluster over from etcd, so that the etcd backend, also in
-    # 2.11 and 2.12, refuses to start instead of trusting the ISR from before
-    # the migration. It isn't a list of base 36 ids.
+    # Replace the old etcd ISR on migration. This marker cannot parse as base 36
+    # IDs, so even 2.11 and 2.12 refuse the stale ISR.
     MIGRATED_ETCD_ISR = "migrated to the builtin clustering backend"
 
-    # Entries of the data dir that aren't the broker's: backups, this node's
-    # own files (NODE_LOCAL_FILES), which the raft node may be replacing
-    # meanwhile, and sockets, like the lavinmqctl one when it's configured in
-    # the data dir. Also an entry that's gone.
+    # Ignore backups, node-local files, sockets and entries that disappear
+    # during the scan.
     def self.node_local?(data_dir : String, child : String) : Bool
       return true if child == "backups" || child.in?(NODE_LOCAL_FILES)
       type = File.info?(File.join(data_dir, child), follow_symlinks: false).try(&.type)
@@ -45,9 +38,8 @@ module LavinMQ
     # What a broker writes at the top of its data dir, see .broker_data?
     BROKER_FILES = {"schema_version", "vhosts.json", "users.json"}
 
-    # Whether the data dir has broker data: one of BROKER_FILES, or a vhost's
-    # directory. Other entries aren't the broker's, like the lost+found of a
-    # newly formatted volume, which every node of a new cluster may have.
+    # Only broker files and vhost directories count. A fresh volume may already
+    # contain lost+found.
     def self.broker_data?(data_dir : String) : Bool
       return false unless Dir.exists?(data_dir)
       return true if BROKER_FILES.any? { |f| File.exists?(File.join(data_dir, f)) }
@@ -62,10 +54,8 @@ module LavinMQ
       Follower
     end
 
-    # What *role* answers in the version 3 handshake, a MAC over both sides'
-    # nonces. The role is part of it so one side's answer can't be replayed
-    # as the other's, and the header so neither can be replayed against the
-    # Raft handshake, which uses the same password.
+    # Bind the MAC to both nonces, the role and the protocol header to prevent
+    # reflection and reuse in Raft with the same password.
     def self.challenge_response(password : String, role : Role, leader_nonce : Bytes,
                                 follower_nonce : Bytes) : Bytes
       signed = IO::Memory.new

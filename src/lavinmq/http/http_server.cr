@@ -25,10 +25,8 @@ module LavinMQ
       # The whole API, also served over the lavinmqctl socket, see ControlSocket
       getter handler : ::HTTP::Handler
 
-      # Requests over *control_path*, the lavinmqctl socket, are authenticated
-      # as the direct user. *runner* writes its own metrics, see
-      # Runner#write_metrics, and administers the cluster, see
-      # Runner#cluster_admin.
+      # Authenticate control socket requests as the direct user. The runner
+      # provides metrics and cluster administration.
       def initialize(@server : LavinMQ::Server, @amqp_server : LavinMQ::AMQP::Server, @mqtt_server : LavinMQ::MQTT::Server,
                      runner : LavinMQ::Runner, control_path = Config.instance.control_unix_path)
         handlers = [

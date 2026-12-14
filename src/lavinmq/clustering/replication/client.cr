@@ -188,10 +188,8 @@ module LavinMQ
           socket.try &.close
           break if @closed
           if ex.is_a?(Error)
-            # The leader refused our password, couldn't prove it knows it, or
-            # doesn't speak the protocol. That lasts until the password or the
-            # leader changes, and both sides log each attempt, so wait longer
-            # each time.
+            # Back off persistent protocol and authentication failures. Both
+            # peers log every attempt.
             Log.error { "Handshake with server #{host}:#{port} failed (#{ex.message}), retrying in #{handshake_retry.total_seconds.to_i}s" }
             break if closed_while_waiting?(handshake_retry)
             handshake_retry = Math.min(handshake_retry * 2, NOT_MEMBER_RETRY_INTERVAL)
