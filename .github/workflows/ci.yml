@@ -77,7 +77,9 @@ jobs:
   spec:
     name: Spec ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    container: ${{ matrix.container }}
+    container:
+      image: ${{ matrix.container }}
+      options: ${{ matrix.container_options }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -93,10 +95,14 @@ jobs:
             runner: ubuntu-26.04
             container: 84codes/crystal:1.22.2-ubuntu-26.04
             make_args: GC=lavinmq
+            # Docker's default seccomp profile blocks userfaultfd, which minor collections need
+            container_options: --security-opt seccomp=unconfined
           - arch: arm64, GC=lavinmq
             runner: ubuntu-26.04-arm
             container: 84codes/crystal:1.22.2-ubuntu-26.04
             make_args: GC=lavinmq
+            # Docker's default seccomp profile blocks userfaultfd, which minor collections need
+            container_options: --security-opt seccomp=unconfined
     steps:
       - name: Print Crystal version
         run: crystal -v

@@ -176,7 +176,11 @@ describe "GC" do
 
   {% if flag?(:gc_lavinmq) %}
     it "keeps new allocations out of half-full old pointer blocks" do
-      pending!("needs generational collections") unless LavinGC.generational?
+      unless LavinGC.generational?
+        # Or a bug in minor collections would pass unnoticed
+        fail "CI must run generational collections: is userfaultfd allowed?" if ENV["CI"]?
+        pending!("needs generational collections")
+      end
       # Four slots per block. Retain every other slot across a full GC.
       old = Array.new(512) { GC.malloc(1000) }
       old.each_index { |i| old[i] = Pointer(Void).null if i.odd? }
@@ -230,6 +234,27 @@ describe "GC" do
       thread.join
     end
 
+    it "collects for a thread it didn't start, when that allocates large objects" do
+      ret = LibC.pthread_create(out thread, nil, ->(_arg : Void*) {
+        64.times { GC.malloc_atomic(1 << 20) }
+        GC.collect
+        Pointer(Void).null
+      }, nil)
+      ret.should eq 0
+      LibC.pthread_join(thread, nil)
+      # And doesn't wait for it once it's gone
+      GC.collect
+    end
+
+    it "doesn't run the finalizer of an explicitly freed large object on the next one there" do
+      before = GCSpec::LargeFinalized.count
+      reused = 0
+      20.times { reused += 1 if GCSpec.free_and_reuse }
+      reused.should be > 0
+      GCSpec.collect
+      GCSpec::LargeFinalized.count.should eq before
+    end
+
     it "has no stale pointers in a large object that grew in place" do
       junk = Array.new(50) { Pointer(Void*).malloc(1536) } # four blocks each
       junk.each { |ptr| 1536.times { |i| ptr[i] = Pointer(Void).new(0xDEADBEEF_u64) } }
@@ -278,6 +303,28 @@ module GCSpec
     def finalize
       @@count.add(1)
     end
+  end
+
+  class LargeFinalized
+    class_getter count = Atomic(Int32).new(0)
+    @data = uninitialized UInt8[8192]
+
+    def self.count : Int32
+      @@count.get
+    end
+
+    def finalize
+      @@count.add(1)
+    end
+  end
+
+  # Frees a large object with a finalizer, and leaves the next one at its address
+  # to the collector. True if it did get that address.
+  @[NoInline]
+  def self.free_and_reuse : Bool
+    address = LargeFinalized.new.as(Void*)
+    GC.free(address)
+    GC.malloc(8192) == address
   end
 
   # Not inlined, so that the objects aren't referenced from the caller's stack frame
