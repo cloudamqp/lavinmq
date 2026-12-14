@@ -22,11 +22,6 @@ override CRYSTAL_FLAGS += -Dpatched_libgc
 export LIBGC_VERSION := $(shell sed -n 's/^VERSION := //p' packaging/libgc/Makefile)
 SPEC_FLAGS := -Dpatched_libgc
 endif
-# A change of collector rebuilds the binaries
-GC_STAMP := bin/.gc-$(or $(GC),libgc)
-$(GC_STAMP): | bin
-	$(RM) bin/.gc-*
-	touch $@
 
 .DELETE_ON_ERROR:
 
@@ -35,29 +30,29 @@ $(GC_STAMP): | bin
 .PHONY: all
 all: $(BINS)
 
-bin/%: src/%.cr $(SOURCES) lib $(JS) $(DOCS) $(LIBGC) $(GC_STAMP) | bin
+bin/%: src/%.cr $(SOURCES) lib $(JS) $(DOCS) $(LIBGC) | bin
 	crystal build $< -o $@ $(CRYSTAL_FLAGS)
 
-bin/lavinmq: src/lavinmq.cr $(SOURCES) $(VIEW_TARGETS) lib $(JS) $(DOCS) $(LIBGC) $(GC_STAMP) | bin
+bin/lavinmq: src/lavinmq.cr $(SOURCES) $(VIEW_TARGETS) lib $(JS) $(DOCS) $(LIBGC) | bin
 	crystal build $< -o $@ $(CRYSTAL_FLAGS)
 
-bin/%-debug: src/%.cr $(SOURCES) lib $(JS) $(DOCS) $(LIBGC) $(GC_STAMP) | bin
+bin/%-debug: src/%.cr $(SOURCES) lib $(JS) $(DOCS) $(LIBGC) | bin
 	crystal build $< -o $@ --debug $(CRYSTAL_FLAGS)
 
-bin/lavinmq-debug: src/lavinmq.cr $(SOURCES) $(VIEW_TARGETS) lib $(JS) $(DOCS) $(LIBGC) $(GC_STAMP) | bin
+bin/lavinmq-debug: src/lavinmq.cr $(SOURCES) $(VIEW_TARGETS) lib $(JS) $(DOCS) $(LIBGC) | bin
 	crystal build $< -o $@ --debug $(CRYSTAL_FLAGS)
 
 bin/lavinmqctl: src/lavinmqctl.cr $(CTL_SOURCES) lib | bin
 	crystal build $< -o $@ -Dgc_none $(CRYSTAL_FLAGS)
 
-bin/lavinmqperf: src/lavinmqperf.cr $(PERF_SOURCES) lib $(LIBGC) $(GC_STAMP) | bin
+bin/lavinmqperf: src/lavinmqperf.cr $(PERF_SOURCES) lib $(LIBGC) | bin
 	crystal build $< -o $@ $(CRYSTAL_FLAGS)
 
-bin/stress: extras/stress.cr lib $(LIBGC) $(GC_STAMP) | bin
+bin/stress: extras/stress.cr lib $(LIBGC) | bin
 	crystal build $< -o $@ $(CRYSTAL_FLAGS)
 
 SHOVEL_TEST_SOURCES := $(shell find extras/shovel_test -name '*.cr' 2> /dev/null)
-bin/shovel-test: extras/shovel_test.cr $(SHOVEL_TEST_SOURCES) lib $(LIBGC) $(GC_STAMP) | bin
+bin/shovel-test: extras/shovel_test.cr $(SHOVEL_TEST_SOURCES) lib $(LIBGC) | bin
 	crystal build $< -o $@ $(CRYSTAL_FLAGS)
 
 ext/libgc.a: packaging/libgc/Makefile
