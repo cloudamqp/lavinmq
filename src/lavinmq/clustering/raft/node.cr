@@ -12,7 +12,8 @@ module LavinMQ::Clustering::Raft
   record Status, id : Int32, address : String, role : Role, term : Int64,
     leader : Int32?, membership : Membership?,
     match_index : Hash(Int32, Int64), last_index : Int64, caught_up : Set(Int32),
-    committed_isr : Set(Int32)?, leader_heard_ago : Time::Span? = nil do
+    committed_isr : Set(Int32)?, leader_heard_ago : Time::Span? = nil,
+    connected : Set(Int32) = Set(Int32).new do
     # The member a clustering id (base 36, as shown) or a cluster address refers to
     def resolve(ref : String) : Int32?
       members = addresses
@@ -60,6 +61,7 @@ module LavinMQ::Clustering::Raft
                 json.field "match_index", leading ? (me ? last_index : match_index[member]?) : nil
                 json.field "caught_up", leading ? (me || caught_up.includes?(member)) : nil
                 json.field "leader", member == leader
+                json.field "connected", connected.includes?(member)
               end
             end
           end
@@ -606,15 +608,19 @@ module LavinMQ::Clustering::Raft
     private def build_status : Status
       match_index = Hash(Int32, Int64).new
       caught_up = Set(Int32).new
-      if @core.role.leader?
-        @core.peers.each do |p|
-          match_index[p] = @core.match_index(p)
-          caught_up << p if @core.caught_up?(p)
-        end
+      connected = Set{@id}
+      leading = @core.role.leader?
+      @core.peers.each do |p|
+        # in_isr and caught_up stay true for a member that went down on an
+        # idle cluster, so the leader also requires a recent answer
+        connected << p if @core.connected?(p) && (!leading || @core.responsive?(p))
+        next unless leading
+        match_index[p] = @core.match_index(p)
+        caught_up << p if @core.caught_up?(p)
       end
       Status.new(@id, @address, @core.role, @core.term, @core.leader,
         @core.latest_membership, match_index,
-        @core.last_index, caught_up, @core.committed_isr, @core.leader_heard_ago(Time.instant))
+        @core.last_index, caught_up, @core.committed_isr, @core.leader_heard_ago(Time.instant), connected)
     end
 
     private def build_metrics : Metrics

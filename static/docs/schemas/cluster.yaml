@@ -44,6 +44,14 @@ member:
       description: Whether the member has caught up with the leader's Raft log.
     leader:
       type: boolean
+    connected:
+      type: boolean
+      description: >-
+        Whether the member has a cluster connection to the answering node and,
+        when that is the leader, has answered it within the election timeout.
+        Always true for the answering node itself. A member that goes down while
+        the cluster is idle stays `in_isr` and `caught_up` until the next write,
+        so also check this before restarting another node.
 AddClusterMemberRequestBody:
   type: object
   required:

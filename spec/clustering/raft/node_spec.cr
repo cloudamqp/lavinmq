@@ -335,6 +335,29 @@ describe Raft::Node do
     end
   end
 
+  it "reports a stopped member as not connected while it's still in the ISR" do
+    with_raft_cluster do |c|
+      c.propose_isr(Set{1, 2, 3})
+      # The view of whichever node leads now: leadership can move on its own
+      members = -> do
+        status = c.wait_for_leader.status
+        if status && status.role.leader?
+          JSON.parse(JSON.build { |j| status.to_json(j) })["members"].as_a
+        end
+      end
+      wait_for { members.call.try(&.all? { |m| m["connected"].as_bool && m["caught_up"].as_bool? }) }
+      leader = c.wait_for_leader
+      stopped = c.nodes.find! { |_, n| n != leader }[0]
+      c.stop(stopped)
+      wait_for do
+        if all = members.call
+          down = all.find! { |m| m["address"] == stopped }
+          !down["connected"].as_bool && down["in_isr"].as_bool && all.count(&.["connected"].as_bool) == 2
+        end
+      end
+    end
+  end
+
   it "reports the persisted membership and refuses changes on a follower" do
     with_raft_cluster do |c|
       c.propose_isr(Set{1, 2, 3})

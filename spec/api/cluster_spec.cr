@@ -82,6 +82,7 @@ describe LavinMQ::HTTP::ClusterController do
       members[0]["role"].as_s.should eq "voter"
       members[0]["leader"].as_bool.should be_true
       members[0]["caught_up"].as_bool.should be_true
+      members[0]["connected"].as_bool.should be_true
     end
   end
 
