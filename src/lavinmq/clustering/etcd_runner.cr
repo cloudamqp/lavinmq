@@ -14,9 +14,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   # A node outside the ISR deliberately releases its lease before exiting.
   @stepping_down = Atomic(Bool).new(false)
   @stop_signal = Channel(Nil).new
-  # The monitor may still be waiting for a leader or a secret when we win
-  # the election. Serialize its changes to replication and client routing
-  # with promotion and shutdown.
+  # Serialize monitor updates with promotion and shutdown.
   @follow_lock = Mutex.new
 
   def self.new(config : Config, client_listeners : ClientListeners)
@@ -110,9 +108,8 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     revoke.wait
   end
 
-  # A lease can expire while following, serving or draining for shutdown.
-  # Only a serving node can demote. During shutdown it must retain the
-  # lease until its last writes have been replicated.
+  # Only a serving node can demote. During shutdown keep the lease until the
+  # final writes replicate.
   private def watch_lease(lease : Etcd::Lease, startup_begun : BoolChannel, leadership_lost : Channel(Nil)) : Nil
     loop do
       lease.wait(1.hour) # blocks until the lease expires (raises Expired)
@@ -148,9 +145,8 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     Log.warn(exception: ex) { "Failed to release lease while stopping, it will expire on its own" }
   end
 
-  # The campaign waits on the current leader's key, so releasing our own
-  # lease cannot interrupt it. Run it in a separate fiber so shutdown can
-  # return once the lease watcher has finished.
+  # Releasing our lease can't interrupt a campaign waiting on another leader's
+  # key. Run it separately so it can't block shutdown.
   private def win_election : Bool
     result = Channel(Exception?).new(1)
     spawn(name: "Leader campaign") do
@@ -193,9 +189,8 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     end
   end
 
-  # On promotion, retire the monitor before holding connections so it
-  # cannot start forwarding again. Keep the client visible until it has
-  # finished writing files, even if another fiber is already closing it.
+  # Stop the monitor before holding connections to prevent renewed forwarding.
+  # Keep the client visible until its final file writes finish.
   private def stop_following(election_won : BoolChannel? = nil) : Nil
     client = @follow_lock.synchronize do
       election_won.try &.set(true)
@@ -256,9 +251,8 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     true
   end
 
-  # A lagging candidate can leave the ISR while queued in etcd. Check
-  # again after winning, before followers can sync from stale files and
-  # lose confirmed messages. On restart we wait to rejoin the ISR.
+  # A queued candidate can leave the ISR. Recheck after election to avoid
+  # serving stale files and losing confirmed messages.
   private def ensure_in_isr! : Nil
     isr = @coordinator.isr
     return if isr.nil? # no ISR recorded yet (fresh cluster)
@@ -295,9 +289,8 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     nil
   end
 
-  # Refuses state from the builtin backend that would be out of date: its own
-  # log, whose ISR would be stale if the cluster moved back to the builtin
-  # backend, and etcd's ISR from before a migration, see MIGRATED_ETCD_ISR
+  # Reject leftover Raft logs and etcd migration markers. Either could let a
+  # backend reuse a stale ISR.
   private def refuse_builtin_backend_state : Nil
     storage = Raft::Storage.new(@config.data_dir)
     if state = storage.load

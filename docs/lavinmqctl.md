@@ -103,15 +103,15 @@ Run `bootstrap_cluster` and `join_cluster` on the node being configured. Both us
 | `bootstrap_cluster [--use-existing-data]` | Create a cluster on exactly one pending node. Use `--use-existing-data` only when this node holds the authoritative copy of the broker data. |
 | `join_cluster <address> [--learner] [--timeout=<seconds>]` | Join through an existing member. Joining can overwrite local data. The node becomes a voter once synchronized unless you specify `--learner`. The timeout defaults to 60 seconds. Rerun to resume an interrupted join or [reconnect existing members](clustering.md#changing-a-nodes-address). |
 
-Run the following commands against the leader or use `--uri` with any node. Followers proxy requests to the leader. See [Changing the cluster membership](clustering.md#changing-the-cluster-membership).
+For membership changes and transfers, use the leader's control socket or `--uri` with any node. Followers forward management HTTP requests to the leader. See [Changing the cluster membership](clustering.md#changing-the-cluster-membership).
 
 | Command | Description |
 |---------|-------------|
-| `cluster_status` | Show the leader and the members: role, whether in the ISR, how far they have caught up (with the etcd backend: the followers) |
+| `cluster_status` | Show [cluster status](clustering.md#checking-cluster-status). Only the leader reports member progress. With etcd, list followers. |
 | `add_cluster_member <address>` | Add a running node, by its cluster address, as a non-voting learner |
-| `promote_cluster_member <address\|node_id>` | Make a learner that is in the ISR and has caught up a voter |
+| `promote_cluster_member <address\|node_id>` | Promote a learner once it joins the ISR and catches up with the Raft log. |
 | `remove_cluster_member <address\|node_id>` | Remove a node from the cluster |
-| `transfer_leadership [--target=<address\|node_id>] [--wait] [--timeout=<seconds>]` | Hand over leadership. `--wait` waits until the target is the serving leader, use `--uri` with a node that stays up |
+| `transfer_leadership [--target=<address\|node_id>] [--wait] [--timeout=<seconds>]` | Use `--wait` to wait until the target serves clients. With `--uri`, choose a node that stays up. |
 
 ### Server Control
 

@@ -351,10 +351,8 @@ module LavinMQ
         address = Replicator.plain_address(socket.remote_address.address)
         follower = Follower.new(socket, @data_dir, self)
         follower.authenticate!(@password, header)
-        # The follower forwards client connections from when it knows the
-        # leader, so their PROXY headers are trusted as soon as it has
-        # authenticated, before the full sync of another follower, under
-        # @sync_lock, can hold it up
+        # Trust PROXY headers immediately after authentication, before another
+        # follower's full sync can block this one on @sync_lock.
         add_follower_address(address)
         authenticated = true
         follower.accept!
@@ -605,21 +603,11 @@ module LavinMQ
         @file_index.lock { |_files, checksums| checksums.store }
       end
 
-      # Dispatch a replicated change to all synced followers, then commit a
-      # dirty ISR before returning. Every durable operation replicates its
-      # change before acknowledging it (definitions writes, JSON file
-      # replaces, segment deletes, publishes), so flushing here guarantees no
-      # operation is acknowledged while the ISR still lists a follower that
-      # disconnected before this change was dispatched — a leader crash right
-      # after the acknowledgment could otherwise elect that follower without
-      # the acknowledged change. The ISR write happens after the dispatch
-      # loop, so a coordinator failure can't abort a dispatch halfway and
-      # leave a hole in every follower's file, and flush_isr retries instead
-      # of raising into the publish path — the operation stalls, and if the
-      # coordinator stays unreachable the leader's lease expires. Once this
-      # node isn't the leader anymore it raises Coordinator::StaleLeadership,
-      # so the operation fails instead of being acknowledged, unless the
-      # broker is closing, see #broker_closing.
+      # Finish dispatch before flushing the ISR so coordinator failures cannot
+      # leave gaps in follower files. Commit removals before acknowledging to
+      # keep followers missing the write from winning an election.
+      # Retry while leader. On leadership loss raise StaleLeadership unless
+      # the broker is closing (see #broker_closing).
       private def each_follower(& : Follower -> Nil) : Nil
         # Nothing it replicates can be acknowledged, and the ISR may not be
         # ours to change anymore, e.g. the broker closing after leadership

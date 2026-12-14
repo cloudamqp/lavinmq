@@ -2,10 +2,8 @@ require "./raft/node"
 
 module LavinMQ
   module Clustering
-    # What an operator can do with a cluster that keeps its own membership,
-    # which the HTTP API's /api/cluster is served from, see
-    # HTTP::ClusterController. A clustering backend that has it returns it
-    # from Runner#cluster_admin.
+    # Membership and leadership operations exposed through /api/cluster by
+    # backends that manage their own membership.
     module ClusterAdmin
       # A leadership transfer that was accepted, to the member with the
       # clustering id `target`, in `term`
@@ -28,9 +26,8 @@ module LavinMQ
 
       abstract def remove_member(id : Int32) : Raft::MembershipError?
 
-      # Claims a leadership transfer to `target` (a clustering id or address),
-      # or to any member that can take over. Returns why not if it can't be
-      # done right now. An accepted transfer has to be followed by #schedule_transfer.
+      # Reserve a transfer to the given ID or address, or any eligible member.
+      # Call #schedule_transfer after accepting the request.
       abstract def request_transfer(target : String? = nil) : Transfer | String
 
       # Queue the accepted transfer after the HTTP response has been sent.

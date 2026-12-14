@@ -13,9 +13,8 @@ module LavinMQ
     # leads. Return once shutdown is under way, possibly before it completes.
     abstract def run(service : BrokerService) : Nil
 
-    # Close the broker while this node still owns its role so its final
-    # writes are replicated. Then relinquish leadership and close the
-    # replicator to store the checksums of the final broker state.
+    # Replicate final broker writes before relinquishing leadership, then close
+    # the replicator to save checksums.
     abstract def shutdown(service : BrokerService) : Nil
 
     # Cluster administration is available only with the builtin backend.

@@ -31,12 +31,8 @@ module LavinMQ::Clustering::Raft
       membership.try(&.addresses[id]?) || (@address if id == @id)
     end
 
-    # As served by /api/cluster. A node that isn't the leader only shows its
-    # own view (`local`): the leader it knows of, if any, and no progress.
-    # It knows of a new leader before that serves, `leader_serving` says
-    # whether it has seen it serving. Given *leader_serving*, it's the view
-    # of a node that doesn't serve, also of a leader that hasn't finished its
-    # startup, so it's never taken for the serving leader's answer.
+    # Only leaders report peer progress. In local responses, `leader_serving`
+    # distinguishes election from observed service.
     def to_json(json : JSON::Builder, leader_serving : Bool? = nil) : Nil
       leading = role.leader?
       json.object do
@@ -72,10 +68,8 @@ module LavinMQ::Clustering::Raft
     end
   end
 
-  # Counters and gauges for Prometheus, see Node#metrics. `peers` maps every
-  # other member to whether it's connected, `leader_contact` is zero on the
-  # leader and nil on a node that hasn't heard from one. `save_buckets` are
-  # per bucket of Node::SAVE_BUCKETS (not cumulative), plus one for slower saves.
+  # Prometheus metrics. Leader contact is zero on the leader and nil before
+  # first contact. Save buckets are noncumulative with a final overflow bucket.
   record Metrics, leader : Int32?, is_leader : Bool, term : Int64, leader_changes : UInt64,
     leader_contact : Time::Span?, proposals_pending : Int64, peers : Hash(Int32, Bool),
     isr_size : Int32?, save_buckets : Array(UInt64), save_count : UInt64, save_sum : Float64 do
@@ -122,10 +116,8 @@ module LavinMQ::Clustering::Raft
     end
   end
 
-  # Runs a Core in a single fiber: every message and request goes through
-  # @events, and the Core is ticked after each and at its next deadline, so
-  # it needs no locking. State is persisted before any message produced
-  # alongside it leaves the node (see Core#dirty?).
+  # One event loop owns Core and ticks it on events and deadlines. Persist dirty
+  # state before sending the corresponding messages.
   class Node
     Log = LavinMQ::Log.for "clustering.raft"
 
@@ -145,10 +137,9 @@ module LavinMQ::Clustering::Raft
     private alias Event = TransportEvent | Propose | ChangeMembership | Transfer | CheckTransfer | GetStatus | GetMetrics |
                           Bootstrap | Rediscover
 
-    # The role the broker can act on. An elected Raft leader must commit
-    # an entry in its term before it knows the current ISR and may serve.
-    # Include the term so losing and regaining leadership is observable
-    # even if the runner was busy throughout the intervening election.
+    # A leader may serve only after committing an entry in its term. Include the
+    # term so the runner can detect re-election even if it missed the
+    # intervening role change.
     record Lead, term : Int64
     record Follow, uri : String, term : Int64
     record NoLeader, term : Int64
@@ -182,22 +173,16 @@ module LavinMQ::Clustering::Raft
     @election_timeout : Time::Span
     @id : Int32
     @logged_trust_moved = false
-    # Metrics, only touched by the event loop
-    # The leader and term last counted as a leader change: the same node
-    # elected again in a later term is a change too
+    # Event-loop metrics count re-election in a new term as a leader change.
     @last_leader : Tuple(Int32, Int64)? = nil
     @leader_changes = 0_u64
     @save_buckets = Array(UInt64).new(SAVE_BUCKETS.size + 1, 0_u64)
     @save_count = 0_u64
     @save_sum = 0.0
 
-    # Raft (the event loop and the transport's connections) runs in an
-    # execution context of its own, a thread the broker's fibers don't run on.
-    # Otherwise a busy default context could delay heartbeats past the election
-    # timeout: followers would start elections and the leader would step down
-    # on losing its quorum, while it's only busy. The work in it is small, so
-    # one thread is enough. One for the process, as it can't be stopped: a
-    # node runs one per process, but specs run many.
+    # Isolate Raft from busy broker threads so heartbeats meet election
+    # deadlines. Execution contexts cannot be stopped, so nodes in the same
+    # process share one.
     @@execution_context : Fiber::ExecutionContext::Concurrent? = nil
     @@execution_context_lock = Mutex.new
 
@@ -205,9 +190,8 @@ module LavinMQ::Clustering::Raft
       @@execution_context_lock.synchronize { @@execution_context ||= Fiber::ExecutionContext::Concurrent.new("Raft") }
     end
 
-    # *state* must come from *storage* via Storage#load_or_create.
-    # Other nodes reach it at *address*, followers replicate from *uri*
-    # while it leads.
+    # Load *state* from *storage*. Raft uses *address* and followers use *uri*
+    # for replication.
     def initialize(@storage : Storage, *, state : HardState, @address : String, uri : String,
                    @election_timeout : Time::Span, heartbeat_interval : Time::Span)
       @id = state.node_id
@@ -355,9 +339,8 @@ module LavinMQ::Clustering::Raft
       JoinAction::Promote if promote && !action.promote?
     end
 
-    # A previous leader may have replicated AddLearner to us but lost it
-    # before commit. Retry only through a known peer and only while our
-    # admission is uncommitted. A removed member must stay removed.
+    # Retry an uncommitted admission through a known peer after leader loss.
+    # Never readmit a removed member this way.
     private def pending_admission?(peer_id : String) : Bool
       id = peer_id.to_i?(36) || return false
       @state_lock.synchronize do
@@ -417,10 +400,8 @@ module LavinMQ::Clustering::Raft
       end
     end
 
-    # Add the node at `address` as non-voting learner. It must be running, so
-    # its clustering id can be asked for. Each of the membership changes blocks
-    # until the change is committed and returns nil, or returns why it was
-    # refused (or lost, see MembershipError::Lost).
+    # Probe the running node for its ID before adding it as a learner.
+    # Membership changes return nil on commit or a MembershipError.
     def add_learner(address : String, expected_id : Int32? = nil) : MembershipError?
       return MembershipError::NotLeader unless leader?
       id = @transport.try(&.probe(address)) || return MembershipError::Unreachable
@@ -465,9 +446,7 @@ module LavinMQ::Clustering::Raft
       TransferRefusal::NotLeader
     end
 
-    # The cluster as this node sees it right now. Built on demand, in the
-    # event loop, so it's consistent. Nil when the node has stopped or
-    # doesn't answer in time, see #query.
+    # Read consistent state from the event loop. Nil on timeout or shutdown.
     def status : Status?
       reply = Channel(Status).new(1)
       query GetStatus.new(reply), reply
@@ -479,10 +458,8 @@ module LavinMQ::Clustering::Raft
       query GetMetrics.new(reply), reply
     end
 
-    # For readers that mustn't wait for the event loop when it's stuck, e.g.
-    # in an fsync: nil when the node has stopped or doesn't answer within a
-    # second. The second includes queueing the request, the queue fills up
-    # while it's stuck.
+    # Bound the entire query to one second, including queueing while the event
+    # loop is blocked in fsync.
     private def query(request : Event, reply : Channel(T)) : T? forall T
       deadline = Time.instant + 1.second
       select
@@ -553,10 +530,8 @@ module LavinMQ::Clustering::Raft
       @stopped.close
     end
 
-    # Handles what arrived while this fiber was busy, e.g. in an fsync, before
-    # the next tick: a leader stalled past the election timeout would
-    # otherwise step down with its followers' acks still queued. Bounded so
-    # ticks keep going under a steady stream. Returns false once closed.
+    # Process queued acks before ticking after a stall to avoid a spurious
+    # step-down. Limit the batch so ticks still run under load. False on close.
     private def handle_queued : Bool
       EVENT_QUEUE_SIZE.times do
         select
@@ -669,9 +644,7 @@ module LavinMQ::Clustering::Raft
       # Most events, like heartbeats and acks, change nothing published
       version = @core.version
       publish = version != @published_version
-      # Before sending: the transport drops what's sent to an address it
-      # doesn't connect to, and this step may have added one, e.g. a learner
-      # just added or the leader of a node joining the cluster
+      # Update peers first. The transport drops sends to unknown addresses.
       sync_transport if publish
       if transport = @transport
         @core.take_outbox.each do |(to, msg)|

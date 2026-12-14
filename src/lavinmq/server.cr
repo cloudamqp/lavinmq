@@ -114,11 +114,9 @@ module LavinMQ
       Log.debug { "Closing vhosts" }
       @vhosts.close
       @authenticator.cleanup
-      # Closing writes files too. Unless the followers have acked them, a
-      # leadership transfer target counts as behind once it disconnects to
-      # campaign, and is taken out of the ISR before it gets this node's vote.
-      # Nothing is acknowledged from here on, so the ISR isn't written: that
-      # would wait for a coordinator that may be unreachable.
+      # Wait for shutdown writes so the transfer target stays in the ISR when it
+      # disconnects to campaign. No confirms remain, so avoid an ISR update that
+      # could block on the coordinator.
       @replicator.try &.wait_for_acks(5.seconds)
     end
 

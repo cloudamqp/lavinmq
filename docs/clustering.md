@@ -33,7 +33,7 @@ chmod 600 /etc/lavinmq/clustering_password
 
 The password must be 1–255 bytes. An unreadable file prevents startup. The file takes precedence over `password`, `LAVINMQ_CLUSTERING_PASSWORD` and `--clustering-password`. Command-line secrets may appear in process listings.
 
-Replication, elections and membership changes use separate TCP connections on one cluster port (default `5679`). Allow other nodes to reach the host and port in `advertised_uri`. For port mappings, advertise the externally reachable port. Followers also use the advertised host to forward clients.
+Replication, elections and membership changes share one TCP port (default `5679`) over separate connections. Set `advertised_uri` to the host and port peers can reach, including any port mapping. Followers also use this host to forward clients.
 
 The listener uses `bind`, which defaults to loopback. Nodes sharing a host need distinct listener addresses or ports and separate control sockets. See [Configuration](configuration.md) for all options.
 
@@ -57,7 +57,7 @@ Once the first node serves clients, run this on each joining node, one at a time
 lavinmqctl join_cluster node1.example.com
 ```
 
-Give the cluster address of any member, including the port if nonstandard. The leader verifies the joining node at its advertised address, adds it as a learner and promotes it once it catches up. Use `--learner` to skip promotion or `--timeout=300` to extend the default 60-second timeout. Rerun the command to resume a pending promotion.
+Specify any member's address. Include the port if it differs from `5679`. The leader verifies the joining node at its advertised address, adds it as a learner and promotes it once caught up. Use `--learner` to skip promotion. If the 60-second timeout expires, rerun the command to resume or extend it with `--timeout=300`.
 
 **Use three or five voters for high availability.** A majority must be reachable to elect a leader or change the ISR. Two voters require both online. Three can tolerate one failure if an eligible voter remains in sync.
 
@@ -80,8 +80,8 @@ Start the nodes with the same endpoints and prefix. LavinMQ generates a shared r
 
 With the builtin backend, run `lavinmqctl cluster_status` on the node you want to inspect.
 
-- **Local control socket (default)**. A follower reports its own role, term, last known leader, committed membership and ISR, even while the leader is available. The response includes `"local": true`. If no leader has been heard from within the election timeout, the node reports no leader.
-- **Management HTTP**. With `--host` or `--uri`, the CLI requests `GET /api/cluster` over the management listener. Followers forward this connection to the leader. Only the leader reports how far each member has caught up. You can also get that information on the leader's control socket.
+- **Local control socket (default)**. A follower reports its own view (`"local": true`), including its role, term, leader, committed membership and ISR. It clears the leader after one election timeout without contact.
+- **Management HTTP**. With `--host` or `--uri`, followers forward `GET /api/cluster` to the leader. Only the leader reports replication progress for each member, also available on its control socket.
 
 Every Raft node exposes [election metrics](monitoring.md#clustering) even without a leader. Check `clustering.backend` in `GET /api/overview` or the `clustering_backend` label on `lavinmq_identity_info` to identify the backend. With etcd, `lavinmqctl cluster_status` lists followers using `/api/nodes`.
 
@@ -165,7 +165,7 @@ If most addresses change together, voters may lose contact. Pick an ISR voter an
 lavinmqctl join_cluster node1.example.com:5690
 ```
 
-Both voters must recognize each other's IDs. After three election timeouts without a leader, voters accept votes from known members at new addresses. The original majority requirement still applies. The command returns before the election completes. Check `lavinmqctl cluster_status` and repeat the command if a node restarts before the new addresses are committed.
+Voters must recognize each other's IDs. After three election timeouts without a leader, they count votes from known members at new addresses. The same majority is still required. The command returns before the election finishes. Check `lavinmqctl cluster_status` and repeat if a node restarts before the new addresses commit.
 
 ## Recovery
 
@@ -190,10 +190,15 @@ Plan for downtime while the leader restarts. Failover is unavailable until anoth
 1. Stop all followers, then the leader, so the former leader holds the latest data.
 2. Set `backend = builtin` and the same shared password on all nodes. Ensure every node can reach every other node on its cluster port. Keep etcd running and retain `etcd_endpoints` and `etcd_prefix`.
 3. Start the former leader and run `lavinmqctl bootstrap_cluster --use-existing-data`. LavinMQ does not check the etcd ISR, so make sure this is the node that led last.
-4. Once the former leader serves clients, start each follower and run `lavinmqctl join_cluster <former-leader-address>` on it, one at a time. Joining replaces the follower's local data with the leader's. The leader promotes the node to voter once it has caught up. If the command times out after 60 seconds, rerun it or pass `--timeout=300`.
+4. Once the former leader serves clients, start and [join each follower](#forming-a-cluster) in turn with `lavinmqctl join_cluster <former-leader-address>`. Joining replaces the follower's local data. Wait for promotion before joining the next follower.
 5. Verify that the new leader has replaced `{etcd_prefix}/isr` with a migration marker, then remove the etcd settings. The marker prevents nodes started with the etcd backend from trusting stale ISR data.
 
-To roll back, stop followers first and the leader last. Delete the marker (`etcdctl del lavinmq/isr` with the default prefix). Restore the etcd settings, set `backend = etcd` everywhere and delete `.raft_state` from each data directory to prevent reuse of stale coordination logs. Start the former leader and wait for its election before starting followers.
+To roll back to etcd, follow these steps in order.
+
+1. Stop followers first and the leader last.
+2. Delete the migration marker (`etcdctl del lavinmq/isr` with the default prefix).
+3. Restore the etcd settings and set `backend = etcd` on every node. Delete each node's `.raft_state` to prevent reuse of stale coordination logs.
+4. Start the former leader and wait for its election before starting followers.
 
 ## Clustering proxy
 

@@ -58,9 +58,8 @@ end
 
 private AMQP_START = "AMQP\u0000\u0000\t\u0001"
 
-# Sends *payload* and the AMQP protocol header through a follower's AMQP
-# port (AMQPS with *tls*) to a fake leader, returns what the leader got in
-# front of the AMQP protocol header, and the client's address
+# Send the payload and AMQP header through a follower to a fake leader. Return
+# the bytes preceding the header and the client's address.
 private def forward_through_follower(payload : Bytes, *, tls = false, trusted = "", &configure : LavinMQ::Config -> _)
   config = listener_config
   config.tcp_proxy_protocol = true

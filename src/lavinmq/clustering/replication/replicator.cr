@@ -32,10 +32,8 @@ module LavinMQ
       # definition changes via the DefinitionsStore).
       abstract def wait_for_followers : Nil
 
-      # Waits up to *timeout* for the in-sync followers to ack what has been
-      # replicated, without changing the ISR. For when nothing more is
-      # acknowledged, like a closing broker, which mustn't wait on the
-      # coordinator. False when they didn't in time.
+      # Wait for in-sync followers without updating the ISR. Shutdown mustn't
+      # block on the coordinator. Return false on timeout.
       def wait_for_acks(timeout : Time::Span) : Bool
         true
       end
@@ -67,18 +65,14 @@ module LavinMQ
 
       abstract def close
 
-      # Called as the broker starts to close. What it writes is still
-      # replicated, e.g. to a leadership transfer target, but from then on a
-      # write that finds leadership lost completes instead of raising
-      # Coordinator::StaleLeadership halfway through the close. Only
-      # #wait_for_followers acknowledges anything then, and it still raises.
+      # Continue replicating shutdown writes, but let them finish locally if
+      # leadership is lost. Only wait_for_followers can acknowledge them and
+      # still raises on loss.
       def broker_closing : Nil
       end
 
-      # Set for good once nothing can be acknowledged as replicated anymore:
-      # replication was closed, or the coordinator said this node isn't the
-      # leader. Writes still complete locally (the broker may be closing), but
-      # #wait_for_followers raises Coordinator::StaleLeadership from then on.
+      # Fencing is permanent. Local writes can finish, but wait_for_followers
+      # raises Coordinator::StaleLeadership.
       def fenced? : Bool
         false
       end

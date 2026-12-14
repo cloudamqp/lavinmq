@@ -4,9 +4,8 @@ require "./core"
 require "../../logger"
 
 module LavinMQ::Clustering::Raft
-  # Persists a HardState. The state is a handful of bytes (ISR entries are
-  # compacted on commit), so every save rewrites the whole file: write a temp
-  # file, fsync it, rename over the old one and fsync the directory.
+  # Rewrite the compacted HardState atomically. Fsync the temporary file before
+  # renaming it and the directory afterwards.
   class Storage
     Log = LavinMQ::Log.for "clustering.raft"
 
@@ -48,9 +47,7 @@ module LavinMQ::Clustering::Raft
       load || HardState.new(0, nil, 0, 0, nil, Array(Entry).new, nil, id || new_id).tap { |state| save(state) }
     end
 
-    # The clustering id is kept in the state, see HardState. Without a state
-    # the node is a new one, also when it was a member before: it can't tell
-    # which terms it voted in, so it mustn't vote again with that id.
+    # Without a voting record, assign a new ID to prevent double voting.
     private def new_id : Int32
       id = rand(Int32::MAX)
       Log.info do

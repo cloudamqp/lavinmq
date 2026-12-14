@@ -532,9 +532,7 @@ def spec_service_args : {LavinMQ::Config, LavinMQ::Runner, LavinMQ::ClientListen
   {config, spec_runner, LavinMQ::ClientListeners.new(config)}
 end
 
-# A service that runs a block when started, *on_finish_startup* once
-# clients are handed to it, *on_stop* when stopped and *on_close* when closed.
-# It has no servers to hand clients to.
+# A broker service with lifecycle callbacks and no client listeners.
 class SpecService < LavinMQ::BrokerService
   setter on_start : LavinMQ::Clustering::Replication::Replicator? -> Nil
   property on_finish_startup : Proc(Nil)? = nil

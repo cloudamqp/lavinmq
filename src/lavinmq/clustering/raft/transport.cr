@@ -17,9 +17,7 @@ module LavinMQ::Clustering::Raft
 
   alias TransportEvent = Message | Connected | Disconnected
 
-  # A one-shot RPC on the cluster port, independent of the Raft log
-  # protocol. Only Add may admit a new member. A retry of Promote must
-  # never add back a node removed while it was syncing.
+  # Only Add admits members. Retrying Promote cannot undo a removal.
   enum JoinAction : UInt8
     Add
     Discover
@@ -50,21 +48,13 @@ module LavinMQ::Clustering::Raft
     end
   end
 
-  # One outbound connection per peer carries this node's Raft messages.
-  # Replies arrive on the peer's own outbound connection. A join uses
-  # a separate request/response connection on the same port.
-  # Both sides authenticate with an HMAC keyed with the shared
-  # clustering password: the client over both sides' nonces and its own
-  # clustering id and address, the server over both nonces and its id, so
-  # something listening at a peer's address that doesn't know the password
-  # isn't taken for that peer.
-  #
-  # Only one address per clustering id may be connected at a time: a node
-  # moving to a new address is accepted once its old connections have closed
-  # (keepalive drops dead ones within seconds), a copy of a data dir running
-  # next to the original is refused while the original is connected.
-  #
-  # The challenge nonce distinguishes a connection to ourselves from a copied data directory.
+  # Each peer sends Raft messages over its own outbound connection. Joins use
+  # separate connections on the same port.
+  # Both peers authenticate their IDs and nonces with the cluster password. The
+  # client also signs its address. An outstanding local nonce identifies a
+  # self-connection.
+  # Allow one address per ID until all old connections close. Keepalive
+  # eventually releases a dead peer's address.
   class TCPTransport < Transport
     Log = LavinMQ::Log.for "clustering.raft.transport"
 
@@ -90,10 +80,8 @@ module LavinMQ::Clustering::Raft
     @inbound = Set(TCPSocket).new
     # Clustering ids connected to us: their address and number of connections
     @inbound_ids = Hash(Int32, Tuple(String, Int32)).new
-    # Held while an id is claimed or released and the change reported, so
-    # Connected and Disconnected are delivered in the order they happened.
-    # Not @lock: the handler can block until the node's event loop takes the
-    # event, and that loop takes @lock to send.
+    # Serialize claims and notifications to preserve event order. Holding @lock
+    # across the callback could deadlock the event loop when it sends.
     @claim_lock = Mutex.new
     # Nonces of the inbound handshakes in progress, see #authenticate_client
     @issued_nonces = Set(Bytes).new
@@ -144,9 +132,7 @@ module LavinMQ::Clustering::Raft
       end
     end
 
-    # Fibers are spawned through these methods so that each gets its own
-    # arguments. A block capturing the loop variable directly would see it
-    # reassigned by the next iteration before the fiber starts.
+    # Capture arguments per fiber before the next iteration reassigns them.
     private def spawn_outbound(peer : String, ch : Channel(Message)) : Nil
       spawn(name: "raft outbound #{peer}") { outbound_loop(peer, ch) }
     end
@@ -248,10 +234,8 @@ module LavinMQ::Clustering::Raft
       reported_self
     end
 
-    # The peer never writes after the handshake, so a read returns once it has
-    # closed the connection, e.g. when it restarted. Otherwise that would only
-    # be noticed by losing the next message, and the peer wouldn't see us as
-    # connected meanwhile.
+    # The peer sends nothing after authentication. Read to detect restarts
+    # without losing the next outbound message.
     private def watch_for_close(socket : TCPSocket) : Channel(Nil)
       closed = Channel(Nil).new
       socket.read_timeout = nil
@@ -326,9 +310,8 @@ module LavinMQ::Clustering::Raft
       raise ex
     end
 
-    # Registers a connection from `id` at `address`. Returns the address that
-    # holds the id instead when it's another one. The first connection of an
-    # id is reported as Connected, before any of its messages.
+    # Report Connected before the first message. Return the conflicting address
+    # if another peer holds this ID.
     private def claim(id : Int32, address : String) : String?
       @claim_lock.synchronize do
         first = false
@@ -474,9 +457,8 @@ module LavinMQ::Clustering::Raft
       end
     end
 
-    # Authenticate both the operation and its result (including redirects)
-    # against this connection's challenges. An ordinary Raft handshake cannot
-    # be repurposed as an admission or promotion request.
+    # Sign the join action and response, including redirects, so an ordinary
+    # handshake cannot authorize a membership change.
     def request_join(peer : String, action : JoinAction, remaining : Time::Span) : JoinResponse
       socket = connect(peer)
       socket.read_timeout = Math.min(remaining, 5.seconds)

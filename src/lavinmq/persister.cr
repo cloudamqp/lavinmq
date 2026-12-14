@@ -388,9 +388,8 @@ module LavinMQ
       begin
         replicator.try &.wait_for_followers
       rescue Clustering::Coordinator::StaleLeadership
-        # A new leader decides what's in sync now, so nothing waiting here
-        # can be confirmed. Clients see their connections closed when this
-        # node steps down, and resend what wasn't confirmed.
+        # After leadership loss only the new leader can confirm replication.
+        # Clients retry unconfirmed writes on reconnect.
         Log.warn { "Not the leader anymore, not confirming pending publishes" }
         discard(batch)
         return
@@ -409,11 +408,9 @@ module LavinMQ
       batch.waiters.each &.send(true)
     end
 
-    # Leadership was lost, so nothing in *batch* is durable on the in-sync
-    # followers: its waiters raise, and its emptied segments aren't unlinked,
-    # as what they were emptied into may not have reached the new leader. The
-    # full sync from the new leader settles them. The callers of #sync_marked
-    # are released, so that nothing waits for unlinks that won't happen.
+    # Fail waiters on leadership loss. Keep emptied segments because their
+    # replacements may be missing on the new leader. Full sync reconciles them.
+    # Release #sync_marked callers so they don't wait for skipped unlinks.
     private def discard(batch : Batch) : Nil
       batch.waiters.each &.close
       batch.unlinks.each do |unlink|

@@ -7,10 +7,8 @@ module LavinMQ::Clustering::Raft
     Leader
   end
 
-  # What must be on disk before any message produced alongside it is sent.
-  # With the node's clustering id, so the votes can't be lost while the id
-  # is kept: a node without them is a new node, with an id of its own, and
-  # can't vote twice in a term.
+  # Persist before sending messages. Keeping the node ID with its vote
+  # prevents a node that lost its vote from voting twice in one term.
   record HardState, term : Int64, voted_for : Int32?,
     snapshot_index : Int64, snapshot_term : Int64, snapshot_isr : Set(Int32)?,
     entries : Array(Entry), snapshot_membership : Membership?, node_id : Int32
@@ -18,30 +16,26 @@ module LavinMQ::Clustering::Raft
   enum TransferResult
     # TimeoutNow was sent to the target
     Sent
-    # The target is behind, TimeoutNow is sent when it has caught up
+    # Send TimeoutNow once the target catches up.
     Pending
     NotLeader
     # See TransferRefusal for why
     NotEligible
   end
 
-  # Why a leadership transfer can't be done, see Core#transfer_check
+  # Why Core#transfer_check refused a leadership transfer.
   enum TransferRefusal
     NotLeader
-    # The leader hasn't committed an entry in its term, so it doesn't know
-    # the latest ISR
+    # The leader needs a commit in its term to know the latest committed ISR.
     NotServing
     IsLeader
     NotMember
     NotVoter
     NotInIsr
-    # Hasn't answered the leader within the election timeout, or isn't
-    # connected from where the membership lists it
+    # No reply within the election timeout or connected at the wrong address.
     Unresponsive
-    # Without a target: no voter is eligible
     NoEligibleVoter
 
-    # *target* as the transfer was requested to it
     def message(target : String?) : String
       case self
       in NotLeader       then "This node is not the leader"
@@ -58,9 +52,7 @@ module LavinMQ::Clustering::Raft
 
   enum MembershipError
     NotLeader
-    # The leader hasn't committed an entry in its term yet
     NotServing
-    # Another membership change isn't committed yet
     Pending
     AlreadyMember
     NotLearner
@@ -69,10 +61,9 @@ module LavinMQ::Clustering::Raft
     NotInIsr
     NotCaughtUp
     AddressInUse
-    # The node couldn't be reached to learn its clustering id
+    # Couldn't probe the node for its clustering ID.
     Unreachable
-    # Leadership was lost before the change was committed, it may still be
-    # committed by the next leader
+    # The next leader may still commit the change.
     Lost
 
     def message : String
@@ -93,77 +84,48 @@ module LavinMQ::Clustering::Raft
     end
   end
 
-  # One single-server membership change, see Core#propose_membership.
   enum MembershipChange
     AddLearner
     Promote
     Remove
   end
 
-  # Raft (leader election + log replication) over a state machine holding
-  # only the ISR. Pure: no IO, fibers or clocks, time is passed in. The
-  # owner feeds it messages and ticks, then must persist `hard_state` when
-  # `dirty?` and only after that send the `outbox`.
+  # Raft state machine for cluster membership and the in-sync replica set
+  # (ISR). The caller supplies messages and time. When `dirty?`, persist
+  # `hard_state` before sending anything from `outbox`.
   #
-  # Deviations from textbook Raft, all to fit LavinMQ:
-  # - A vote (and pre-vote) is only granted to a candidate listed in the
-  #   voter's latest ISR, so a node lacking confirmed messages can never
-  #   lead. Any committed ISR is on a majority, which every winner needs
-  #   votes from. A voter whose log is behind the candidate's doesn't judge
-  #   it by its own, older ISR: the candidate has every entry the voter has,
-  #   and is in the ISR of its own log or it wouldn't campaign. Otherwise a
-  #   lagging voter and the only in-sync node could refuse each other forever.
-  # - Only an explicit bootstrap creates the first voter. A node without
-  #   membership waits to be added as a learner, even if it knows peers.
-  # - Membership changes one server at a time (Raft dissertation §4.1): add as
-  #   learner (not counted), promote (one more voter), remove. The latest
-  #   membership entry in the log is in effect as soon as it's appended, so
-  #   truncating it reverts it, and the leader only has one uncommitted change
-  #   at a time, and only once its term's no-op is committed. Removing a node
-  #   also takes it out of the ISR in the same entry, so a removed node that
-  #   missed the entry still can't win a vote.
-  # - Nodes are known by clustering id, their addresses are data in the
-  #   membership. A voter only counts (acks, votes, candidacy) while it's
-  #   connected from the address the membership lists for it. When it shows
-  #   up elsewhere the leader makes it a learner at the new address, a
-  #   single-server removal, and promotes it back once it's in the ISR and
-  #   caught up. So a copied data dir running next to the original is never
-  #   counted as the same voter twice. When most voters move at once no
-  #   leader can do that, so after MOVED_TRUST_AFTER election timeouts
-  #   without a leader the voters count each other wherever they are, and
-  #   the leader elected records the new addresses. That trusts that a node
-  #   at a new address is a move and not a copy running next to the original.
-  # - Pre-vote, so a node rejoining after a partition doesn't inflate the
-  #   term and depose a healthy leader.
-  # - Leader stickiness: votes are refused while a leader was heard from
-  #   within the minimum election timeout, and a leader steps down when it
-  #   hasn't heard from a majority for that long (check-quorum). Together
-  #   they bound how long a deposed leader can believe it still leads.
+  # Only bootstrap creates the first voter. Other nodes join as learners.
+  # Votes and pre-votes require the candidate to be in the voter's latest
+  # ISR, unless the candidate's log is ahead: then the voter's ISR is out of
+  # date. Leaders step down if they lose contact with a majority.
+  #
+  # After committing its term's no-op, the leader changes membership one
+  # node at a time. Changes take effect on append and revert on truncation.
+  # Removing a member also removes it from the ISR in the same entry.
+  #
+  # Voters normally count only at their registered address. A moved voter
+  # rejoins as a learner until caught up and in sync. After `MOVED_TRUST_AFTER`
+  # election timeouts without a leader, voters trust known IDs at new
+  # addresses to recover quorum. This assumes a move, not a copied data dir.
   class Core
     private record Departing, index : Int64, deadline : Time::Instant, address : String
-    # Everything committed, see #commit_to: the log up to and including
-    # `index`, folded into the ISR and membership it ended with
+    # Committed ISR and membership through `index`, updated by #commit_to.
     private record Snapshot, index : Int64, term : Int64, isr : Set(Int32)?, membership : Membership?
 
-    # What the leader knows about a peer
     private class Progress
-      # The next entry to send it
       property next_index : Int64
-      # The last entry it's known to have
+      # Last entry the peer is known to have.
       property match_index = 0i64
-      # When it last acked this leader, or since when this leader has
-      # counted it: check-quorum gives it an election timeout from then
+      # Check-quorum gives new peers one election timeout to reply.
       property last_ack : Time::Instant
-      # When it last answered this leader, unlike last_ack never seeded
+      # Actual last reply, never seeded like last_ack.
       property answered : Time::Instant? = nil
 
       def initialize(@next_index : Int64, @last_ack : Time::Instant)
       end
     end
 
-    # Election timeouts without a leader before voters at new addresses are
-    # trusted, see at_home?. Long enough that a normal election has had
-    # every chance to finish first.
+    # Allow time for a normal election before trusting moved voters.
     MOVED_TRUST_AFTER = 3
 
     getter id : Int32
@@ -174,31 +136,24 @@ module LavinMQ::Clustering::Raft
     getter leader : Int32? = nil
     getter leader_uri : String? = nil
     @outbox = Array(Tuple(Int32, Message)).new
-    # The state changed in a way that must be saved before any message
-    # produced alongside it leaves the node
+    # Persist hard_state before sending the outbox.
     getter? dirty = false
-    # Only committed entries were folded into the snapshot since the last
-    # save. They were saved when appended and a majority has them, so a node
-    # that crashes before saving this just finds them uncommitted, and they
-    # can't be lost: nothing has to wait for it.
+    # Snapshot updates can wait. The entries are already durable on a
+    # majority and may reappear as uncommitted after a crash.
     getter? unsaved_commit = false
 
     @snapshot = Snapshot.new(0i64, 0i64, nil, nil)
     @entries = Array(Entry).new
     @discovered = Hash(Int32, String).new
-    # Peers connected to us right now, with the address they advertise
+    # Advertised addresses of connected peers.
     @live = Hash(Int32, String).new
-    # Everyone but ourselves that the latest membership lists, voters and learners
     @peers = Array(Int32).new
     @voters = Set(Int32).new
-    # A leadership transfer under way, to *peer*, given up at *deadline*
     private record PendingTransfer, peer : Int32, deadline : Time::Instant
     @transfer_target : PendingTransfer? = nil
-    # Until when the target of a TimeoutNow may be campaigning. An entry
-    # appended meanwhile leaves its log behind, so the others refuse it.
+    # New entries could make the campaigning target's log stale.
     @timeout_now_until : Time::Instant? = nil
-    # Nodes this leader removed that haven't acked the removal yet. Without
-    # that they'd never find out and keep waiting for a leader.
+    # Keep notifying removed nodes until they acknowledge removal or time out.
     @departing = Hash(Int32, Departing).new
     @now : Time::Instant
     @votes = Set(Int32).new
@@ -209,19 +164,14 @@ module LavinMQ::Clustering::Raft
     @election_deadline : Time::Instant
     @heartbeat_due : Time::Instant
     @last_heard_leader : Time::Instant? = nil
-    # When this node last stopped having a leader: startup, or stepping
-    # down. With @last_heard_leader it says how long we've been without one.
+    # Startup or last step-down, whichever came later.
     @leaderless_since : Time::Instant
-    # Set after MOVED_TRUST_AFTER election timeouts without a leader: voters
-    # at other addresses than the membership lists are counted and a moved
-    # node campaigns, see at_home?. Cleared on hearing from a leader, and by
-    # a leader once it has recorded the new addresses.
+    # Allow moved voters to campaign and count toward quorum until we hear
+    # from a leader or record the new addresses ourselves.
     @trust_moved = false
 
-    # Bumped whenever something the owner publishes or connects to may have
-    # changed (role, term, leader, log, commit, membership, peers and their
-    # addresses), so it can skip that work for
-    # the many events, like heartbeats and acks, that change none of it
+    # Lets the owner skip publishing state and updating connections when
+    # a heartbeat or ack changes neither.
     getter version = 0u64
 
     def initialize(@id : Int32, @address : String, @uri : String,
@@ -270,8 +220,6 @@ module LavinMQ::Clustering::Raft
       @snapshot.isr
     end
 
-    # Committed entries are folded into the snapshot right away, see
-    # #commit_to, so the snapshot is everything that's committed
     def commit_index : Int64
       @snapshot.index
     end
@@ -280,8 +228,7 @@ module LavinMQ::Clustering::Raft
       @snapshot.isr
     end
 
-    # The membership of the latest entry in the log, committed or not. It's
-    # Nil until bootstrapped or admitted by a leader.
+    # Latest membership, including pending changes. Nil until bootstrap or admission.
     def latest_membership : Membership?
       @entries.reverse_each { |e| e.membership.try { |m| return m } }
       @snapshot.membership
@@ -291,7 +238,7 @@ module LavinMQ::Clustering::Raft
       @snapshot.membership
     end
 
-    # Everyone but ourselves in the latest membership, learners included
+    # Other voters and learners in the latest membership.
     def peers : Array(Int32)
       @peers
     end
@@ -300,7 +247,7 @@ module LavinMQ::Clustering::Raft
       @live.has_key?(id)
     end
 
-    # Removed nodes that are still being told so
+    # Removed nodes still awaiting notification.
     def departing : Array(Int32)
       @departing.keys
     end
@@ -313,24 +260,20 @@ module LavinMQ::Clustering::Raft
       @voters.includes?(id)
     end
 
-    # The address the membership lists for this voter when it has moved
-    # since. It doesn't campaign until a leader has made it a learner at its
-    # new address, which takes a quorum of voters at their listed addresses.
+    # This voter's registered address if it has moved.
     def moved_from : String?
       return unless @voters.includes?(@id)
       listed = latest_membership.try(&.addresses[@id]?) || return
       listed unless listed == @address
     end
 
-    # How long ago a follower last heard from the leader, also after it has
-    # forgotten it.
+    # Time since last leader contact, even after forgetting the leader.
     def leader_heard_ago(now : Time::Instant) : Time::Span?
       return if @role.leader?
       @last_heard_leader.try { |heard| now - heard }
     end
 
-    # How long this node has been without a leader: since it last heard from
-    # one, started, or stepped down, whichever is latest.
+    # Time since the latest of startup, step-down or leader contact.
     def leaderless_for(now : Time::Instant) : Time::Span
       return Time::Span.zero if @role.leader?
       now - leaderless_start
@@ -342,36 +285,27 @@ module LavinMQ::Clustering::Raft
       since
     end
 
-    # Whether voters at other addresses than the membership lists are being
-    # counted, because there has been no leader for a long time.
     def trusting_moved? : Bool
       @trust_moved
     end
 
-    # Whether a peer has answered this leader within the election timeout,
-    # i.e. is up and reachable.
+    # Whether the peer replied within the election timeout.
     def responsive?(id : Int32) : Bool
       return false unless @role.leader?
       answered = @progress[id]?.try(&.answered) || return false
       @now - answered < @election_timeout
     end
 
-    # Followers that lag at most this far behind the leader's log count as
-    # caught up.
     def caught_up?(id : Int32) : Bool
       @role.leader? && match_index(id) >= last_index
     end
 
-    # Where to send to a node: where it's connected from, else where the
-    # membership or a pending removal says it is.
     def address_of(id : Int32) : String?
       @live[id]? || latest_membership.try(&.addresses[id]?) || @departing[id]?.try(&.address)
     end
 
-    # The addresses to keep connections to: every member, the nodes being told
-    # they were removed, the leader even if we don't know yet that it's a
-    # member (a node joining with an empty log can only answer the leader that
-    # way), and addresses supplied by join_cluster for known peers.
+    # Keep a route to the leader even before a joining node has a membership
+    # entry, so it can reply with an empty log.
     def connect_to : Set(String)
       addrs = Set(String).new
       @peers.each { |p| address_of(p).try { |a| addrs << a } }
@@ -382,8 +316,8 @@ module LavinMQ::Clustering::Raft
       addrs
     end
 
-    # A discovery address only tells the transport where to dial. A peer
-    # must connect back before its address can be used for Raft messages.
+    # Discovery only tells us where to dial. Wait for a connection back
+    # before routing Raft messages to that address.
     def rediscover(id : Int32, address : String) : Bool
       m = latest_membership
       return false unless m && m.includes?(@id) && @peers.includes?(id)
@@ -393,9 +327,7 @@ module LavinMQ::Clustering::Raft
       true
     end
 
-    # A peer connected to us, advertising `address`. Every message from it
-    # arrives over such a connection, and only one address per id is
-    # connected at a time.
+    # The transport allows only one connected address per peer ID.
     def connected(id : Int32, address : String, now : Time::Instant) : Nil
       @now = now
       return if id == @id
@@ -411,8 +343,7 @@ module LavinMQ::Clustering::Raft
       changed
     end
 
-    # Start a new cluster exactly once. Never reset a node that has heard
-    # from a leader or persisted any election state, even after removal.
+    # Bootstrap only a fresh node. Removal never makes a node fresh again.
     def bootstrap(now : Time::Instant) : Bool
       return false if @term > 0 || @voted_for || last_index > 0 || latest_membership || @leader
       @now = now
@@ -422,8 +353,7 @@ module LavinMQ::Clustering::Raft
       true
     end
 
-    # Leader whose no-op of this term is committed, i.e. it has applied every
-    # entry committed by earlier leaders and may act on the ISR.
+    # Committing this term's no-op makes the ISR safe to act on.
     def serving_leader? : Bool
       @role.leader? && @snapshot.index >= @term_start_index
     end
@@ -432,9 +362,8 @@ module LavinMQ::Clustering::Raft
       @voters.size // 2 + 1
     end
 
-    # Append an ISR change. Returns its index, or nil when not the leader.
-    # It's committed once `commit_index` reaches the index while still leader
-    # in the same term. Nodes that were removed from the cluster stay out.
+    # Append an ISR change excluding removed nodes. A leader can confirm it
+    # when commit_index reaches the returned index in the same term.
     def propose(isr : Set(Int32), now : Time::Instant) : Int64?
       return unless @role.leader?
       @now = now
@@ -447,12 +376,9 @@ module LavinMQ::Clustering::Raft
       last_index
     end
 
-    # Append a single-server membership change. Returns its index, or why it
-    # was refused. It's committed once `commit_index` reaches the index while
-    # still leader in the same term. Only one change can be in flight, and only
-    # once the leader has committed an entry in its term, otherwise two leaders
-    # could each add a server and form disjoint majorities.
-    # A learner is added with the address to reach it at.
+    # Return the change's log index or the reason for refusal. As with
+    # #propose, confirm only in the same term. Serialize changes after the
+    # term's first commit so successive leaders can't form disjoint majorities.
     # ameba:disable Metrics/CyclomaticComplexity
     def propose_membership(change : MembershipChange, id : Int32, now : Time::Instant,
                            address : String? = nil) : Int64 | MembershipError
@@ -540,13 +466,11 @@ module LavinMQ::Clustering::Raft
       !@trust_moved && !latest_membership.nil?
     end
 
-    # When #tick has something to do next. Nothing changes on its own before
-    # then, so a caller can sleep until it unless a message or request comes.
+    # The caller can sleep until this deadline unless it receives input.
     def next_deadline(now : Time::Instant) : Time::Instant
       if @role.leader?
         deadline = @heartbeat_due
-        # Check-quorum: the earliest counted ack to expire, no later than
-        # the quorum can be lost
+        # Recheck quorum when the earliest counted ack expires.
         @peers.each do |p|
           next unless counted?(p)
           expires = (@progress[p]? || next).last_ack + @election_timeout
@@ -564,9 +488,8 @@ module LavinMQ::Clustering::Raft
       deadline
     end
 
-    # Hand leadership to `target`, a voter in the ISR, or without one to any
-    # fully caught up such peer. A target that's behind gets TimeoutNow as soon
-    # as it has caught up, but no later than an election timeout from now.
+    # Wait up to one election timeout for the selected voter to catch up
+    # before sending TimeoutNow.
     def transfer_leadership(target : Int32? = nil) : TransferResult
       case peer = transfer_check(target)
       in TransferRefusal
@@ -584,9 +507,8 @@ module LavinMQ::Clustering::Raft
       end
     end
 
-    # Who #transfer_leadership would hand leadership to, or why it can't,
-    # without doing it. The target must be a voter in the ISR that answers
-    # this leader. Without one, a fully caught up such voter is preferred.
+    # Check eligibility without starting a transfer. Prefer a caught-up
+    # ISR voter when no target is specified.
     def transfer_check(target : Int32? = nil) : Int32 | TransferRefusal
       return TransferRefusal::NotLeader unless @role.leader?
       return TransferRefusal::NotServing unless serving_leader?
@@ -600,9 +522,7 @@ module LavinMQ::Clustering::Raft
       end
     end
 
-    # True while a proposal would hold back the target of a transfer, see
-    # #propose. Leaders stop taking proposals then, until the transfer is
-    # given up an election timeout later.
+    # Pause proposals while the target campaigns after TimeoutNow.
     def transferring?(now : Time::Instant) : Bool
       if t = @timeout_now_until
         @role.leader? && now < t
@@ -646,8 +566,7 @@ module LavinMQ::Clustering::Raft
       sticky = !msg.transfer && leader_recent?(now)
       if msg.pre_vote
         granted = msg.term > @term && !sticky && eligible
-        # A refusal carries our term, a candidate behind it adopts it rather
-        # than asking again for a term nobody grants
+        # Return our term so a stale candidate can advance.
         send msg.from, VoteResponse.new(@id, granted ? msg.term : @term, granted, pre_vote: true)
       else
         handle_vote(msg, eligible, sticky, now)
@@ -709,7 +628,6 @@ module LavinMQ::Clustering::Raft
         return
       end
       if msg.prev_index >= @snapshot.index && term_at(msg.prev_index) != msg.prev_term
-        # Conflicting entries are never committed, drop them
         truncate_from(msg.prev_index)
         send msg.from, AppendResponse.new(@id, @term, false, msg.prev_index - 1)
         return
@@ -732,10 +650,9 @@ module LavinMQ::Clustering::Raft
       send msg.from, AppendResponse.new(@id, @term, true, msg.index)
     end
 
-    # Adopts a voter's log when it's more up to date than ours. That never
-    # drops a committed entry: a log with a later last term holds every entry
-    # committed before that term, one with the same last term extends ours.
-    # Cancel any election or pre-vote started under the previous log and membership.
+    # A newer log preserves committed entries. A later term contains them,
+    # and a longer log in the same last term extends ours. Cancel campaigns
+    # based on the old log and membership.
     private def handle_catch_up(msg : CatchUp, now : Time::Instant) : Nil
       become_follower(msg.term, nil) if msg.term > @term
       return unless @voters.includes?(msg.from)
@@ -752,8 +669,7 @@ module LavinMQ::Clustering::Raft
       return if index <= @snapshot.index
       changed
       if index <= last_index && term_at(index) == term
-        # The entries after it stay: the leader resends its snapshot while
-        # entries past it may already be here, and acked
+        # A resent snapshot may precede entries we've already acknowledged.
         @entries = @entries[(index - @snapshot.index).to_i..]
       else
         @entries.clear
@@ -782,9 +698,9 @@ module LavinMQ::Clustering::Raft
         return
       end
       return unless @role.leader? && msg.term == @term
-      # Its acks, also stale ones later, mustn't count as that member's
+      # Ignore acks from a different address, including delayed replies.
       return unless at_home?(msg.from)
-      # Not a peer, nor departing: removed, and has been told so
+      # Removed peers can still acknowledge their removal.
       progress = @progress[msg.from]? || return
       progress.last_ack = progress.answered = now
       if msg.success
@@ -828,15 +744,13 @@ module LavinMQ::Clustering::Raft
 
     private def may_campaign? : Bool
       return false unless @voters.includes?(@id)
-      # At a new address the leader first has to make us a learner here,
-      # unless there has been no leader to do so for a long time
+      # A moved voter normally waits for the leader to relocate it.
       return false if moved_from && !@trust_moved
       in_isr?(latest_isr, @id)
     end
 
-    # Not heard from for an election timeout, so it's likely gone. Followers
-    # in a minority would otherwise keep reporting and forwarding to it, as
-    # they can't elect a new one.
+    # Stop minority followers from forwarding to a lost leader even when
+    # they can't elect a replacement.
     private def forget_leader : Nil
       return if @leader.nil?
       @leader = nil
@@ -889,8 +803,8 @@ module LavinMQ::Clustering::Raft
       end
       if @role.leader?
         @leaderless_since = @now
-        # The deadline is from before it led. It waits an election timeout
-        # like any follower, or it would campaign against whoever deposed it
+        # Reset the pre-leadership deadline to avoid immediately campaigning
+        # against the new leader.
         @election_deadline = @now + randomized_election_timeout
       end
       @role = Role::Follower
@@ -915,12 +829,9 @@ module LavinMQ::Clustering::Raft
       membership = if latest_membership.nil?
                      Membership.new(Set{@id}, Set(Int32).new, {@id => @address})
                    elsif @trust_moved && !membership_pending?
-                     # Elected by counting voters at new addresses: record them
-                     # in the first entry, so everyone is at home again and the
-                     # normal rules apply from here on. Not on top of a change
-                     # the previous leader left uncommitted, one at a time:
-                     # then the trust lasts until that is committed, see
-                     # #manage_membership
+                     # Record new addresses in the first entry unless a prior
+                     # change is pending. In that case #manage_membership
+                     # finishes recovery after it commits.
                      moved_addresses_membership
                    end
       @trust_moved = false unless membership_pending?
@@ -944,9 +855,7 @@ module LavinMQ::Clustering::Raft
       !@leader.nil? && !heard.nil? && now - heard < @election_timeout
     end
 
-    # Leader housekeeping that is itself a membership change, so one at a
-    # time: make a member that connected from a new address a learner there,
-    # promote such a relocated member back once it's eligible.
+    # Relocate one member at a time and promote it again once eligible.
     private def manage_membership : Nil
       return if !serving_leader? || membership_pending?
       m = latest_membership || return
@@ -968,9 +877,8 @@ module LavinMQ::Clustering::Raft
       end
     end
 
-    # Demoting a voter is a single-server removal, so a majority of the old
-    # voters always overlaps one of the new, even if the node at the old
-    # address is still running from a copy of the data dir.
+    # Demoting one voter preserves quorum overlap even if a copy of the
+    # data directory is still running at the old address.
     private def relocate(m : Membership, id : Int32, address : String) : Nil
       voters = m.voters.dup
       learners = m.learners.dup
@@ -984,8 +892,7 @@ module LavinMQ::Clustering::Raft
       append_membership Membership.new(voters, learners, addresses, relocated)
     end
 
-    # The membership with the current addresses of this node and of the
-    # connected members, roles unchanged. Nil when nothing has moved.
+    # Update addresses without changing roles. Nil if none moved.
     private def moved_addresses_membership : Membership?
       m = latest_membership || return
       addresses = m.addresses.dup
@@ -1005,12 +912,8 @@ module LavinMQ::Clustering::Raft
       @entries.any?(&.membership)
     end
 
-    # Only count a member at its recorded address.
-    # Not being connected right now is fine: messages
-    # only arrive over a connection, and a peer that restarted may not have
-    # reconnected to us yet. Non-members, like a removed node acking its
-    # removal, have no address to be at. After a long time without a leader
-    # everyone counts, see @trust_moved.
+    # Reject only known address mismatches outside recovery. A restarting
+    # peer may not have reconnected, and a removed peer can still ack removal.
     private def at_home?(id : Int32) : Bool
       return true if id == @id || @trust_moved
       address = @live[id]? || return true
@@ -1050,17 +953,15 @@ module LavinMQ::Clustering::Raft
       @peers.select { |p| @voters.includes?(p) }
     end
 
-    # Whether a peer is a voter whose acks count
     private def counted?(peer : Int32) : Bool
       @voters.includes?(peer) && at_home?(peer)
     end
 
-    # Our own vote, if we're a voter
     private def self_vote : Int32
       @voters.includes?(@id) ? 1 : 0
     end
 
-    # Recompute who we talk to and who counts after the log or snapshot changed.
+    # Rebuild peer and voter sets after a log or snapshot change.
     private def refresh_membership : Nil
       if m = latest_membership
         @voters = m.voters.dup
@@ -1072,7 +973,7 @@ module LavinMQ::Clustering::Raft
         @peers.clear
       end
       changed
-      # Forget what we knew about peers that left, they may come back as new
+      # Forget departed peers so they can rejoin as new nodes.
       @progress.reject! { |p, _| !tracked?(p) }
       @peers.each { |p| @progress[p] ||= Progress.new(last_index + 1, @now) }
     end
@@ -1102,8 +1003,7 @@ module LavinMQ::Clustering::Raft
       end
     end
 
-    # Committed entries are folded into the snapshot right away: the state is
-    # a single ISR, so there's nothing to gain from keeping them.
+    # Fold committed entries into the ISR and membership snapshot immediately.
     private def commit_to(index : Int64) : Nil
       return if index <= @snapshot.index
       isr = @snapshot.isr

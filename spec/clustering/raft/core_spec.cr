@@ -3,11 +3,8 @@ require "../../../src/lavinmq/clustering/raft/core"
 
 private alias Raft = LavinMQ::Clustering::Raft
 
-# Deterministic network of Cores: a fake clock, delivery in send order, and
-# nodes that can be cut off or crashed. A crashed node restarts from its
-# last persisted HardState, like the real Node does. Node n has clustering
-# id n and address "nN", and every running node is connected to every other
-# one, like through the transport.
+# Simulate ordered delivery and a fake clock. Node N has ID N and address
+# "nN". Crashed nodes restart from the last persisted HardState.
 private class SimCluster
   ELECTION  = 100.milliseconds
   HEARTBEAT = 20.milliseconds

@@ -9,11 +9,8 @@ require "./bool_channel"
 require "./clustering/replication/client"
 
 module LavinMQ
-  # The client ports (AMQP, MQTT and HTTP, with TLS and on unix sockets),
-  # bound once for the process. What they accept goes one route at a time:
-  # to this node's protocol servers while it serves (#serve), to the leader while it
-  # follows (#forward), so a client can connect to any node, and otherwise
-  # it waits in the listen backlog (#hold). The runner chooses the route.
+  # Bind once. The runner serves locally (#serve), forwards to the leader
+  # (#forward), or leaves connections in the backlog (#hold).
   class ClientListeners
     Log = LavinMQ::Log.for "listeners"
 
@@ -23,12 +20,9 @@ module LavinMQ
       HTTP
     end
 
-    # It's forwarded to the leader's port for *target_protocol* ("amqp",
-    # "amqps" etc, see Clustering::Replication::Client::Leader), or to *target_port*, this
-    # node's own port for it, if the leader doesn't advertise it. Nil when
-    # there is no such port (a unix socket without the plain TCP port). With
-    # *tls_passthrough* TLS is forwarded unterminated, to the leader's TLS
-    # port, as there's no plain one to forward the plaintext to.
+    # Prefer the leader's advertised port for *target_protocol*. Fall back to
+    # the local TCP port, which may be nil for a Unix socket. Pass TLS through
+    # when no plaintext port is available.
     record Listener, kind : Kind, server : Socket::Server, address : String,
       tls : OpenSSL::SSL::Context::Server?, target_port : Int32?, tls_passthrough : Bool = false do
       def target_protocol : String
@@ -43,9 +37,8 @@ module LavinMQ
     @route : (ProtocolServers | Clustering::Replication::Client::Leader)? = nil
     @lock = Mutex.new
     @closed = false
-    # Open while what's accepted has somewhere to go. The accept loops wait
-    # for it, so that meanwhile connections wait in the listen backlog
-    # instead of being closed. Also open once closed, for them to see that.
+    # Leave connections in the backlog until a route is available. Wake accept
+    # loops on shutdown so they see the closed listeners.
     @accepting = BoolChannel.new(false)
 
     @forwarder : ClientForwarder
@@ -101,9 +94,7 @@ module LavinMQ
       @listeners << Listener.new(kind, server, address, tls, target_port, tls_passthrough)
     end
 
-    # Hands what's accepted to these servers from now on. Connections
-    # forwarded to the old leader are closed, so their clients reconnect to
-    # this node.
+    # Serve locally and close forwarded connections so clients reconnect here.
     def serve(amqp : AMQP::Server, mqtt : MQTT::Server, http : HTTP::Server) : Nil
       route({amqp, mqtt, http}) || return
       @forwarder.close_forwarded

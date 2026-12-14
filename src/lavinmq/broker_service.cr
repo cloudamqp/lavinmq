@@ -111,9 +111,8 @@ module LavinMQ
       end
     end
 
-    # During demotion the runner holds new connections, stops the broker
-    # here, then closes the replicator to save the final checksums. Keep the
-    # listeners open for forwarding and for the next leadership term.
+    # On demotion, stop the broker before saving replication checksums. Keep
+    # listeners bound for forwarding or re-election.
     def stop_broker : Nil
       @lock.synchronize do
         return if @closed
@@ -260,10 +259,8 @@ module LavinMQ
       setup_sni_callbacks_for(@http_tls_context, :http, "HTTP")
     end
 
-    # The servername callback swaps in the SNI host's context, which carries
-    # the certificate and mTLS settings. The TLS version comes from the
-    # listener, and the listener's cipher settings are set when Config builds
-    # the SNI contexts, so the listener's TLS settings apply to every SNI host.
+    # SNI selects the certificate and mTLS settings. All hosts inherit the
+    # listener's TLS version and cipher settings.
     private def setup_sni_callbacks_for(ctx : OpenSSL::SSL::Context::Server?, protocol : Symbol, label : String) : Nil
       return unless ctx
       ctx.on_server_name do |hostname|
