@@ -96,7 +96,8 @@ module LavinMQ::Clustering::Raft
   #
   # Only bootstrap creates the first voter. Other nodes join as learners.
   # Votes and pre-votes require the candidate to be in the voter's latest
-  # ISR. Leaders step down if they lose contact with a majority.
+  # ISR, unless the candidate's log is ahead: then the voter's ISR is out of
+  # date. Leaders step down if they lose contact with a majority.
   #
   # After committing its term's no-op, the leader changes membership one
   # node at a time. Changes take effect on append and revert on truncation.
@@ -558,7 +559,10 @@ module LavinMQ::Clustering::Raft
     private def handle_request_vote(msg : RequestVote, now : Time::Instant) : Nil
       up_to_date = log_up_to_date?(msg.last_log_index, msg.last_log_term)
       candidate_in_isr = in_isr?(latest_isr, msg.from)
-      eligible = up_to_date && candidate_in_isr && counted?(msg.from)
+      # Our ISR is out of date when the candidate's log is ahead of ours. It
+      # only campaigns when it's in the ISR of its own log, see may_campaign?
+      vouched = candidate_in_isr || log_ahead?(msg.last_log_index, msg.last_log_term)
+      eligible = up_to_date && vouched && counted?(msg.from)
       sticky = !msg.transfer && leader_recent?(now)
       if msg.pre_vote
         granted = msg.term > @term && !sticky && eligible
@@ -923,6 +927,10 @@ module LavinMQ::Clustering::Raft
 
     private def log_up_to_date?(index : Int64, term : Int64) : Bool
       term > last_term || (term == last_term && index >= last_index)
+    end
+
+    private def log_ahead?(index : Int64, term : Int64) : Bool
+      term > last_term || (term == last_term && index > last_index)
     end
 
     private def broadcast_append : Nil
