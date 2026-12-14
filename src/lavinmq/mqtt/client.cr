@@ -224,8 +224,8 @@ module LavinMQ
           return
         end
         # A topic denial acks and drops, it never closes the connection.
-        unless @broker.permission_service.can_write?(@permission_context, packet.topic)
-          Log.debug { "Publish refused: no topic permission rule allows user '#{@user.name}' (client '#{@client_id}') to write topic '#{packet.topic}'" }
+        unless @broker.permission_service.can_write?(@permission_context, packet.topic, packet.retain?)
+          Log.debug { "Publish refused: no topic permission rule allows user '#{@user.name}' (client '#{@client_id}') to write #{"retained " if packet.retain?}topic '#{packet.topic}'" }
           # Queued like the others, as PUBACKs must be sent in publish order
           if packet.qos > 0 && (packet_id = packet.packet_id)
             enqueue_puback(packet_id)
@@ -361,8 +361,8 @@ module LavinMQ
             Log.debug { "Access refused: user '#{user.name}' does not have permissions" }
             return
           end
-          unless @broker.permission_service.can_write?(@permission_context, will.topic)
-            Log.debug { "Will publish refused: no topic permission rule allows user '#{@user.name}' (client '#{@client_id}') to write topic '#{will.topic}'" }
+          unless @broker.permission_service.can_write?(@permission_context, will.topic, will.retain?)
+            Log.debug { "Will publish refused: no topic permission rule allows user '#{@user.name}' (client '#{@client_id}') to write #{"retained " if will.retain?}topic '#{will.topic}'" }
             return
           end
           published = @broker.publish(Protocol::Publish.new(

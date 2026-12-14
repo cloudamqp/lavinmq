@@ -24,7 +24,8 @@ module LavinMQ
       record CompiledRule,
         chain : TopicRuleSegment,
         read : Bool,
-        write : Bool
+        write : Bool,
+        retain : Bool?
 
       # What a check knows about the connection. The username selects the
       # member rules, the client id feeds the {client_id} substitution. The
@@ -138,12 +139,14 @@ module LavinMQ
         end
       end
 
-      def can_write?(context : Context, topic : String) : Bool
-        matches?(context, topic, write: true)
+      # retain is the publish's retain flag: a rule with a retain condition
+      # only matches a publish whose flag equals it
+      def can_write?(context : Context, topic : String, retain : Bool = false) : Bool
+        matches?(context, topic, write: true, retain: retain)
       end
 
       def can_read?(context : Context, topic : String) : Bool
-        matches?(context, topic, write: false)
+        matches?(context, topic, write: false, retain: false)
       end
 
       def to_json(json : JSON::Builder)
@@ -151,18 +154,22 @@ module LavinMQ
       end
 
       # Read @compiled once so a concurrent rebuild is never observed halfway.
-      private def matches?(context : Context, topic : String, write : Bool) : Bool
+      private def matches?(context : Context, topic : String, write : Bool, retain : Bool) : Bool
         compiled = @compiled
         client_id = context.client_id
-        return true if rules_match?(compiled.global_rules, client_id, topic, write)
+        return true if rules_match?(compiled.global_rules, client_id, topic, write, retain)
         return false unless username = context.username
         return false unless own = compiled.by_member[username]?
-        rules_match?(own, client_id, topic, write)
+        rules_match?(own, client_id, topic, write, retain)
       end
 
-      private def rules_match?(rules : Array(CompiledRule), client_id : String, topic : String, write : Bool) : Bool
+      private def rules_match?(rules : Array(CompiledRule), client_id : String, topic : String,
+                               write : Bool, retain : Bool) : Bool
         rules.each do |rule|
           next unless write ? rule.write : rule.read
+          # The retain condition applies to publishes only
+          condition = rule.retain
+          next if write && !condition.nil? && condition != retain
           return true if TopicRuleSegment.matches?(rule.chain, topic, client_id)
         end
         false
@@ -181,7 +188,7 @@ module LavinMQ
               Log.warn { "Ignoring invalid topic filter #{rule.pattern.inspect} in permission group #{group.name.inspect}" }
               next
             end
-            compiled_rules << CompiledRule.new(chain, rule.read?, rule.write?)
+            compiled_rules << CompiledRule.new(chain, rule.read?, rule.write?, rule.retain)
           end
           # A group with no valid rule grants nothing, so its members need no entry.
           next if compiled_rules.empty?

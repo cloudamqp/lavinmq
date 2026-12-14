@@ -18,8 +18,13 @@ module LavinMQ
         getter pattern : String
         getter? read : Bool = false
         getter? write : Bool = false
+        # Narrows a write rule to publishes with this retain flag. Absent, the
+        # rule matches both, so rules from before the condition existed are
+        # unchanged
+        getter retain : Bool?
 
-        def initialize(@identifier : String, @pattern : String, @read : Bool = false, @write : Bool = false)
+        def initialize(@identifier : String, @pattern : String, @read : Bool = false, @write : Bool = false,
+                       @retain : Bool? = nil)
         end
       end
 

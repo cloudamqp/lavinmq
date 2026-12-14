@@ -54,6 +54,10 @@ permission-group-rule:
       type: boolean
       description: Allow publishing to matching topics.
       example: true
+    retain:
+      type: boolean
+      description: Present only when set. A write rule with `true` matches only publishes with the retain flag, with `false` only publishes without it.
+      example: false
 PutRuleRequestBody:
   type: object
   properties:
@@ -69,6 +73,9 @@ PutRuleRequestBody:
       type: boolean
       description: Allow publishing to matching topics.
       default: false
+    retain:
+      type: boolean
+      description: Narrows the write rule to publishes with this retain flag. `true` matches only publishes with the retain flag, `false` only publishes without it. Left out, the rule matches both.
   required:
   - pattern
 permission-groups:

@@ -165,7 +165,8 @@ module LavinMQ
               bad_request(context, "Field 'pattern' is required") unless pattern
               rule = MQTT::PermissionGroup::Rule.new(params["identifier"], pattern,
                 read: rule_flag(context, body, "read"),
-                write: rule_flag(context, body, "write"))
+                write: rule_flag(context, body, "write"),
+                retain: rule_condition(context, body, "retain"))
               existing = false
               found = vhost.mqtt_permission_service.update(params["name"]) do |group|
                 existing = group.rules.any?(&.identifier.== rule.identifier)
@@ -207,6 +208,12 @@ module LavinMQ
         in Bool then flag
         in Nil  then bad_request(context, "Field '#{field}' must be a boolean")
         end
+      end
+
+      # An absent condition is nil: the rule matches without it
+      private def rule_condition(context, body : JSON::Any, field : String) : Bool?
+        return if body[field]?.nil?
+        rule_flag(context, body, field)
       end
     end
   end
