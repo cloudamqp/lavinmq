@@ -30,7 +30,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   end
 
   def bind : Nil
-    server = TCPServer.new(@config.clustering_bind, @config.clustering_port)
+    server = TCPServer.new(@config.clustering_bind, @config.clustering_port, backlog: AcceptLoop::BACKLOG)
     Log.info { "Bound clustering to #{server.local_address}" }
     @cluster_listener.set(server)
     close_cluster_listener if @stopping.get

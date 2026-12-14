@@ -81,7 +81,7 @@ module LavinMQ
       end
       unless unix_path.empty?
         File.delete?(unix_path)
-        server = UNIXServer.new(unix_path)
+        server = UNIXServer.new(unix_path, backlog: AcceptLoop::BACKLOG)
         File.chmod(unix_path, 0o666)
         # To the leader's plain TCP port, unix sockets are local only
         add kind, server, nil, port > 0 ? port : nil
@@ -90,7 +90,7 @@ module LavinMQ
 
     # Accepted sockets inherit TCP_NODELAY from it, see HTTP.tcp_listener
     private def tcp_server(address, port) : TCPServer
-      server = TCPServer.new(address, port)
+      server = TCPServer.new(address, port, backlog: AcceptLoop::BACKLOG)
       server.tcp_nodelay = @config.tcp_nodelay?
       server
     end
