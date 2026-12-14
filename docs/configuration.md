@@ -212,7 +212,7 @@ Set the environment variable `GC_DISABLE_GROW_MARK_STACK=1` to switch growth off
 GC: lavinmq, markers: 4, generational: on
 ```
 
-It's generational where the kernel can tell it which memory was written (Linux 6.7 or later, with userfaultfd allowed, which the default seccomp profiles of some container runtimes don't): most collections are then minor ones, that only look at the objects made or changed since the last full collection, and pause for a fraction of the time. Otherwise every collection is a full one.
+It's generational where the kernel can tell it which memory was written (Linux 6.7 or later, on arm64 Linux 6.10 or later, with userfaultfd allowed, which the default seccomp profiles of some container runtimes don't): most collections are then minor ones, that only look at the objects made or changed since the last full collection, and pause for a fraction of the time. Otherwise every collection is a full one.
 
 The GC metrics, `lavinmqctl gc_collect` and the GC pause histogram work as with libgc. It reads these environment variables at startup:
 

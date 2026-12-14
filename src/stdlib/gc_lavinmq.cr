@@ -18,8 +18,8 @@
 # * Generational: what a full collection kept is old. A minor collection
 #   takes the old objects for live, and marks from the roots and from the old
 #   objects in the pages written since the full collection, which the kernel
-#   tracks (userfaultfd write protection, Linux 6.7). So it only visits what's
-#   newer or changed, and frees the new objects it doesn't reach. Nothing gets
+#   tracks (userfaultfd write protection, Linux 6.7, on arm64 6.10). So it only
+#   visits what's newer or changed, and frees the new objects it doesn't reach. Nothing gets
 #   old but in a full collection: an object that's in use for a moment, when
 #   a minor collection happens to run, is freed by the next. Without the
 #   kernel's help all collections are full.
@@ -127,6 +127,8 @@ lib LibLavinGC
 
   fun mremap(addr : Void*, old_len : LibC::SizeT, new_len : LibC::SizeT, flags : LibC::Int) : Void*
   fun pthread_atfork(prepare : ->, parent : ->, child : ->) : LibC::Int
+  fun pthread_key_create(key : UInt32*, destructor : Void* -> Void) : Int32
+  fun pthread_setspecific(key : UInt32, value : Void*) : Int32
   fun prctl(option : LibC::Int, ...) : LibC::Int
   fun calloc(n : LibC::SizeT, size : LibC::SizeT) : Void*
   fun sched_yield : LibC::Int
@@ -213,6 +215,7 @@ module LavinGC
   @@starting = uninitialized LibLavinGC::ThreadStart*
   @[ThreadLocal]
   @@current = uninitialized LibLavinGC::ThreadRec*
+  @@thread_key = uninitialized UInt32
   @@ack = uninitialized LibC::SemT
   @@suspend_gen = uninitialized Int32
   @@resume_gen = uninitialized Atomic(Int32)
@@ -338,11 +341,13 @@ module LavinGC
       0
     }, nil)
     install_signal_handlers
+    # For the threads the collector didn't start, and registers when they allocate
+    LibLavinGC.pthread_key_create(pointerof(@@thread_key), ->(_rec : Void*) { LavinGC.thread_exited })
     register_thread
     LibLavinGC.pthread_atfork(-> { LavinGC.lock }, -> { LavinGC.unlock }, -> { LavinGC.after_fork })
   end
 
-  # Asks the kernel to track writes to the heap. That takes Linux 6.7, and
+  # Asks the kernel to track writes to the heap. That takes Linux 6.7, on arm64 6.10, and
   # userfaultfd not being disabled (by seccomp, as in some containers).
   private def self.init_generations(reserve : UInt64) : Nil
     @@uffd = @@pagemap = -1
@@ -588,6 +593,7 @@ module LavinGC
 
   @[NoInline]
   private def self.malloc_large(bytes : UInt64, atomic : Bool) : Void*
+    current_rec # a collection needs the thread to be known
     lock
     collect_if_due
     ptr = malloc_large_locked(bytes, atomic)
@@ -648,6 +654,8 @@ module LavinGC
       commit(@@frontier &+ count)
       block = @@frontier.to_u32
       @@frontier &+= count
+      # The caller takes them off the count, as it does with free blocks that were released
+      @@clean_blocks &+= count
     else
       @@free_blocks &-= count
     end
@@ -784,6 +792,12 @@ module LavinGC
     block, start, _ = found
     return unless @@kinds[block] == K_LARGE && pointer.address == start
     lock
+    # Or it would run for the next object at this address
+    finalizers = pointerof(@@finalizers)
+    if finalizers.value.count > 0
+      slot = table_slot(finalizers, start)
+      table_delete(finalizers, slot) if finalizers.value.keys[slot] == start
+    end
     count = @@span[block].to_u64
     @@marks[block * 4] = 0_u64
     @@olds[block * 4] = 0_u64
@@ -813,6 +827,7 @@ module LavinGC
     LibC.pthread_attr_destroy(pointerof(attr))
     rec.value.stack_lo = address.address
     rec.value.stack_hi = address.address &+ stack_size
+    LibLavinGC.pthread_setspecific(@@thread_key, rec.as(Void*))
     # The mask is inherited from the thread that started this one, and a
     # collection waits for ever for a thread that doesn't get the signal
     mask = uninitialized LibC::SigsetT
@@ -826,6 +841,10 @@ module LavinGC
     @@threads = rec
     unlock
     rec
+  end
+
+  protected def self.thread_exited : Nil
+    unregister_thread
   end
 
   private def self.unregister_thread : Nil
@@ -1010,6 +1029,7 @@ module LavinGC
     private def self.stress : Nil
       return if @@stress == 0 || @@disabled != 0
       return unless @@stress_count.add(1_u64, :relaxed) % @@stress == @@stress &- 1
+      current_rec
       lock
       collect(full: @@stress_count.get(:relaxed) // @@stress % 8 == 0)
       unlock
@@ -1019,6 +1039,7 @@ module LavinGC
 
   # Not while disabled, as with libgc
   def self.collect_now : Nil
+    current_rec
     lock
     disabled = @@disabled != 0
     collect(full: true) unless disabled
@@ -1031,7 +1052,6 @@ module LavinGC
   # between two collections. A minor collection visits them all, and the old
   # ones they replaced are only freed by a full one.
   private def self.collect(full : Bool = false) : Nil
-    started = Crystal::System::Time.ticks
     full ||= !@@generational || @@gc_no == 0
     full ||= @@live &- @@old_live >= Math.max(4_u64 << 20, @@old_live // 200 &* @@growth_percent) if @@live > @@old_live
     # Or else old objects that aren't replaced when they're dropped would never be freed
@@ -1042,6 +1062,8 @@ module LavinGC
     # from here: the collector's own frames below hold no references
     # Not once the world is stopped: pthread_create takes libc's locks
     start_helpers unless @@helpers_started || @@nmarkers == 1
+    # The pause starts here: threads that switch fibers wait from now on
+    started = Crystal::System::Time.ticks
     me = @@current
     save_registers(me.value.registers)
     me.value.sp = stack_pointer
@@ -2005,6 +2027,7 @@ module GC
 
   # :nodoc:
   def self.stop_world : Nil
+    LavinGC.current_rec
     LavinGC.lock
     LavinGC.stop_world
   end
