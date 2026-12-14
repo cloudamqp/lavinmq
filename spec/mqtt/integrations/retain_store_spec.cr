@@ -16,6 +16,16 @@ def open_msg_fds(dir : String) : Int32
   {% end %}
 end
 
+# The publish time of a retained message is RoughTime, a coarse clock that
+# ticks every few milliseconds, so a fixed sleep doesn't always separate two
+# publishes
+def next_tick : Nil
+  now = RoughTime.unix_ms
+  while RoughTime.unix_ms == now
+    sleep 1.millisecond
+  end
+end
+
 def retained_body(store : LavinMQ::MQTT::RetainStore, topic : String) : String?
   body = nil
   store.each(topic) { |_, io, _| body = io.gets_to_end }
@@ -182,12 +192,12 @@ module MqttSpecs
         dropped = 0
         store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil, on_dropped: ->(n : Int32) { dropped += n; nil })
         store.retain(publish_packet(topic: "a", payload: "1".to_slice, retain: true), 2_i64, nil, drop_head)
-        sleep 2.milliseconds
+        next_tick
         store.retain(publish_packet(topic: "b", payload: "2".to_slice, retain: true), 2_i64, nil, drop_head)
-        sleep 2.milliseconds
+        next_tick
         # Published again, so "b" is now the oldest
         store.retain(publish_packet(topic: "a", payload: "3".to_slice, retain: true), 2_i64, nil, drop_head)
-        sleep 2.milliseconds
+        next_tick
         store.retain(publish_packet(topic: "c", payload: "4".to_slice, retain: true), 2_i64, nil, drop_head).should be_true
         topics = Array(String).new
         store.each("#") { |topic, _, _| topics << topic }
@@ -202,7 +212,7 @@ module MqttSpecs
         store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil)
         {"a", "b", "c"}.each do |topic|
           store.retain(publish_packet(topic: topic, payload: "1234".to_slice, retain: true), nil, 12_i64, drop_head)
-          sleep 2.milliseconds
+          next_tick
         end
         store.retain(publish_packet(topic: "d", payload: "12345678".to_slice, retain: true), nil, 12_i64, drop_head).should be_true
         topics = Array(String).new
@@ -216,7 +226,7 @@ module MqttSpecs
       it "doesn't remove the topic that is replaced" do
         store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil)
         store.retain(publish_packet(topic: "a", payload: "1234".to_slice, retain: true), nil, 10_i64, drop_head)
-        sleep 2.milliseconds
+        next_tick
         store.retain(publish_packet(topic: "b", payload: "1234".to_slice, retain: true), nil, 10_i64, drop_head)
         store.retain(publish_packet(topic: "a", payload: "12345678".to_slice, retain: true), nil, 10_i64, drop_head).should be_true
         retained_body(store, "a").should eq "12345678"
