@@ -109,7 +109,10 @@ module LavinMQ::Clustering::Raft
   # - A vote (and pre-vote) is only granted to a candidate listed in the
   #   voter's latest ISR, so a node lacking confirmed messages can never
   #   lead. Any committed ISR is on a majority, which every winner needs
-  #   votes from.
+  #   votes from. A voter whose log is behind the candidate's doesn't judge
+  #   it by its own, older ISR: the candidate has every entry the voter has,
+  #   and is in the ISR of its own log or it wouldn't campaign. Otherwise a
+  #   lagging voter and the only in-sync node could refuse each other forever.
   # - Only an explicit bootstrap creates the first voter. A node without
   #   membership waits to be added as a learner, even if it knows peers.
   # - Membership changes one server at a time (Raft dissertation §4.1): add as
@@ -636,7 +639,10 @@ module LavinMQ::Clustering::Raft
     private def handle_request_vote(msg : RequestVote, now : Time::Instant) : Nil
       up_to_date = log_up_to_date?(msg.last_log_index, msg.last_log_term)
       candidate_in_isr = in_isr?(latest_isr, msg.from)
-      eligible = up_to_date && candidate_in_isr && counted?(msg.from)
+      # Our ISR is out of date when the candidate's log is ahead of ours. It
+      # only campaigns when it's in the ISR of its own log, see may_campaign?
+      vouched = candidate_in_isr || log_ahead?(msg.last_log_index, msg.last_log_term)
+      eligible = up_to_date && vouched && counted?(msg.from)
       sticky = !msg.transfer && leader_recent?(now)
       if msg.pre_vote
         granted = msg.term > @term && !sticky && eligible
@@ -1018,6 +1024,10 @@ module LavinMQ::Clustering::Raft
 
     private def log_up_to_date?(index : Int64, term : Int64) : Bool
       term > last_term || (term == last_term && index >= last_index)
+    end
+
+    private def log_ahead?(index : Int64, term : Int64) : Bool
+      term > last_term || (term == last_term && index > last_index)
     end
 
     private def broadcast_append : Nil

@@ -293,6 +293,24 @@ describe Raft::Core do
     sim.leader.should_not(be_nil).id.should eq in_sync
   end
 
+  it "elects the in-sync node with the vote of a voter whose older ISR lacks it" do
+    sim = SimCluster.new(3)
+    leader = sim.elect(Set{1, 2, 3})
+    in_sync, lagging = sim.cores.keys.reject(leader.id)
+    sim.propose(leader, Set{leader.id, lagging})
+    sim.advance(100.milliseconds)
+    # The ISR that swaps them is committed without the lagging node
+    sim.isolated << lagging
+    index = sim.propose(leader, Set{leader.id, in_sync}).should_not(be_nil)
+    leader.commit_index.should be >= index
+    sim[lagging].latest_isr.should eq Set{leader.id, lagging}
+    sim.crash(leader.id)
+    sim.isolated.delete(lagging)
+    sim.run_until { sim.leader.try &.serving_leader? }
+    sim.leader.should_not(be_nil).id.should eq in_sync
+    sim[lagging].role.leader?.should be_false
+  end
+
   it "waits an election timeout before it campaigns after it was deposed" do
     sim = SimCluster.new(3)
     sim.run_until { sim.leader.try &.serving_leader? }
