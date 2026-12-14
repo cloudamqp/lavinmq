@@ -251,6 +251,12 @@ main.main-grid {
   padding-bottom: 2.5rem;
 }
 
+/* The table header gives its heading 30% of the width, which fits a title
+   and its count badge on one line only in a wide card */
+.table-header h2.has-badge {
+  white-space: nowrap;
+}
+
 [data-tab-content] {
   grid-column: 1 / -1;
   display: grid;

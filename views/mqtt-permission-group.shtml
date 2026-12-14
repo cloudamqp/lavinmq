@@ -11,7 +11,7 @@
       <div id="breadcrumbs" class="cols-12">
           <h2 class="page-title"><!--#echo var="TITLE" --><div id="pagename-label" class="subpage-title"></div></h2>
       </div>
-      <section class="card cols-5">
+      <section class="card cols-4">
         <div class="table-header">
           <h2 class="has-badge">
             Members
@@ -34,7 +34,7 @@
           </table>
         </div>
       </section>
-      <section class="card cols-7">
+      <section class="card cols-8">
         <div class="table-header">
           <h2 class="has-badge">
             Rules
@@ -60,7 +60,7 @@
           </table>
         </div>
       </section>
-      <form method="put" id="addMember" class="form card cols-5 self-start">
+      <form method="put" id="addMember" class="form card cols-4 self-start">
         <h3>Add member</h3>
         <label>
           <span>
@@ -73,7 +73,7 @@
         </label>
         <button type="submit" class="btn btn-green">Add member</button>
       </form>
-      <form method="put" id="setRule" class="form card cols-7">
+      <form method="put" id="setRule" class="form card cols-8">
         <h3>
           <span class="when-create">Add rule</span>
           <span class="when-edit">Edit rule</span>
