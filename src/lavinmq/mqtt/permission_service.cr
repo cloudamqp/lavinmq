@@ -1,12 +1,15 @@
 require "../filesystem"
 require "json"
+require "sync/shared"
 require "./permission_group"
 require "./topic_rule_segment"
 
 module LavinMQ
   module MQTT
-    # Every change rebuilds the compiled state and publishes it with one
-    # reference assignment, so readers never see stale or partial state.
+    # The groups live behind a reader-writer lock, held only for the in-memory
+    # change, never across file or socket IO or a caller's block. Every change
+    # rebuilds the compiled state and publishes it with one atomic store, so
+    # the permission checks on the hot path never lock.
     #
     # A topic is allowed only when a rule grants it. A vhost is still open by
     # default: the DEFAULT_GROUP grants every user every topic, and the
@@ -43,38 +46,44 @@ module LavinMQ
         end
       end
 
+      # Serializes writers, including their save, so one edit cannot
+      # overwrite another's.
       @save_lock = Mutex.new
-      @compiled : Compiled
+      @groups : Sync::Shared(Hash(String, PermissionGroup))
+      @compiled : Atomic(Compiled)
 
       # A vhost without mqtt_permissions.json gets the DEFAULT_GROUP unless
       # default_group is false, and the result is saved at once, so the file
       # always holds the groups that are in effect.
       def initialize(@vhost : String, @data_dir : String, @replicator : Clustering::Replicator?, default_group = true)
-        @groups = Hash(String, PermissionGroup).new
-        @compiled = Compiled.new(Hash(String, Array(CompiledRule)).new, Array(CompiledRule).new)
+        @groups = Sync::Shared(Hash(String, PermissionGroup)).new(Hash(String, PermissionGroup).new, :unchecked)
+        @compiled = Atomic(Compiled).new(Compiled.new(Hash(String, Array(CompiledRule)).new, Array(CompiledRule).new))
         load!(default_group)
       end
 
+      # A group is never mutated once it is in the store, so one that outlives
+      # the shared lock is safe to read.
       def []?(name : String) : PermissionGroup?
-        @groups[name]?
+        @groups.shared(&.[name]?)
       end
 
       def values : Array(PermissionGroup)
-        @groups.values
+        @groups.shared(&.values)
       end
 
       def size : Int32
-        @groups.size
+        @groups.shared(&.size)
       end
 
+      # Iterates a snapshot, so the block may do IO or edit the service.
       def each_value(& : PermissionGroup ->) : Nil
-        @groups.each_value { |group| yield group }
+        values.each { |group| yield group }
       end
 
       def put(group : PermissionGroup) : PermissionGroup
         group.validate!
         @save_lock.synchronize do
-          @groups[group.name] = group
+          @groups.lock { |groups| groups[group.name] = group }
           commit
         end
         group
@@ -85,22 +94,26 @@ module LavinMQ
       def create(group : PermissionGroup) : Bool
         group.validate!
         @save_lock.synchronize do
-          return false if @groups[group.name]?
-          @groups[group.name] = group
+          taken = @groups.lock do |groups|
+            next true if groups[group.name]?
+            groups[group.name] = group
+            false
+          end
+          return false if taken
           commit
           true
         end
       end
 
-      # The block runs under the lock (no IO, no calls back into the service),
+      # The block runs under the save lock (no IO, no edits of the service),
       # mutates the clone it is given and returns whether to commit. The clone
       # replaces the original, so a shared group never mutates under a reader.
       def update(name : String, & : PermissionGroup -> Bool) : Bool
         @save_lock.synchronize do
-          return false unless current = @groups[name]?
+          return false unless current = self[name]?
           updated = current.clone
           if yield updated
-            @groups[name] = updated
+            @groups.lock { |groups| groups[name] = updated }
             commit
           end
           true
@@ -109,7 +122,7 @@ module LavinMQ
 
       def delete(name : String) : PermissionGroup?
         @save_lock.synchronize do
-          if group = @groups.delete(name)
+          if group = @groups.lock(&.delete(name))
             commit
             group
           end
@@ -123,11 +136,14 @@ module LavinMQ
         return if imported.empty?
         imported.each(&.validate!)
         @save_lock.synchronize do
-          changed = false
-          imported.each do |group|
-            next if skip_existing && @groups[group.name]?
-            @groups[group.name] = group
-            changed = true
+          changed = @groups.lock do |groups|
+            added = false
+            imported.each do |group|
+              next if skip_existing && groups[group.name]?
+              groups[group.name] = group
+              added = true
+            end
+            added
           end
           commit if changed
         end
@@ -142,12 +158,12 @@ module LavinMQ
       end
 
       def to_json(json : JSON::Builder)
-        @groups.values.to_json(json)
+        values.to_json(json)
       end
 
       # Read @compiled once so a concurrent rebuild is never observed halfway.
       private def matches?(context : Context, topic : String, write : Bool) : Bool
-        compiled = @compiled
+        compiled = @compiled.get(:acquire)
         client_id = context.client_id
         return true if rules_match?(compiled.global_rules, client_id, topic, write)
         return false unless username = context.username
@@ -165,10 +181,10 @@ module LavinMQ
 
       # A group's compiled rules are stored once and referenced by each of its
       # members. A client in more than one group gets a merged copy.
-      private def rebuild : Nil
+      private def rebuild(groups : Array(PermissionGroup)) : Nil
         by_member = Hash(String, Array(CompiledRule)).new
         global_rules = Array(CompiledRule).new
-        @groups.each_value do |group|
+        groups.each do |group|
           compiled_rules = Array(CompiledRule).new(group.rules.size)
           group.rules.each_value do |rule|
             chain = TopicRuleSegment.compile(rule.pattern)
@@ -192,7 +208,7 @@ module LavinMQ
             end
           end
         end
-        @compiled = Compiled.new(by_member, global_rules)
+        @compiled.set(Compiled.new(by_member, global_rules), :release)
       end
 
       # Groups are validated on load as they are on put, so everything in
@@ -203,11 +219,11 @@ module LavinMQ
         return create_groups(default_group) unless File.exists? path
         File.open(path) do |f|
           Array(PermissionGroup).from_json(f) do |group|
-            @groups[group.name] = group.validate!
+            @groups.lock { |groups| groups[group.name] = group.validate! }
           end
           @replicator.try &.register_file f
         end
-        rebuild
+        rebuild(values)
       rescue ex
         Log.error(exception: ex) { "Failed to load permission groups" }
         raise ex
@@ -218,21 +234,23 @@ module LavinMQ
       # default group stays deleted, because the delete leaves an empty list
       # on disk.
       private def create_groups(default_group : Bool) : Nil
-        @groups[DEFAULT_GROUP] = PermissionGroup.default(@vhost) if default_group
+        @groups.lock { |groups| groups[DEFAULT_GROUP] = PermissionGroup.default(@vhost) } if default_group
         @save_lock.synchronize { commit }
       end
 
-      # Called with @save_lock held. Rebuild before the save: on a failed save
-      # memory stays self-consistent and only disk lags, like the other stores.
+      # Called with @save_lock held, which keeps the snapshot current. Rebuild
+      # before the save: on a failed save memory stays self-consistent and only
+      # disk lags, like the other stores.
       private def commit : Nil
-        rebuild
-        path = save!(@groups)
+        groups = values
+        rebuild(groups)
+        path = save!(groups)
         @replicator.try &.replace_file path
       end
 
-      private def save!(groups : Hash(String, PermissionGroup)) : String
+      private def save!(groups : Array(PermissionGroup)) : String
         path = File.join(@data_dir, "mqtt_permissions.json")
-        FileSystem.replace(path) { |f| groups.values.to_pretty_json(f) }
+        FileSystem.replace(path) { |f| groups.to_pretty_json(f) }
         path
       rescue ex : IO::Error
         raise SaveError.new("Failed to save MQTT permission groups for vhost #{@vhost.inspect}", cause: ex)

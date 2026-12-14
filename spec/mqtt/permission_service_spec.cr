@@ -392,3 +392,57 @@ describe LavinMQ::MQTT::PermissionService do
     end
   end
 end
+
+describe "LavinMQ::MQTT::PermissionService concurrent readers" do
+  # Readers on other threads must never see the groups mid-edit: a lookup of a
+  # group that is always there must find it, and iteration must not raise.
+  it "serves readers on other threads while groups are edited" do
+    with_service do |service|
+      service.put(group("stable", ["c1"], [rule("a/#", read: true)]))
+      stop = Atomic(Bool).new(false)
+      errors = Atomic(Int32).new(0)
+      missing = Atomic(Int32).new(0)
+      reads = Atomic(Int64).new(0)
+      readers = Fiber::ExecutionContext::Parallel.new("permission-readers", 4)
+      wg = WaitGroup.new
+      begin
+        4.times do
+          wg.add(1)
+          readers.spawn do
+            until stop.get(:relaxed)
+              begin
+                missing.add(1) if service["stable"]?.nil?
+                missing.add(1) unless service.values.any?(&.name.== "stable")
+                found = false
+                service.each_value { |g| found = true if g.name == "stable" }
+                missing.add(1) unless found
+                missing.add(1) unless service.can_read?(ctx("c1"), "a/x")
+                reads.add(1, :relaxed)
+              rescue
+                errors.add(1)
+              end
+            end
+          ensure
+            wg.done
+          end
+        end
+
+        # Adding and deleting other groups makes the hash compact and grow.
+        deadline = Time.instant + 1.second
+        i = 0
+        until Time.instant >= deadline
+          i += 1
+          service.put(group("churn-#{i % 64}", ["c#{i}"], [rule("t/#{i}/#", read: true)]))
+          service.delete("churn-#{(i + 32) % 64}")
+          service.update("stable") { |g| g.add_member?("u#{i}") && g.delete_member("u#{i - 1}") }
+        end
+      ensure
+        stop.set(true)
+        wg.wait
+      end
+      errors.get.should eq 0
+      missing.get.should eq 0
+      reads.get.should be > 0
+    end
+  end
+end
