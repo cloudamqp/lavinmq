@@ -11,10 +11,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The Docker image is based on Debian 13-slim instead of Ubuntu 24.04. Its OpenSSL 3.5 negotiates the post-quantum X25519MLKEM768 key exchange with TLS 1.3 clients that offer it [#2903](https://github.com/cloudamqp/lavinmq/pull/2903)
 
-### Fixed
-
-- Since 2.11.0, `tcp_send_timeout` also disconnected clients that kept reading, only slower than about a third of the socket's send buffer per timeout, about 90 KB/s with the default 15 seconds, e.g. a consumer on a slow link receiving large messages, or an MQTT subscriber getting a large QoS 1 message. Client sockets now set `TCP_NOTSENT_LOWAT` to 512 KiB, so a blocked write resumes once the client has read about 256 KB, about 17 KB/s with the default. A client that reads nothing is disconnected with less undelivered data than before, as less of it fits in the socket's send buffer. The AMQP disconnect is now logged as "Timeout while sending" at info level, where it was logged as a lost connection at debug level [#2737](https://github.com/cloudamqp/lavinmq/pull/2737)
-
 ## [2.12.1] - 2026-12-07
 
 ### Fixed
