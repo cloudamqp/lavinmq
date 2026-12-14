@@ -42,6 +42,7 @@ module LavinMQ
         if client.is_a? TCPSocket
           set_socket_opts(client)
           proxy_header = proxy_header_for(client) if @proxy_header
+          client.tcp_notsent_lowat = Config::TCP_NOTSENT_LOWAT
         end
         target = TCPSocket.new(target_host, target_port)
         set_socket_opts(target)
