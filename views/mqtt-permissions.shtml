@@ -14,6 +14,9 @@
       <section class="card">
         <div class="table-header">
           <h2>Manage permission groups</h2>
+          <div class="btn-holder">
+            <button type="button" class="btn btn-green" command="show-modal" commandfor="add-group-dialog">+ Add group</button>
+          </div>
         </div>
         <div class="table-subheader">
           <span class="table-page-info"></span>
@@ -33,8 +36,12 @@
           </table>
         </div>
       </section>
-      <form method="put" id="createGroup" class="form card cols-6">
-        <h3>Add group</h3>
+      <dialog id="add-group-dialog" class="dialog" closedby="any">
+        <div class="dialog-header">
+          <h3>Add group</h3>
+          <button type="button" class="dialog-close" command="close" commandfor="add-group-dialog" aria-label="Close">&#x2715;</button>
+        </div>
+        <form method="put" id="createGroup" class="form">
         <label>
           <span>Virtual host</span>
           <select class="dropdown" name="vhost" required></select>
@@ -43,8 +50,11 @@
           <span>Name</span>
           <input type="text" name="name" required pattern="[A-Za-z0-9_\-]{1,255}" title="Alphanumerics, hyphens and underscores, at most 255 characters">
         </label>
-        <button type="submit" class="btn btn-green">Add group</button>
-      </form>
+        <div class="dialog-footer">
+          <button type="submit" class="btn btn-green btn-inline">Add group</button>
+        </div>
+        </form>
+      </dialog>
     </main>
     <!--#include file="partials/footer.shtml" -->
   </body>

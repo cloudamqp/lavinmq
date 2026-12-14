@@ -53,11 +53,14 @@ test.describe('mqtt permissions', _ => {
     const vhost = vhosts[0]
     await page.goto('/mqtt-permissions')
     const apiCreateRequest = helpers.waitForPathRequest(page,
-      `/api/mqtt/permission-groups/${vhost}/new-group`, { method: 'PUT' })
-    await page.getByLabel('Virtual host').selectOption(vhost)
-    await page.getByLabel('Name').fill('new-group')
-    await page.getByRole('button', { name: /add group/i }).click()
+      `/api/mqtt/permission-groups/${vhost}/new-group`, { method: 'PUT', response: {} })
+    await helpers.openDialog(page, 'add-group-dialog')
+    const form = page.locator('#createGroup')
+    await form.getByLabel('Virtual host').selectOption(vhost)
+    await form.getByLabel('Name').fill('new-group')
+    await form.getByRole('button', { name: /add group/i }).click()
     await expect(apiCreateRequest).toBeRequested()
+    await expect(page.locator('#add-group-dialog')).not.toHaveAttribute('open')
   })
 })
 
