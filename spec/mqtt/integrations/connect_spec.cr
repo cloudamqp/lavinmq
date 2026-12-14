@@ -256,7 +256,7 @@ module MqttSpecs
               connack.return_code.should eq(MQTT::Protocol::Connack::ReturnCode::IdentifierRejected)
               io.should be_closed
             end
-            server.vhosts["/"].sessions_size.should eq 0
+            server.vhosts["/"].mqtt.sessions_size.should eq 0
           end
         end
 
@@ -270,7 +270,7 @@ module MqttSpecs
               suback = subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
               suback.as(MQTT::Protocol::SubAck).return_codes.should eq [MQTT::Protocol::SubAck::ReturnCode::QoS1]
             end
-            server.vhosts["/"].session?("mqtt.#{"a" * 250}").should_not be_nil
+            server.vhosts["/"].mqtt.session?("mqtt.#{"a" * 250}").should_not be_nil
           end
         end
 
@@ -411,7 +411,7 @@ module MqttSpecs
               disconnect(io)
             end
             sleep 100.milliseconds
-            server.vhosts["/"].session("mqtt.client_id").consumer_count.should eq 0
+            server.vhosts["/"].mqtt.session("mqtt.client_id").consumer_count.should eq 0
           end
         end
       end
