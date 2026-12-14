@@ -102,7 +102,7 @@ Without a limit, any client that may publish can store one retained message per 
 A retained publish that would take the vhost over a limit is still delivered to the current subscribers and still acknowledged, but it is not stored. MQTT 3.1.1 has no way to tell the publisher, so the broker counts the publish in the `global_mqtt_retained_not_stored_total` [metric](monitoring.md) and logs a warning, at most once every 10 seconds per vhost. The warning is written when a publish is refused, so it can lag behind or leave out the last refused publishes. Use the metric for alerts.
 
 - Replacing the retained message of a topic does not count as a new message, so it works when the vhost is at `max-retained-messages`
-- If a replacement is larger than the stored message and would take the vhost over `max-retained-bytes`, the topic keeps the message it already has. Clients that subscribe later get that older message, not the refused one. Raise `max-retained-bytes` to store the larger message
+- If a replacement is larger than the stored message and would take the vhost over `max-retained-bytes`, the refused message is not stored and the stored message is cleared. The publisher has replaced it, so clients that subscribe later get no retained message rather than the old one. The cleared bytes are free again, so the next retained publish that fits is stored
 - Clearing a retained message with an empty payload always works
 - Lowering a limit below the current usage deletes nothing. New retained messages are refused until usage is below the limit again
 
@@ -118,7 +118,7 @@ The `retained-overflow` [vhost limit](vhosts.md#vhost-limits) sets what a retain
 With `drop-head`:
 
 - The oldest message is the one whose topic was published to the longest time ago
-- A message that can never fit is not stored, and nothing is removed for it: a payload larger than `max-retained-bytes`, or a new topic when `max-retained-messages` is `0`
+- A message that can never fit is not stored, and no other topic is removed for it: a payload larger than `max-retained-bytes`, or a new topic when `max-retained-messages` is `0`. If its topic has a retained message, that message is cleared, as with `reject`
 - A client that publishes to many new topics pushes out the retained messages of all other clients in the vhost. Use it when retained messages are a cache of recent values, not when clients rely on a retained message to stay
 - Removed messages are counted in the `global_mqtt_retained_dropped_total` [metric](monitoring.md)
 

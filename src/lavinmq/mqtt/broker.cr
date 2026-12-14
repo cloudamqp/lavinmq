@@ -139,7 +139,7 @@ module LavinMQ
           "#{count} retained messages delivered but not stored in vhost '#{@vhost.name}', " \
           "limit reached (max-retained-messages=#{@vhost.max_retained_messages || "unset"}, " \
           "max-retained-bytes=#{@vhost.max_retained_bytes || "unset"}). " \
-          "Topics that already have a retained message keep it. Raise the limit to store more"
+          "A refused replacement clears its topic. Raise the limit to store more"
         end
       end
 

@@ -98,15 +98,32 @@ module MqttSpecs
         store.try &.close
       end
 
-      it "keeps the old message when a larger replacement goes over max_bytes" do
+      it "clears the topic when a larger replacement goes over max_bytes" do
         store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil)
         store.retain(publish_packet(topic: "a", payload: "old".to_slice, retain: true), max_bytes: 4_i64)
         store.retain(publish_packet(topic: "a", payload: "larger".to_slice, retain: true), max_bytes: 4_i64).should be_false
-        retained_body(store, "a").should eq "old"
-        store.bytesize.should eq 3
+        # The publisher replaced the old message, so no subscriber gets it
+        retained_body(store, "a").should be_nil
+        store.message_count.should eq 0
+        store.bytesize.should eq 0
         store.retain(publish_packet(topic: "a", payload: "new!".to_slice, retain: true), max_bytes: 4_i64).should be_true
         retained_body(store, "a").should eq "new!"
         store.bytesize.should eq 4
+      ensure
+        store.try &.close
+      end
+
+      it "clears the topic when a replacement can never fit with drop-head" do
+        store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil)
+        drop_head = LavinMQ::MQTT::RetainStore::Overflow::DropHead
+        store.retain(publish_packet(topic: "a", payload: "old".to_slice, retain: true), max_bytes: 4_i64)
+        store.retain(publish_packet(topic: "b", payload: "b".to_slice, retain: true), max_bytes: 4_i64)
+        store.retain(publish_packet(topic: "a", payload: "larger".to_slice, retain: true), max_bytes: 4_i64, overflow: drop_head).should be_false
+        retained_body(store, "a").should be_nil
+        # Nothing else is removed for a message that can never fit
+        retained_body(store, "b").should eq "b"
+        store.message_count.should eq 1
+        store.bytesize.should eq 1
       ensure
         store.try &.close
       end

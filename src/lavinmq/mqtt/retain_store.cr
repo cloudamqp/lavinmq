@@ -130,7 +130,9 @@ module LavinMQ
       end
 
       # Returns false, without storing the message, when it would take the
-      # store over a limit. A delete is always allowed
+      # store over a limit. A delete is always allowed. A refused replacement
+      # clears its topic: the publisher replaced the old message, so no
+      # subscriber gets it, and the freed bytes let a later message fit
       def retain(packet : Protocol::Publish, max_messages : Int64? = nil, max_bytes : Int64? = nil,
                  overflow : Overflow = Overflow::Reject) : Bool
         @lock.synchronize do
@@ -151,8 +153,13 @@ module LavinMQ
           old_size = old.try(&.size) || 0_i64
           new_size = payload.bytesize.to_i64
           if over_limit?(old.nil?, old_size, new_size, max_messages, max_bytes)
-            return false unless overflow.drop_head?
-            return false unless make_room(topic, old.nil?, old_size, new_size, max_messages, max_bytes)
+            unless overflow.drop_head? && make_room(topic, old.nil?, old_size, new_size, max_messages, max_bytes)
+              if old
+                delete_from_index(topic)
+                @persister.try &.mark_dirty(@dir) if needs_sync
+              end
+              return false
+            end
           end
 
           # The file is written before a new topic is indexed, so a failed
