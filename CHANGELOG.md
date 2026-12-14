@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- MQTT permissions pages in the management UI, to manage topic permission groups with their members and rules, under Administration [#2421](https://github.com/cloudamqp/lavinmq/pull/2421)
+
 ### Changed
 
 - The Docker image is based on Debian 13-slim instead of Ubuntu 24.04. Its OpenSSL 3.5 negotiates the post-quantum X25519MLKEM768 key exchange with TLS 1.3 clients that offer it [#2903](https://github.com/cloudamqp/lavinmq/pull/2903)
