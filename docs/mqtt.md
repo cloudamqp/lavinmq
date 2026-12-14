@@ -133,7 +133,7 @@ By default a retained message stays until it is replaced or cleared. The `retain
 - A retained message older than the limit is not delivered to new subscribers
 - Expired messages are removed from disk once a minute. Until then they still count towards `max-retained-messages` and `max-retained-bytes`
 - A change of the limit also applies to the messages that are already stored
-- After a broker restart or a failover, the age is counted from the modification time of the message file. A follower's file can have another time than the leader's, for example after a full synchronization, so after a failover a message can expire somewhat later or earlier than on the old leader
+- After a broker restart or a failover, the age is counted from the modification time of the message file. A follower writes its copy of the file after the leader, so after a failover a message expires somewhat later than it would have on the old leader. A node that gets all files in a full synchronization, for example a replaced node after an upgrade, gives every retained message the synchronization time, so after a failover to that node every retained message lives a full `retained-message-ttl` again. A message never expires earlier than on the old leader
 - The age is measured with the system clock. If the clock is stepped forward, messages expire early, and an expired message that was removed can't be restored
 - Removed messages are counted in the `global_mqtt_retained_expired_total` [metric](monitoring.md)
 
