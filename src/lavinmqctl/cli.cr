@@ -705,7 +705,8 @@ class LavinMQCtl
     end
     members = status["members"].as_a.map do |m|
       {address: m["address"].to_s, node_id: m["node_id"].to_s, role: m["role"].to_s, in_isr: m["in_isr"].to_s,
-       match_index: m["match_index"].to_s, caught_up: m["caught_up"].to_s, leader: m["leader"].to_s}
+       match_index: m["match_index"].to_s, caught_up: m["caught_up"].to_s, leader: m["leader"].to_s,
+       connected: m["connected"]?.to_s}
     end
     output members
   end

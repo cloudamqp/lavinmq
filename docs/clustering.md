@@ -83,6 +83,8 @@ With the builtin backend, run `lavinmqctl cluster_status` on the node you want t
 - **Local control socket (default)**. A follower reports its own view (`"local": true`), including its role, term, leader, committed membership and ISR. It clears the leader after one election timeout without contact.
 - **Management HTTP**. With `--host` or `--uri`, followers forward `GET /api/cluster` to the leader. Only the leader reports replication progress for each member, also available on its control socket.
 
+Each member has a `connected` field: whether it's connected to the answering node and, on the leader, has answered within the election timeout. A member that goes down while the cluster is idle stays `in_isr` and `caught_up` until the next write. Before restarting a node, check on the leader that every other member is `connected`, `in_isr` and `caught_up`.
+
 Every Raft node exposes [election metrics](monitoring.md#clustering) even without a leader. Check `clustering.backend` in `GET /api/overview` or the `clustering_backend` label on `lavinmq_identity_info` to identify the backend. With etcd, `lavinmqctl cluster_status` lists followers using `/api/nodes`.
 
 ## Replication
