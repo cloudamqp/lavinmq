@@ -27,8 +27,8 @@ module LavinMQ
         @vhost.session?(name).try { |s| s unless s.deleting? }
       end
 
-      # A connection's session. It becomes a queue only once it needs one,
-      # see `#register`, so a publish-only client costs no queue.
+      # Create the session in memory. Register it as a queue on the first
+      # subscription or, for a durable session, the first QoS 2 publish.
       def build(client_id : String, clean_session : Bool) : Session
         Session.new(@vhost, "#{SESSION_PREFIX}#{client_id}", clean_session, registered: false)
       end

@@ -73,8 +73,7 @@ module MqttSpecs
 
           pubrel(io, 99u16)
           read_packet(io).should be_a(MQTT::Protocol::PubComp)
-          # Still usable: an unknown id must not be treated as a protocol error,
-          # since nothing about the held ids survives a broker restart.
+          # The client can keep using the connection after an unknown PUBREL.
           io.should be_drained
 
           disconnect(io)
@@ -502,7 +501,7 @@ module MqttSpecs
           connect(io, client_id: "subscriber")
           pub = deliver_qos2(server, io)
 
-          # The id is booked, but still owes a PUBREC first.
+          # The broker must receive PUBREC before PUBCOMP.
           pubcomp(io, pub.packet_id.should_not be_nil)
           io.should be_closed
         end
@@ -672,8 +671,7 @@ module MqttSpecs
         session = server.vhosts["/"].session("mqtt.resumer")
         wait_for { session.client.nil? }
 
-        # Still booked against the window, but holding no message: the message
-        # was deleted and acknowledged at PUBREC and only the id is owed.
+        # PUBREC releases the message. The id still counts towards the window until PUBCOMP.
         session.ack_count.should eq 1
         session.@packet_ids.in_window.should eq 1
         session.@packet_ids.@entries.values.first.state.awaiting_pub_comp?.should be_true

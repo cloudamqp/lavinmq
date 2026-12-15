@@ -296,11 +296,9 @@ module LavinMQ
         qos == 2u8 ? PendingAck::PacketType::PubRec : PendingAck::PacketType::PubAck
       end
 
-      # The packet is sent by the ack writer, so neither the read loop nor the
-      # session's fibers wait for the disk.
-      #
-      # Dropped once the read loop is done: nothing would stop a writer started
-      # now, and a session's PUBREL stays booked for the next attach.
+      # The ack writer waits for persistence so callers can keep processing
+      # packets. Once the read loop exits, no one can stop a new writer.
+      # The session resends outstanding PUBRELs on the next connection.
       def queue_ack(type : PendingAck::PacketType, packet_id : UInt16) : Nil
         return if @read_loop_done
         unless @ack_mailbox
@@ -333,9 +331,8 @@ module LavinMQ
         close("ack writer failed")
       end
 
-      # Closed on the first failure, so nothing follows a packet that may be
-      # half written. Any error, so the writer outlives whatever the transport
-      # raises.
+      # Close the socket on any send failure. A partially written packet
+      # would corrupt the next packet on this connection.
       private def send_ack(pending : PendingAck) : Nil
         send(ack_packet(pending))
       rescue ex : ::IO::TimeoutError
@@ -348,9 +345,8 @@ module LavinMQ
         close_socket
       end
 
-      # The writer holds this connection's socket, so after a takeover it never
-      # sends on the new one. What it has not sent yet is dropped with the
-      # socket: the client re-sends, and the session re-sends its PUBRELs.
+      # The writer only uses this connection's socket. After a takeover the
+      # client retries its packets and the session resends outstanding PUBRELs.
       private def stop_ack_writer : Nil
         @read_loop_done = true
         @ack_mailbox.try &.close
@@ -372,20 +368,19 @@ module LavinMQ
         end
       end
 
-      # Figure 4.3: store the id, route, then answer PUBREC once durable.
-      # Dedupe is by id alone: a recipient cannot assume a `dup` PUBLISH is one
-      # it has seen (3.3.1.1).
+      # For a new PUBLISH, reserve the id in memory, route the message, then
+      # log the id before queuing PUBREC. The persister confirms both writes
+      # together. A repeated id only needs another PUBREC. The DUP flag alone
+      # cannot tell us whether we saw the first PUBLISH (MQTT 3.3.1.1, Figure 4.3).
       private def recieve_qos2_publish(packet : Protocol::Publish, packet_id : UInt16)
-        # Its held ids must survive a restart, so a durable session becomes a
-        # queue now. 3.1.1 cannot refuse one PUBLISH, so failing closes the
-        # connection [MQTT-3.3.5-2].
+        # A durable session needs a queue to recover its packet ids on restart.
+        # If registration fails we must disconnect. [MQTT-3.3.5-2]
         @broker.register_session(@session) if @session.durable? && !@session.registered?
         if @session.publish_received(packet_id)
           published = begin
             @broker.publish(packet, @publish_context)
           rescue ex
-            # An id left behind by a routing failure would dedupe away the
-            # client's re-send, turning a duplicate into silent loss.
+            # Keeping the id would make us discard the publisher's retry.
             @session.forget_publish_received(packet_id)
             raise ex
           end
@@ -395,14 +390,12 @@ module LavinMQ
             return
           end
           vhost.event_tick(EventType::ClientPublish)
-          # Recorded before the next packet is read, and the PUBREC's drain
-          # makes the message and the record durable together
+          # Record the id before reading the next packet.
           @session.publish_routed(packet_id)
           queue_ack(PendingAck::PacketType::PubRec, packet_id)
           return
         end
-        # A re-send means our first PUBREC was lost, or never sent because
-        # the record failed, which is retried now
+        # Retry the log write if it failed on the first attempt.
         @session.publish_resent(packet_id)
         queue_ack(PendingAck::PacketType::PubRec, packet_id)
       end
@@ -510,13 +503,10 @@ module LavinMQ
         @log.warn { "Failed to publish will: #{ex.message}" }
       end
 
-      # should only be used when server needs to froce close client
-      #
-      # A client that never started has no read fiber to wait for:
-      # `Broker#run_client` sees `closed?` and does not start it.
-      #
-      # Waits also when already closing: a takeover must not attach while the
-      # old read fiber can still route and record a packet id.
+      # On takeover, wait for the old read fiber to finish routing and
+      # recording packet ids even if the socket is already closing.
+      # If the client hasn't started yet, Broker#run_client sees closed?
+      # and skips the read loop.
       def close(reason = "")
         unless @closed
           @log.info { "Closing connection: #{reason}" }

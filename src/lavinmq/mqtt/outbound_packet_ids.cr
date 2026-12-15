@@ -2,11 +2,17 @@ require "../segment_position"
 
 module LavinMQ
   module MQTT
-    # The packet ids a session has handed to its subscriber, one state per id,
-    # so an id is in exactly one place and every transition is one call.
+    # Each outbound packet id has one state. Reserving an id starts the exchange.
     #
-    # Not thread safe: the session calls it only under its lock, together with
-    # the message store operation that goes with each transition.
+    # QoS 1   AwaitingPubAck → PUBACK → free
+    # QoS 2   AwaitingPubRec → PUBREC → AwaitingPubComp → PUBCOMP → free
+    #
+    # On disconnect, a durable session moves unacknowledged messages to
+    # ResendQos1 or ResendQos2 so they keep their ids on reconnect.
+    # After PUBREC the message is gone. Only PUBREL needs to be resent.
+    #
+    # The session holds its message store lock across each transition and
+    # the corresponding store operation.
     class OutboundPacketIds
       enum State : UInt8
         # PUBLISH sent (or about to be), until PUBACK [MQTT-4.3.2-1]
@@ -18,9 +24,8 @@ module LavinMQ
         # Back in the store, to be re-sent under this id [MQTT-4.4.0-1]
         ResendQos1
         ResendQos2
-        # A PUBREC for an id we had no record of, answered with PUBREL and held
-        # until PUBCOMP so it is not reused. Not our delivery, so it does not
-        # count towards the window.
+        # We answered an unknown PUBREC with PUBREL. Reserve the id until
+        # PUBCOMP, but exclude it from the window because we sent no PUBLISH.
         UnknownPubRec
 
         def in_window? : Bool
@@ -45,9 +50,9 @@ module LavinMQ
         @entries[id]?
       end
 
-      # Books `sp` for delivery at `qos` (1 or 2): under the id it is to be
-      # re-sent under, else a fresh one. The flag tells whether the id is the
-      # original one. Nil when the window is full or no id is free.
+      # Reuse the original packet id for redeliveries. Otherwise allocate a new one.
+      # Returns {packet_id, reusing_packet_id}, or nil if the window is full
+      # or all ids are in use.
       def book(sp : SegmentPosition, qos : UInt8, max_in_window : Int) : {UInt16, Bool}?
         return if @in_window >= max_in_window
         awaiting = qos == 1u8 ? State::AwaitingPubAck : State::AwaitingPubRec
@@ -67,17 +72,16 @@ module LavinMQ
         !entry.nil? && entry.state.in_window? && entry.sp == sp
       end
 
-      # A delivery that was not sent goes back to be re-sent under `id`, as the
-      # client may hold it. False if it is not ours to roll back any more.
+      # Keep the id for the next delivery attempt. Return false if a reconnect
+      # or acknowledgement already changed the reservation.
       def unsend(id : UInt16, sp : SegmentPosition) : Bool
         return false unless booked?(id, sp)
         to_resend(id, sp)
         true
       end
 
-      # The PUBACK for `id`: the message to delete, nil for an id owed to a
-      # requeued message, which the client acks from an earlier connection.
-      # Raises for an unknown id or the wrong packet type.
+      # Return the message to delete. Ignore a late PUBACK if we already
+      # requeued the message. An unknown id or wrong packet type is an error.
       def puback(id : UInt16) : SegmentPosition?
         entry = @entries[id]? || raise Session::ProtocolViolation.new("PUBACK for unknown packet id '#{id}'")
         return if entry.state.resend?
@@ -106,8 +110,8 @@ module LavinMQ
         unindex(id, entry)
       end
 
-      # Every delivery goes back to be re-sent, yielding its message to
-      # requeue. Ids awaiting PUBCOMP stay, as do unknown PUBRECs.
+      # Requeue messages that still need a PUBACK or PUBREC. Leave ids
+      # waiting for PUBCOMP alone, including those from unknown PUBRECs.
       def requeue_all(& : SegmentPosition ->) : Nil
         @entries.each do |id, entry|
           next unless entry.state.awaiting_pub_ack? || entry.state.awaiting_pub_rec?
@@ -117,24 +121,23 @@ module LavinMQ
         end
       end
 
-      # A clean session keeps nothing between connections [MQTT-3.1.2-6],
-      # except the unknown PUBRECs, which are not its deliveries
+      # Clear the session's deliveries. Unknown PUBRECs reserve ids separately.
       def clear : Nil
         @entries.reject! { |_, entry| !entry.state.unknown_pub_rec? }
         @resend.clear
         @in_window = 0
       end
 
-      # Ids that owe the client a PUBREL
+      # Resend PUBREL for these ids when the client reconnects.
       def each_pubrel(& : UInt16 ->) : Nil
         @entries.each do |id, entry|
           yield id if entry.state.awaiting_pub_comp? || entry.state.unknown_pub_rec?
         end
       end
 
-      # A message deleted without being acknowledged (a limit or a purge).
-      # The client may hold a QoS 2 id until our PUBREL [MQTT-4.3.3-2], so it
-      # is released rather than freed: returns the id that now owes one.
+      # A limit or purge removed a requeued message. Free a QoS 1 id immediately.
+      # For QoS 2 the subscriber may still hold the id, so return it to send
+      # PUBREL and keep it reserved until PUBCOMP. [MQTT-4.3.3-2]
       def dropped(sp : SegmentPosition) : UInt16?
         id = @resend[sp]? || return
         qos2 = @entries[id].state.resend_qos2?
@@ -144,8 +147,8 @@ module LavinMQ
         id
       end
 
-      # A recorded QoS 2 delivery, after a restart: `sp` nil when its message
-      # was deleted at PUBREC
+      # Restore an outstanding QoS 2 delivery. A nil position means the
+      # message was deleted at PUBREC or dropped from the queue.
       def restore(id : UInt16, sp : SegmentPosition?) : Nil
         if sp
           set(id, Entry.new(State::ResendQos2, sp))
@@ -162,8 +165,8 @@ module LavinMQ
         !free_id.nil?
       end
 
-      # Tries each of 1..65535 once, `@last_id` itself last, as it can be the
-      # only one left. Packet id 0 is illegal [MQTT-2.3.1-1].
+      # Check all nonzero ids, including @last_id in case it is the only one
+      # free. MQTT forbids packet id 0. [MQTT-2.3.1-1]
       private def free_id : UInt16?
         id = @last_id
         UInt16::MAX.times do

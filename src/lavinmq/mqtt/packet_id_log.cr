@@ -8,9 +8,9 @@ require "../rough_time"
 
 module LavinMQ
   module MQTT
-    # Backs the QoS 2 packet ids a durable session holds, in both directions,
-    # so they survive a restart and a failover. Append-only, compacted from
-    # its own live view. States are named after the packet that causes them.
+    # A durable session logs QoS 2 packet ids in both directions. Each
+    # record names the packet that changed the state. Compaction rewrites
+    # only the ids still waiting for PUBREL or PUBCOMP.
     class PacketIdLog
       Log = LavinMQ::Log.for("packetidlog")
 
@@ -165,12 +165,11 @@ module LavinMQ
         0x80u8 | (x & 0x7Fu8)
       end
 
-      # Header plus the live set (both directions) into a new file, made
-      # durable under a tmp name before it replaces the old one, so a crash
-      # leaves one or the other. Also creates the file, and drops whatever a
-      # torn tail left behind. Its fsyncs stall the scheduler thread, so every
-      # fiber, once per few thousand records; letting the persister sync it
-      # would need the rename to wait for a confirm.
+      # Write the live ids to a temporary file and sync it before replacing
+      # the log. A crash leaves either the old or the new file intact.
+      # This also creates the first log and repairs a torn tail on recovery.
+      # The fsyncs block the scheduler thread during compaction. Using the
+      # persister here would require waiting for a confirm before the rename.
       private def compact : MFile
         live = HEADER_SIZE + @awaiting_pubrel.size * RECORD_SIZE + @publish_sent.size * PUBLISH_SENT_SIZE
         tmp_path = "#{@path}.tmp"
@@ -215,28 +214,25 @@ module LavinMQ
         @publish_sent.each { |id, sp| mfile.write encode(buf.to_slice, State::PublishSent, id, sp) }
       end
 
-      # Page sized folios, so a sync doesn't rewrite a large folio for each
-      # 3 byte append (see MessageStore#open_ack_file)
+      # Use page-sized folios so syncing a small append doesn't rewrite a
+      # large folio. See MessageStore#open_ack_file.
       private def map(path : String, capacity : Int) : MFile
         mfile = MFile.new(path, capacity)
         mfile.advise(MFile::Advice::Random)
         mfile
       end
 
-      # A short or invalid record ends the log: power loss leaves zeros at the
-      # tail, and nothing was acted on before its record was durable. After a
-      # crash the file is capacity-sized, so the scan stops at the zero tail.
+      # Stop at the first incomplete or invalid record. After a crash the
+      # file can still contain zeroes up to its mapped capacity.
       private def load(after_reboot : Bool) : Nil
         check_schema_version
         mfile = map(@path, MIN_CAPACITY)
         @mfile = mfile
         valid = scan(mfile.to_slice)
-        # A PUBLISH_RECEIVED record is written right after its routing, and
-        # only the drain before the PUBREC makes both durable, so after a
-        # reboot the record can be on disk without the message, and keeping
-        # it would dedupe away the client's re-send. Dropped, it costs at most
-        # a duplicate: a client that got its PUBREC sends PUBREL, which is
-        # answered either way.
+        # Before PUBREC, a power loss can leave an inbound id on disk
+        # without its message. After a reboot, forget these ids so we route
+        # a retried PUBLISH even if that risks a duplicate. A publisher that
+        # received PUBREC will send PUBREL, which we can answer either way.
         if after_reboot && !@awaiting_pubrel.empty?
           Log.info { "#{@path}: host rebooted, releasing #{@awaiting_pubrel.size} held inbound QoS 2 packet ids" }
           @awaiting_pubrel.clear
@@ -253,10 +249,8 @@ module LavinMQ
         end
       end
 
-      # A version we don't know holds ids we can't read, e.g. after a
-      # downgrade. Recreating would drop them silently, so the session fails
-      # to load instead, and the file is left as it is. Read before the file
-      # is mapped, which would grow it.
+      # An unknown version may contain live ids. Fail the session before
+      # mapping the file so a downgrade leaves the log untouched.
       private def check_schema_version : Nil
         version = File.open(@path) do |f|
           f.read_bytes(UInt32, IO::ByteFormat::LittleEndian) rescue 0u32

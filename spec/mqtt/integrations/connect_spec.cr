@@ -251,8 +251,7 @@ module MqttSpecs
             with_client_io(server) do |io|
               connect(io, client_id: "a", clean_session: false)
               subscribe(io, topic_filters: mk_topic_filters({"a/b", 0u8}))
-              # Stands in for `get_packet` closing the session on a
-              # MessageStore::Error while this client is attached.
+              # Simulate a session closing while its client is still attached.
               vhost.session("mqtt.a").close
               # Its QoS 2 ids are no longer recorded
               io.should be_closed

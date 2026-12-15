@@ -21,9 +21,8 @@ module LavinMQ
     class Session
       class ClosedError < MQTT::Error; end
 
-      # A known packet id acknowledged with the wrong packet type. The client
-      # must be disconnected [MQTT-4.8.0-1]; an unknown id is not this, because
-      # QoS 1 ids, and a clean session's, do not survive a restart.
+      # Disconnect the client if it acknowledges a known id with the wrong
+      # packet type. Some ids can be unknown after a restart. [MQTT-4.8.0-1]
       class ProtocolViolation < MQTT::Error; end
 
       # 3.1.1 has no way to refuse one publish, so going over the cap closes
@@ -47,12 +46,9 @@ module LavinMQ
 
       @max_length : Int64? = nil
       @max_length_bytes : Int64? = nil
-      # Guards the message store and every packet id: `@packet_ids` and
-      # `@awaiting_pubrel`. A transition of an id and the store operation that
-      # goes with it happen in one hold, so no other fiber or thread sees one
-      # without the other. Never held across a client socket write or a wait
-      # for the persister, but held across store and log appends, which can
-      # block on replication to a follower.
+      # Keep packet id transitions and their message store operations atomic.
+      # Store and log appends can wait for replication while we hold this lock.
+      # Release it before writing to a client or waiting for the persister.
       @msg_store_lock = Mutex.new(:reentrant)
       # Created by the first subscription, see #msg_store
       @msg_store : SessionMessageStore? = nil
@@ -97,26 +93,22 @@ module LavinMQ
       # as it binds and unbinds them, so finding a session's subscriptions
       # doesn't walk every subscription in the vhost
       @subscriptions = Hash(String, UInt8).new
-      # The packet ids handed to the subscriber [MQTT-4.3.2-1] [MQTT-4.3.3-1]
+      # Outbound ids belong to deliveries to the subscriber. [MQTT-4.3.2-1] [MQTT-4.3.3-1]
       @packet_ids = OutboundPacketIds.new
-      # Packet ids of QoS 2 PUBLISHes answered with PUBREC and not yet released.
-      # Holding the id is the whole of the guarantee: a re-sent PUBLISH carrying
-      # one is answered again and not routed twice [MQTT-4.3.3-2]. Not derived
-      # from the log's set: a clean session has no log.
+      # Reserve each inbound QoS 2 id before routing. Until PUBREL, a repeated
+      # PUBLISH gets another PUBREC without routing again. [MQTT-4.3.3-2]
+      # Clean sessions also need this set, even though they have no log.
       @awaiting_pubrel = Set(UInt16).new
-      # Durable sessions only: a clean session's state ends with its
-      # connection [MQTT-3.1.2-6].
+      # Only durable sessions keep packet ids across connections. [MQTT-3.1.2-6]
       @packet_id_log : PacketIdLog?
-      # Durable sessions only: holds a QoS 2 PUBLISH until its packet id is
-      # durable, since a subscriber holding an id we forgot dedupes the next
-      # message we send under it [MQTT-4.3.3-2]. Only the deliver_loop waits.
+      # Only the delivery loop waits here for confirmation that the outbound
+      # packet ids are durable. A subscriber that remembers an id we lost
+      # would discard the next message sent under that id. [MQTT-4.3.3-2]
       @durable_mailbox : ::Channel(UInt64)?
       @durable_seq = 0u64
-      # Reused by `get_packet`, so a batch allocates nothing once grown. Each
-      # message with its packet id, nil for QoS 0, and whether it is the one
-      # the client already knows.
+      # The delivery loop reuses this buffer across batches.
       @batch = Array({Envelope, UInt16?, Bool}).new
-      # Set once a wait fails while open: only a shutdown stops the persister
+      # A stopped persister cannot confirm any more deliveries.
       @persister_stopped = false
       @deliver_loop_started = false
       @packet_ids_exhausted = false
@@ -135,9 +127,8 @@ module LavinMQ
         io << ", @state=" << state.to_s << ">"
       end
 
-      # Whether the session is a queue: in the definitions, counted towards
-      # max-queues and visible in the API. A connection's session becomes one
-      # only once it needs one, see `Sessions#register`.
+      # Registered sessions appear in the definitions and the API and count
+      # towards max-queues. See Sessions#register.
       getter? registered : Bool
 
       protected def initialize(@vhost : VHost,
@@ -162,15 +153,13 @@ module LavinMQ
         if @registered
           load_from_disk
         elsif durable?
-          # Held ids are recorded from the first QoS 2 PUBLISH, which first
-          # makes the session a queue
+          # Defer file creation until the first QoS 2 publish registers the session.
           @packet_id_log = PacketIdLog.new(File.join(@data_dir, "packet_ids.log"), @replicator, @vhost.persister, read_file: false)
         end
       end
 
-      # Only a queue has state on disk. Until a session is one, a directory
-      # under its name can belong to a same-named queue still being deleted,
-      # so `#registered!` loads it, once that delete has finished.
+      # Wait for registration before reading the session directory. Until
+      # then it may belong to a same-named queue that is being deleted.
       private def load_from_disk : Nil
         if File.exists?(@paused_file)
           @paused.set(true)
@@ -185,9 +174,8 @@ module LavinMQ
         load_state
       end
 
-      # Like a queue whose store fails to load, the session is closed rather
-      # than raising, so the rest of the vhost still loads. A persistent
-      # CONNECT to it is refused, see `Broker#add_client_locked`.
+      # Close an unreadable session so the rest of the vhost can load.
+      # Broker#add_client_locked refuses attempts to resume a closed session.
       private def load_state : Nil
         # The store first, as it registers its files with the replicator
         @msg_store = open_msg_store if segments_on_disk?
@@ -200,14 +188,14 @@ module LavinMQ
         ensure_deliver_loop unless message_count.zero?
       rescue ex
         @log.error(exception: ex) { "Failed to load session, closing it" }
-        # Its held ids were not released, so a repaired restart in this boot
-        # must not trust them
+        # If recovery failed after a reboot, the next startup must retry it
+        # even if the host hasn't rebooted again.
         @vhost.recovery_incomplete! if durable? && @vhost.loading_after_reboot?
         close_unloaded
       end
 
-      # Files it could not load are registered by path, or a follower's full
-      # sync would delete them
+      # Register even the files we couldn't load. Otherwise a full sync
+      # would delete the follower's copies.
       private def close_unloaded : Nil
         if (replicator = @replicator) && Dir.exists?(@data_dir)
           Dir.each_child(@data_dir) do |name|
@@ -220,9 +208,8 @@ module LavinMQ
         close
       end
 
-      # Created by the first subscription, see #subscription_bound, as only a
-      # subscription routes messages to a session. Raises rather than creating
-      # it, to keep the creation out of the publish path.
+      # The first subscription creates the store in #subscription_bound.
+      # Creating it here would put that cost on the publish path.
       private def msg_store : SessionMessageStore
         @msg_store || raise "Session #{@name} has no message store"
       end
@@ -249,19 +236,17 @@ module LavinMQ
         store
       end
 
-      # The store's first segment is created with it, so a session that ever
-      # had a store has one
+      # Creating a store always creates its first segment.
       private def segments_on_disk? : Bool
-        # Checked first: a new session has no directory, and raising for it
-        # would cost every CONNECT an exception
+        # Avoid raising on every CONNECT for a new session.
         return false unless Dir.exists?(@data_dir)
         Dir.children(@data_dir).any?(&.starts_with?("msgs."))
       rescue File::NotFoundError
         false
       end
 
-      # Started by the first message, as a fiber's stack costs mappings too.
-      # Only messages need it: requeues come from deliveries it made.
+      # Start the delivery fiber on the first message so idle sessions don't
+      # need a stack mapping. Only this fiber can produce deliveries to requeue.
       private def ensure_deliver_loop : Nil
         return if @deliver_loop_started
         @deliver_loop_started = true
@@ -272,9 +257,9 @@ module LavinMQ
         @closed.get(:acquire)
       end
 
-      # Booked like a requeued message, so the re-send keeps its id
-      # [MQTT-4.4.0-1]. A message gone from the store was deleted at PUBREC (or
-      # dropped), so only the PUBREL is owed.
+      # Restore outstanding QoS 2 deliveries after a restart. Resend each
+      # message with its original id. If the message is already gone,
+      # resend only PUBREL. [MQTT-4.4.0-1]
       private def restore_publish_sent : Nil
         log = @packet_id_log || return
         @msg_store_lock.synchronize do
@@ -304,8 +289,8 @@ module LavinMQ
 
       def close : Bool
         return false if @closed.swap(true)
-        # Its QoS 2 ids are no longer recorded, so an attached client would get
-        # PUBRECs that do not survive a restart. A reconnect is refused.
+        # Once the session closes we can no longer persist its QoS 2 ids.
+        # Disconnect the client before it can receive more PUBRECs.
         @client.try &.force_close
         @has_capacity.close
         @has_client.close
@@ -321,42 +306,39 @@ module LavinMQ
       def delete : Bool
         return false if @deleted.swap(true)
         begin
-          # Every connection has a session, so one left without it has nowhere to
-          # hold its state. Only the socket is closed: this can run under the
-          # definitions lock, which the read fiber may be waiting on, and leaving
-          # `@closed` unset keeps a takeover waiting for that fiber to exit.
+          # Close only the socket. We may hold the definitions lock while
+          # the read fiber waits for it. Leaving the client's @closed flag
+          # unset lets a takeover wait for that fiber to exit.
           if client = @client
             @log.info { "Session deleted, disconnecting client '#{client.name}'" }
             client.force_close
           end
           close
-          # An attach parked on the store lock that `close` waited for has set
-          # its client by now
+          # An attach waiting for the store lock may have replaced the
+          # client while close was waiting for the same lock.
           if (late = @client) && !late.same?(client)
             @log.info { "Session deleted, disconnecting client '#{late.name}'" }
             late.force_close
           end
-          # One that never became a queue wrote nothing, and its directory can
-          # belong to a queue imported under the same name since
+          # An unregistered session owns no files. An imported queue may
+          # already be using this directory.
           return true unless @registered
           begin
             @msg_store_lock.synchronize do
               @msg_store.try &.delete
             end
             @packet_id_log.try &.delete
-            # A session without a store can still have a directory, for its
-            # packet_ids.log. Raises, unlike `rm_rf`, to be logged below.
+            # A session can have a packet id log without a message store.
+            # Use rm_r so we can log failures.
             FileUtils.rm_r(@data_dir) if Dir.exists?(@data_dir)
           rescue ex
-            # Left in the definitions, the name could not be registered again
-            # until a restart. What is left on disk is removed when it is.
+            # Remove the definition even on failure so a new session can
+            # register the name and clean up any leftover files.
             @log.error(exception: ex) { "Failed to delete session files" }
           end
-          # Every file registered under it, also those `close_unloaded`
-          # registered: a stale packet_ids.log left on a follower would be
-          # loaded by a new session with this name after a failover. Under the
-          # lock, so a concurrent #pause! can't replicate the paused file after
-          # this delete.
+          # Remove all replicated files, including those from close_unloaded.
+          # A stale log could otherwise restore old ids after failover.
+          # Serialize this with pause! so it can't recreate the paused file.
           @state_lock.synchronize { @replicator.try &.delete_dir(@data_dir) }
           @vhost.delete_queue(@name)
         ensure
@@ -378,9 +360,9 @@ module LavinMQ
         @auto_delete
       end
 
-      # Called once `DefinitionsStore#register_session` has released the
-      # definitions lock, which a delete of a same-named queue holds until its
-      # directory is gone. Nothing yields in between.
+      # Registration waits for any previous queue deletion under the
+      # definitions lock. Sessions#register calls this immediately after
+      # releasing that lock, without yielding.
       protected def registered! : Nil
         @registered = true
         load_from_disk
@@ -390,8 +372,8 @@ module LavinMQ
         delivered_bytes = 0_i32
         loop do
           break if closed?
-          # Above every `next`: `loop` is inlined, so a raise from a guard below
-          # would leave the rescue holding the previous iteration's connection.
+          # Assign before any guard can raise. Because Crystal inlines loop,
+          # the rescue could otherwise close the previous iteration's client.
           client = @client
           if msg_store.empty?
             client.try &.flush
@@ -415,7 +397,7 @@ module LavinMQ
               Fiber.yield
             end
           end
-          # Nothing is confirmed again, so every QoS 2 delivery would park
+          # No further QoS 2 delivery can complete without a confirm.
           break if @persister_stopped
         rescue ex : MessageStore::Error
           # The client stays connected: it would only reconnect to the same store
@@ -465,11 +447,10 @@ module LavinMQ
         end
       end
 
-      # `@has_capacity` mirrors "the in-flight window has room". Recomputed
-      # rather than written as a literal, since a stale `false` parks the
-      # deliver_loop with no ack left to reopen the gate. `swap` rather than
-      # `set` because this runs per delivery and per ack, and `set` takes both
-      # channel locks even when the value is unchanged. Under the lock.
+      # Recompute capacity under the store lock. A stale false could leave
+      # the delivery loop waiting with no acknowledgements left to wake it.
+      # On the delivery and ack paths, swap avoids taking both channel locks
+      # when the value is unchanged.
       private def refresh_capacity : Nil
         @has_capacity.swap(@packet_ids.in_window < Config.instance.max_inflight_messages)
       end
@@ -478,9 +459,9 @@ module LavinMQ
         @client
       end
 
-      # A takeover's `Client#close` joins the old read fiber before the new
-      # `Client#run` reaches this, so no `puback`/`pubrec` of the old client is
-      # in flight while the deliveries are requeued.
+      # On takeover, Client#close waits for the old read fiber to exit before
+      # the new client attaches. This lets us requeue outstanding deliveries
+      # without racing an acknowledgement from the old connection.
       def client=(client : MQTT::Client?)
         @client_lock.synchronize { attach(client) }
       end
@@ -497,14 +478,12 @@ module LavinMQ
         # connection to close.
         return @client = client if closed?
         @last_get_time = RoughTime.instant
-        # Ids past PUBREC, which owe a PUBREL rather than a message
+        # Collect outstanding PUBRELs under the lock and queue them after releasing it.
         pubrels = Array(UInt16).new
         @msg_store_lock.synchronize do
-          # A clean session carries nothing between connections [MQTT-3.1.2-6].
-          # A persistent one requeues what it owes, to resend under the ids the
-          # client already knows [MQTT-4.4.0-1]. Also when detaching: doing it
-          # only for an attached client would drop the obligation on the
-          # disconnect it exists to survive.
+          # Requeue on detach as well as attach so a durable session keeps
+          # the original ids across a disconnect. [MQTT-4.4.0-1]
+          # A clean session ends with its connection. [MQTT-3.1.2-6]
           if clean_session?
             @packet_ids.clear
           else
@@ -513,16 +492,16 @@ module LavinMQ
           @unacked_count.set(0, :release)
           @unacked_bytesize.set(0, :release)
           refresh_capacity
-          # Under the lock, so a `pubrec` or a drop sends its PUBREL to the
-          # connection whose PUBRELs are collected here, or to the next one
+          # Switch clients and collect PUBRELs together so concurrent PUBRECs
+          # and drops always target the right connection.
           @client = client
           @packet_ids.each_pubrel { |id| pubrels << id } if client
           @packet_id_log.try &.release_mapping unless client
         end
         if client && !pubrels.empty?
-          # Queued, so each leaves once the delete at its PUBREC is durable;
-          # `Client#run` attaches after CONNACK. [MQTT-4.4.0-1] does not order
-          # them against the replayed PUBLISHes.
+          # The ack writer waits for each deletion to become durable.
+          # Client#run attaches after CONNACK. MQTT allows these PUBRELs
+          # and replayed PUBLISHes in either order. [MQTT-4.4.0-1]
           @log.info { "resending #{pubrels.size} PUBREL" }
           pubrels.each { |id| client.queue_ack(Client::PendingAck::PacketType::PubRel, id) }
         end
@@ -551,10 +530,8 @@ module LavinMQ
         nil
       end
 
-      # The username decides which messages a session gets while no client is
-      # attached, after a restart too. Only a session with a subscription gets
-      # messages, so it is kept from the first one on, which also created the
-      # session's store: a publish-only client's session writes no file.
+      # Offline routing uses the last subscriber's permissions after a
+      # restart. We only need a username once the session has a subscription.
       private def persist_username : Nil
         return unless durable? && @msg_store
         username = @permission_context.username || return
@@ -610,17 +587,14 @@ module LavinMQ
         @subscriptions.each { |filter, qos| yield filter, qos }
       end
 
-      # Called for every binding, whether from a SUBSCRIBE, the HTTP API, a
-      # definitions import or a restore at startup
-      #
-      # False if the store cannot be created, e.g. at `vm.max_map_count`, so the
-      # bind fails: a SUBSCRIBE gets Failure and a restore skips the binding.
+      # SUBSCRIBE, the HTTP API, imports and startup recovery all bind here.
+      # If store creation fails, return false so SUBSCRIBE reports failure
+      # and recovery skips the binding.
       protected def subscription_bound(filter : String, qos : UInt8) : Bool
         unless closed?
           begin
-            # Creating the store here keeps it out of the publish that first
-            # routes to it, which a fanout to many new subscribers would pay for
-            # each of them. First, so a failure leaves the subscription unrecorded.
+            # Open the store before recording the subscription. Otherwise
+            # the first publish would pay this cost for every new subscriber.
             @msg_store_lock.synchronize { @msg_store ||= open_msg_store }
             persist_username
           rescue ex
@@ -677,11 +651,9 @@ module LavinMQ
 
       MAX_QOS2_BATCH = 128
 
-      # Sends the next message, or a batch of durable QoS 2 ones. The batch is
-      # taken and booked in one hold of the lock, so a reattach requeues all of
-      # it or none. The payload is sent straight from the segment, which a
-      # close or delete of the session can unmap while the send is suspended,
-      # so each message stays leased until sent.
+      # Reserve the whole batch under the store lock so a reconnect sees
+      # either all of it or none of it. Keep each segment leased through the
+      # send because closing the session can unmap it while the socket blocks.
       private def get_packet(& : Protocol::Publish, UInt32 -> Nil) : Nil
         raise ClosedError.new if closed?
         batch = @batch
@@ -689,21 +661,18 @@ module LavinMQ
         begin
           @msg_store_lock.synchronize { take_batch(batch) }
           return if batch.empty?
-          # A durable session's QoS 2 PUBLISH waits for its packet id record,
-          # since a subscriber holding an id we forgot dedupes the next message
-          # we send under it [MQTT-4.3.3-2]. One wait for the whole batch.
+          # One confirmation covers all the packet ids in a durable QoS 2 batch.
           waited = recorded?(batch.first[0])
           if waited && !wait_until_durable
-            # Nothing is confirmed any more. Back in the store under the ids
-            # the log holds, so a restart re-sends them.
+            # Requeue under the recorded ids so a restart can retry the batch.
             @persister_stopped = true
             rollback(batch, 0)
             return
           end
           batch.each do |(env, id, original)|
             sp = env.segment_position
-            # `client=` requeued it while we waited or sent the ones before it;
-            # the next connection gets it. A batch of more than one has waited.
+            # A reconnect may have requeued this delivery while we waited
+            # for persistence or sent an earlier message in the batch.
             if waited && id && !@msg_store_lock.synchronize { @packet_ids.booked?(id, sp) }
               sent += 1
               next
@@ -718,8 +687,7 @@ module LavinMQ
           raise ex
         ensure
           batch.each { |(env, _, _)| env.release }
-          # A burst's buffer is not kept by an idle session, but is reused
-          # while there is more to send
+          # Release a large buffer when the session becomes idle.
           if batch.size > 16 && @msg_store.try(&.empty?) != false
             @batch = Array({Envelope, UInt16?, Bool}).new
           else
@@ -728,9 +696,8 @@ module LavinMQ
         end
       end
 
-      # The next message, booked unless it is QoS 0. A durable QoS 2 one is
-      # followed by up to `MAX_QOS2_BATCH` more, each recorded in the log.
-      # Under the lock.
+      # Take one message under the store lock. For durable QoS 2, reserve
+      # and log up to MAX_QOS2_BATCH consecutive deliveries in total.
       private def take_batch(batch) : Nil
         env = msg_store.shift_leased? || return
         qos = delivery_qos(env)
@@ -749,8 +716,8 @@ module LavinMQ
           loop do
             log_packet_id &.publish_sent(id, sp)
             break if batch.size >= MAX_QOS2_BATCH
-            # Booked before it is shifted: one requeued for lack of an id would
-            # go out marked as a re-send
+            # Reserve before shifting. Requeueing a message for lack of an
+            # id would incorrectly mark its first delivery as a retry.
             next_env = msg_store.first?
             break unless next_env && recorded?(next_env)
             sp = next_env.segment_position
@@ -763,7 +730,7 @@ module LavinMQ
         refresh_capacity
       end
 
-      # A durable session's QoS 2 delivery, recorded in the log before it is sent
+      # Only durable QoS 2 deliveries need a packet id log entry before sending.
       private def recorded?(env : Envelope) : Bool
         !@packet_id_log.nil? && delivery_qos(env) == 2u8
       end
@@ -783,11 +750,9 @@ module LavinMQ
         booked
       end
 
-      # Puts what was not sent back in the store: under the id it was booked
-      # with, as the client may hold it and a QoS 2 one is in the log
-      # [MQTT-4.4.0-1]. Only what is still ours: requeueing an entry `client=`
-      # already requeued hands the message out twice. A closed store has
-      # nothing to requeue into.
+      # Requeue unsent messages and preserve their packet ids. [MQTT-4.4.0-1]
+      # A reconnect may have already requeued them while we waited for
+      # persistence or wrote to the socket.
       private def rollback(batch, from : Int32) : Nil
         return if closed?
         @msg_store_lock.synchronize do
@@ -814,25 +779,23 @@ module LavinMQ
         end
       end
 
-      # Without a packet id the message is requeued for the next attempt.
-      # Under the lock.
+      # Called under the store lock when we couldn't reserve an id.
       private def requeue_without_packet_id(sp : SegmentPosition) : Nil
         msg_store.requeue(sp)
         # Without this the deliver_loop spins: the store is non-empty and
         # capacity still reads true
         refresh_capacity
         return if @packet_ids.free_id?
-        # The window has room, but ids owed to requeued messages hold the
-        # rest. Parked until an acknowledgement frees one.
-        # Logged once per pause: every ack reopens the gate for another try
+        # Requeued messages can reserve all remaining ids even with room
+        # in the window. Wait for an acknowledgement and log once per pause.
         @log.warn { "No free packet id, delivery paused" } unless @packet_ids_exhausted
         @packet_ids_exhausted = true
         @has_capacity.swap(false)
       end
 
-      # Cumulative confirms suit a single waiter, the deliver_loop: any id at
-      # or past our seq covers it, and an older one left in the mailbox is
-      # skipped. False when the persister stopped or the session closed.
+      # Only the delivery loop waits here. Confirms are cumulative, so skip
+      # stale values and accept any sequence at or above the requested one.
+      # Return false if the persister stops or the session closes.
       private def wait_until_durable : Bool
         mailbox = @durable_mailbox || return false
         seq = @durable_seq &+= 1
@@ -848,8 +811,8 @@ module LavinMQ
         Persister::ConfirmTarget.offer(@durable_mailbox, msgid)
       end
 
-      # A message loaded from disk is not `redelivered`, so a re-send under the
-      # original id is marked by `dup` [MQTT-3.3.1-1].
+      # A restart loses the envelope's redelivery flag. Set DUP when reusing
+      # the original packet id even in that case. [MQTT-3.3.1-1]
       def build_packet(env, packet_id, dup = false) : Protocol::Publish
         msg = env.message
         retained = msg.properties.try &.headers.try &.["mqtt.retain"]? == true
@@ -892,9 +855,8 @@ module LavinMQ
       def puback(packet : Protocol::PubAck) : Nil
         id = packet.packet_id
         @msg_store_lock.synchronize do
-          # Nil for an id owed to a requeued message: a client acking a message
-          # it got on its previous connection. It is re-sent and acked again.
-          # Nothing re-sends a PUBACK, so an unknown one raises.
+          # Ignore a late PUBACK for a requeued delivery. The client will
+          # acknowledge it again after redelivery. An unknown id raises.
           unless sp = @packet_ids.puback(id)
             @log.debug { "PUBACK for packet id '#{id}', which is not in flight" }
             return
@@ -916,22 +878,20 @@ module LavinMQ
         end
       end
 
-      # The receiver owns the message from PUBREC on [MQTT-4.3.3-2], so it is
-      # deleted here, not at PUBCOMP; the id stays booked until then.
+      # PUBREC transfers ownership to the subscriber. Delete the message
+      # now and reserve the id until PUBCOMP. [MQTT-4.3.3-2]
       #
-      # Returns rather than raises for an unknown id: a clean session's window
-      # does not survive a restart, a client may still answer for it, and
-      # raising would publish its will. It is answered with PUBREL, the only
-      # packet that lets the client release the id, as an unknown PUBREL is
-      # answered with PUBCOMP.
+      # A client can still send PUBREC after we lose its session state.
+      # Reply with PUBREL so it can release the id without disconnecting
+      # and publishing its Will.
       def pubrec(packet : Protocol::PubRec) : Bool
         id = packet.packet_id
         @msg_store_lock.synchronize do
           entry = @packet_ids[id]
           if entry.nil?
             @log.debug { "PUBREC for unknown packet id '#{id}', answering PUBREL" }
-            # Held until PUBCOMP: the PUBREL waits for a drain, and a new
-            # PUBLISH under this id before it would be released in its place.
+            # Reserve the id until PUBCOMP. Otherwise the queued PUBREL
+            # could release a new PUBLISH that reused the same id.
             @packet_ids.unknown_pubrec(id)
             send_pubrel(id)
             return false
@@ -939,13 +899,12 @@ module LavinMQ
           state = entry.state
           case state
           when .awaiting_pub_comp?, .unknown_pub_rec?
-            # A repeat of a PUBREC we already answered, so our PUBREL was lost.
-            # Answering again is the only way the client can release the id.
+            # The previous PUBREL may have been lost.
             send_pubrel(id)
             return false
           when .resend?
-            # Its PUBLISH is about to be re-sent under it, and a PUBREL now
-            # would let the client take that re-send for a new message
+            # Sending PUBREL now would make the subscriber treat the
+            # pending retransmission as a new message.
             @log.debug { "PUBREC for packet id '#{id}', which is not in flight" }
             return false
           when .awaiting_pub_ack?
@@ -964,9 +923,8 @@ module LavinMQ
             # Closed under the read fiber, e.g. by a delete: nothing is owed
             return false
           end
-          # Only once the delete succeeded, as a PUBREL lets the client release
-          # the id. A failed send still leaves the correct state, and `attach`
-          # re-sends the PUBREL. The window is unchanged: the id stays.
+          # Only advance after deletion succeeds. If the send fails,
+          # attach will resend PUBREL. The id still counts towards the window.
           @packet_ids.pubrec_done(id)
           msg_store.mark_delete_dirty(sp)
           @ack_count.add(1, :relaxed)
@@ -994,19 +952,17 @@ module LavinMQ
           unless entry.state.awaiting_pub_comp?
             raise ProtocolViolation.new("PUBCOMP for packet id '#{id}' that has not been PUBRECed")
           end
-          # No wait: a lost record costs one spare PUBREL, answered with
-          # PUBCOMP. Before the id is freed, so a reuse is recorded after it.
+          # Log PUBCOMP before freeing the id so a reuse follows it in the
+          # log. A lost record only causes an extra PUBREL after restart.
           log_packet_id &.pubcomp_received(id)
           @packet_ids.delete(id)
-          # Load-bearing: for a window full of ids awaiting PUBCOMP, this is the
-          # only event that can reopen the capacity gate.
+          # If every id is waiting for PUBCOMP, only PUBCOMP can free a slot.
           refresh_capacity
           true
         end
       end
 
-      # Records `packet_id`, returning false if it was already held, i.e. this
-      # PUBLISH is a re-send of one already routed.
+      # Reserve an inbound QoS 2 id in memory. Return false for a duplicate.
       def publish_received(packet_id : UInt16) : Bool
         @msg_store_lock.synchronize do
           return false if @awaiting_pubrel.includes?(packet_id)
@@ -1018,20 +974,18 @@ module LavinMQ
         end
       end
 
-      # Records `packet_id` once its PUBLISH is routed, before its PUBREC, so
-      # one drain makes the message and the record durable together. Written
-      # after the routing: a process crash in between costs a duplicate, and
-      # the other order would cost the message. A record that reached the disk
-      # before its message, on power loss, is dropped at load, see
-      # `PacketIdLog#load`. A clean session has no log.
+      # Log the id after routing so the same sync covers both writes before
+      # PUBREC. A crash between routing and logging can cause a duplicate.
+      # Logging first could lose the message by suppressing the retry.
+      # PacketIdLog#load handles writes that reach disk out of order on reboot.
       def publish_routed(packet_id : UInt16) : Nil
         @msg_store_lock.synchronize do
           log_packet_id &.publish_received(packet_id)
         end
       end
 
-      # For a re-send of a held id, whose record failed when it was routed if
-      # the log doesn't have it. Retried, as the PUBREC promises a record.
+      # If the first log write failed, retry it before acknowledging the
+      # duplicate PUBLISH. The session still has the id in memory.
       def publish_resent(packet_id : UInt16) : Nil
         @msg_store_lock.synchronize do
           log_packet_id do |log|
@@ -1040,15 +994,13 @@ module LavinMQ
         end
       end
 
-      # Undoes `publish_received` when routing failed. Memory only: nothing was
-      # recorded for the id yet.
+      # Routing failed before we wrote the id to the log. Allow a retry.
       def forget_publish_received(packet_id : UInt16) : Nil
         @msg_store_lock.synchronize { @awaiting_pubrel.delete(packet_id) }
       end
 
-      # Releases `packet_id` on PUBREL. False if we were not holding it.
-      # The log is written before the id is released, so a failed write
-      # leaves it held in both.
+      # Log PUBREL before releasing the id so a failed write leaves it
+      # reserved. Return false for an unknown id.
       def pubrel_received(packet_id : UInt16) : Bool
         @msg_store_lock.synchronize do
           return false unless @awaiting_pubrel.includes?(packet_id)
@@ -1057,8 +1009,8 @@ module LavinMQ
         end
       end
 
-      # The log raises once closed, and a client's ack writer or read fiber can
-      # still be running when the session closes under it.
+      # The read fiber can still be processing a packet when the session
+      # closes. Ignore log errors only if the session has closed.
       private def log_packet_id(& : PacketIdLog ->) : Nil
         return if closed?
         log = @packet_id_log || return
@@ -1067,8 +1019,8 @@ module LavinMQ
         raise ex unless closed?
       end
 
-      # Through the ack writer, after the PUBREC's delete is durable. With no
-      # client the id stays booked, so the next attach re-sends [MQTT-4.4.0-1].
+      # The ack writer waits until the deletion is durable. If the client
+      # disconnected, attach will resend PUBREL. [MQTT-4.4.0-1]
       private def send_pubrel(id : UInt16) : Nil
         @client.try &.queue_ack(Client::PendingAck::PacketType::PubRel, id)
       end
@@ -1079,10 +1031,9 @@ module LavinMQ
         end
       end
 
-      # Deletes a message that was never acknowledged: dropped by a limit or a
-      # purge. An id owed for it is released after the delete succeeded: a
-      # PUBREL before it would let the client release an id the message is
-      # still stored under. Under the lock.
+      # Under the store lock, delete the message before queuing PUBREL.
+      # Otherwise the subscriber could release an id while we still have
+      # the message on disk.
       private def drop_message(sp : SegmentPosition) : Nil
         msg_store.delete(sp)
         dropped(sp)
