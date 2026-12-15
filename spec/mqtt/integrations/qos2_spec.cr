@@ -105,6 +105,22 @@ module MqttSpecs
       end
     end
 
+    it "closes a client that acknowledges with packet id 0 [MQTT-2.3.1-1]" do
+      with_server do |server|
+        {:pubrel, :pubrec, :pubcomp}.each do |type|
+          with_client_io(server) do |io|
+            connect(io, client_id: "client")
+            case type
+            when :pubrel then pubrel(io, 0u16)
+            when :pubrec then pubrec(io, 0u16)
+            else              pubcomp(io, 0u16)
+            end
+            io.should be_closed
+          end
+        end
+      end
+    end
+
     it "lets a publisher pipeline more QoS 2 publishes than the outbound window" do
       # `max_inflight_messages` is the server's outbound window and says nothing
       # about how many ids a publisher may hold.

@@ -801,6 +801,25 @@ module MqttSpecs
       end
     end
 
+    it "ignores a PUBREC handled after its session closed" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2u8}))
+          with_client_io(server) do |pub_io|
+            connect(pub_io, client_id: "pub")
+            publish_qos2(pub_io, 1u16, topic: "a/b", payload: "1".to_slice)
+          end
+          id = read_publish(io).packet_id.should_not be_nil
+          session = server.vhosts["/"].session("mqtt.sub")
+          # What a read fiber still handling the PUBREC sees once a delete
+          # over the HTTP API has closed the store
+          session.close
+          session.pubrec(MQTT::Protocol::PubRec.new(id)).should be_false
+        end
+      end
+    end
+
     it "stops delivering QoS 2 once the persister has stopped" do
       with_server do |server|
         offline_subscriber(server, qos: 2u8)

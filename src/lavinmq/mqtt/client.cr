@@ -202,7 +202,8 @@ module LavinMQ
         # Packet id 0 is illegal [MQTT-2.3.1-1]. Handled like a packet that
         # can't be decoded, as there is nothing valid to acknowledge.
         case packet
-        when Protocol::Publish, Protocol::Subscribe, Protocol::Unsubscribe
+        when Protocol::Publish, Protocol::Subscribe, Protocol::Unsubscribe,
+             Protocol::PubAck, Protocol::PubRec, Protocol::PubRel, Protocol::PubComp
           if packet.packet_id == 0
             raise Protocol::Error::PacketDecode.new("#{packet.class.name} with packet id 0")
           end

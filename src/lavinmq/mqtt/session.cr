@@ -932,10 +932,6 @@ module LavinMQ
         @msg_store_lock.synchronize do
           entry = @packet_ids[id]
           if entry.nil?
-            if id.zero?
-              @log.debug { "PUBREC for packet id 0, which is never issued" }
-              return false
-            end
             @log.debug { "PUBREC for unknown packet id '#{id}', answering PUBREL" }
             # Held until PUBCOMP: the PUBREL waits for a drain, and a new
             # PUBLISH under this id before it would be released in its place.
@@ -967,6 +963,9 @@ module LavinMQ
             @log.debug(exception: ex) { "Failed to delete #{sp}" }
             pause_on_store_error(ex)
             return false
+          rescue MessageStore::ClosedError
+            # Closed under the read fiber, e.g. by a delete: nothing is owed
+            return false
           end
           # Only once the delete succeeded, as a PUBREL lets the client release
           # the id. A failed send still leaves the correct state, and `attach`
@@ -986,7 +985,7 @@ module LavinMQ
         @msg_store_lock.synchronize do
           entry = @packet_ids[id]
           if entry.nil? || entry.state.resend?
-            @log.warn { "PUBCOMP for unknown packet id '#{id}'" }
+            @log.debug { "PUBCOMP for unknown packet id '#{id}'" }
             return false
           end
           if entry.state.unknown_pub_rec?
