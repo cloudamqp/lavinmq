@@ -554,7 +554,7 @@ module LavinMQ
       # After the replication dispatch, so the fsync request the persister
       # sends followers comes after this append in the stream
       if (msg.needs_sync? || msg.moved?) && (persister = @persister)
-        persister.mark_dirty(wfile, sp.position.to_i64)
+        persister.mark_dirty(wfile)
       end
       random_access_for_sync(wfile) if !@synced_writes && synced?(msg)
       @segment_msg_count[wfile_id] += 1

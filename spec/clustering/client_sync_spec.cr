@@ -1063,7 +1063,7 @@ module ClientSyncSpec
             read_acks(leader_io, record_size("$#{filename}"))
           end
           # Opening the file to fsync it failed, so the data dir was synced instead
-          client.fsynced_paths.should eq [File.join(data_dir, filename)]
+          client.fsynced_paths.should contain File.join(data_dir, filename)
           client.syncs_started.should eq 1
           client_socket.close
         end

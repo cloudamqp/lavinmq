@@ -60,6 +60,8 @@ module ClusteringSpecHelper
 
     # Paths fsynced on the leader's fsync requests, in order
     getter fsynced_paths = Array(String).new
+    # Requested paths are fsynced on several threads
+    @fsynced_paths_lock = Mutex.new
 
     def protocol_version=(@protocol_version : Int32)
     end
@@ -73,7 +75,7 @@ module ClusteringSpecHelper
     end
 
     private def fsync_path(path : String) : Nil
-      @fsynced_paths << path
+      @fsynced_paths_lock.synchronize { @fsynced_paths << path }
       super
     end
 

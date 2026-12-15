@@ -143,15 +143,6 @@ class LavinMQ::Persister
     @@drain_gate.try &.receive?
     previous_def
   end
-
-  # What the kernel reports as dirty depends on the machine the specs run
-  # on. Unknown unless a spec sets it, so drains only sync the whole
-  # filesystem for the reasons the spec gives them.
-  class_property dirty_bytes : Int64? = nil
-
-  private def dirty_bytes : Int64?
-    @@dirty_bytes
-  end
 end
 
 # Holds the persister's drains until the block returns or #release_drain is
@@ -652,7 +643,6 @@ end
 Spec.around_each do |example|
   # A timed out example skips its ensure, and can leave the drains held
   LavinMQ::Persister.drain_gate.try { |gate| release_drain(gate) }
-  LavinMQ::Persister.dirty_bytes = nil
   data_dir = File.tempname("lavinmq", "spec")
   Dir.mkdir_p data_dir
   config = init_config(LavinMQ::Config.new)

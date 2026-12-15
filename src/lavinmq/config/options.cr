@@ -311,11 +311,14 @@ module LavinMQ
       property? sync : Bool = true
 
       # Syncing each file costs a device flush, while syncfs also writes out
-      # every other dirty page on the filesystem (e.g. ack files). Above this
-      # many files a drain always uses syncfs, below it the persister
-      # decides by how much else is dirty (see Persister#syncfs_cheaper?)
+      # every other dirty page on the filesystem (e.g. ack files)
       @[IniOpt(section: "main")]
       property syncfs_threshold : Int32 = 64 # files
+
+      # How many of the files a publish confirm depends on are synced at the
+      # same time, each on a thread of its own. Read at startup.
+      @[IniOpt(section: "main")]
+      property sync_threads : Int32 = 32
 
       @[IniOpt(section: "mqtt")]
       property max_inflight_messages : UInt16 = UInt16::MAX # mqtt messages

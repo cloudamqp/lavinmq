@@ -155,6 +155,7 @@ describe LavinMQ::Config do
           segment_size = 16777216
           sync = false
           syncfs_threshold = 8
+          sync_threads = 4
           tcp_keepalive = 120:20:5
           tcp_recv_buffer_size = 65536
           tcp_send_buffer_size = 65536
@@ -246,6 +247,7 @@ describe LavinMQ::Config do
     config.segment_size.should eq 16777216
     config.sync?.should be_false
     config.syncfs_threshold.should eq 8
+    config.sync_threads.should eq 4
     config.tcp_keepalive.should eq({120, 20, 5})
     config.tcp_recv_buffer_size.should eq 65536
     config.tcp_send_buffer_size.should eq 65536

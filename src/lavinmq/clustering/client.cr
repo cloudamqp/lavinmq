@@ -1,6 +1,7 @@
 require "../clustering"
 require "../rate_limiter"
 require "../filesystem"
+require "../sync_pool"
 require "./checksums"
 require "./proxy"
 require "lz4"
@@ -119,6 +120,7 @@ module LavinMQ
         Dir.mkdir_p @data_dir
         @data_dir_fd = LibC.open(@data_dir.check_no_null_byte, LibC::O_RDONLY)
         raise IO::Error.from_errno("Failed to open #{@data_dir}") if @data_dir_fd < 0
+        @sync_pool = SyncPool.new(@config.sync_threads)
         backup_dir = File.join(@data_dir, "backups")
         FileUtils.rm_rf(backup_dir) if Dir.exists?(backup_dir)
         @checksums = Checksums.new(@data_dir)
@@ -773,7 +775,8 @@ module LavinMQ
       private def fsync_to_disk(paths : Set(String)) : Nil
         return unless @config.sync?
         begin
-          paths.each { |path| fsync_path(path) }
+          list = paths.to_a
+          @sync_pool.each(list.size) { |i| fsync_path(list[i]) }
         rescue ex : IO::Error | RuntimeError
           raise ex unless FileSystem.out_of_file_descriptors?(ex)
           # Opening a path to fsync it needs a free descriptor, the already
@@ -876,6 +879,7 @@ module LavinMQ
         finalize_digests
         @checksums.store
         LibC.close(@data_dir_fd) if @data_dir_fd >= 0
+        @sync_pool.close
       ensure
         @close_done.close
       end

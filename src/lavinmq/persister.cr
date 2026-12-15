@@ -2,6 +2,7 @@ require "./config"
 require "./logger"
 require "./mfile"
 require "./filesystem"
+require "./sync_pool"
 require "./clustering/replicator"
 require "./clustering/follower"
 require "sync/exclusive"
@@ -17,10 +18,8 @@ module LavinMQ
   # file that consumers append to, writing the same pages again and again.
   # When many files are dirty, or a transaction is committed (which must also
   # persist its acks), one syncfs is cheaper and simpler than many msyncs.
-  # So it is when little else is dirty: each file synced on its own waits
-  # for a device flush, one after the other, and a drain of a few dozen
-  # files takes a hundred milliseconds on a network disk, where one syncfs
-  # takes a few (see #syncfs_cheaper?).
+  # Below that the files are synced at the same time (see SyncPool), as a
+  # confirm otherwise waits for a device flush for each of them in turn.
   #
   # It also unlinks the segments that the message stores have emptied, after
   # a drain (see #unlink_after_sync): the broker moves messages between
@@ -45,10 +44,6 @@ module LavinMQ
       # includes every prior write.
       getter acks = Hash(ConfirmTarget, UInt64).new
       getter files = Array(MFile).new
-      # The sum of the sizes that the files had before the first write they
-      # were marked for, so that their sizes at the drain less this is what
-      # syncing them one by one writes
-      property files_start = 0i64
       getter paths = Set(String).new
       getter? syncfs = false
       # Callers of #sync, released by the drain that synced for them
@@ -110,10 +105,7 @@ module LavinMQ
     @synced = Sync::Exclusive(Deque(Synced)).new(Deque(Synced).new, :unchecked)
     @synced_added = ::Channel(Bool).new(1)
     @data_dir_fd : Int32 = -1
-    @meminfo_fd : Int32 = -1
-    # The fsyncs that the drains since the last syncfs would have saved by
-    # syncing the whole filesystem instead, see #syncfs_cheaper?
-    @fsyncs_since_syncfs = 0i64
+    @sync_pool : SyncPool
     @publish_confirm_requested = ::Channel(Bool).new(1)
     # Acks, dirty files and sync waiters share one lock, so a drain swaps out
     # every file marked before the acks it confirms
@@ -122,7 +114,7 @@ module LavinMQ
     def initialize(@data_dir : String, @replicator : Clustering::Replicator? = nil)
       @data_dir_fd = LibC.open(data_dir.check_no_null_byte, LibC::O_RDONLY)
       raise IO::Error.from_errno("Failed to open #{data_dir}") if @data_dir_fd < 0
-      @meminfo_fd = FileSystem.open_meminfo
+      @sync_pool = SyncPool.new(Config.instance.sync_threads)
       # Run on a dedicated thread so the blocking syscalls only stall this
       # thread, not the worker threads handling client connections.
       Fiber::ExecutionContext::Isolated.new("Publish confirm loop") { publish_confirm_loop }
@@ -148,13 +140,9 @@ module LavinMQ
     # Register a file whose written data a later confirm depends on. Must be
     # called after the write is dispatched to the replicator, so the fsync
     # request that the drain sends to followers is behind it in the stream.
-    # *start* is where in the file that write began.
-    def mark_dirty(mfile : MFile, start : Int64 = mfile.size) : Nil
+    def mark_dirty(mfile : MFile) : Nil
       return if mfile.mark_needs_msync!
-      @pending.lock do |batch|
-        batch.files.push(mfile)
-        batch.files_start += start
-      end
+      @pending.lock &.files.push(mfile)
     end
 
     # Like mark_dirty(MFile), for regular (non-mmapped) files and for
@@ -319,7 +307,7 @@ module LavinMQ
       drain
       @synced_added.close
       LibC.close(@data_dir_fd) if @data_dir_fd >= 0
-      LibC.close(@meminfo_fd) if @meminfo_fd >= 0
+      @sync_pool.close
     end
 
     private def drain : Nil
@@ -339,11 +327,9 @@ module LavinMQ
       batch.files.each &.clear_needs_msync!
       dirs = Set(String).new
       batch.files.each { |f| dirs << File.dirname(f.path) if f.take_created! }
-      count = batch.files.size + batch.paths.size + dirs.size
       syncfs = batch.syncfs? || !batch.waiters.empty? ||
                (@unmarked_writes && batch.after_sync?) ||
-               count > Config.instance.syncfs_threshold ||
-               syncfs_cheaper?(batch, count)
+               batch.files.size + batch.paths.size + dirs.size > Config.instance.syncfs_threshold
       paths = batch.files.map(&.path).concat(batch.paths).concat(dirs) unless syncfs
       replicator = @replicator
       if replicator
@@ -367,11 +353,6 @@ module LavinMQ
             syncfs_data_dir
           end
           @unmarked_writes = false if syncfs
-          if syncfs
-            @fsyncs_since_syncfs = 0
-          elsif count > 1
-            @fsyncs_since_syncfs += count - 1
-          end
         else
           @unmarked_writes = true # the marks this batch took are gone
         end
@@ -409,60 +390,19 @@ module LavinMQ
       batch.waiters.each &.close
     end
 
-    # What a syncfs may write that the batch doesn't need, for each fsync it
-    # saves. A fsync waits for a journal commit and a device flush, a
-    # millisecond or more on a network disk, which is the time that disk
-    # takes to write some hundred kilobytes, or a few scattered pages.
-    SYNCFS_BYTES_PER_FSYNC = 64_i64 * 1024
-    # The most a syncfs may write that the batch doesn't need. However many
-    # fsyncs it saves later, the confirms of this drain wait for all of it.
-    SYNCFS_MAX_EXTRA_BYTES = 32_i64 * 1024 * 1024
-
-    # Whether syncing the whole filesystem is expected to take less time
-    # than syncing the *count* files of *batch* one by one.
-    #
-    # A syncfs writes everything that is dirty in parallel and flushes the
-    # device once, where the files synced one by one cost a flush each, in
-    # sequence. But it also writes what the batch doesn't need: messages
-    # published without confirms, and the pages of the ack files, again for
-    # each syncfs. So it's used while that is little compared to the fsyncs
-    # saved.
-    #
-    # Right after a syncfs nothing else is dirty, so drains keep using it
-    # for as long as the other writes are few. When it hasn't been used for
-    # a while, up to 30 s of writes (when the kernel writes them on its own)
-    # wait for the first one, which costs more than the fsyncs of one drain
-    # but is repaid by the drains after it. So the fsyncs that a syncfs
-    # would have saved are counted until they are worth that write, or,
-    # with a steady flow of unconfirmed publishes, never are.
-    private def syncfs_cheaper?(batch : Batch, count : Int32) : Bool
-      return false if count < 2 || !Config.instance.sync?
-      return false unless dirty = dirty_bytes
-      # The kernel counts whole pages, and at most one more for each file
-      # than the bytes span
-      needed = batch.files.sum(&.size) - batch.files_start + count.to_i64 * MFile::PAGE_SIZE
-      extra = dirty - Math.max(needed, 0i64)
-      saved = @fsyncs_since_syncfs + count - 1
-      extra <= Math.min(saved * SYNCFS_BYTES_PER_FSYNC, SYNCFS_MAX_EXTRA_BYTES)
-    end
-
-    # All that is written but not on disk yet, nil if unknown. The kernel
-    # only counts it for all filesystems together, so writes outside the
-    # data dir make a syncfs look more expensive than it is.
-    private def dirty_bytes : Int64?
-      FileSystem.dirty_bytes(@meminfo_fd)
-    end
-
     # Returns whether it fell back to syncing the whole filesystem
     private def fsync_paths(files, paths, dirs) : Bool
-      files.each &.fsync
-      paths.each do |path|
-        File.open(path, &.fsync)
-      rescue File::NotFoundError
-      end
-      dirs.each do |dir|
-        File.open(dir, &.fsync)
-      rescue File::NotFoundError
+      all = Array(String).new(paths.size + dirs.size)
+      all.concat(paths).concat(dirs)
+      @sync_pool.each(files.size + all.size) do |i|
+        if i < files.size
+          files[i].fsync
+        else
+          begin
+            File.open(all[i - files.size], &.fsync)
+          rescue File::NotFoundError
+          end
+        end
       end
       false
     rescue ex : IO::Error | RuntimeError
