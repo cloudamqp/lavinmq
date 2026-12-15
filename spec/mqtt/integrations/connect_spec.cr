@@ -57,19 +57,19 @@ module MqttSpecs
 
           with_client_io(server) do |io|
             connect(io, client_id: client_id)
-            old_client = broker.@clients[client_id]
+            old_client = broker.@clients.lock(&.[client_id])
 
             with_client_io(server) do |io2|
               connect(io2, client_id: client_id)
               new_client = wait_for do
-                c = broker.@clients[client_id]?
+                c = broker.@clients.lock(&.[client_id]?)
                 c if c && !c.same?(old_client)
               end
 
               io.should be_closed
               wait_for { vhost.connections.none?(&.same?(old_client)) }
 
-              broker.@clients[client_id]?.try(&.same?(new_client)).should be_true
+              broker.@clients.lock(&.[client_id]?).try(&.same?(new_client)).should be_true
               pingpong(io2).should be_a(MQTT::Protocol::PingResp)
             end
           end

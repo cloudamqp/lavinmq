@@ -8,7 +8,7 @@ module MqttHelpers
 
   # The session of a connected client, also one that is not a queue yet
   def client_session(server, client_id, vhost = "/") : LavinMQ::MQTT::Session
-    server.mqtt_server.broker(vhost).@clients[client_id].session
+    server.mqtt_server.broker(vhost).@clients.lock(&.[client_id]).session
   end
 
   def next_packet_id

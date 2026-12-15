@@ -172,7 +172,7 @@ module MqttSpecs
           ack.return_codes.should eq [MQTT::Protocol::SubAck::ReturnCode::Failure]
           disconnect(io)
         end
-        wait_for { server.mqtt_server.broker("/").@clients.empty? }
+        wait_for { server.mqtt_server.broker("/").@clients.lock(&.empty?) }
         vhost.queue?("mqtt.x").should be_truthy
         # Nor its files, which share the session's directory
         Dir.exists?(File.join(vhost.data_dir, Digest::SHA1.hexdigest("mqtt.x"))).should be_true
@@ -190,7 +190,7 @@ module MqttSpecs
           subscribe(io, expect_response: false, topic_filters: mk_topic_filters({"a/b", 0u8}))
           io.should be_closed
         end
-        wait_for { server.mqtt_server.broker("/").@clients.empty? }
+        wait_for { server.mqtt_server.broker("/").@clients.lock(&.empty?) }
         vhost.session?("mqtt.a").should be_nil
       end
     end

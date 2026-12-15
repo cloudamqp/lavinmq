@@ -16,6 +16,37 @@ module MqttSpecs
   end
 
   describe LavinMQ::MQTT::Broker do
+    it "serializes registry updates across client ids without blocking on another CONNACK" do
+      with_server do |server|
+        broker = server.mqtt_server.broker("/")
+        entered = Channel(String).new(2)
+        finish = Channel(Nil).new
+        # Both ids can hold their own lock while waiting for the registry.
+        broker.@clients.lock do |clients|
+          {"a", "b"}.each do |id|
+            spawn do
+              io = MQTT::Protocol::IO.new(IO::Memory.new)
+              broker.run_client(io, LavinMQ::ConnectionInfo.local, server.users["guest"], connect_packet(id)) do
+                entered.send(id)
+                finish.receive? if id == "a"
+                raise IO::Error.new("CONNACK write failed")
+              end
+            rescue IO::Error
+            end
+          end
+          wait_for { broker.@client_locks.lock(&.size) == 2 }
+          clients.should be_empty
+        end
+        [entered.receive, entered.receive].sort!.should eq ["a", "b"]
+        wait_for { broker.@clients.lock(&.keys) == ["a"] }
+        finish.close
+        wait_for { broker.@clients.lock(&.empty?) }
+        wait_for { broker.@client_locks.lock(&.empty?) }
+      ensure
+        finish.try &.close
+      end
+    end
+
     it "does not run a client whose session was deleted before it attached" do
       with_server do |server|
         vhost = server.vhosts["/"]
@@ -26,7 +57,7 @@ module MqttSpecs
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 0u8}))
           disconnect(io)
         end
-        wait_for { broker.@clients.empty? }
+        wait_for { broker.@clients.lock(&.empty?) }
         reader, writer = IO.pipe
         done = Channel(Nil).new
         spawn do
@@ -65,7 +96,7 @@ module MqttSpecs
               broker.run_client(MQTT::Protocol::IO.new(b_reader), LavinMQ::ConnectionInfo.local,
                 user, connect_packet("a", clean_session: false)) { }
             end
-            wait_for { b_client = broker.@clients["a"]?.try { |c| c if c.session.client == c } }
+            wait_for { b_client = broker.@clients.lock(&.["a"]?).try { |c| c if c.session.client == c } }
           end
           a_done.send nil
         end
@@ -75,7 +106,7 @@ module MqttSpecs
           fail "the earlier connection kept running alongside the later one"
         end
         b_client.should_not be_nil
-        broker.@clients["a"].should be b_client
+        broker.@clients.lock(&.["a"]).should be b_client
         vhost.connections.should eq [b_client]
       ensure
         {a_reader, a_writer, b_reader, b_writer}.each { |io| io.try &.close }
@@ -94,7 +125,7 @@ module MqttSpecs
           lock.lock
           subscribe(io, expect_response: false, topic_filters: mk_topic_filters({"a/b", 0u8}))
           sleep 50.milliseconds # the read fiber parks on the lock
-          broker.@clients["a"].session.registered?.should be_false
+          broker.@clients.lock(&.["a"]).session.registered?.should be_false
           connack = Channel(MQTT::Protocol::Connack).new(1)
           with_client_io(server) do |io2|
             # The takeover waits for the parked read fiber, see Broker rule 6
@@ -103,7 +134,7 @@ module MqttSpecs
             lock.unlock
             connack.receive.session_present?.should be_true
             vhost.session("mqtt.a").@subscriptions.keys.should eq ["a/b"]
-            vhost.session("mqtt.a").client.should be broker.@clients["a"]
+            vhost.session("mqtt.a").client.should be broker.@clients.lock(&.["a"])
             disconnect(io2)
           end
         end
@@ -130,7 +161,7 @@ module MqttSpecs
             sleep 50.milliseconds
             lock.unlock
             connack.receive.return_code.should eq MQTT::Protocol::Connack::ReturnCode::Accepted
-            n_client = broker.@clients["a"]
+            n_client = broker.@clients.lock(&.["a"])
             wait_for(1.second) { n_client.session.client == n_client }
             n_client.session.should_not be old_session
             # The new connection was not closed after CONNACK
@@ -192,7 +223,7 @@ module MqttSpecs
           connect(io, client_id: "a")
           # A session that is a queue, so the delete below reaches it
           subscribe(io, topic_filters: mk_topic_filters({"x", 0}))
-          client = server.mqtt_server.broker("/").@clients["a"]
+          client = server.mqtt_server.broker("/").@clients.lock(&.["a"])
           holding = Channel(Nil).new
           go = Channel(Nil).new
           deleted = Channel(Nil).new

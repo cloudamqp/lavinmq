@@ -6,6 +6,7 @@ require "./session"
 require "./sessions"
 require "./retain_store"
 require "../vhost"
+require "sync/exclusive"
 
 module LavinMQ
   module MQTT
@@ -42,7 +43,9 @@ module LavinMQ
       #    read fiber that registers it.
       def initialize(@vhost : VHost)
         @sessions = Sessions.new(@vhost)
-        @clients = Hash(String, Client).new
+        # Different client ids can connect in parallel. Hold the registry
+        # lock only for hash operations, never while closing or detaching.
+        @clients = Sync::Exclusive(Hash(String, Client)).new(Hash(String, Client).new, :unchecked)
         @client_locks = Sync::Exclusive(Hash(String, ClientLock)).new(Hash(String, ClientLock).new, :unchecked)
         @retain_store = RetainStore.new(File.join(@vhost.data_dir, "mqtt_retained_store"), @vhost.replicator, persister: @vhost.persister)
         @exchange = @vhost.mqtt_exchange
@@ -55,7 +58,7 @@ module LavinMQ
       # A reconnecting client_id displaces the existing connection in
       # `add_client`, so the connection count doesn't grow
       def connection_limit_reached?(client_id : String) : Bool
-        return false if @clients.has_key?(client_id)
+        return false if @clients.lock(&.has_key?(client_id))
         @vhost.connection_limit_reached?
       end
 
@@ -89,7 +92,7 @@ module LavinMQ
 
       private def add_client_locked(io, connection_info, user, packet) : {Client, Bool}
         client_id = packet.client_id
-        if prev_client = @clients[client_id]?
+        if prev_client = @clients.lock(&.[client_id]?)
           prev_client.close(
             "New client #{connection_info.remote_address} " \
             "(username=#{packet.username}) connected as #{client_id}")
@@ -122,7 +125,7 @@ module LavinMQ
           ProtocolVersion.from_value(packet.version),
           packet.keepalive,
           packet.will)
-        @clients[client_id] = client
+        @clients.lock { |clients| clients[client_id] = client }
         @vhost.add_connection client
         {client, !existing.nil?}
       end
@@ -164,8 +167,10 @@ module LavinMQ
       # successor: `Session#client=` can park before it assigns.
       private def remove_client_locked(client) : Nil
         client_id = client.client_id
-        if @clients[client_id]? == client
-          @clients.delete(client_id)
+        removed = @clients.lock do |clients|
+          clients.delete(client_id) if clients[client_id]? == client
+        end
+        if removed
           session = client.session
           if session.client.nil? || (session.client == client)
             session.client = nil
