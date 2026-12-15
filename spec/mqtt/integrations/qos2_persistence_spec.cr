@@ -827,7 +827,8 @@ module MqttSpecs
           connect(io, client_id: "both", clean_session: false)
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 2u8}))
           session = server.vhosts["/"].session("mqtt.both")
-          pointerof(session.@last_packet_id).value = 4u16
+          ids = session.@packet_ids
+          pointerof(ids.@last_id).value = 4u16
           publish(io, topic: "a/b", payload: "x".to_slice, qos: 2u8, packet_id: 5u16, expect_response: false)
           packets = {read_packet(io), read_packet(io)}
           packets.count(&.is_a?(MQTT::Protocol::PubRec)).should eq 1

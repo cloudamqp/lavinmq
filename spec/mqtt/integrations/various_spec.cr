@@ -53,10 +53,10 @@ module MqttSpecs
         lock.lock
         locked = true
         begin
-          attaches = session.@attach_count
           with_client_io(server) do |io|
             connect(io, client_id: "deleted", clean_session: false)
-            wait_for { session.@attach_count != attaches }
+            # Parked on the lock: the mutex has a waiter
+            wait_for { lock.@mu.@word.get & Sync::MU::WAITING != 0 }
             spawn { server.vhosts["/"].delete_queue("mqtt.deleted") }
             wait_for { session.closed? }
             lock.unlock

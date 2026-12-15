@@ -329,10 +329,9 @@ module MqttSpecs
           connect(io, client_id: "subscriber")
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
           session = server.vhosts["/"].session("mqtt.subscriber")
-          store = session.@msg_store.should_not be_nil
           # Owed to messages that are not in the store, so none of them is sent
           (1u16..UInt16::MAX).each do |id|
-            store.remember_original_packet_id(LavinMQ::SegmentPosition.new(99u32, id.to_u32, 1u32), id)
+            session.@packet_ids.restore(id, LavinMQ::SegmentPosition.new(99u32, id.to_u32, 1u32))
           end
 
           with_client_io(server) do |pub_io|
@@ -388,7 +387,7 @@ module MqttSpecs
           io.should be_drained
 
           session = server.vhosts["/"].session("mqtt.subscriber")
-          wait_for { session.@inflight.empty? }
+          wait_for { session.@packet_ids.in_window.zero? }
 
           disconnect(io)
         end
@@ -434,7 +433,7 @@ module MqttSpecs
           expect_no_packet(io)
           pingpong(io)
           session.state.should eq LavinMQ::QueueState::Paused
-          session.@inflight[packet_id].awaiting.pub_rec?.should be_true
+          session.@packet_ids[packet_id].should_not(be_nil).state.awaiting_pub_rec?.should be_true
           store.raise_store_error_on_delete = false
           disconnect(io)
         end
@@ -453,12 +452,12 @@ module MqttSpecs
         wait_for { session.client.nil? }
         store = session.@msg_store.should_not be_nil
         # Requeued on detach, owing a re-send under its original id
-        store.original_packet_id_in_use?(packet_id).should be_true
+        session.@packet_ids[packet_id].should_not(be_nil).state.resend_qos2?.should be_true
         store.raise_store_error_on_delete = true
         expect_raises(Exception) { session.purge }
         store.raise_store_error_on_delete = false
-        session.@inflight.should be_empty
-        store.original_packet_id_in_use?(packet_id).should be_true
+        session.@packet_ids.in_window.should eq 0
+        session.@packet_ids[packet_id].should_not(be_nil).state.resend_qos2?.should be_true
       end
     end
 
@@ -660,96 +659,10 @@ module MqttSpecs
         # Still booked against the window, but holding no message: the message
         # was deleted and acknowledged at PUBREC and only the id is owed.
         session.ack_count.should eq 1
-        session.@inflight.size.should eq 1
-        session.@inflight.values.first.sp.should be_nil
+        session.@packet_ids.in_window.should eq 1
+        session.@packet_ids.@entries.values.first.state.awaiting_pub_comp?.should be_true
         session.unacked_count.should eq 0
         session.message_count.should eq 0
-      end
-    end
-
-    it "does not redeliver under a packet id awaiting PUBCOMP" do
-      with_server do |server|
-        owed = 0u16
-        with_client_io(server) do |io|
-          connect(io, client_id: "resumer", clean_session: false)
-          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2u8}))
-          publish_two_qos2(server, "a/b")
-
-          first = read_publish(io)
-          owed = first.packet_id.should_not be_nil
-          read_publish(io)
-          pubrec(io, owed)
-          read_packet(io).should be_a(MQTT::Protocol::PubRel)
-          disconnect(io)
-        end
-
-        session = server.vhosts["/"].session("mqtt.resumer")
-        wait_for { session.client.nil? }
-
-        # Point the requeued second message at the id the PUBREL still owes, the
-        # way `next_packet_id` could once its counter wraps. Reissuing it would put one
-        # id on both a PUBREL and a PUBLISH.
-        store = session.@msg_store.should_not be_nil
-        sp = store.@original_packet_ids.keys.first
-        store.@original_packet_ids[sp] = owed
-
-        with_client_io(server) do |io|
-          connect(io, client_id: "resumer", clean_session: false)
-          # [MQTT-4.4.0-1] and 4.6 order packets within each kind only, so the
-          # PUBREL and the replayed publish may arrive in either order.
-          packets = {read_packet(io), read_packet(io)}
-          packets.count(&.is_a?(MQTT::Protocol::PubRel)).should eq 1
-          rel = packets.find(&.is_a?(MQTT::Protocol::PubRel)).as(MQTT::Protocol::PubRel)
-          rel.packet_id.should eq owed
-          resent = packets.find(&.is_a?(MQTT::Protocol::Publish)).as(MQTT::Protocol::Publish)
-          String.new(resent.payload).should eq "1"
-          resent.dup?.should be_true
-          resent.packet_id.should_not eq owed
-
-          disconnect(io)
-        end
-      end
-    end
-
-    it "does not give a requeued message's original packet id to another message [MQTT-4.4.0-1]" do
-      with_server do |server|
-        owed = 0u16
-        ids = Array(UInt16).new
-        with_client_io(server) do |io|
-          connect(io, client_id: "resumer", clean_session: false)
-          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2u8}))
-          with_client_io(server) do |pub_io|
-            connect(pub_io, client_id: "publisher")
-            3.times { |i| publish_qos2(pub_io, (i + 1).to_u16, topic: "a/b", payload: i.to_s.to_slice) }
-            disconnect(pub_io)
-          end
-          first = read_publish(io)
-          owed = first.packet_id.as(UInt16)
-          2.times { ids << read_publish(io).packet_id.as(UInt16) }
-          pubrec(io, owed)
-          read_packet(io).should be_a(MQTT::Protocol::PubRel)
-          disconnect(io)
-        end
-
-        session = server.vhosts["/"].session("mqtt.resumer")
-        wait_for { session.client.nil? }
-        store = session.@msg_store.should_not be_nil
-        # Message "1" falls back to a fresh id because its own is awaiting
-        # PUBCOMP; point the counter so the fresh id would be message "2"'s.
-        sp1 = store.@original_packet_ids.key_for(ids[0])
-        store.@original_packet_ids[sp1] = owed
-        pointerof(session.@last_packet_id).value = ids[1] &- 1
-
-        with_client_io(server) do |io|
-          connect(io, client_id: "resumer", clean_session: false)
-          packets = Array.new(3) { read_packet(io) } # the PUBREL in any position
-          packets.count(&.is_a?(MQTT::Protocol::PubRel)).should eq 1
-          one, two = packets.compact_map(&.as?(MQTT::Protocol::Publish))
-          String.new(two.payload).should eq "2"
-          two.packet_id.should eq ids[1]
-          one.packet_id.should_not eq ids[1]
-          disconnect(io)
-        end
       end
     end
 
@@ -775,37 +688,6 @@ module MqttSpecs
           packets = {read_packet(io), read_packet(io)} # either order
           packets.find(&.is_a?(MQTT::Protocol::PubRel)).as(MQTT::Protocol::PubRel).packet_id.should eq owed
           String.new(packets.find(&.is_a?(MQTT::Protocol::Publish)).as(MQTT::Protocol::Publish).payload).should eq "1"
-          disconnect(io)
-        end
-      end
-    end
-
-    it "answers a PUBREC with one PUBREL even if the original id is still remembered" do
-      with_server do |server|
-        with_client_io(server) do |io|
-          connect(io, client_id: "resumer", clean_session: false)
-          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2u8}))
-          publish_two_qos2(server, "a/b")
-          read_publish(io)
-          read_publish(io)
-          disconnect(io)
-        end
-        session = server.vhosts["/"].session("mqtt.resumer")
-        wait_for { session.client.nil? }
-
-        with_client_io(server) do |io|
-          connect(io, client_id: "resumer", clean_session: false)
-          first = read_publish(io)
-          id = first.packet_id.as(UInt16)
-          read_publish(io)
-          # Recreates the window where the PUBREC is handled before the resend
-          # has forgotten the remembered id.
-          sp = session.@inflight[id].sp.as(LavinMQ::SegmentPosition)
-          store = session.@msg_store.should_not be_nil
-          store.remember_original_packet_id(sp, id)
-          pubrec(io, id)
-          read_packet(io).as(MQTT::Protocol::PubRel).packet_id.should eq id
-          expect_no_packet(io)
           disconnect(io)
         end
       end

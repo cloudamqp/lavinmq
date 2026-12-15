@@ -1,13 +1,5 @@
 require "../spec_helper.cr"
 
-class LavinMQ::MQTT::Session
-  # Called directly, as a delivery through a `next_packet_id` that wrongly
-  # returns nil spins the deliver loop and hangs the spec instead of failing it
-  def next_id_for_spec
-    next_packet_id
-  end
-end
-
 module MqttSpecs
   extend MqttHelpers
   extend MqttMatchers
@@ -433,7 +425,8 @@ module MqttSpecs
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
           session = server.vhosts["/"].session("mqtt.subscriber")
           # As after handing out 65535 ids
-          pointerof(session.@last_packet_id).value = UInt16::MAX
+          ids = session.@packet_ids
+          pointerof(ids.@last_id).value = UInt16::MAX
 
           with_client_io(server) do |pub_io|
             connect(pub_io, client_id: "publisher")
@@ -454,15 +447,17 @@ module MqttSpecs
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
           session = server.vhosts["/"].session("mqtt.subscriber")
           # Every id but the last one handed out is held, one short of the
-          # default window of 65535
+          # default window of 65535. Booked directly, as a delivery that wrongly
+          # finds no id spins the deliver loop and hangs the spec.
+          ids = session.@packet_ids
           free = 100u16
-          pointerof(session.@last_packet_id).value = free
-          held = LavinMQ::MQTT::Session::Inflight.new(LavinMQ::MQTT::Session::Inflight::Awaiting::PubComp, nil)
-          (1u16..UInt16::MAX).each { |id| session.@inflight[id] = held unless id == free }
-
-          session.next_id_for_spec.should eq free
+          pointerof(ids.@last_id).value = free
+          (1u16..UInt16::MAX).each { |id| ids.unknown_pubrec(id) unless id == free }
+          sp = LavinMQ::SegmentPosition.new(1u32, 4u32, 10u32)
+          ids.book(sp, 1u8, UInt16::MAX).should eq({free, false})
           # Nothing to requeue for the planted ids on disconnect
-          session.@inflight.clear
+          ids.clear
+          ids.delete(free)
           disconnect(io)
         end
       end

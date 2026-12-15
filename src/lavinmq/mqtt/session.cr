@@ -13,6 +13,7 @@ require "./permission_service"
 require "./session_message_store"
 require "./subscriber"
 require "./packet_id_log"
+require "./outbound_packet_ids"
 require "../persister"
 
 module LavinMQ
@@ -39,27 +40,6 @@ module LavinMQ
       ARGUMENTS      = AMQP::Table.new({"x-queue-type" => "mqtt"})
       EFFECTIVE_ARGS = {"x-queue-type"}
 
-      # A packet id handed to the client and not completely acknowledged
-      # [MQTT-4.3.2-1] [MQTT-4.3.3-1]. `sp` is nil only when awaiting PUBCOMP:
-      # the message is gone and the id is held for the PUBREL/PUBCOMP exchange.
-      struct Inflight
-        enum Awaiting : UInt8
-          PubAck
-          PubRec
-          PubComp
-        end
-
-        getter awaiting : Awaiting
-        getter sp : SegmentPosition?
-
-        def initialize(@awaiting : Awaiting, @sp : SegmentPosition?)
-        end
-
-        def qos : UInt8
-          awaiting.pub_ack? ? 1u8 : 2u8
-        end
-      end
-
       getter name : String
       getter vhost : VHost
       getter? internal = false
@@ -67,6 +47,11 @@ module LavinMQ
 
       @max_length : Int64? = nil
       @max_length_bytes : Int64? = nil
+      # Guards the message store and every packet id: `@packet_ids`,
+      # `@awaiting_pubrel` and `@unrecorded_publish_received`. A transition of
+      # an id and the store operation that goes with it happen in one hold, so
+      # no other fiber or thread sees one without the other. Never held across
+      # a socket write or a wait for the persister.
       @msg_store_lock = Mutex.new(:reentrant)
       # Created by the first subscription, see #msg_store
       @msg_store : SessionMessageStore? = nil
@@ -111,15 +96,13 @@ module LavinMQ
       # as it binds and unbinds them, so finding a session's subscriptions
       # doesn't walk every subscription in the vhost
       @subscriptions = Hash(String, UInt8).new
+      # The packet ids handed to the subscriber [MQTT-4.3.2-1] [MQTT-4.3.3-1]
+      @packet_ids = OutboundPacketIds.new
       # Packet ids of QoS 2 PUBLISHes answered with PUBREC and not yet released.
       # Holding the id is the whole of the guarantee: a re-sent PUBLISH carrying
       # one is answered again and not routed twice [MQTT-4.3.3-2]. Not derived
       # from the log's set: a clean session has no log.
       @awaiting_pubrel = Set(UInt16).new
-      # Ids PUBREL'd for an unknown PUBREC, held until PUBCOMP so they are not
-      # reused. Outside `@inflight`: they are not our deliveries, and a client
-      # that never answers must not take up the window.
-      @unknown_pubrecs = Set(UInt16).new
       # Durable sessions only: a clean session's state ends with its
       # connection [MQTT-3.1.2-6].
       @packet_id_log : PacketIdLog?
@@ -128,8 +111,10 @@ module LavinMQ
       # message we send under it [MQTT-4.3.3-2]. Only the deliver_loop waits.
       @durable_mailbox : ::Channel(UInt64)?
       @durable_seq = 0u64
-      # Reused by `deliver_qos2_batch`, so a batch allocates nothing once grown
-      @qos2_batch = Array({Envelope, UInt16, Bool}).new
+      # Reused by `get_packet`, so a batch allocates nothing once grown. Each
+      # message with its packet id, nil for QoS 0, and whether it is the one
+      # the client already knows.
+      @batch = Array({Envelope, UInt16?, Bool}).new
       # Routed inbound ids whose PUBLISH_RECEIVED record waits for a drain, by
       # routing generation: a barrier left by an older connection must not
       # record an id the client released and reused since.
@@ -139,9 +124,6 @@ module LavinMQ
       @persister_stopped = false
       @deliver_loop_started = false
       @packet_ids_exhausted = false
-      # Bumped by every `client=`, so a QoS 2 batch can tell that a reattach
-      # requeued what it booked so far
-      @attach_count = 0u32
       # The username in the .metadata file, see #persist_username
       @metadata_username : String? = nil
 
@@ -167,10 +149,8 @@ module LavinMQ
                                @auto_delete = false,
                                arguments : ::AMQ::Protocol::Table = AMQP::Table.new,
                                @registered = true)
-        @last_packet_id = 0u16
         @client_id = @name.lchop(SESSION_PREFIX)
         @permission_service = @vhost.mqtt_permission_service
-        @inflight = Hash(UInt16, Inflight).new
 
         @metadata = ::Log::Metadata.new(nil, {queue: @name, vhost: @vhost.name})
         @log = Logger.new(Log, @metadata)
@@ -264,8 +244,6 @@ module LavinMQ
           @failure_logged = true
           @paused.set(true)
         end
-        store.on_original_packet_id_dropped = ->original_packet_id_dropped(SegmentPosition, UInt16)
-        store.on_original_packet_id_released = ->original_packet_id_released(UInt16, Bool)
         store
       end
 
@@ -292,19 +270,18 @@ module LavinMQ
         @closed.get(:acquire)
       end
 
-      # Remembered like a requeued message's id, so `next_packet_id` skips it
-      # and the re-send keeps it [MQTT-4.4.0-1]. A message gone from the store
-      # was deleted at PUBREC (or dropped), so only the PUBREL is owed.
+      # Booked like a requeued message, so the re-send keeps its id
+      # [MQTT-4.4.0-1]. A message gone from the store was deleted at PUBREC (or
+      # dropped), so only the PUBREL is owed.
       private def restore_publish_sent : Nil
         log = @packet_id_log || return
-        log.publish_sent.each do |id, sp|
-          if (store = @msg_store) && store.includes?(sp)
-            store.remember_original_packet_id(sp, id)
-          else
-            @inflight[id] = Inflight.new(Inflight::Awaiting::PubComp, nil)
+        @msg_store_lock.synchronize do
+          log.publish_sent.each do |id, sp|
+            live = (store = @msg_store) && store.includes?(sp)
+            @packet_ids.restore(id, live ? sp : nil)
           end
+          refresh_capacity
         end
-        refresh_capacity
       end
 
       def consumer_count : UInt32
@@ -346,8 +323,10 @@ module LavinMQ
       # before sessions, so no PUBREL is handled while these are written.
       private def record_publish_received_on_close : Nil
         log = @packet_id_log || return
-        @unrecorded_publish_received.each_key { |id| log.publish_received(id) }
-        @unrecorded_publish_received.clear
+        @msg_store_lock.synchronize do
+          @unrecorded_publish_received.each_key { |id| log.publish_received(id) }
+          @unrecorded_publish_received.clear
+        end
       rescue ex : PacketIdLog::Error
         @log.error(exception: ex) { "Failed to record held QoS 2 packet ids" }
       end
@@ -490,33 +469,13 @@ module LavinMQ
         end
       end
 
-      # A resend keeps the packet id the client already knows [MQTT-4.4.0-1],
-      # unless that id is still in flight - reissuing it would overwrite the
-      # `@inflight` entry holding it - or is `0`, which may not go on the wire
-      # [MQTT-2.3.1-1]. Both fall back to a fresh id. Neither happens today:
-      # `free_packet_id` never hands out an id owed to a requeued message, and
-      # never 0. The flag tells whether the id is the original one.
-      private def packet_id_for(sp : SegmentPosition) : {UInt16, Bool}?
-        if id = msg_store.original_packet_id?(sp)
-          return {id, true} unless id.zero? || @inflight.has_key?(id)
-        end
-        next_packet_id.try { |fresh| {fresh, false} }
-      end
-
-      # `@has_capacity` mirrors "the in-flight window has room". Recomputed from
-      # `@inflight` rather than written as a literal, since it is updated from both
-      # the deliver_loop and the client's fiber and a stale `false` parks the
-      # deliver_loop with no ack left to reopen the gate. `swap` rather than `set`
-      # because this runs per delivery and per ack, and `set` takes both channel
-      # locks even when the value is unchanged.
+      # `@has_capacity` mirrors "the in-flight window has room". Recomputed
+      # rather than written as a literal, since a stale `false` parks the
+      # deliver_loop with no ack left to reopen the gate. `swap` rather than
+      # `set` because this runs per delivery and per ack, and `set` takes both
+      # channel locks even when the value is unchanged. Under the lock.
       private def refresh_capacity : Nil
-        @has_capacity.swap(@inflight.size < Config.instance.max_inflight_messages)
-      end
-
-      # Whether `id` still names this exact delivery. Sending yields, so
-      # `client=`, `puback` or `pubrec` can have moved it in the meantime.
-      private def booked?(id : UInt16, sp : SegmentPosition) : Bool
-        @inflight[id]?.try(&.sp) == sp
+        @has_capacity.swap(@packet_ids.in_window < Config.instance.max_inflight_messages)
       end
 
       def client : MQTT::Client?
@@ -525,7 +484,7 @@ module LavinMQ
 
       # A takeover's `Client#close` joins the old read fiber before the new
       # `Client#run` reaches this, so no `puback`/`pubrec` of the old client is
-      # in flight while `@inflight` is walked.
+      # in flight while the deliveries are requeued.
       def client=(client : MQTT::Client?)
         @client_lock.synchronize { attach(client) }
       end
@@ -541,48 +500,35 @@ module LavinMQ
         # A closed store can't be touched, but `delete` still has to know which
         # connection to close.
         return @client = client if closed?
-        @attach_count &+= 1
         @last_get_time = RoughTime.instant
-
-        # Ids past PUBREC, which owe a PUBREL rather than a message.
-        awaiting_pubcomp = Array(UInt16).new
-
-        # A clean session carries nothing between connections [MQTT-3.1.2-6]. A
-        # persistent one requeues what it owes and remembers the packet ids, to
-        # resend under the ids the client already knows [MQTT-4.4.0-1].
-        unless clean_session?
-          @msg_store_lock.synchronize do
-            @inflight.each do |packet_id, inflight|
-              if sp = inflight.sp
-                msg_store.remember_original_packet_id(sp, packet_id)
-                msg_store.requeue(sp)
-              else
-                awaiting_pubcomp << packet_id
-              end
-            end
+        # Ids past PUBREC, which owe a PUBREL rather than a message
+        pubrels = Array(UInt16).new
+        @msg_store_lock.synchronize do
+          # A clean session carries nothing between connections [MQTT-3.1.2-6].
+          # A persistent one requeues what it owes, to resend under the ids the
+          # client already knows [MQTT-4.4.0-1]. Also when detaching: doing it
+          # only for an attached client would drop the obligation on the
+          # disconnect it exists to survive.
+          if clean_session?
+            @packet_ids.clear
+          else
+            @packet_ids.requeue_all { |sp| msg_store.requeue(sp) }
           end
+          @unacked_count.set(0, :release)
+          @unacked_bytesize.set(0, :release)
+          refresh_capacity
+          # Under the lock, so a `pubrec` or a drop sends its PUBREL to the
+          # connection whose PUBRELs are collected here, or to the next one
+          @client = client
+          @packet_ids.each_pubrel { |id| pubrels << id } if client
         end
-
-        @inflight.clear
-        @unacked_count.set(0, :release)
-        @unacked_bytesize.set(0, :release)
-
-        # Re-booked even when detaching: doing it only for an attached client
-        # would drop the obligation on the disconnect it exists to survive.
-        awaiting_pubcomp.each { |id| @inflight[id] = Inflight.new(Inflight::Awaiting::PubComp, nil) }
-        refresh_capacity
-
-        # Assigned before the writes below, which yield: `Session#publish`
-        # drops a QoS 0 message while it is nil.
-        @client = client
-        unless client.nil? || awaiting_pubcomp.empty?
+        if client && !pubrels.empty?
           # Queued, so each leaves once the delete at its PUBREC is durable;
           # `Client#run` attaches after CONNACK. [MQTT-4.4.0-1] does not order
           # them against the replayed PUBLISHes.
-          @log.info { "resending #{awaiting_pubcomp.size} PUBREL" }
-          awaiting_pubcomp.each { |id| client.queue_ack(Client::PendingAck::PacketType::PubRel, id) }
+          @log.info { "resending #{pubrels.size} PUBREL" }
+          pubrels.each { |id| client.queue_ack(Client::PendingAck::PacketType::PubRel, id) }
         end
-        @unknown_pubrecs.each { |id| client.queue_ack(Client::PendingAck::PacketType::PubRel, id) } if client
         @has_client.set(!client.nil?)
         if client && (username = client.user.name) != @permission_context.username
           @permission_context = PermissionService::Context.new(username, @client_id)
@@ -732,198 +678,153 @@ module LavinMQ
         @vhost.unbind_queue(@name, EXCHANGE, rk, arguments || AMQP::Table.new)
       end
 
-      private def get_packet(& : Protocol::Publish, UInt32 -> Nil) : Nil
-        raise ClosedError.new if closed?
-        # The payload is sent straight from the segment, which a close or
-        # delete of the session can unmap while the send is suspended, so it
-        # stays leased until sent
-        env = @msg_store_lock.synchronize { msg_store.shift_leased? } || return
-        if qos2_batched?(env)
-          deliver_qos2_batch(env) { |packet, bytesize| yield packet, bytesize }
-          return
-        end
-        begin
-          sp = env.segment_position
-          # `nil` counts as QoS 0: `build_packet` maps it to 0, so booking an
-          # id would leak the slot. Nothing produces a nil today.
-          delivery_mode = env.message.properties.delivery_mode
-          if delivery_mode.nil? || delivery_mode.zero?
-            deliver_no_ack(env, sp) { |packet, bytesize| yield packet, bytesize }
-          else
-            deliver_acked(env, sp) { |packet, bytesize| yield packet, bytesize }
-          end
-        ensure
-          env.release
-        end
-      end
-
-      # A durable session's QoS 2 PUBLISH waits for its packet id record to be
-      # durable, since a subscriber holding an id we forgot dedupes the next
-      # message under it [MQTT-4.3.3-2]
-      private def qos2_batched?(env : Envelope) : Bool
-        return false unless @packet_id_log
-        delivery_mode = env.message.properties.delivery_mode
-        !delivery_mode.nil? && delivery_mode >= 2u8
-      end
-
       MAX_QOS2_BATCH = 128
 
-      # Up to `MAX_QOS2_BATCH` durable QoS 2 PUBLISHes are recorded, wait for
-      # one drain together, then are sent, so the drain is not paid per
-      # message.
-      private def deliver_qos2_batch(first : Envelope, & : Protocol::Publish, UInt32 -> Nil) : Nil
-        batch = @qos2_batch
+      # Sends the next message, or a batch of durable QoS 2 ones. The batch is
+      # taken and booked in one hold of the lock, so a reattach requeues all of
+      # it or none. The payload is sent straight from the segment, which a
+      # close or delete of the session can unmap while the send is suspended,
+      # so each message stays leased until sent.
+      private def get_packet(& : Protocol::Publish, UInt32 -> Nil) : Nil
+        raise ClosedError.new if closed?
+        batch = @batch
         sent = 0
         begin
-          collect_qos2_batch(first)
+          @msg_store_lock.synchronize { take_batch(batch) }
           return if batch.empty?
-          unless wait_until_durable
-            batch.each { |(e, id, _)| unsend_on_stopped_persister(id, e.segment_position) } unless closed?
+          # A durable session's QoS 2 PUBLISH waits for its packet id record,
+          # since a subscriber holding an id we forgot dedupes the next message
+          # we send under it [MQTT-4.3.3-2]. One wait for the whole batch.
+          waited = recorded?(batch.first[0])
+          if waited && !wait_until_durable
+            # Nothing is confirmed any more. Back in the store under the ids
+            # the log holds, so a restart re-sends them.
+            @persister_stopped = true
+            rollback(batch, 0)
             return
           end
-          batch.each do |(e, id, original)|
-            sp = e.segment_position
-            # `client=` requeued it while we waited; the new connection sends it
-            if booked?(id, sp)
-              yield build_packet(e, id, original), sp.bytesize
-              count_delivery(e)
-              msg_store.forget_original_packet_id(sp) if booked?(id, sp)
+          batch.each do |(env, id, original)|
+            sp = env.segment_position
+            # `client=` requeued it while we waited or sent the ones before it;
+            # the next connection gets it. A batch of more than one has waited.
+            if waited && id && !@msg_store_lock.synchronize { @packet_ids.booked?(id, sp) }
+              sent += 1
+              next
             end
+            yield build_packet(env, id, original), sp.bytesize
             sent += 1
+            count_delivery(env, id)
+            delete_message(sp) unless id
           end
-          refresh_capacity
         rescue ex
-          # Back in the store, as in `deliver_acked`. A closed store has nothing
-          # to requeue into.
-          unless closed?
-            batch.each(start: sent, count: batch.size - sent) do |(e, id, _)|
-              sp = e.segment_position
-              unsend(id, sp) if booked?(id, sp)
-            end
-          end
+          rollback(batch, sent)
           raise ex
         ensure
-          batch.each { |(e, _, _)| e.release }
+          batch.each { |(env, _, _)| env.release }
           # A burst's buffer is not kept by an idle session, but is reused
           # while there is more to send
           if batch.size > 16 && @msg_store.try(&.empty?) != false
-            @qos2_batch = Array({Envelope, UInt16, Bool}).new
+            @batch = Array({Envelope, UInt16?, Bool}).new
           else
             batch.clear
           end
         end
       end
 
-      # Books and records each message into `@qos2_batch`. Only a message that
-      # joins is shifted: one that does not stays first in the store, for the
-      # deliver_loop to send next, in order and to the current client.
-      private def collect_qos2_batch(env : Envelope) : Nil
-        batch = @qos2_batch
-        attached = @attach_count
+      # The next message, booked unless it is QoS 0. A durable QoS 2 one is
+      # followed by up to `MAX_QOS2_BATCH` more, each recorded in the log.
+      # Under the lock.
+      private def take_batch(batch) : Nil
+        env = msg_store.shift_leased? || return
+        qos = delivery_qos(env)
+        if qos.zero?
+          batch << {env, nil, false}
+          return
+        end
         sp = env.segment_position
-        id, original = packet_id_for(sp) || begin
+        id, original = book(sp, qos) || begin
           env.release
           requeue_without_packet_id(sp)
           return
         end
-        loop do
-          # Booked before the record and the send, see `deliver_acked`
-          book(id, sp, Inflight::Awaiting::PubRec)
-          batch << {env, id, original}
-          log_packet_id &.publish_sent(id, sp)
-          return if batch.size >= MAX_QOS2_BATCH
-          # A re-send keeps its remembered id without asking `next_packet_id`,
-          # so the window is checked here too
-          return if @inflight.size >= Config.instance.max_inflight_messages
-          env, id, original = next_qos2_batched(attached) || return
-          sp = env.segment_position
+        batch << {env, id, original}
+        if recorded?(env)
+          loop do
+            log_packet_id &.publish_sent(id, sp)
+            break if batch.size >= MAX_QOS2_BATCH
+            # Booked before it is shifted: one requeued for lack of an id would
+            # go out marked as a re-send
+            next_env = msg_store.first?
+            break unless next_env && recorded?(next_env)
+            sp = next_env.segment_position
+            id, original = book(sp, 2u8) || break
+            # `first?` and `shift?` read the same message under the lock
+            env = msg_store.shift_leased?.not_nil! # ameba:disable Lint/NotNil
+            batch << {env, id, original}
+          end
         end
+        refresh_capacity
       end
 
-      # The next message, leased, with its packet id, if it can join the batch.
-      # Its id is taken before it is shifted: one requeued for lack of an id
-      # would go out marked as a re-send. Stops once a reattach requeued what
-      # is booked, which shifting again would put in the batch twice.
-      private def next_qos2_batched(attached : UInt32) : {Envelope, UInt16, Bool}?
-        @msg_store_lock.synchronize do
-          return unless @attach_count == attached
-          next_env = msg_store.first?
-          return unless next_env && qos2_batched?(next_env)
-          id, original = packet_id_for(next_env.segment_position) || return
-          env = msg_store.shift_leased? || return
-          {env, id, original}
-        end
+      # A durable session's QoS 2 delivery, recorded in the log before it is sent
+      private def recorded?(env : Envelope) : Bool
+        !@packet_id_log.nil? && delivery_qos(env) == 2u8
       end
 
-      private def book(id : UInt16, sp : SegmentPosition, awaiting : Inflight::Awaiting) : Nil
-        @inflight[id] = Inflight.new(awaiting, sp)
+      # `nil` counts as QoS 0. `delivery_mode` is read off disk unvalidated, so
+      # anything above 2 counts as 2 rather than making a poison message.
+      private def delivery_qos(env : Envelope) : UInt8
+        Math.min(env.message.properties.delivery_mode || 0u8, 2u8)
+      end
+
+      # Under the lock
+      private def book(sp : SegmentPosition, qos : UInt8) : {UInt16, Bool}?
+        booked = @packet_ids.book(sp, qos, Config.instance.max_inflight_messages) || return
+        @packet_ids_exhausted = false
         @unacked_count.add(1, :relaxed)
         @unacked_bytesize.add(sp.bytesize, :relaxed)
+        booked
       end
 
-      private def count_delivery(env : Envelope) : Nil
+      # Puts what was not sent back in the store: under the id it was booked
+      # with, as the client may hold it and a QoS 2 one is in the log
+      # [MQTT-4.4.0-1]. Only what is still ours: requeueing an entry `client=`
+      # already requeued hands the message out twice. A closed store has
+      # nothing to requeue into.
+      private def rollback(batch, from : Int32) : Nil
+        return if closed?
+        @msg_store_lock.synchronize do
+          batch.each(start: from, count: batch.size - from) do |(env, id, _)|
+            sp = env.segment_position
+            if id
+              next unless @packet_ids.unsend(id, sp)
+              @unacked_count.sub(1, :relaxed)
+              @unacked_bytesize.sub(sp.bytesize, :relaxed)
+            end
+            msg_store.requeue(sp)
+          end
+          refresh_capacity
+        end
+      end
+
+      private def count_delivery(env : Envelope, id : UInt16?) : Nil
         if env.redelivered
           @redeliver_count.add(1, :relaxed)
-        else
+        elsif id
           @deliver_count.add(1, :relaxed)
+        else
+          @deliver_no_ack_count.add(1, :relaxed)
         end
       end
 
-      private def deliver_no_ack(env, sp : SegmentPosition, & : Protocol::Publish, UInt32 -> Nil) : Nil
-        begin
-          yield build_packet(env, nil), sp.bytesize
-          if env.redelivered
-            @redeliver_count.add(1, :relaxed)
-          else
-            @deliver_no_ack_count.add(1, :relaxed)
-          end
-        rescue ex # requeue failed delivery
-          @msg_store_lock.synchronize { msg_store.requeue(sp) }
-          raise ex
-        end
-        delete_message(sp)
-      end
-
-      # Without a free packet id the message is requeued for the next attempt
-      private def deliver_acked(env, sp : SegmentPosition, & : Protocol::Publish, UInt32 -> Nil) : Nil
-        id, original = packet_id_for(sp) || begin
-          requeue_without_packet_id(sp)
-          return
-        end
-        # Raises before anything is booked, which the rescue below would not
-        # roll back. Unreachable today, but being wrong loses the message.
-        packet = begin
-          build_packet(env, id, original)
-        rescue ex
-          @msg_store_lock.synchronize { msg_store.requeue(sp) }
-          raise ex
-        end
-        begin
-          # Booked before the send, which yields: the client can acknowledge
-          # before we return, and an acknowledgement finding no entry is either
-          # fatal (`puback`) or silently dropped (`pubrec`).
-          book(id, sp, packet.qos == 1u8 ? Inflight::Awaiting::PubAck : Inflight::Awaiting::PubRec)
-          yield packet, sp.bytesize
-          count_delivery(env)
-          # `client=` may have requeued `sp` and remembered `id` during the
-          # send; forgetting then costs the redelivery its id [MQTT-4.4.0-1].
-          msg_store.forget_original_packet_id(sp) if booked?(id, sp)
-          refresh_capacity
-        rescue ex # requeue failed delivery
-          # Roll back only what is still ours: requeueing an entry `client=`
-          # already requeued hands the message out twice.
-          unsend(id, sp) if booked?(id, sp)
-          raise ex
-        end
-      end
-
+      # Without a packet id the message is requeued for the next attempt.
+      # Under the lock.
       private def requeue_without_packet_id(sp : SegmentPosition) : Nil
-        @msg_store_lock.synchronize { msg_store.requeue(sp) }
+        msg_store.requeue(sp)
         # Without this the deliver_loop spins: the store is non-empty and
-        # capacity still reads true. Recomputed after the lock, which can
-        # park while an ack frees a slot or an id; no yield from here on.
+        # capacity still reads true
         refresh_capacity
-        return if free_packet_id
+        return if @packet_ids.free_id?
         # The window has room, but ids owed to requeued messages hold the
         # rest. Parked until an acknowledgement frees one.
         # Logged once per pause: every ack reopens the gate for another try
@@ -948,29 +849,6 @@ module LavinMQ
       # Called from the persister's thread
       def enqueue_confirm_ack(msgid : UInt64) : Nil
         Persister::ConfirmTarget.offer(@durable_mailbox, msgid)
-      end
-
-      # Back in the store under `id`, which the log already holds, so a
-      # restart re-sends it as it would any unacknowledged PUBLISH.
-      private def unsend_on_stopped_persister(id : UInt16, sp : SegmentPosition) : Nil
-        @persister_stopped = true
-        return unless booked?(id, sp)
-        unsend(id, sp)
-        refresh_capacity
-      end
-
-      # Back in the store under `id`, as `client=` does: the client may hold the
-      # id, and a QoS 2 one is in the packet id log [MQTT-4.4.0-1].
-      private def unsend(id : UInt16, sp : SegmentPosition) : Nil
-        @inflight.delete(id)
-        # Before the lock, which can park: `client=` zeroes both counters,
-        # and a `sub` after that wraps an unsigned atomic.
-        @unacked_count.sub(1, :relaxed)
-        @unacked_bytesize.sub(sp.bytesize, :relaxed)
-        @msg_store_lock.synchronize do
-          msg_store.remember_original_packet_id(sp, id)
-          msg_store.requeue(sp)
-        end
       end
 
       # A message loaded from disk is not `redelivered`, so a re-send under the
@@ -1016,39 +894,28 @@ module LavinMQ
 
       def puback(packet : Protocol::PubAck) : Nil
         id = packet.packet_id
-        inflight = @inflight[id]?
-        if inflight.nil?
-          # Owed to a requeued message: a client acking a message it got on its
-          # previous connection. It is re-sent and acked again, as for `pubrec`.
-          if @msg_store.try(&.original_packet_id_in_use?(id))
+        @msg_store_lock.synchronize do
+          # Nil for an id owed to a requeued message: a client acking a message
+          # it got on its previous connection. It is re-sent and acked again.
+          # Nothing re-sends a PUBACK, so an unknown one raises.
+          unless sp = @packet_ids.puback(id)
             @log.debug { "PUBACK for packet id '#{id}', which is not in flight" }
             return
           end
-          # Nothing re-sends a PUBACK, so an unknown one is a protocol error
-          raise ProtocolViolation.new("PUBACK for unknown packet id '#{id}'")
-        end
-        sp = inflight.sp
-        # A QoS 2 delivery is settled by PUBREC [MQTT-4.3.3-1], so a PUBACK for
-        # one is a protocol violation. Checked before the delete, so it cannot
-        # drop an obligation the session still owes.
-        unless inflight.awaiting.pub_ack? && sp
-          raise ProtocolViolation.new("PUBACK for packet id '#{id}', which is awaiting a QoS 2 acknowledgement")
-        end
-        @inflight.delete(id)
-        begin
           @ack_count.add(1, :relaxed)
           @unacked_count.sub(1, :relaxed)
           @unacked_bytesize.sub(sp.bytesize, :relaxed)
-          delete_message(sp)
-        rescue ex : MessageStore::Error
-          # The client isn't disconnected for it. The message stays in its
-          # segment, so it can come back after a restart of the broker.
-          @log.debug(exception: ex) { "Failed to delete #{sp}" }
-          pause_on_store_error(ex)
-        rescue ex
-          raise ::IO::Error.new("Could not acknowledge packet with id '#{id}'", ex)
-        ensure
           refresh_capacity
+          begin
+            msg_store.delete(sp)
+          rescue ex : MessageStore::Error
+            # The client isn't disconnected for it. The message stays in its
+            # segment, so it can come back after a restart of the broker.
+            @log.debug(exception: ex) { "Failed to delete #{sp}" }
+            pause_on_store_error(ex)
+          rescue ex
+            raise ::IO::Error.new("Could not acknowledge packet with id '#{id}'", ex)
+          end
         end
       end
 
@@ -1062,90 +929,97 @@ module LavinMQ
       # answered with PUBCOMP.
       def pubrec(packet : Protocol::PubRec) : Bool
         id = packet.packet_id
-        unless inflight = @inflight[id]?
-          # An id owed to a requeued message is not unknown: its PUBLISH is
-          # about to be re-sent under it, and a PUBREL now would let the client
-          # take that re-send for a new message.
-          if id.zero? || @msg_store.try(&.original_packet_id_in_use?(id))
-            @log.debug { "PUBREC for packet id '#{id}', which is not in flight" }
-          else
+        @msg_store_lock.synchronize do
+          entry = @packet_ids[id]
+          if entry.nil?
+            if id.zero?
+              @log.debug { "PUBREC for packet id 0, which is never issued" }
+              return false
+            end
             @log.debug { "PUBREC for unknown packet id '#{id}', answering PUBREL" }
             # Held until PUBCOMP: the PUBREL waits for a drain, and a new
             # PUBLISH under this id before it would be released in its place.
-            @unknown_pubrecs << id
+            @packet_ids.unknown_pubrec(id)
             send_pubrel(id)
+            return false
           end
-          return false
-        end
-        if inflight.awaiting.pub_comp?
-          # A repeat of a PUBREC we already answered, so our PUBREL was lost.
-          # Answering again is the only way the client can release the id.
-          send_pubrel(id)
-          return false
-        end
-        unless inflight.awaiting.pub_rec?
-          raise ProtocolViolation.new("PUBREC for QoS #{inflight.qos} packet id '#{id}'")
-        end
-        sp = inflight.sp.as(SegmentPosition)
-        # Rebooked only once the delete succeeded, as a PUBREL lets the client
-        # release the id. Under the lock, so `attach` can't requeue the deleted
-        # message in between. A failed send still leaves the correct state, and
-        # `attach` re-sends the PUBREL.
-        begin
-          @msg_store_lock.synchronize do
+          state = entry.state
+          case state
+          when .awaiting_pub_comp?, .unknown_pub_rec?
+            # A repeat of a PUBREC we already answered, so our PUBREL was lost.
+            # Answering again is the only way the client can release the id.
+            send_pubrel(id)
+            return false
+          when .resend?
+            # Its PUBLISH is about to be re-sent under it, and a PUBREL now
+            # would let the client take that re-send for a new message
+            @log.debug { "PUBREC for packet id '#{id}', which is not in flight" }
+            return false
+          when .awaiting_pub_ack?
+            raise ProtocolViolation.new("PUBREC for QoS 1 packet id '#{id}'")
+          end
+          # Awaiting PUBREC, which always has its message
+          return false unless sp = entry.sp
+          begin
             msg_store.delete(sp)
-            @inflight[id] = Inflight.new(Inflight::Awaiting::PubComp, nil)
-            msg_store.mark_delete_dirty(sp)
+          rescue ex : MessageStore::Error
+            # Still owed: requeued on the next attach, like a failed PUBACK
+            @log.debug(exception: ex) { "Failed to delete #{sp}" }
+            pause_on_store_error(ex)
+            return false
           end
-        rescue ex : MessageStore::Error
-          # Still owed: requeued on the next attach, like a failed PUBACK
-          @log.debug(exception: ex) { "Failed to delete #{sp}" }
-          pause_on_store_error(ex)
-          return false
+          # Only once the delete succeeded, as a PUBREL lets the client release
+          # the id. A failed send still leaves the correct state, and `attach`
+          # re-sends the PUBREL. The window is unchanged: the id stays.
+          @packet_ids.pubrec_done(id)
+          msg_store.mark_delete_dirty(sp)
+          @ack_count.add(1, :relaxed)
+          @unacked_count.sub(1, :relaxed)
+          @unacked_bytesize.sub(sp.bytesize, :relaxed)
+          send_pubrel(id)
+          true
         end
-        @ack_count.add(1, :relaxed)
-        @unacked_count.sub(1, :relaxed)
-        @unacked_bytesize.sub(sp.bytesize, :relaxed)
-        send_pubrel(id)
-        # No `refresh_capacity`: the id is still booked, so the window is
-        # unchanged.
-        true
       end
 
       def pubcomp(packet : Protocol::PubComp) : Bool
         id = packet.packet_id
-        unless inflight = @inflight[id]?
-          if @unknown_pubrecs.delete(id)
+        @msg_store_lock.synchronize do
+          entry = @packet_ids[id]
+          if entry.nil? || entry.state.resend?
+            @log.warn { "PUBCOMP for unknown packet id '#{id}'" }
+            return false
+          end
+          if entry.state.unknown_pub_rec?
+            @packet_ids.delete(id)
             # Can reopen a delivery paused for lack of a free id
             refresh_capacity
-          else
-            @log.warn { "PUBCOMP for unknown packet id '#{id}'" }
+            return false
           end
-          return false
+          unless entry.state.awaiting_pub_comp?
+            raise ProtocolViolation.new("PUBCOMP for packet id '#{id}' that has not been PUBRECed")
+          end
+          # No wait: a lost record costs one spare PUBREL, answered with
+          # PUBCOMP. Before the id is freed, so a reuse is recorded after it.
+          log_packet_id &.pubcomp_received(id)
+          @packet_ids.delete(id)
+          # Load-bearing: for a window full of ids awaiting PUBCOMP, this is the
+          # only event that can reopen the capacity gate.
+          refresh_capacity
+          true
         end
-        unless inflight.awaiting.pub_comp?
-          raise ProtocolViolation.new("PUBCOMP for packet id '#{id}' that has not been PUBRECed")
-        end
-        # No wait: a lost record costs one spare PUBREL, answered with PUBCOMP.
-        # Before the id is freed: the write can yield, and a reuse recorded
-        # first would be deleted by this record on restart.
-        log_packet_id &.pubcomp_received(id)
-        @inflight.delete(id)
-        # Load-bearing: for a window full of ids awaiting PUBCOMP, this is the
-        # only event that can reopen the capacity gate.
-        refresh_capacity
-        true
       end
 
       # Records `packet_id`, returning false if it was already held, i.e. this
       # PUBLISH is a re-send of one already routed.
       def publish_received(packet_id : UInt16) : Bool
-        return false if @awaiting_pubrel.includes?(packet_id)
-        if @awaiting_pubrel.size >= Config.instance.max_awaiting_pubrel
-          raise AwaitingPubrelLimitReached.new("Holding #{@awaiting_pubrel.size} QoS 2 packet ids, max_awaiting_pubrel is #{Config.instance.max_awaiting_pubrel}")
+        @msg_store_lock.synchronize do
+          return false if @awaiting_pubrel.includes?(packet_id)
+          if @awaiting_pubrel.size >= Config.instance.max_awaiting_pubrel
+            raise AwaitingPubrelLimitReached.new("Holding #{@awaiting_pubrel.size} QoS 2 packet ids, max_awaiting_pubrel is #{Config.instance.max_awaiting_pubrel}")
+          end
+          @awaiting_pubrel.add(packet_id)
+          true
         end
-        @awaiting_pubrel.add(packet_id)
-        true
       end
 
       # After routing `packet_id`: the generation its PUBREC's barrier records
@@ -1153,9 +1027,11 @@ module LavinMQ
       # until written, so a close can write it if the confirm never comes.
       def publish_routed(packet_id : UInt16) : UInt32?
         return unless durable?
-        generation = @routing_generation &+= 1
-        @unrecorded_publish_received[packet_id] = generation
-        generation
+        @msg_store_lock.synchronize do
+          generation = @routing_generation &+= 1
+          @unrecorded_publish_received[packet_id] = generation
+          generation
+        end
       end
 
       # Called by the ack writer once the routed message is durable, so the id
@@ -1163,26 +1039,29 @@ module LavinMQ
       # already released it (a client that did not wait for our PUBREC), or
       # if the id was routed again since: that routing has its own barrier.
       def record_publish_received(packet_id : UInt16, generation : UInt32) : Nil
-        return unless @unrecorded_publish_received[packet_id]? == generation
-        @unrecorded_publish_received.delete(packet_id)
-        log_packet_id &.publish_received(packet_id)
+        @msg_store_lock.synchronize do
+          return unless @unrecorded_publish_received[packet_id]? == generation
+          @unrecorded_publish_received.delete(packet_id)
+          log_packet_id &.publish_received(packet_id)
+        end
       end
 
       # Undoes `publish_received` when routing failed. Memory only: nothing was
       # recorded for the id yet.
       def forget_publish_received(packet_id : UInt16) : Nil
-        @awaiting_pubrel.delete(packet_id)
+        @msg_store_lock.synchronize { @awaiting_pubrel.delete(packet_id) }
       end
 
       # Releases `packet_id` on PUBREL. False if we were not holding it.
       # The log is written before the id is released, so a failed write
-      # leaves it held in both. An unrecorded id is not in the log; it is
-      # dropped first, so a barrier cannot record it while the write yields.
+      # leaves it held in both. An unrecorded id is not in the log.
       def pubrel_received(packet_id : UInt16) : Bool
-        unrecorded = @unrecorded_publish_received.delete(packet_id)
-        held = @awaiting_pubrel.includes?(packet_id)
-        log_packet_id &.pubrel_received(packet_id) if held && !unrecorded
-        @awaiting_pubrel.delete(packet_id)
+        @msg_store_lock.synchronize do
+          unrecorded = @unrecorded_publish_received.delete(packet_id)
+          held = @awaiting_pubrel.includes?(packet_id)
+          log_packet_id &.pubrel_received(packet_id) if held && !unrecorded
+          @awaiting_pubrel.delete(packet_id)
+        end
       end
 
       # The log raises once closed, and a client's ack writer or read fiber can
@@ -1195,63 +1074,36 @@ module LavinMQ
         raise ex unless closed?
       end
 
-      # The client may hold a QoS 2 id until our PUBREL [MQTT-4.3.3-2], so a
-      # dropped message's id is released, not freed. A QoS 1 id is held by
-      # nobody once requeued. Also asked for the delete of an acknowledgement
-      # racing the re-send; the id is then still booked, which is not a drop.
-      # Asked before the delete, while the message can still be read.
-      private def original_packet_id_dropped(sp : SegmentPosition, id : UInt16) : Bool
-        return false if @inflight.has_key?(id)
-        msg_store[sp].properties.delivery_mode == 2u8
-      end
-
-      # After the delete succeeded: a PUBREL before it would let the client
-      # release an id the message is still stored under
-      private def original_packet_id_released(id : UInt16, owes_pubrel : Bool) : Nil
-        if owes_pubrel
-          @inflight[id] = Inflight.new(Inflight::Awaiting::PubComp, nil)
-          refresh_capacity
-          send_pubrel(id)
-        else
-          # The id is free, which can reopen a delivery paused for lack of one
-          refresh_capacity
-        end
-      end
-
       # Through the ack writer, after the PUBREC's delete is durable. With no
       # client the id stays booked, so the next attach re-sends [MQTT-4.4.0-1].
       private def send_pubrel(id : UInt16) : Nil
         @client.try &.queue_ack(Client::PendingAck::PacketType::PubRel, id)
       end
 
-      private def next_packet_id : UInt16?
-        # `>=` not `==`: the limit is mutable at runtime, so the window can
-        # already be over it.
-        return if @inflight.size >= Config.instance.max_inflight_messages
-        id = free_packet_id || return
-        @packet_ids_exhausted = false
-        @last_packet_id = id
-      end
-
-      private def free_packet_id : UInt16?
-        next_id = @last_packet_id
-        # Tries each of 1..65535 once, `@last_packet_id` itself last, as it can
-        # be the only id left. Packet id 0 is illegal [MQTT-2.3.1-1].
-        UInt16::MAX.times do
-          next_id = next_id == UInt16::MAX ? 1u16 : next_id + 1u16
-          # Skips ids owed to requeued messages too: taking one makes its
-          # message fall back to a fresh id, while the client still holds the
-          # old one [MQTT-4.4.0-1].
-          next if @inflight.has_key?(next_id) || @unknown_pubrecs.includes?(next_id)
-          next if @msg_store.try(&.original_packet_id_in_use?(next_id))
-          return next_id
-        end
-      end
-
       private def delete_message(sp : SegmentPosition) : Nil
         @msg_store_lock.synchronize do
           msg_store.delete(sp)
         end
+      end
+
+      # Deletes a message that was never acknowledged: dropped by a limit or a
+      # purge. An id owed for it is released after the delete succeeded: a
+      # PUBREL before it would let the client release an id the message is
+      # still stored under. Under the lock.
+      private def drop_message(sp : SegmentPosition) : Nil
+        msg_store.delete(sp)
+        dropped(sp)
+      end
+
+      # After the delete of `sp`, see `drop_message`
+      private def dropped(sp : SegmentPosition) : Nil
+        return if @packet_ids.resend_size.zero?
+        if id = @packet_ids.dropped(sp)
+          msg_store.mark_delete_dirty(sp)
+          send_pubrel(id)
+        end
+        # A freed id can reopen a delivery paused for lack of one
+        refresh_capacity
       end
 
       private def drop_overflow : Nil
@@ -1262,7 +1114,7 @@ module LavinMQ
           @msg_store_lock.synchronize do
             while store.size > ml
               env = store.shift? || break
-              delete_message(env.segment_position)
+              drop_message(env.segment_position)
             end
           end
         end
@@ -1270,7 +1122,7 @@ module LavinMQ
           @msg_store_lock.synchronize do
             while store.bytesize > mlb
               env = store.shift? || break
-              delete_message(env.segment_position)
+              drop_message(env.segment_position)
             end
           end
         end
@@ -1354,7 +1206,7 @@ module LavinMQ
           # What can be read can't be told from what can't, so the session has
           # to be deleted
           raise_unreadable if store.failed?
-          purged = store.purge(max_count)
+          purged = store.purge(max_count) { |sp| dropped(sp) }
           raise_unreadable if store.failed?
           purged
         end

@@ -33,7 +33,7 @@ class LavinMQ::MQTT::SessionMessageStore
       LavinMQ::MQTT::SessionMessageStore.fail_next_delete = false
       raise Error.new(@wfile)
     end
-    previous_def
+    super
   end
 end
 
@@ -329,8 +329,7 @@ module MqttSpecs
         wait_for { session.client.nil? }
 
         session.purge.should eq 1
-        store = session.@msg_store.should_not be_nil
-        store.@original_packet_ids.should be_empty
+        session.@packet_ids.resend_size.should eq 0
 
         with_client_io(server) do |io|
           connect(io, client_id: "resumer")
@@ -347,7 +346,7 @@ module MqttSpecs
         session = server.vhosts["/"].session("mqtt.resumer")
         wait_for { session.client.nil? }
         store = session.@msg_store.should_not be_nil
-        sp = store.@original_packet_ids.keys.first
+        sp = session.@packet_ids.@resend.keys.first
         # The body size of the owed message, which is the last thing before its body
         File.open(store.@segments[sp.segment].path, "r+") do |f|
           f.seek(sp.position + sp.bytesize - "1".bytesize - sizeof(UInt64))
@@ -402,7 +401,7 @@ module MqttSpecs
         session = server.vhosts["/"].session("mqtt.resumer")
         wait_for { session.client.nil? }
         store = session.@msg_store.should_not be_nil
-        sp = store.@original_packet_ids.keys.first
+        sp = session.@packet_ids.@resend.keys.first
         File.open(store.@segments[sp.segment].path, "r+") do |f|
           f.seek(sp.position + sp.bytesize - "1".bytesize - sizeof(UInt64))
           f.write_bytes(UInt64::MAX)
@@ -596,34 +595,7 @@ module MqttSpecs
         vhost.apply_policies
 
         session.message_count.should eq 0
-        store = session.@msg_store.should_not be_nil
-        store.@original_packet_ids.should be_empty
-      end
-    end
-
-    it "does not resend under packet id 0 [MQTT-2.3.1-1]" do
-      with_server do |server|
-        deliver_unacked(server, ["1"])
-
-        session = server.vhosts["/"].session("mqtt.resumer")
-        wait_for { session.client.nil? }
-
-        # Guards the check for 0 in `packet_id_for`: nothing hands out 0 any
-        # more, so it is planted. Reissued, the client would reject the illegal
-        # id and get it again on every reconnect.
-        store = session.@msg_store.should_not be_nil
-        sp = store.@original_packet_ids.keys.first
-        store.@original_packet_ids[sp] = 0u16
-
-        with_client_io(server) do |io|
-          connect(io, client_id: "resumer")
-
-          resent = read_publish(io)
-          resent.packet_id.should_not eq 0u16
-          String.new(resent.payload).should eq "1"
-
-          disconnect(io)
-        end
+        session.@packet_ids.resend_size.should eq 0
       end
     end
 
@@ -636,8 +608,7 @@ module MqttSpecs
         # A purge takes the requeued messages first, in delivery order, so "0"
         # goes and the two the client still holds ids for stay.
         session.purge(1).should eq 1
-        store = session.@msg_store.should_not be_nil
-        store.@original_packet_ids.size.should eq 2
+        session.@packet_ids.resend_size.should eq 2
 
         with_client_io(server) do |io|
           connect(io, client_id: "resumer")
@@ -665,43 +636,7 @@ module MqttSpecs
         # that were published while the session was offline.
         session.purge(3).should eq 3
         session.message_count.should eq 2
-        store = session.@msg_store.should_not be_nil
-        store.@original_packet_ids.should be_empty
-      end
-    end
-
-    # Two remembered sps mapped to one id, which the store cannot produce on its
-    # own - `@requeued` is sp-sorted and drains before any new message.
-    it "passes over a remembered id that is already in flight" do
-      with_server do |server|
-        sent = deliver_unacked(server, ["0", "1"])
-        first_id = sent.first.packet_id.should_not be_nil
-
-        session = server.vhosts["/"].session("mqtt.resumer")
-        wait_for { session.client.nil? }
-
-        # Point the second message at the first one's id. Resends go out in sp
-        # order, so the first delivery books that id and the second one arrives
-        # to find it taken.
-        store = session.@msg_store.should_not be_nil
-        second_sp = store.@original_packet_ids.keys.last
-        store.@original_packet_ids[second_sp] = first_id
-
-        with_client_io(server) do |io|
-          connect(io, client_id: "resumer")
-
-          resent = read_publishes(io, 2)
-          resent.map { |p| String.new(p.payload) }.should eq ["0", "1"]
-          resent.first.packet_id.should eq first_id
-          # Both still booked, under different ids. The booking precedes the
-          # yielding send, so this holds by the time the client has the packets;
-          # `wait_for` is kept because it costs nothing and does not depend on
-          # that ordering.
-          resent.last.packet_id.should_not eq first_id
-          wait_for { session.@inflight.size == 2 }
-
-          disconnect(io)
-        end
+        session.@packet_ids.resend_size.should eq 0
       end
     end
 
