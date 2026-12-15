@@ -434,7 +434,9 @@ module MqttSpecs
       end
     end
 
-    it "keeps a delivery owed when its delete fails at PUBREC" do
+    it "retries a failed PUBREC deletion on resume and reopens the window at PUBCOMP" do
+      previous_limit = LavinMQ::Config.instance.max_inflight_messages
+      LavinMQ::Config.instance.max_inflight_messages = 1u16
       with_server do |server|
         with_client_io(server) do |io|
           connect(io, client_id: "sub", clean_session: false)
@@ -448,11 +450,86 @@ module MqttSpecs
           expect_no_packet(io)
           pingpong(io)
           session.state.should eq LavinMQ::QueueState::Paused
-          session.@packet_ids[packet_id].should_not(be_nil).state.awaiting_pub_rec?.should be_true
+          session.resume!
+          session.state.paused?.should be_true
+          session.unacked_count.should eq 1
+          session.ack_count.should eq 0
+          with_client_io(server) do |pub|
+            connect(pub, client_id: "pub")
+            publish_qos2(pub, 1u16, topic: "a/b", payload: "next".to_slice)
+          end
           store.raise_store_error_on_delete = false
+          with_drain_held do |gate|
+            session.resume!
+            session.state.running?.should be_true
+            expect_no_packet(io)
+            release_drain(gate)
+            read_packet(io).as(MQTT::Protocol::PubRel).packet_id.should eq packet_id
+          end
+          session.ack_count.should eq 1
+          session.unacked_count.should eq 0
+          session.message_count.should eq 1
+          pubcomp(io, packet_id)
+          read_publish(io).payload.should eq "next".to_slice
           disconnect(io)
         end
       end
+    ensure
+      LavinMQ::Config.instance.max_inflight_messages = previous_limit if previous_limit
+    end
+
+    it "requeues a failed PUBREC on disconnect without retrying it on the next connection" do
+      with_server do |server|
+        id = 0u16
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          id = deliver_qos2(server, io).packet_id.should_not be_nil
+          session = server.vhosts["/"].session("mqtt.sub")
+          session.@msg_store.should_not(be_nil).raise_store_error_on_delete = true
+          pubrec(io, id)
+          wait_for { session.state.paused? }
+          disconnect(io)
+        end
+        session = server.vhosts["/"].session("mqtt.sub")
+        wait_for { session.client.nil? }
+        session.@msg_store.should_not(be_nil).raise_store_error_on_delete = false
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          session.resume!
+          resent = read_publish(io)
+          resent.packet_id.should eq id
+          resent.dup?.should be_true
+          pubrec(io, id)
+          read_packet(io).as(MQTT::Protocol::PubRel).packet_id.should eq id
+          pubcomp(io, id)
+          disconnect(io)
+        end
+      end
+    end
+
+    it "does not retry a delete that already appended its ack before segment cleanup failed" do
+      segment_size = LavinMQ::Config.instance.segment_size
+      LavinMQ::Config.instance.segment_size = 64
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2u8}))
+          publish_two_qos2(server, "a/b")
+          first = read_publish(io)
+          read_publish(io)
+          session = server.vhosts["/"].session("mqtt.sub")
+          # Fail the unlink of the first segment's metadata after the ack write.
+          path = File.join(session.@data_dir, "meta.0000000001")
+          File.delete(path)
+          Dir.mkdir(path)
+          pubrec(io, first.packet_id.should_not be_nil)
+          wait_for { session.closed? || session.state.paused? }
+          session.closed?.should be_true
+          io.should be_closed
+        end
+      end
+    ensure
+      LavinMQ::Config.instance.segment_size = segment_size if segment_size
     end
 
     it "owes no PUBREL for a dropped message whose delete fails" do

@@ -407,7 +407,7 @@ module LavinMQ
       end
 
       def receive_pubrec(packet : Protocol::PubRec)
-        vhost.event_tick(EventType::ClientAck) if @session.pubrec(packet)
+        @session.pubrec(packet)
       end
 
       def receive_pubcomp(packet : Protocol::PubComp)

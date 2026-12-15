@@ -19,6 +19,8 @@ module LavinMQ
         AwaitingPubAck
         # PUBLISH sent (or about to be), until PUBREC [MQTT-4.3.3-1]
         AwaitingPubRec
+        # PUBREC arrived, but deleting the message failed. Retry on resume.
+        PendingDelete
         # The message is gone, the id is held for the PUBREL/PUBCOMP exchange
         AwaitingPubComp
         # Back in the store, to be re-sent under this id [MQTT-4.4.0-1]
@@ -29,7 +31,7 @@ module LavinMQ
         UnknownPubRec
 
         def in_window? : Bool
-          awaiting_pub_ack? || awaiting_pub_rec? || awaiting_pub_comp?
+          awaiting_pub_ack? || awaiting_pub_rec? || pending_delete? || awaiting_pub_comp?
         end
 
         def resend? : Bool
@@ -42,7 +44,7 @@ module LavinMQ
       @entries = Hash(UInt16, Entry).new
       # The id of each message that is to be re-sent, the reverse of its entry
       @resend = Hash(SegmentPosition, UInt16).new
-      # Entries in the window: awaiting PUBACK, PUBREC or PUBCOMP
+      # Each delivery counts until PUBACK or PUBCOMP, including a failed delete.
       getter in_window = 0
       @last_id = 0u16
 
@@ -69,7 +71,7 @@ module LavinMQ
       # Whether `id` still names this delivery of `sp`
       def reserved?(id : UInt16, sp : SegmentPosition) : Bool
         entry = @entries[id]?
-        !entry.nil? && entry.state.in_window? && entry.sp == sp
+        !entry.nil? && (entry.state.awaiting_pub_ack? || entry.state.awaiting_pub_rec?) && entry.sp == sp
       end
 
       # Keep the id for the next delivery attempt. Return false if a reconnect
@@ -94,6 +96,17 @@ module LavinMQ
         sp
       end
 
+      def pending_delete(id : UInt16, sp : SegmentPosition) : Nil
+        set(id, Entry.new(State::PendingDelete, sp))
+      end
+
+      def each_pending_delete(& : UInt16, SegmentPosition ->) : Nil
+        @entries.each do |id, entry|
+          next unless entry.state.pending_delete? && (sp = entry.sp)
+          yield id, sp
+        end
+      end
+
       # The message is deleted: the id stays, held until PUBCOMP
       def pubrec_done(id : UInt16) : Nil
         set(id, Entry.new(State::AwaitingPubComp))
@@ -110,11 +123,11 @@ module LavinMQ
         unindex(id, entry)
       end
 
-      # Requeue messages that still need a PUBACK or PUBREC. Leave ids
-      # waiting for PUBCOMP alone, including those from unknown PUBRECs.
+      # A failed delete still has its message. On reconnect, resend it
+      # under the original id so the subscriber can repeat PUBREC.
       def requeue_all(& : SegmentPosition ->) : Nil
         @entries.each do |id, entry|
-          next unless entry.state.awaiting_pub_ack? || entry.state.awaiting_pub_rec?
+          next unless entry.state.in_window?
           next unless sp = entry.sp
           to_resend(id, sp)
           yield sp
@@ -176,8 +189,8 @@ module LavinMQ
       end
 
       private def to_resend(id : UInt16, sp : SegmentPosition) : Nil
-        qos2 = @entries[id].state.awaiting_pub_rec?
-        set(id, Entry.new(qos2 ? State::ResendQos2 : State::ResendQos1, sp))
+        qos1 = @entries[id].state.awaiting_pub_ack?
+        set(id, Entry.new(qos1 ? State::ResendQos1 : State::ResendQos2, sp))
       end
 
       # Replaces an entry in place, so `requeue_all` can call it while

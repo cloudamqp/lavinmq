@@ -284,6 +284,7 @@ module LavinMQ
         afile = @acks[sp.segment]
         ack_offset = afile.size.to_i64
         afile.write_bytes sp.position
+        ack_written = true
         @replicator.try &.append_value(afile.path, sp.position, ack_offset)
 
         # if all msgs in a segment are deleted then delete the segment
@@ -298,6 +299,7 @@ module LavinMQ
           @deleted.delete(sp.segment)
         end
       rescue ex
+        raise PartialDeleteError.new(afile || segment, cause: ex) if ack_written
         raise Error.new(afile || segment, cause: ex)
       end
     end
@@ -1089,6 +1091,10 @@ module LavinMQ
         super("path=#{mfile.path} pos=#{mfile.pos} size=#{mfile.size}", cause: cause)
       end
     end
+
+    # Replication or cleanup failed after the ack was appended. Retrying
+    # would count the message twice when deciding to unlink its segment.
+    class PartialDeleteError < Error; end
 
     # From a store with data it can't read, which stays failed until it's deleted
     class UnreadableError < Error

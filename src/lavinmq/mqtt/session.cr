@@ -420,6 +420,12 @@ module LavinMQ
       # session has to be deleted. Like a queue's, this pause isn't kept over a
       # restart of the broker.
       private def pause_on_store_error(ex : MessageStore::Error | PacketIdLog::Error) : Nil
+        if ex.is_a?(MessageStore::PartialDeleteError)
+          # Only recovery can reconcile the recorded ack with the segment.
+          @log.error(exception: ex) { "Delete failed after writing the ack, closing session" }
+          close
+          return
+        end
         @store_errors.add(1, :release)
         failed = store_failed?
         log_error = @state_lock.synchronize do
@@ -927,29 +933,31 @@ module LavinMQ
           when .awaiting_pub_ack?
             raise ProtocolViolation.new("PUBREC for QoS 1 packet id '#{id}'")
           end
-          # Awaiting PUBREC, which always has its message
           return false unless sp = entry.sp
-          begin
-            msg_store.delete(sp)
-          rescue ex : MessageStore::Error
-            # Still owed: requeued on the next attach, like a failed PUBACK
-            @log.debug(exception: ex) { "Failed to delete #{sp}" }
-            pause_on_store_error(ex)
-            return false
-          rescue MessageStore::ClosedError
-            # Closed under the read fiber, e.g. by a delete: nothing is owed
-            return false
-          end
-          # Only advance after deletion succeeds. If the send fails,
-          # attach will resend PUBREL. The id still counts towards the window.
-          @packet_ids.pubrec_done(id)
-          msg_store.mark_delete_dirty(sp)
-          @ack_count.add(1, :relaxed)
-          @unacked_count.sub(1, :relaxed)
-          @unacked_bytesize.sub(sp.bytesize, :relaxed)
-          send_pubrel(id)
-          true
+          finish_pubrec(id, sp)
         end
+      end
+
+      # Under the store lock. A retry on resume must follow the same
+      # durability and accounting rules as the original PUBREC.
+      private def finish_pubrec(id : UInt16, sp : SegmentPosition) : Bool
+        begin
+          msg_store.delete(sp)
+        rescue ex : MessageStore::Error
+          @packet_ids.pending_delete(id, sp)
+          pause_on_store_error(ex)
+          return false
+        rescue MessageStore::ClosedError
+          return false
+        end
+        @packet_ids.pubrec_done(id)
+        msg_store.mark_delete_dirty(sp)
+        @ack_count.add(1, :relaxed)
+        @unacked_count.sub(1, :relaxed)
+        @unacked_bytesize.sub(sp.bytesize, :relaxed)
+        @vhost.event_tick(EventType::ClientAck)
+        send_pubrel(id)
+        true
       end
 
       def pubcomp(packet : Protocol::PubComp) : Bool
@@ -1130,9 +1138,15 @@ module LavinMQ
           true
         end
         return unless resume
-        # The limits first, which a store error can have stopped: nothing is
-        # delivered that they would drop
+        # Finish pending acknowledgements and enforce limits before allowing
+        # new deliveries. A new error during either step must leave us paused.
         errors = @store_errors.get(:acquire)
+        @msg_store_lock.synchronize do
+          return if closed?
+          @packet_ids.each_pending_delete do |id, sp|
+            return unless finish_pubrec(id, sp)
+          end
+        end
         drop_overflow
         resumed = @state_lock.synchronize do
           # Not if a store error came meanwhile, from the limits or another
