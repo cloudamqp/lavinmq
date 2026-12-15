@@ -294,7 +294,7 @@ There are a few edge-cases that are handled a bit differently in LavinMQ compare
 
 For questions or suggestions:
 
-- Join our [Slack community](https://join.slack.com/t/lavinmq/shared_invite/zt-1v28sxova-wOyhOvDEKYVQMQpLePNUrg)
+- Join our [Discord community](https://lavinmq.com/discord)
 - Use the [lavinmq tag](https://stackoverflow.com/questions/tagged/lavinmq) on Stack Overflow
 - Want to learn more? [Talk with our product experts](https://webforms.pipedrive.com/f/64JnLsqIMAdF2BDQ06ioKLhC2NuNmkwNplNhRxtIqlm0nFnuIeX97eb7fZKej0vFHZ)
 
