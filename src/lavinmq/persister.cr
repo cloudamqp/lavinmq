@@ -71,7 +71,7 @@ module LavinMQ
     end
 
     # An emptied segment, with its ack file, see #unlink_after_sync
-    record Unlink, segment : MFile, meta_path : String, acks : MFile?
+    record Unlink, segment : MFile, meta_path : String, acks : MFile?, durable_acks : Bool
     # What a synced batch leaves for the unlink loop
     private record Synced, unlinks : Array(Unlink), waiters : Array(::Channel(Nil))
 
@@ -190,8 +190,8 @@ module LavinMQ
     # dirty so far is durable, here and on the in-sync followers, without
     # blocking the caller. The caller must have dropped its references to
     # the files, a delivery can still hold a lease on the mapping.
-    def unlink_after_sync(segment : MFile, meta_path : String, acks : MFile?) : Nil
-      unlink = Unlink.new(segment, meta_path, acks)
+    def unlink_after_sync(segment : MFile, meta_path : String, acks : MFile?, durable_acks = false) : Nil
+      unlink = Unlink.new(segment, meta_path, acks, durable_acks)
       # Counted under the lock, so a #flush_unlinks that sees it queues its
       # waiter behind the unlink
       @pending.lock do |batch|
@@ -270,7 +270,18 @@ module LavinMQ
       # its segment, which the next start removes, not a segment without
       # its acks, whose messages would come back
       delete_file(unlink.segment, unlink.meta_path)
-      unlink.acks.try { |acks| delete_file(acks) }
+      if acks = unlink.acks
+        # An MQTT PUBREL promises that the PUBLISH cannot come back.
+        # A reboot may reorder directory changes even on a follower.
+        # Keep the ack file until the segment unlink has reached disk.
+        if unlink.durable_acks
+          dir = File.dirname(unlink.segment.path)
+          @replicator.try &.request_fsync({dir})
+          FileSystem.fsync_dir(dir)
+          @replicator.try &.wait_for_followers
+        end
+        delete_file(acks)
+      end
     rescue ex
       Log.error(exception: ex) { "Failed to unlink #{unlink.segment.path}" }
     ensure

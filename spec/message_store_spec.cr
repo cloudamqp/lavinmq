@@ -1795,3 +1795,78 @@ describe LavinMQ::MessageStore do
     end
   {% end %}
 end
+
+describe LavinMQ::MQTT::SessionMessageStore do
+  it "keeps a QoS 2 ack durable when a later QoS 1 ack retires the segment" do
+    mktmpdir do |dir|
+      replica = RetirementSpy.new(dir)
+      persister = LavinMQ::Persister.new(dir, replica)
+      begin
+        store = LavinMQ::MQTT::SessionMessageStore.new(dir, replica, persister: persister, durable_acks: true)
+        first = store.push(LavinMQ::Message.new("mqtt", "a", "first", AMQ::Protocol::Properties.new(delivery_mode: 2u8)))
+        second = store.push(LavinMQ::Message.new("mqtt", "a", "second", AMQ::Protocol::Properties.new(delivery_mode: 1u8)))
+        # Rotate. The first two messages must share the retired segment.
+        last = store.push(LavinMQ::Message.new("mqtt", "a", "x" * LavinMQ::Config.instance.segment_size))
+        first.segment.should eq second.segment
+        last.segment.should_not eq first.segment
+        2.times { store.shift?.should_not be_nil }
+        persister.sync
+        store.delete(first)
+        target = ConfirmReceiverForStore.new
+        persister.enqueue_ack(target, 1u64)
+        target.confirmed.receive?
+        ack = File.join(dir, "acks.0000000001")
+        persister.last_sync.not_nil!.paths.should contain ack
+        persister.last_sync.not_nil!.paths.should contain dir
+        # Simulate the durable image if the final ack and both unlinks
+        # are lost. The first message still must not come back.
+        mktmpdir do |copy|
+          Dir.each_child(dir) { |file| File.copy(File.join(dir, file), File.join(copy, file)) }
+          image = LavinMQ::MQTT::SessionMessageStore.new(copy, nil)
+          image.shift?.not_nil!.segment_position.should eq second
+          image.close
+        end
+        store.delete(second)
+        persister.sync_marked
+        replica.retirement.should eq ["segment", "sync directory", "wait for followers", "acks"]
+        store.close
+        recovered = LavinMQ::MQTT::SessionMessageStore.new(dir, nil)
+        recovered.size.should eq 1
+        recovered.shift?.not_nil!.segment_position.should eq last
+        recovered.close
+      ensure
+        persister.close
+      end
+    end
+  end
+end
+
+private class ConfirmReceiverForStore
+  include LavinMQ::Persister::ConfirmTarget
+  getter confirmed = Channel(Nil).new
+
+  def enqueue_confirm_ack(msgid : UInt64) : Nil
+    @confirmed.close
+  end
+end
+
+private class RetirementSpy < SpyReplicator
+  getter retirement = [] of String
+
+  def initialize(@dir : String)
+  end
+
+  def delete_file(path : String)
+    @retirement << "segment" if path.ends_with?("msgs.0000000001")
+    @retirement << "acks" if path.ends_with?("acks.0000000001")
+    super
+  end
+
+  def request_fsync(paths : Enumerable(String)) : Nil
+    @retirement << "sync directory" if @retirement.last? == "segment" && paths.includes?(@dir)
+  end
+
+  def wait_for_followers : Nil
+    @retirement << "wait for followers" if @retirement.last? == "sync directory"
+  end
+end
