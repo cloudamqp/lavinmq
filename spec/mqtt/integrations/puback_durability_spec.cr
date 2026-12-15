@@ -26,6 +26,46 @@ module MqttSpecs
   extend MqttHelpers
   extend MqttMatchers
 
+  describe "ack writer" do
+    it "orders concurrent producers by sequence and rejects new work after disconnect" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "both")
+          client = wait_for { client_session(server, "both").client }
+          with_drain_held do |gate|
+            ready = Channel(Nil).new(2)
+            WaitGroup.wait do |group|
+              client.@pending_acks.lock do
+                # Both producers must wait to start the writer and take a sequence.
+                {1u16, 2u16}.each do |id|
+                  group.spawn do
+                    ready.send(nil)
+                    client.queue_ack(LavinMQ::MQTT::Client::PendingAck::PacketType::PubRel, id)
+                  end
+                end
+                2.times { ready.receive }
+                client.@ack_mailbox.should be_nil
+                client.@ack_seq.should eq 0
+              end
+            end
+            pending = client.@pending_acks.lock(&.to_a)
+            pending.map(&.seq).should eq [1u64, 2u64]
+            pending.map(&.packet_id).sort!.should eq [1u16, 2u16]
+            release_drain(gate)
+            pending.each do |ack|
+              read_packet(io).as(MQTT::Protocol::PubRel).packet_id.should eq ack.packet_id
+            end
+          end
+          disconnect(io)
+          client.@waitgroup.wait
+          client.queue_ack(LavinMQ::MQTT::Client::PendingAck::PacketType::PubRel, 3u16)
+          client.@pending_acks.lock(&.empty?).should be_true
+          client.@ack_mailbox.should_not(be_nil).closed?.should be_true
+        end
+      end
+    end
+  end
+
   describe "QoS 1 PUBACK durability" do
     it "sends the PUBACK once the publish is durable, without blocking the read loop" do
       with_server do |server|
