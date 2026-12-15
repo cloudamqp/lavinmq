@@ -1,5 +1,6 @@
 require "digest/sha1"
 require "./protocol"
+require "./publish_headers"
 require "../mqtt"
 require "../amqp/queue/queue"
 require "../error"
@@ -15,19 +16,12 @@ require "./subscriber"
 require "./packet_id_log"
 require "./outbound_packet_ids"
 require "../persister"
+require "./pending_will"
 
 module LavinMQ
   module MQTT
     class Session
       class ClosedError < MQTT::Error; end
-
-      # Disconnect the client if it acknowledges a known id with the wrong
-      # packet type. Some ids can be unknown after a restart. [MQTT-4.8.0-1]
-      class ProtocolViolation < MQTT::Error; end
-
-      # 3.1.1 has no way to refuse one publish, so going over the cap closes
-      # the connection; the client re-sends its PUBRELs on reconnect.
-      class AwaitingPubrelLimitReached < MQTT::Error; end
 
       include SortableJSON
       include PolicyTarget
@@ -36,13 +30,31 @@ module LavinMQ
       include Persister::ConfirmTarget
       Log = ::LavinMQ::Log.for "mqtt.session"
 
-      ARGUMENTS      = AMQP::Table.new({"x-queue-type" => "mqtt"})
-      EFFECTIVE_ARGS = {"x-queue-type"}
+      ARGUMENTS = AMQP::Table.new({"x-queue-type" => "mqtt"})
+      # The arguments a session actually acts on, reported as `effective_arguments`
+      # over the HTTP API. Both are honoured whether declared by a client or read
+      # back from the definitions file.
+      EFFECTIVE_ARGS = {"x-queue-type", SESSION_EXPIRY_ARG}
+
+      # Per-instance, not the ARGUMENTS constant: definitions_store persists a
+      # session as a Queue::Declare frame carrying this table, so it is the only
+      # place session state can survive a restart. Never mutated, so sharing the
+      # constant as the default is safe - but it MUST keep x-queue-type, or
+      # QueueFactory rebuilds the session as a plain AMQP queue on the next boot.
+      @arguments : AMQP::Table
 
       getter name : String
       getter vhost : VHost
       getter? internal = false
-      getter? auto_delete
+      # Seconds the session outlives its connection [MQTT-3.1.2.11.2]. 0 means it
+      # ends when the connection closes, UInt32::MAX means it never expires.
+      # Single source for auto_delete? and the expiry clock.
+      getter session_expiry_interval : UInt32
+
+      # Derived from the interval once, at construction: it selects the data dir,
+      # the replicator and the message store's durability, none of which can be
+      # re-derived once that store exists.
+      @durable : Bool
 
       @max_length : Int64? = nil
       @max_length_bytes : Int64? = nil
@@ -89,10 +101,21 @@ module LavinMQ
       # Counts the store errors that paused the session, see #resume!
       @store_errors = Atomic(UInt32).new(0)
       @has_capacity = BoolChannel.new(true)
+      # Set by `arm_will`, published by this session's fiber (§3.1.3.2.2).
+      getter pending_will : PendingWill? = nil
+      # A connection for this client id is registered but not attached yet
+      # (`Broker#add_client_locked`, then `Client#run`). Expiry waits for it:
+      # a session is only deleted under the client-id lock (rule 1 in broker.cr).
+      @resuming = BoolChannel.new(false)
+      # The expiry clock of the current offline window, fixed when it starts:
+      # neither a will firing mid-wait nor a resuming connection narrowing the
+      # interval before it attaches may move it.
+      @offline_since = Time.instant
+      @offline_ttl : UInt32
       # This session's topic filters and their QoS, kept by the MQTT exchange
       # as it binds and unbinds them, so finding a session's subscriptions
       # doesn't walk every subscription in the vhost
-      @subscriptions = Hash(String, UInt8).new
+      @subscriptions = Hash(String, SubscriptionOptions).new
       # Outbound ids belong to deliveries to the subscriber. [MQTT-4.3.2-1] [MQTT-4.3.3-1]
       @packet_ids = OutboundPacketIds.new
       # Reserve each inbound QoS 2 id before routing. Until PUBREL, a repeated
@@ -133,9 +156,13 @@ module LavinMQ
 
       protected def initialize(@vhost : VHost,
                                @name : String,
-                               @auto_delete = false,
-                               arguments : ::AMQ::Protocol::Table = AMQP::Table.new,
+                               auto_delete = false,
+                               arguments : ::AMQ::Protocol::Table = ARGUMENTS,
                                @registered = true)
+        @arguments = arguments
+        @session_expiry_interval = self.class.expiry_from(@name, arguments, auto_delete)
+        @offline_ttl = @session_expiry_interval
+        @durable = !@session_expiry_interval.zero?
         @client_id = @name.lchop(SESSION_PREFIX)
         @permission_service = @vhost.mqtt_permission_service
 
@@ -185,7 +212,7 @@ module LavinMQ
           @awaiting_pubrel.concat(log.awaiting_pubrel)
         end
         restore_outbound_deliveries
-        ensure_deliver_loop unless message_count.zero?
+        ensure_deliver_loop if message_count.positive? || expires?
       rescue ex
         @log.error(exception: ex) { "Failed to load session, closing it" }
         # If recovery failed after a reboot, the next startup must retry it
@@ -284,7 +311,28 @@ module LavinMQ
       end
 
       def arguments : AMQP::Table
-        ARGUMENTS
+        @arguments
+      end
+
+      # The argument wins when usable. Bounds-checked rather than cast, and warned
+      # about rather than swallowed, because an AMQP client can declare mqtt.<id>
+      # by hand with any int type in there - or something that is not an int.
+      #
+      # Without a usable one, fall back to what the declare flag meant before
+      # Session Expiry Interval existed - auto_delete was clean_session, so a
+      # durable session meant "keep forever". That covers both a definitions file
+      # written by an older LavinMQ and a caller declaring a session directly.
+      protected def self.expiry_from(name : String,
+                                     arguments : ::AMQ::Protocol::Table,
+                                     auto_delete : Bool) : UInt32
+        v = arguments[SESSION_EXPIRY_ARG]?
+        if v.is_a?(Int)
+          return v.to_u32 if v >= 0 && v <= UInt32::MAX
+          Log.warn { "#{name}: ignoring out-of-range #{SESSION_EXPIRY_ARG}=#{v}" }
+        elsif !v.nil?
+          Log.warn { "#{name}: ignoring non-integer #{SESSION_EXPIRY_ARG}=#{v.inspect}" }
+        end
+        auto_delete ? 0u32 : UInt32::MAX
       end
 
       def close : Bool
@@ -295,6 +343,7 @@ module LavinMQ
         @has_capacity.close
         @has_client.close
         @paused.close
+        @resuming.close
         @msg_store_lock.synchronize do
           @msg_store.try &.close
         end
@@ -356,8 +405,30 @@ module LavinMQ
         @deletion_done.receive?
       end
 
-      def clean_session?
-        @auto_delete
+      def auto_delete? : Bool
+        @session_expiry_interval.zero?
+      end
+
+      # Whether the expiry clock has to run while no client is attached
+      private def expires? : Bool
+        !@session_expiry_interval.zero? && @session_expiry_interval != UInt32::MAX
+      end
+
+      # A reconnecting client may name a different interval, and so may its
+      # DISCONNECT (§3.14.2.2.2). @arguments carries it, but the definitions
+      # log has no update frame for an existing queue, so it only reaches disk at
+      # the next compaction.
+      #
+      # auto_delete? and the expiry clock follow this; durable? deliberately does
+      # not, so narrowing to 0 still writes a persisted deletion frame rather than
+      # leaving the original declare to replay.
+      def session_expiry_interval=(interval : UInt32) : Nil
+        return if interval == @session_expiry_interval
+        @session_expiry_interval = interval
+        # clone, never mutate: @arguments may be the shared ARGUMENTS constant.
+        args = @arguments.clone
+        args[SESSION_EXPIRY_ARG] = interval
+        @arguments = args
       end
 
       # Registration waits for any previous queue deletion under the
@@ -368,18 +439,28 @@ module LavinMQ
         load_from_disk
       end
 
+      # ameba:disable Metrics/CyclomaticComplexity
       private def deliver_loop
         delivered_bytes = 0_i32
         loop do
           break if closed?
-          # Assign before any guard can raise. Because Crystal inlines loop,
-          # the rescue could otherwise close the previous iteration's client.
+          # Above every `next`: `loop` is inlined, so a raise from a guard below
+          # would leave the rescue holding the previous iteration's connection.
+          # Client before store: an offline session has to park on @has_client,
+          # both so the expiry clock runs and so it does not wake on a publish it
+          # cannot deliver.
           client = @client
-          if msg_store.empty?
-            client.try &.flush
-            next msg_store.empty.when_false.receive?
+          next wait_for_client if client.nil?
+          # Started for the expiry clock alone, so there may be no store yet.
+          # The first publish starts the loop again.
+          unless store = @msg_store
+            @deliver_loop_started = false
+            break
           end
-          next @has_client.when_true.receive? if client.nil?
+          if store.empty?
+            client.flush
+            next wait_for_messages(store)
+          end
           unless @has_capacity.value
             client.flush
             next @has_capacity.when_true.receive?
@@ -412,6 +493,10 @@ module LavinMQ
             detach(client)
           end
         end
+        # Every delete, expiry included, ends the loop here. The session has
+        # ended, so a will still waiting out its delay is due [MQTT-3.1.2-8].
+        # A plain close (shutdown) drops it (§3.1.2.5).
+        publish_pending_will if deleting?
       end
 
       # Nothing more is delivered when the message store fails. Publishes are
@@ -458,7 +543,108 @@ module LavinMQ
       # On the delivery and ack paths, swap avoids taking both channel locks
       # when the value is unchanged.
       private def refresh_capacity : Nil
-        @has_capacity.swap(@packet_ids.in_window < Config.instance.max_inflight_messages)
+        @has_capacity.swap(@packet_ids.in_window < inflight_limit)
+      end
+
+      # The client's Receive Maximum caps unacknowledged QoS 1 and 2 PUBLISHes,
+      # counting a QoS 2 one until PUBCOMP [MQTT-3.3.4-9], which is exactly what
+      # the window counts. Our own limit still applies when it is lower.
+      private def inflight_limit : UInt16
+        limit = Config.instance.max_inflight_messages
+        if (receive_maximum = @client.try(&.receive_maximum)) && receive_maximum < limit
+          limit = receive_maximum
+        end
+        limit
+      end
+
+      # Parks until there is something to deliver. The detach arm matters: on its
+      # own, a park on @msg_store.empty never wakes when the client leaves, so the
+      # loop would never reach the top again to start the expiry clock.
+      private def wait_for_messages(store : SessionMessageStore) : Nil
+        select
+        when store.empty.when_false.receive?
+        when @has_client.when_false.receive?
+        end
+      end
+
+      # Parks until a client attaches, the session expires, or a pending will
+      # is due. This is the only place the expiry clock runs - exactly the
+      # window in which the session has no connection (§3.1.2.11.2). Measured
+      # from `@offline_since`, so re-entering the wait does not restart it.
+      private def wait_for_client : Nil
+        return wait_for_claim if @resuming.value
+        ttl = @offline_ttl
+        # 0 needs no timer: `Broker#remove_client` ends that session with its
+        # connection, under the client-id lock.
+        expires_at = @offline_since + ttl.seconds unless ttl.zero? || ttl == UInt32::MAX
+        deadline = expires_at
+        # A tie goes to expiry, which publishes the will on its way out.
+        if (will_at = @pending_will.try &.deadline) && (deadline.nil? || will_at < deadline)
+          deadline = will_at
+        end
+        if deadline.nil?
+          @has_client.when_true.receive?
+          return
+        end
+        select
+        when @has_client.when_true.receive?
+        when timeout({deadline - Time.instant, Time::Span.zero}.max)
+          deadline == expires_at ? expire : publish_pending_will
+        end
+      end
+
+      # Runs on the session's own fiber. `delete` closes @has_client and the
+      # message store, so deliver_loop's `break if closed?` exits on the next
+      # pass; the re-entrant q.delete from @vhost.delete_queue is a no-op via
+      # @deleted.
+      # Parks until the claiming connection attaches or goes away.
+      private def wait_for_claim : Nil
+        select
+        when @has_client.when_true.receive?
+        when @resuming.when_false.receive?
+        end
+      end
+
+      private def expire : Nil
+        # The timer can fire just before a reconnect claims the session, and
+        # this fiber only runs after that connection's CONNACK.
+        return if @resuming.value || @client
+        @log.info { "Session expired after #{@session_expiry_interval}s offline" }
+        delete
+      end
+
+      # The closing connection's delayed will. A deleted session has ended, so
+      # the will is due now [MQTT-3.1.2-8]: this fiber may already have exited.
+      def arm_will(will : PendingWill) : Nil
+        if deleting?
+          publish_will(will)
+        else
+          @pending_will = will
+          # The timer runs in the deliver_loop, which a session with nothing
+          # to deliver has not started
+          ensure_deliver_loop
+        end
+      end
+
+      # A connection opened for this session: it cancels the will
+      # [MQTT-3.1.3-9] and holds off expiry until it attaches or goes away.
+      def resume : Nil
+        @pending_will = nil
+        @resuming.set(true)
+      end
+
+      private def publish_pending_will : Nil
+        will = @pending_will || return
+        @pending_will = nil
+        publish_will(will)
+      end
+
+      private def publish_will(will : PendingWill) : Nil
+        # A fresh context: this fiber publishes no other way
+        published = will.broker.publish(will.packet, @name, PublishContext.new)
+        @log.warn { "Will publish refused, server low on disk space" } unless published
+      rescue ex
+        @log.warn { "Failed to publish will: #{ex.message}" }
       end
 
       def client : MQTT::Client?
@@ -486,32 +672,34 @@ module LavinMQ
         @last_get_time = RoughTime.instant
         # Collect outstanding PUBRELs under the lock and queue them after releasing it.
         pubrels = Array(UInt16).new
+        unknown_pubrecs = Array(UInt16).new
         @msg_store_lock.synchronize do
           # Requeue on detach as well as attach so a durable session keeps
           # the original ids across a disconnect. [MQTT-4.4.0-1]
           # A clean session ends with its connection. [MQTT-3.1.2-6]
-          if clean_session?
-            @packet_ids.clear
-          else
+          if durable?
             @packet_ids.requeue_all { |sp| msg_store.requeue(sp) }
+          else
+            @packet_ids.clear
           end
           @unacked_count.set(0, :release)
           @unacked_bytesize.set(0, :release)
-          refresh_capacity
+          start_offline_window if client.nil?
           # Switch clients and collect PUBRELs together so concurrent PUBRECs
           # and drops always target the right connection.
           @client = client
-          @packet_ids.each_pubrel { |id| pubrels << id } if client
+          # After the assignment: the window depends on the client's Receive
+          # Maximum.
+          refresh_capacity
+          if client
+            @packet_ids.each_pubrel { |id, unknown| (unknown ? unknown_pubrecs : pubrels) << id }
+          end
           @packet_id_log.try &.release_mapping unless client
         end
-        if client && !pubrels.empty?
-          # The ack writer waits for each deletion to become durable.
-          # Client#run attaches after CONNACK. MQTT allows these PUBRELs
-          # and replayed PUBLISHes in either order. [MQTT-4.4.0-1]
-          @log.info { "resending #{pubrels.size} PUBREL" }
-          pubrels.each { |id| client.queue_ack(Client::PendingAck::PacketType::PubRel, id) }
-        end
+        resend_pubrels(client, pubrels, unknown_pubrecs) if client
+        @resuming.set(false)
         @has_client.set(!client.nil?)
+        start_offline_timers if client.nil?
         if client && (username = client.user.name) != @permission_context.username
           @permission_context = PermissionService::Context.new(username, @client_id)
         end
@@ -520,8 +708,34 @@ module LavinMQ
         @log.debug { "client set to '#{client.try &.name}'" }
       end
 
-      def durable?
-        !clean_session?
+      # A detach, or a claim that ends without attaching, starts the offline
+      # window with the interval of this moment: a DISCONNECT has applied its own.
+      private def start_offline_window : Nil
+        return unless @client || @resuming.value
+        @offline_since = Time.instant
+        @offline_ttl = @session_expiry_interval
+      end
+
+      # The expiry clock and a pending will's timer run in the deliver_loop,
+      # which a session with nothing to deliver has not started
+      private def start_offline_timers : Nil
+        ensure_deliver_loop if @registered && (expires? || @pending_will)
+      end
+
+      # The ack writer waits for each deletion to become durable.
+      # Client#run attaches after CONNACK. MQTT allows these PUBRELs
+      # and replayed PUBLISHes in either order. [MQTT-4.4.0-1]
+      private def resend_pubrels(client : MQTT::Client, pubrels : Array(UInt16), unknown_pubrecs : Array(UInt16)) : Nil
+        unless pubrels.empty?
+          @log.info { "resending #{pubrels.size} PUBREL" }
+          pubrels.each { |id| client.queue_ack(Client::PendingAck::PacketType::PubRel, id) }
+        end
+        not_found = Protocol::PubRel::ReasonCode::PacketIdentifierNotFound.value
+        unknown_pubrecs.each { |id| client.queue_ack(Client::PendingAck::PacketType::PubRel, id, reason: not_found) }
+      end
+
+      def durable? : Bool
+        @durable
       end
 
       # The .metadata file holds the last attached username, so a restored
@@ -565,38 +779,54 @@ module LavinMQ
         @vhost.persister.mark_dirty(File.dirname(@metadata_file))
       end
 
-      # A concurrent API deletion can make the bind fail.
+      # What a SUBSCRIBE did to the subscription for one topic filter
+      enum SubscribeResult
+        New
+        # Existence is by topic filter alone: [MQTT-3.8.4-3] replaces a
+        # subscription whose filter is identical, so a re-subscribe that
+        # changes the QoS or the options is a replacement, not a new one.
+        Replaced
+        # A concurrent API deletion can make the bind fail
+        Failed
+      end
+
       # TODO: Check session identity under the definitions lock before binding.
       # @subscriptions is only written under the definitions lock, by the MQTT
       # exchange, so the lookup and the bind it decides on happen under it too
-      def subscribe(tf, qos) : Bool
+      def subscribe(tf, options : SubscriptionOptions) : SubscribeResult
         @vhost.synchronize_definitions do
           if current = @subscriptions[tf]?
-            next true if current == qos
-            unbind(tf, MQTT.qos_arguments(current))
+            next SubscribeResult::Replaced if current == options
+            unbind(tf, MQTT.subscription_arguments(current))
           end
-          @vhost.bind_queue(@name, EXCHANGE, tf, MQTT.qos_arguments(qos))
+          next SubscribeResult::Failed unless @vhost.bind_queue(@name, EXCHANGE, tf, MQTT.subscription_arguments(options))
+          current ? SubscribeResult::Replaced : SubscribeResult::New
         end
       end
 
-      def unsubscribe(tf)
+      # Returns whether a matching subscription existed, so the v5 UNSUBACK can
+      # report Success vs NoSubscriptionExisted per topic filter [MQTT-3.11.3-2].
+      def unsubscribe(tf) : Bool
         @vhost.synchronize_definitions do
-          if qos = @subscriptions[tf]?
-            unbind(tf, MQTT.qos_arguments(qos))
+          if options = @subscriptions[tf]?
+            unbind(tf, MQTT.subscription_arguments(options))
+            true
+          else
+            false
           end
         end
       end
 
       # Not for binding or unbinding from the block: the MQTT exchange changes
       # the hash as it does
-      def each_subscription(& : String, UInt8 ->) : Nil
-        @subscriptions.each { |filter, qos| yield filter, qos }
+      def each_subscription(& : String, SubscriptionOptions ->) : Nil
+        @subscriptions.each { |filter, options| yield filter, options }
       end
 
       # SUBSCRIBE, the HTTP API, imports and startup recovery all bind here.
       # If store creation fails, return false so SUBSCRIBE reports failure
       # and recovery skips the binding.
-      protected def subscription_bound(filter : String, qos : UInt8) : Bool
+      protected def subscription_bound(filter : String, options : SubscriptionOptions) : Bool
         unless closed?
           begin
             # Open the store before recording the subscription. Otherwise
@@ -608,7 +838,7 @@ module LavinMQ
             return false
           end
         end
-        @subscriptions[filter] = qos
+        @subscriptions[filter] = options
         true
       end
 
@@ -710,6 +940,14 @@ module LavinMQ
       # and log up to MAX_QOS2_BATCH consecutive deliveries in total.
       private def prepare_batch(batch : Array(Delivery)) : Nil
         env = msg_store.shift_leased? || return
+        if expired_undelivered?(env) || exceeds_max_packet_size?(env)
+          # Dropped before an id is reserved, so never redelivered [MQTT-3.1.2-25]
+          sp = env.segment_position
+          env.release
+          msg_store.delete(sp)
+          dropped(sp)
+          return
+        end
         qos = delivery_qos(env)
         if qos.zero?
           batch << Delivery.new(env)
@@ -734,6 +972,8 @@ module LavinMQ
         while batch.size < MAX_QOS2_BATCH
           next_env = msg_store.first?
           break unless next_env && requires_durability?(next_env)
+          # Left for `prepare_batch` to drop
+          break if expired_undelivered?(next_env) || exceeds_max_packet_size?(next_env)
 
           # Reserve before shifting. Requeueing a message for lack of an
           # id would incorrectly mark its first delivery as a retry.
@@ -769,7 +1009,7 @@ module LavinMQ
 
       # Under the lock
       private def reserve(sp : SegmentPosition, qos : UInt8) : {UInt16, Bool}?
-        reservation = @packet_ids.reserve(sp, qos, Config.instance.max_inflight_messages) || return
+        reservation = @packet_ids.reserve(sp, qos, inflight_limit) || return
         @packet_ids_exhausted = false
         @unacked_count.add(1, :relaxed)
         @unacked_bytesize.add(sp.bytesize, :relaxed)
@@ -806,6 +1046,17 @@ module LavinMQ
       end
 
       # Called under the store lock when we couldn't reserve an id.
+
+      # A v5 client's Maximum Packet Size caps the packets we may send it
+      # [MQTT-3.1.2-24]. Only v5 clients set it, so size against v5 framing.
+      private def exceeds_max_packet_size?(env : Envelope) : Bool
+        max = @client.try(&.max_packet_size) || return false
+        id = delivery_qos(env).zero? ? nil : 1u16
+        return false unless build_packet(env, id).bytesize(Protocol::Version::V5) > max
+        @log.debug { "Dropping PUBLISH exceeding client Maximum Packet Size (#{max} bytes)" }
+        true
+      end
+
       private def requeue_without_packet_id(sp : SegmentPosition) : Nil
         msg_store.requeue(sp)
         # Without this the deliver_loop spins: the store is non-empty and
@@ -837,20 +1088,47 @@ module LavinMQ
         Persister::ConfirmTarget.offer(@durable_mailbox, msgid)
       end
 
+      # [MQTT-3.3.2-5] deletes an expired message only while onward delivery has
+      # not started. A message held for resend under its original id was sent
+      # before, so [MQTT-4.4.0-1] still owes it. Not `env.redelivered`: a
+      # message requeued for want of a packet id was never sent.
+      # Under the store lock.
+      private def expired_undelivered?(env : Envelope) : Bool
+        msg = env.message
+        return false unless PublishHeaders.expired?(msg.properties.headers, msg.timestamp)
+        return false if @packet_ids.resend?(env.segment_position)
+        @log.debug { "Dropping message past its Message Expiry Interval" }
+        true
+      end
+
       # A restart loses the envelope's redelivery flag. Set DUP when reusing
       # the original packet id even in that case. [MQTT-3.3.1-1]
       def build_packet(env, packet_id, dup = false) : Protocol::Publish
         msg = env.message
-        retained = msg.properties.try &.headers.try &.["mqtt.retain"]? == true
+        retained = msg.properties.try &.headers.try &.[RETAIN_HEADER]? == true
         qos = delivery_qos(env)
         dup = qos.zero? ? false : (dup || env.redelivered)
+        # IO::Framing::V3#write_properties discards these, so a v3 subscriber
+        # should not pay six Table#fetch linear scans per delivery to build them.
+        properties = if @client.try(&.version.v5?)
+                       PublishHeaders.restore(msg.properties.headers)
+                     else
+                       Protocol::PublishProperties.new
+                     end
+        if interval = properties.message_expiry_interval
+          # Less the time spent here [MQTT-3.3.2-6]. 0 for an expired message
+          # we still owe, and never above the original if the clock went back.
+          remaining = interval.to_i64 - (RoughTime.unix_ms - msg.timestamp) // 1000
+          properties.message_expiry_interval = remaining.clamp(0_i64, interval.to_i64).to_u32
+        end
         Protocol::Publish.new(
           packet_id: packet_id,
           payload: msg.body,
           dup: dup,
           qos: qos,
           retain: retained,
-          topic: msg.routing_key
+          topic: msg.routing_key,
+          properties: properties
         )
       end
 
@@ -912,18 +1190,28 @@ module LavinMQ
         @msg_store_lock.synchronize do
           entry = @packet_ids[id]
           if entry.nil?
+            if packet.reason_code.value >= 0x80
+              # The client already ended this exchange, so nothing is owed
+              # [MQTT-4.3.3-4]. Only v5 PUBREC carries one.
+              @log.debug { "Refusing PUBREC for unknown packet id '#{id}'" }
+              return false
+            end
             @log.debug { "PUBREC for unknown packet id '#{id}', answering PUBREL" }
             # Reserve the id until PUBCOMP. Otherwise the queued PUBREL
             # could release a new PUBLISH that reused the same id.
             @packet_ids.unknown_pubrec(id)
-            send_pubrel(id)
+            # v5 sees 0x92 (3.6.2.1); the shard drops the reason tail on v3.
+            send_pubrel(id, Protocol::PubRel::ReasonCode::PacketIdentifierNotFound)
             return false
           end
           state = entry.state
           case state
-          when .awaiting_pub_comp?, .unknown_pub_rec?
+          when .awaiting_pub_comp?
             # The previous PUBREL may have been lost.
             send_pubrel(id)
+            return false
+          when .unknown_pub_rec?
+            send_pubrel(id, Protocol::PubRel::ReasonCode::PacketIdentifierNotFound)
             return false
           when .resend?
             # Sending PUBREL now would make the subscriber treat the
@@ -931,11 +1219,36 @@ module LavinMQ
             @log.debug { "PUBREC for packet id '#{id}', which is not in flight" }
             return false
           when .awaiting_pub_ack?
-            raise ProtocolViolation.new("PUBREC for QoS 1 packet id '#{id}'")
+            raise ProtocolViolation.new(Protocol::Disconnect::ReasonCode::ProtocolError, "PUBREC for QoS 1 packet id '#{id}'")
           end
           return false unless sp = entry.sp
+          # A reason code of 0x80 or above refuses the message, which ends the
+          # delivery like a PUBACK: the id is freed and no PUBREL follows
+          # [MQTT-4.3.3-4]. Only v5 PUBREC carries one.
+          return finish_refused_pubrec(id, sp) if packet.reason_code.value >= 0x80
           finish_pubrec(id, sp)
         end
+      end
+
+      # Under the store lock. Ends the exchange like PUBCOMP, so the log
+      # owes no PUBREL after a restart. Like a PUBACK, a failed delete leaves
+      # the message to come back after a restart of the broker.
+      private def finish_refused_pubrec(id : UInt16, sp : SegmentPosition) : Bool
+        log_packet_id &.pubcomp_received(id)
+        @packet_ids.delete(id)
+        @ack_count.add(1, :relaxed)
+        @unacked_count.sub(1, :relaxed)
+        @unacked_bytesize.sub(sp.bytesize, :relaxed)
+        @vhost.event_tick(EventType::ClientAck)
+        refresh_capacity
+        begin
+          msg_store.delete(sp)
+        rescue ex : MessageStore::Error
+          @log.debug(exception: ex) { "Failed to delete #{sp}" }
+          pause_on_store_error(ex)
+        rescue MessageStore::ClosedError
+        end
+        true
       end
 
       # Under the store lock. A retry on resume must follow the same
@@ -975,7 +1288,7 @@ module LavinMQ
             return false
           end
           unless entry.state.awaiting_pub_comp?
-            raise ProtocolViolation.new("PUBCOMP for packet id '#{id}' that has not been PUBRECed")
+            raise ProtocolViolation.new(Protocol::Disconnect::ReasonCode::ProtocolError, "PUBCOMP for packet id '#{id}' that has not been PUBRECed")
           end
           # Log PUBCOMP before freeing the id so a reuse follows it in the
           # log. A lost record only causes an extra PUBREL after restart.
@@ -991,8 +1304,12 @@ module LavinMQ
       def publish_received(packet_id : UInt16) : Bool
         @msg_store_lock.synchronize do
           return false if @awaiting_pubrel.includes?(packet_id)
+          # Advertised as Receive Maximum, so on v5 this is the client's error
+          # (3.3.4). 3.1.1 has no way to refuse one publish and no DISCONNECT, so
+          # the connection just closes; the client re-sends its PUBRELs on reconnect.
           if @awaiting_pubrel.size >= Config.instance.max_awaiting_pubrel
-            raise AwaitingPubrelLimitReached.new("Holding #{@awaiting_pubrel.size} QoS 2 packet ids, max_awaiting_pubrel is #{Config.instance.max_awaiting_pubrel}")
+            raise ProtocolViolation.new(Protocol::Disconnect::ReasonCode::ReceiveMaximumExceeded,
+              "Holding #{@awaiting_pubrel.size} QoS 2 packet ids, max_awaiting_pubrel is #{Config.instance.max_awaiting_pubrel}")
           end
           @awaiting_pubrel.add(packet_id)
           true
@@ -1046,8 +1363,8 @@ module LavinMQ
 
       # The ack writer waits until the deletion is durable. If the client
       # disconnected, attach will resend PUBREL. [MQTT-4.4.0-1]
-      private def send_pubrel(id : UInt16) : Nil
-        @client.try &.queue_ack(Client::PendingAck::PacketType::PubRel, id)
+      private def send_pubrel(id : UInt16, reason = Protocol::PubRel::ReasonCode::Success) : Nil
+        @client.try &.queue_ack(Client::PendingAck::PacketType::PubRel, id, reason: reason.value)
       end
 
       private def delete_message(sp : SegmentPosition) : Nil
@@ -1209,7 +1526,7 @@ module LavinMQ
       end
 
       def match?(durable, exclusive, auto_delete, arguments) : Bool
-        durable? == durable && @auto_delete == auto_delete
+        durable? == durable && auto_delete? == auto_delete
       end
 
       def unacked_messages
@@ -1242,7 +1559,7 @@ module LavinMQ
           name:                         @name,
           durable:                      durable?,
           exclusive:                    false,
-          auto_delete:                  @auto_delete,
+          auto_delete:                  auto_delete?,
           arguments:                    NamedTuple.new, # "empty" AMQP::Table
           consumers:                    consumer_count,
           vhost:                        @vhost.name,

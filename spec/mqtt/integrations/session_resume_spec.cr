@@ -10,8 +10,7 @@ private class ReplacedClient < LavinMQ::MQTT::Client
 
   def initialize(@owner, @replacement, broker, user)
     addr = Socket::IPAddress.new("127.0.0.1", 1)
-    super(MQTT::Protocol::IO.new(IO::Memory.new), LavinMQ::ConnectionInfo.new(addr, addr), user, broker, @owner, "swap",
-      LavinMQ::MQTT::ProtocolVersion::V3_1_1)
+    super(MQTT::Protocol::IO.v3(IO::Memory.new), LavinMQ::ConnectionInfo.new(addr, addr), user, broker, @owner, "swap")
   end
 
   def send(packet, flush = true)
@@ -19,7 +18,7 @@ private class ReplacedClient < LavinMQ::MQTT::Client
     raise IO::Error.new("Closed stream")
   end
 
-  def close(reason = "")
+  def close(reason = "", disconnect_reason : MQTT::Protocol::Disconnect::ReasonCode? = nil)
     @closed_reason = reason
   end
 end
@@ -270,7 +269,7 @@ module MqttSpecs
       end
     end
 
-    it "drops a clean session on disconnect, leaving nothing to resend [MQTT-3.1.2-6]" do
+    it "drops a clean session on disconnect, leaving nothing to resend [MQTT-3.1.2-4]" do
       with_server do |server|
         with_client_io(server) do |io|
           connect(io, client_id: "cleaner", clean_session: true)

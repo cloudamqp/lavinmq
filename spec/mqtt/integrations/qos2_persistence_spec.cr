@@ -198,7 +198,7 @@ module MqttSpecs
             publish(io, topic: "a/b", payload: "1".to_slice, qos: 1u8, packet_id: 1u16, expect_response: false)
             publish(io, topic: "a/b", payload: "2".to_slice, qos: 2u8, packet_id: 7u16, expect_response: false)
             pingpong(io) # both routed and recorded
-            pointerof(client.@io).value = MQTT::Protocol::IO.new(NonIOErrorWriteIO.new(client.@io.io))
+            pointerof(client.@io).value = MQTT::Protocol::IO.v3(NonIOErrorWriteIO.new(client.@io.io))
             release_drain(gate)
           end
           io.should be_closed
@@ -383,12 +383,12 @@ module MqttSpecs
         vhost.session("mqtt.sub").closed?.should be_false
         with_client_io(server) do |io|
           connack = connect(io, client_id: "pub", clean_session: false).as(MQTT::Protocol::Connack)
-          connack.return_code.should eq MQTT::Protocol::Connack::ReturnCode::ServerUnavailable
+          connack.reason_code.should eq MQTT::Protocol::Connack::ReasonCode::ServerUnavailable
         end
         # A clean CONNECT replaces it
         with_client_io(server) do |io|
           connack = connect(io, client_id: "pub", clean_session: true).as(MQTT::Protocol::Connack)
-          connack.return_code.should eq MQTT::Protocol::Connack::ReturnCode::Accepted
+          connack.reason_code.should eq MQTT::Protocol::Connack::ReasonCode::Success
           disconnect(io)
         end
       end
@@ -439,7 +439,7 @@ module MqttSpecs
         with_client_io(server) do |io|
           connect(io, client_id: "pub", clean_session: false)
           suback = subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8})).as(MQTT::Protocol::SubAck)
-          suback.return_codes.should eq [MQTT::Protocol::SubAck::ReturnCode::QoS1]
+          suback.reason_codes.should eq [MQTT::Protocol::SubAck::ReasonCode::GrantedQos1]
         end
       end
     ensure
@@ -529,7 +529,7 @@ module MqttSpecs
         server.vhosts["/"].session("mqtt.sub").state.should eq LavinMQ::QueueState::Failed
         with_client_io(server) do |io|
           connack = connect(io, client_id: "sub", clean_session: false).as(MQTT::Protocol::Connack)
-          connack.return_code.should eq MQTT::Protocol::Connack::ReturnCode::Accepted
+          connack.reason_code.should eq MQTT::Protocol::Connack::ReasonCode::Success
           # No PUBREL for a message the store never loaded, and nothing delivered
           expect_no_packet(io)
         end
@@ -821,7 +821,7 @@ module MqttSpecs
               read_packet(sub_io).should be_a(MQTT::Protocol::PingResp)
               # The PUBLISH_SENT record is written and waiting, so the send
               # fails after the client may already hold the id
-              pointerof(client.@io).value = MQTT::Protocol::IO.new(NonIOErrorWriteIO.new(client.@io.io))
+              pointerof(client.@io).value = MQTT::Protocol::IO.v3(NonIOErrorWriteIO.new(client.@io.io))
               release_drain(gate)
             end
           end
@@ -856,7 +856,9 @@ module MqttSpecs
       with_server do |server|
         with_client_io(server) do |pub_io|
           connect(pub_io, client_id: "pub")
-          publish(pub_io, topic: "a/b", payload: "retained".to_slice, qos: 1u8, retain: true)
+          # QoS 2, as a retained message is replayed at the lower of its own
+          # and the subscription's QoS
+          publish_qos2(pub_io, 1u16, topic: "a/b", payload: "retained".to_slice, retain: true)
         end
         with_client_io(server) do |io|
           connect(io, client_id: "sub", clean_session: false)

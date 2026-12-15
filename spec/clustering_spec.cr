@@ -499,7 +499,7 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
     store.retain(MQTT::Protocol::Publish.new(topic: "topic1", payload: "body1".to_slice,
       packet_id: nil, dup: false, qos: 0u8, retain: true))
     store.close
-    msg_file = Dir.children(dir).find!(&.ends_with?(".msg"))
+    msg_file = Dir.children(dir).find!(&.ends_with?(".rmsg"))
     with_clustering do |cluster|
       store = LavinMQ::MQTT::RetainStore.new(dir, cluster.replicator)
       files = cluster.replicator.@file_index.shared { |f, _| f.keys }
@@ -577,7 +577,8 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
       follower_retain_store = LavinMQ::MQTT::RetainStore.new("#{cluster.follower_config.data_dir}/retain_store", nil)
       a = Array(String).new(2)
       b = Array(String).new(2)
-      follower_retain_store.each("#") do |topic, body_io, body_bytesize|
+      follower_retain_store.each("#") do |retained|
+        topic, body_io, body_bytesize = retained.topic, retained.body_io, retained.bodysize
         a << topic
         b << body_io.read_string(body_bytesize)
       end

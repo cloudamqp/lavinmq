@@ -15,8 +15,8 @@ end
 
 private def connect_mqtt(http, will : MQTT::Protocol::Will? = nil, &)
   ws = HTTP::WebSocket.new(http.addr.address, path: "/mqtt", port: http.addr.port)
-  connect = MQTT::Protocol::Connect.new(client_id: "ws-close", clean_session: true, keepalive: 30u16,
-    username: "guest", password: "guest".to_slice, will: will)
+  connect = MQTT::Protocol::Connect.new("ws-close", clean_start: true, keep_alive: 30u16,
+    username: "guest", password: "guest".to_slice, will: will, version: MQTT::Protocol::Version::V3_1_1)
   connack = Channel(Nil).new(1)
   closed = Channel(HTTP::WebSocket::CloseCode).new(1)
   ws.on_binary { |_| connack.send nil unless connack.closed? }
@@ -25,7 +25,7 @@ private def connect_mqtt(http, will : MQTT::Protocol::Will? = nil, &)
     ws.run
   rescue IO::Error
   end
-  ws.stream { |io| connect.to_io(MQTT::Protocol::IO.new(io)) }
+  ws.stream { |io| connect.to_io(MQTT::Protocol::IO.v3(io)) }
   connack.receive
   connack.close
   yield ws
@@ -50,7 +50,7 @@ describe "Websocket support" do
     it "when an MQTT client disconnects" do
       with_http_server do |http, _|
         code = connect_mqtt(http) do |ws|
-          ws.stream { |io| MQTT::Protocol::Disconnect.new.to_io(MQTT::Protocol::IO.new(io)) }
+          ws.stream { |io| MQTT::Protocol::Disconnect.new.to_io(MQTT::Protocol::IO.v3(io)) }
         end
         code.should eq HTTP::WebSocket::CloseCode::NormalClosure
       end
@@ -73,7 +73,7 @@ describe "Websocket support" do
           frames = IO::Memory.new
           protocol = HTTP::WebSocket::Protocol.new(frames, masked: true)
           disconnect = IO::Memory.new
-          MQTT::Protocol::Disconnect.new.to_io(MQTT::Protocol::IO.new(disconnect))
+          MQTT::Protocol::Disconnect.new.to_io(MQTT::Protocol::IO.v3(disconnect))
           protocol.send(disconnect.to_slice)
           protocol.send(Bytes[0x03, 0xe8], HTTP::WebSocket::Protocol::Opcode::CLOSE)
           socket = ws.@ws.@io
@@ -351,17 +351,17 @@ describe "Websocket support" do
           websocket = ::HTTP::WebSocket.new(http.addr.address, path: "", port: http.addr.port, headers: headers)
 
           connect = MQTT::Protocol::Connect.new(
-            client_id: "client_id",
-            clean_session: false,
-            keepalive: 30u16,
+            "client_id",
+            clean_start: false,
+            keep_alive: 30u16,
             username: "guest",
             password: "guest".to_slice,
-            will: nil,
+            version: MQTT::Protocol::Version::V3_1_1,
           )
 
           ch = Channel(Nil).new
           websocket.on_binary do |bytes|
-            pkt = MQTT::Protocol::Packet.from_io(IO::Memory.new(bytes))
+            pkt = MQTT::Protocol::Packet.from_io(MQTT::Protocol::IO.v3(IO::Memory.new(bytes)))
             fail("received unexpected #{pkt}")
           rescue
             ch.close # close to signal "failure"
@@ -375,7 +375,7 @@ describe "Websocket support" do
             # The server closes the connection right after its close frame
           end
 
-          websocket.stream { |io| connect.to_io(MQTT::Protocol::IO.new(io)) }
+          websocket.stream { |io| connect.to_io(MQTT::Protocol::IO.v3(io)) }
 
           expect_raises(Channel::ClosedError) do
             select
@@ -423,17 +423,17 @@ describe "Websocket support" do
             websocket = ::HTTP::WebSocket.new(http.addr.address, path: "", port: http.addr.port, headers: headers)
 
             connect = MQTT::Protocol::Connect.new(
-              client_id: "client_id",
-              clean_session: false,
-              keepalive: 30u16,
+              "client_id",
+              clean_start: false,
+              keep_alive: 30u16,
               username: "guest",
               password: "guest".to_slice,
-              will: nil,
+              version: MQTT::Protocol::Version::V3_1_1,
             )
 
             ch = Channel(Nil).new
             websocket.on_binary do |bytes|
-              pkt = MQTT::Protocol::Packet.from_io(IO::Memory.new(bytes))
+              pkt = MQTT::Protocol::Packet.from_io(MQTT::Protocol::IO.v3(IO::Memory.new(bytes)))
               fail("received unexpected #{pkt}")
             rescue
               ch.close # close to signal "failure"
@@ -447,7 +447,7 @@ describe "Websocket support" do
               # The server closes the connection right after its close frame
             end
 
-            websocket.stream { |io| connect.to_io(MQTT::Protocol::IO.new(io)) }
+            websocket.stream { |io| connect.to_io(MQTT::Protocol::IO.v3(io)) }
 
             expect_raises(Channel::ClosedError) do
               select
@@ -486,27 +486,27 @@ describe "Websocket support" do
             websocket = ::HTTP::WebSocket.new(http.addr.address, path: "", port: http.addr.port, headers: headers)
 
             connect = MQTT::Protocol::Connect.new(
-              client_id: "client_id",
-              clean_session: false,
-              keepalive: 30u16,
+              "client_id",
+              clean_start: false,
+              keep_alive: 30u16,
               username: "guest",
               password: "guest".to_slice,
-              will: nil,
+              version: MQTT::Protocol::Version::V3_1_1,
             )
 
             ch = Channel(MQTT::Protocol::Packet).new
             websocket.on_binary do |bytes|
-              ch.send MQTT::Protocol::Packet.from_io(IO::Memory.new(bytes))
+              ch.send MQTT::Protocol::Packet.from_io(MQTT::Protocol::IO.v3(IO::Memory.new(bytes)))
               websocket.close
             end
             spawn { websocket.run }
 
-            websocket.stream { |io| connect.to_io(MQTT::Protocol::IO.new(io)) }
+            websocket.stream { |io| connect.to_io(MQTT::Protocol::IO.v3(io)) }
 
             select
             when pkt = ch.receive
               pkt.should be_a MQTT::Protocol::Connack
-              pkt.as(MQTT::Protocol::Connack).return_code.should eq MQTT::Protocol::Connack::ReturnCode::Accepted
+              pkt.as(MQTT::Protocol::Connack).reason_code.should eq MQTT::Protocol::Connack::ReasonCode::Success
             when timeout(1.second)
               websocket.close
               fail("no response?")

@@ -118,7 +118,7 @@ describe LavinMQ::MQTT::OutboundPacketIds do
     ids.reserve(sp(1), 1u8, 10)
     ids.puback(1u16).should eq sp(1)
     ids.reserve(sp(2), 2u8, 10)
-    expect_raises(LavinMQ::MQTT::Session::ProtocolViolation) { ids.puback(2u16) }
-    expect_raises(LavinMQ::MQTT::Session::ProtocolViolation) { ids.puback(3u16) }
+    expect_raises(LavinMQ::MQTT::ProtocolViolation) { ids.puback(2u16) }
+    expect_raises(LavinMQ::MQTT::ProtocolViolation) { ids.puback(3u16) }
   end
 end

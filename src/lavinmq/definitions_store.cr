@@ -159,7 +159,7 @@ module LavinMQ
           # Left by a delete that crashed before its rm_rf, as for a declare
           remove_leftover_queue_dir(name)
           store_definition(AMQP::Frame::Queue::Declare.new(0_u16, 0_u16, name, false, true, false,
-            session.auto_delete?, false, MQTT::Session::ARGUMENTS), fsync: fsync)
+            session.auto_delete?, false, session.arguments), fsync: fsync)
         end
         @sessions[name] = session
         @vhost.apply_policies([session] of Queue)
@@ -339,8 +339,8 @@ module LavinMQ
         bindings = [default_binding] of AMQP::BindingDetails | MQTT::SubscriptionDetails
         # The MQTT exchange changes the session's filters under this lock
         @definitions_lock.synchronize do
-          queue.each_subscription do |filter, qos|
-            bindings << MQTT::SubscriptionDetails.new(@mqtt_exchange.name, @vhost.name, MQTT::SubscriptionKey.new(filter, qos), queue)
+          queue.each_subscription do |filter, options|
+            bindings << MQTT::SubscriptionDetails.new(@mqtt_exchange.name, @vhost.name, MQTT::SubscriptionKey.new(filter, options), queue)
           end
         end
         return bindings

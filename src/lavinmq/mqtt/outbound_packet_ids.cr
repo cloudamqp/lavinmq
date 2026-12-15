@@ -85,12 +85,12 @@ module LavinMQ
       # Return the message to delete. Ignore a late PUBACK if we already
       # requeued the message. An unknown id or wrong packet type is an error.
       def puback(id : UInt16) : SegmentPosition?
-        entry = @entries[id]? || raise Session::ProtocolViolation.new("PUBACK for unknown packet id '#{id}'")
+        entry = @entries[id]? || raise ProtocolViolation.new(Protocol::Disconnect::ReasonCode::ProtocolError, "PUBACK for unknown packet id '#{id}'")
         return if entry.state.resend?
         sp = entry.sp
         # A QoS 2 delivery is settled by PUBREC [MQTT-4.3.3-1]
         unless entry.state.awaiting_pub_ack? && sp
-          raise Session::ProtocolViolation.new("PUBACK for packet id '#{id}', which is awaiting a QoS 2 acknowledgement")
+          raise ProtocolViolation.new(Protocol::Disconnect::ReasonCode::ProtocolError, "PUBACK for packet id '#{id}', which is awaiting a QoS 2 acknowledgement")
         end
         delete(id)
         sp
@@ -142,9 +142,10 @@ module LavinMQ
       end
 
       # Resend PUBREL for these ids when the client reconnects.
-      def each_pubrel(& : UInt16 ->) : Nil
+      # Yields each id owed a PUBREL, and whether it is one of an unknown PUBREC
+      def each_pubrel(& : UInt16, Bool ->) : Nil
         @entries.each do |id, entry|
-          yield id if entry.state.awaiting_pub_comp? || entry.state.unknown_pub_rec?
+          yield id, entry.state.unknown_pub_rec? if entry.state.awaiting_pub_comp? || entry.state.unknown_pub_rec?
         end
       end
 
@@ -168,6 +169,11 @@ module LavinMQ
         else
           set(id, Entry.new(State::AwaitingPubComp))
         end
+      end
+
+      # Whether `sp` waits to be resent under the id the client already holds
+      def resend?(sp : SegmentPosition) : Bool
+        !@resend.empty? && @resend.has_key?(sp)
       end
 
       def resend_size : Int32
