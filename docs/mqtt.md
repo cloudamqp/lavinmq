@@ -110,6 +110,12 @@ A session can be paused and resumed like a [queue](queues.md#queue-states), thro
 
 A session whose message store fails is handled like a [queue's](queues.md#message-store-errors). After a temporary error it's paused, with the `paused_reason` `store_error`: fix the cause and resume it. If its message data can't be read, its state is `failed` and a resume is refused. Messages routed to a failed session are dropped, and their publishers still get a PUBACK. [Delete the session](#deleting-a-session) to recover.
 
+### Downgrading
+
+LavinMQ versions without QoS 2 support close the connection on a PUBREL. A persistent client in the middle of a QoS 2 publish re-sends its PUBREL on every reconnect [MQTT-4.4.0-1], so it is disconnected, and its Will published, each time. Before downgrading after clients used QoS 2, delete their persistent sessions, or have those clients connect once with `clean_session=true`. Those versions deliver messages stored for a QoS 2 subscription at QoS 1.
+
+The older version ignores a session's `packet_ids.log`. If the session survives the downgrade, upgrading again restores the packet IDs it held then, unless the host rebooted in between. A client that no longer holds one of those IDs has its next QoS 2 publish under that ID acknowledged but not routed. A session deleted or cleaned on the older version leaves no such file.
+
 ## Connection Limits
 
 The `max-connections` vhost limit applies to MQTT connections as well as AMQP ones. When the vhost is at its cap, a CONNECT is answered with a CONNACK carrying return code 3 (server unavailable) and the socket is closed. A client reconnecting with a client ID that already has an active connection is still accepted, because [session takeover](#session-takeover) replaces that connection instead of adding one. See [Connections](connections.md#connection-limits).
