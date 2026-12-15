@@ -172,6 +172,7 @@ module LavinGC
   F_ATOMIC = 1_u8 # holds no pointers, never scanned
   F_DIRTY  = 2_u8 # memory may be resident and nonzero
   F_AGED   = 4_u8 # was free at the previous collection too
+  F_LINKED = 8_u8 # large object may contain a weak link or be its target
 
   TOMB = 1_u64
 
@@ -804,6 +805,7 @@ module LavinGC
       table_delete(finalizers, slot) if finalizers.value.keys[slot] == start
     end
     count = @@span[block].to_u64
+    clear_freed_links(start, count << BLOCK_SHIFT) if @@flags[block] & F_LINKED != 0
     @@marks[block * 4] = 0_u64
     @@olds[block * 4] = 0_u64
     count.times { |i| @@kinds[block + i] = K_FREE }
@@ -1400,7 +1402,8 @@ module LavinGC
 
   private def self.marked?(address : UInt64) : Bool
     found = find(address)
-    return true unless found
+    # A link in static storage survives, one in a free block or slot doesn't.
+    return address &- @@heap_start >= (@@frontier << BLOCK_SHIFT) unless found
     block, start, size = found
     if @@kinds[block] == K_SMALL
       slot = (start &- @@heap_start &- (block << BLOCK_SHIFT)) // size
@@ -1665,11 +1668,33 @@ module LavinGC
   end
 
   def self.add_link(link : Void**) : Nil
-    found = find(link.value.address)
-    return unless found
     lock
-    table_set(pointerof(@@links), link.address, found[1])
+    if target = find(link.value.address)
+      block, start, _ = target
+      # Only these large allocations need to scan the link table on free.
+      # The flag is reset when the block is reused.
+      @@flags[block] |= F_LINKED if @@kinds[block] == K_LARGE
+      if owner = find(link.address)
+        @@flags[owner[0]] |= F_LINKED if @@kinds[owner[0]] == K_LARGE
+      end
+      table_set(pointerof(@@links), link.address, start)
+    end
     unlock
+  end
+
+  # With the lock held, before the allocator can reuse either end of a link.
+  private def self.clear_freed_links(start : UInt64, bytes : UInt64) : Nil
+    table = pointerof(@@links)
+    return if table.value.count == 0
+    table.value.cap.times do |slot|
+      next unless (link = table.value.keys[slot]) > TOMB
+      if link &- start < bytes
+        table_delete(table, slot)
+      elsif table.value.vals[slot] == start
+        Pointer(UInt64).new(link).value = 0_u64
+        table_delete(table, slot)
+      end
+    end
   end
 
   # Clears the weak links to objects that weren't reached

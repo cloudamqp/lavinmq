@@ -5,6 +5,15 @@ require "../src/stdlib/gc_lavinmq"
 
 {% if flag?(:gc_lavinmq) %}
   module LavinGC
+    describe "weak link liveness" do
+      it "distinguishes freed heap addresses from link storage outside the heap" do
+        ptr = GC.malloc(8192)
+        GC.free(ptr)
+        marked?(ptr.address).should be_false
+        marked?(pointerof(ptr).address).should be_true
+      end
+    end
+
     describe "parallel marking" do
       it "counts only the queued range lengths without consuming the stack" do
         marker = LibLavinGC::Marker.new
@@ -260,6 +269,19 @@ describe "GC" do
       (GCSpec.atomic_finalized.get - before).should be > 180
     end
 
+    it "clears every weak reference when a large target is explicitly freed" do
+      target = GCSpec::LargeFinalized.new
+      refs = Array.new(3) { WeakRef.new(target) }
+      GC.free(target.as(Void*))
+      refs.each { |ref| ref.value.nil?.should be_true }
+    end
+
+    it "doesn't clear a disappearing link in storage reused after an explicit free" do
+      cell = GCSpec.reuse_link_storage
+      GCSpec.collect
+      cell.value.should eq 42_u64
+    end
+
     it "doesn't run the finalizer of an explicitly freed large object on the next one there" do
       before = GCSpec::LargeFinalized.count
       reused = 0
@@ -308,6 +330,26 @@ end
 
 module GCSpec
   {% if flag?(:gc_lavinmq) %}
+    @[NoInline]
+    def self.reuse_link_storage : UInt64*
+      # Keep a collection from coalescing the free span before we reuse it.
+      GC.disable
+      storage = GC.malloc_atomic(8192)
+      # The link is in a continuation block of the large allocation.
+      offset = 513
+      link = storage.as(Void**) + offset
+      link.value = GC.malloc(32)
+      GC.register_disappearing_link(link)
+      GC.free(storage)
+      replacement = GC.malloc_atomic(8192)
+      replacement.should eq storage
+      cell = replacement.as(UInt64*) + offset
+      cell.value = 42_u64
+      cell
+    ensure
+      GC.enable
+    end
+
     class_getter atomic_finalized = Atomic(Int32).new(0)
 
     @[NoInline]
