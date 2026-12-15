@@ -3,6 +3,7 @@ require "./amqp"
 require "./rough_time"
 require "../stdlib/*"
 require "./persister"
+require "./boot_id"
 require "./vhost_store"
 require "./auth/user_store"
 require "./exchange"
@@ -34,6 +35,7 @@ module LavinMQ
     end
 
     @replicator : Clustering::Replicator?
+    @vhosts : VHostStore
     @log_exchange_channel : Channel(::Log::Entry)?
     Log = LavinMQ::Log.for "server"
 
@@ -50,7 +52,7 @@ module LavinMQ
       Schema.verify(@data_dir, @replicator)
       @persister = Persister.new(@data_dir, @replicator)
       @users = Auth::UserStore.new(@data_dir, @replicator)
-      @vhosts = VHostStore.new(@data_dir, @users, @replicator, @persister)
+      @vhosts = BootId.load(@data_dir) { VHostStore.new(@data_dir, @users, @replicator, @persister) }
       @parameters = ParameterStore(Parameter).new(@data_dir, "parameters.json", @replicator)
       @authenticator = authenticator || Auth::Chain.create(@config, @users)
       if @config.tcp_proxy_protocol? && @config.proxy_protocol_trusted_sources.empty?

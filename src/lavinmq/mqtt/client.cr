@@ -36,18 +36,13 @@ module LavinMQ
 
       # An acknowledgement packet (3.1.1 4.3) that leaves once the state it
       # answers for is durable. `seq` orders them, so the persister's
-      # cumulative confirm releases every one up to it. A barrier carries the
-      # routing generation its PUBLISH_RECEIVED record is written for.
-      record PendingAck, seq : UInt64, type : PacketType, packet_id : UInt16, generation : UInt32? = nil do
+      # cumulative confirm releases every one up to it.
+      record PendingAck, seq : UInt64, type : PacketType, packet_id : UInt16 do
         enum PacketType : UInt8
           PubAck
           PubRec
           PubRel
           PubComp
-        end
-
-        def barrier? : Bool
-          !generation.nil?
         end
       end
 
@@ -62,7 +57,7 @@ module LavinMQ
       @pending_acks = Sync::Exclusive(Deque(PendingAck)).new(Deque(PendingAck).new, :unchecked)
       # Created with the ack writer fiber on the first queued ack of any kind (PUBACK, PUBREC, PUBREL, PUBCOMP)
       @ack_mailbox : ::Channel(UInt64)?
-      # Set by the read loop on exit; the ack writer outlives it while barriers are queued
+      # Set by the read loop on exit, which also stops the ack writer
       @read_loop_done = false
       rate_stats({"send_oct", "recv_oct"})
       Log = LavinMQ::Log.for "mqtt.client"
@@ -306,14 +301,14 @@ module LavinMQ
       #
       # Dropped once the read loop is done: nothing would stop a writer started
       # now, and a session's PUBREL stays booked for the next attach.
-      def queue_ack(type : PendingAck::PacketType, packet_id : UInt16, generation : UInt32? = nil) : Nil
+      def queue_ack(type : PendingAck::PacketType, packet_id : UInt16) : Nil
         return if @read_loop_done
         unless @ack_mailbox
           mailbox = @ack_mailbox = ::Channel(UInt64).new(1)
           spawn ack_writer(mailbox), name: "MQTT client #{@client_id} ack writer"
         end
         seq = @ack_seq &+= 1
-        @pending_acks.lock &.push(PendingAck.new(seq, type, packet_id, generation))
+        @pending_acks.lock &.push(PendingAck.new(seq, type, packet_id))
         enqueue_ack(seq)
       end
 
@@ -329,27 +324,18 @@ module LavinMQ
       private def ack_writer(mailbox : ::Channel(UInt64))
         while seq = mailbox.receive?
           while pending = next_ack(seq)
-            if pending.barrier?
-              fire_barriers(pending, seq)
-              break
-            end
             send_ack(pending)
           end
-          mailbox.close if @read_loop_done && !barriers_queued?
         end
-      rescue ex : PacketIdLog::Error
-        @log.error(exception: ex) { "Failed to record a QoS 2 packet id" }
-        close("packet id log write failed")
       rescue ex
         # Without a writer every later ack would wait forever
         @log.error(exception: ex) { "Ack writer failed" }
         close("ack writer failed")
       end
 
-      # A dead socket only drops the packet: a barrier behind it still has a
-      # record to write, or a re-sent PUBLISH would be routed again. Closed on
-      # the first failure, so nothing follows a packet that may be half written.
-      # Any error, so the writer outlives whatever the transport raises.
+      # Closed on the first failure, so nothing follows a packet that may be
+      # half written. Any error, so the writer outlives whatever the transport
+      # raises.
       private def send_ack(pending : PendingAck) : Nil
         send(ack_packet(pending))
       rescue ex : ::IO::TimeoutError
@@ -363,55 +349,11 @@ module LavinMQ
       end
 
       # The writer holds this connection's socket, so after a takeover it never
-      # sends on the new one, and its records go to the shared session.
+      # sends on the new one. What it has not sent yet is dropped with the
+      # socket: the client re-sends, and the session re-sends its PUBRELs.
       private def stop_ack_writer : Nil
         @read_loop_done = true
-        @ack_mailbox.try &.close unless barriers_queued?
-      end
-
-      private def barriers_queued? : Bool
-        @pending_acks.lock &.any?(&.barrier?)
-      end
-
-      # Two drains before a QoS 2 PUBREC: the routing, then the id record, so
-      # power loss cannot keep an id without its message. Every entry the
-      # confirm covers goes back under one new seq, so a burst costs two drains.
-      # The other order is the accepted trade-off: a process crash between the
-      # drains keeps the message without its id, and a re-send is routed again.
-      # Rewritten in place at the head of the queue, so nothing is allocated
-      # and everything behind them waits too. The seq is taken after the
-      # records: a write can yield, and a later seq confirmed by a drain that
-      # began before a record was marked dirty would release its PUBREC.
-      private def fire_barriers(first : PendingAck, seq : UInt64) : Nil
-        record_publish_received(first)
-        covered = 0
-        while pending = covered_ack(covered, seq)
-          record_publish_received(pending)
-          covered += 1
-        end
-        new_seq = @ack_seq &+= 1
-        @pending_acks.lock do |queue|
-          covered.times { |i| queue[i] = queue[i].copy_with(seq: new_seq, generation: nil) }
-          queue.unshift(first.copy_with(seq: new_seq, generation: nil))
-        end
-        enqueue_ack(new_seq)
-      end
-
-      # The entry at `i` if the confirm for `seq` covers it. Only this fiber
-      # shifts the queue and `queue_ack` pushes at the tail, so `i` is stable.
-      private def covered_ack(i : Int32, seq : UInt64) : PendingAck?
-        @pending_acks.lock do |queue|
-          pending = queue[i]?
-          pending if pending && pending.seq <= seq
-        end
-      end
-
-      # A closed session skips the record and the PUBREC still goes out:
-      # harmless, the client stops re-sending and its PUBREL gets PUBCOMP.
-      private def record_publish_received(pending : PendingAck) : Nil
-        if generation = pending.generation
-          @session.record_publish_received(pending.packet_id, generation)
-        end
+        @ack_mailbox.try &.close
       end
 
       private def ack_packet(pending : PendingAck) : Protocol::Packet
@@ -453,12 +395,14 @@ module LavinMQ
             return
           end
           vhost.event_tick(EventType::ClientPublish)
-          queue_ack(PendingAck::PacketType::PubRec, packet_id, @session.publish_routed(packet_id))
+          # Recorded before the next packet is read, and the PUBREC's drain
+          # makes the message and the record durable together
+          @session.publish_routed(packet_id)
+          queue_ack(PendingAck::PacketType::PubRec, packet_id)
           return
         end
-        # A re-send means our first PUBREC was lost. On the same connection it
-        # queues behind the original's barrier; after a takeover it can beat
-        # the old writer's record, but its drain still covers the routing.
+        # A re-send means our first PUBREC was lost. Its record was written
+        # when the original was routed, so this PUBREC's drain covers it.
         queue_ack(PendingAck::PacketType::PubRec, packet_id)
       end
 

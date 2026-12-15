@@ -47,8 +47,8 @@ module LavinMQ
 
       @max_length : Int64? = nil
       @max_length_bytes : Int64? = nil
-      # Guards the message store and every packet id: `@packet_ids`,
-      # `@awaiting_pubrel` and `@unrecorded_publish_received`. A transition of
+      # Guards the message store and every packet id: `@packet_ids` and
+      # `@awaiting_pubrel`. A transition of
       # an id and the store operation that goes with it happen in one hold, so
       # no other fiber or thread sees one without the other. Never held across
       # a socket write or a wait for the persister.
@@ -115,11 +115,6 @@ module LavinMQ
       # message with its packet id, nil for QoS 0, and whether it is the one
       # the client already knows.
       @batch = Array({Envelope, UInt16?, Bool}).new
-      # Routed inbound ids whose PUBLISH_RECEIVED record waits for a drain, by
-      # routing generation: a barrier left by an older connection must not
-      # record an id the client released and reused since.
-      @unrecorded_publish_received = Hash(UInt16, UInt32).new
-      @routing_generation = 0u32
       # Set once a wait fails while open: only a shutdown stops the persister
       @persister_stopped = false
       @deliver_loop_started = false
@@ -314,23 +309,8 @@ module LavinMQ
           @msg_store.try &.close
         end
         @durable_mailbox.try &.close
-        record_publish_received_on_close unless deleting?
         @packet_id_log.try &.close
         true
-      end
-
-      # At shutdown the persister closes before the sessions, so the drain
-      # these wait for may never come. Write order is enough for a restart
-      # and a failover; only power loss can still drop one. Connections close
-      # before sessions, so no PUBREL is handled while these are written.
-      private def record_publish_received_on_close : Nil
-        log = @packet_id_log || return
-        @msg_store_lock.synchronize do
-          @unrecorded_publish_received.each_key { |id| log.publish_received(id) }
-          @unrecorded_publish_received.clear
-        end
-      rescue ex : PacketIdLog::Error
-        @log.error(exception: ex) { "Failed to record held QoS 2 packet ids" }
       end
 
       def delete : Bool
@@ -1032,26 +1012,14 @@ module LavinMQ
         end
       end
 
-      # After routing `packet_id`: the generation its PUBREC's barrier records
-      # against, nil when the PUBREC need not wait (a clean session). Tracked
-      # until written, so a close can write it if the confirm never comes.
-      def publish_routed(packet_id : UInt16) : UInt32?
-        return unless durable?
+      # Records `packet_id` once its PUBLISH is routed, before its PUBREC, so
+      # one drain makes the message and the record durable together. Written
+      # after the routing: a process crash in between costs a duplicate, and
+      # the other order would cost the message. A record that reached the disk
+      # before its message, on power loss, is dropped at load, see
+      # `PacketIdLog#load`. A clean session has no log.
+      def publish_routed(packet_id : UInt16) : Nil
         @msg_store_lock.synchronize do
-          generation = @routing_generation &+= 1
-          @unrecorded_publish_received[packet_id] = generation
-          generation
-        end
-      end
-
-      # Called by the ack writer once the routed message is durable, so the id
-      # is never durable without the message it dedupes. Skipped if a PUBREL
-      # already released it (a client that did not wait for our PUBREC), or
-      # if the id was routed again since: that routing has its own barrier.
-      def record_publish_received(packet_id : UInt16, generation : UInt32) : Nil
-        @msg_store_lock.synchronize do
-          return unless @unrecorded_publish_received[packet_id]? == generation
-          @unrecorded_publish_received.delete(packet_id)
           log_packet_id &.publish_received(packet_id)
         end
       end
@@ -1064,12 +1032,11 @@ module LavinMQ
 
       # Releases `packet_id` on PUBREL. False if we were not holding it.
       # The log is written before the id is released, so a failed write
-      # leaves it held in both. An unrecorded id is not in the log.
+      # leaves it held in both.
       def pubrel_received(packet_id : UInt16) : Bool
         @msg_store_lock.synchronize do
-          unrecorded = @unrecorded_publish_received.delete(packet_id)
-          held = @awaiting_pubrel.includes?(packet_id)
-          log_packet_id &.pubrel_received(packet_id) if held && !unrecorded
+          return false unless @awaiting_pubrel.includes?(packet_id)
+          log_packet_id &.pubrel_received(packet_id)
           @awaiting_pubrel.delete(packet_id)
         end
       end

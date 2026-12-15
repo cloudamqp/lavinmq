@@ -93,7 +93,9 @@ module MqttSpecs
       end
     end
 
-    it "writes the packet id only after the routed message is durable" do
+    # A process crash after the routing keeps both writes, so the window for
+    # a duplicate is the routing itself, not a drain
+    it "records the packet id as it routes, and makes both durable in the PUBREC's drain" do
       with_server do |server|
         offline_subscriber(server)
         with_client_io(server) do |io|
@@ -102,15 +104,14 @@ module MqttSpecs
           log = session.@packet_id_log.should_not be_nil
           with_drain_held do |gate|
             publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16, expect_response: false)
-            step_drain(gate) # syncs the subscriber's segment
-            wait_for { log_size(log) > 4 }
-            last_sync = server.persister.last_sync.should_not be_nil
-            last_sync.paths.should_not contain log.@path
-            expect_no_packet(io) # no PUBREC before the id is durable
-            step_drain(gate)     # syncs the log
+            pingpong(io) # routed
+            log_size(log).should eq 4 + 4
+            expect_no_packet(io) # no PUBREC before either is durable
+            step_drain(gate)
             read_packet(io).as(MQTT::Protocol::PubRec).packet_id.should eq 7u16
             last_sync = server.persister.last_sync.should_not be_nil
             last_sync.paths.should contain log.@path
+            last_sync.paths.any?(&.ends_with?("msgs.0000000001")).should be_true
           end
         end
       end
@@ -149,27 +150,7 @@ module MqttSpecs
       end
     end
 
-    it "records a held packet id queued behind an acknowledgement the closed socket drops" do
-      with_server do |server|
-        offline_subscriber(server)
-        with_client_io(server) do |io|
-          connect(io, client_id: "pub", clean_session: false)
-          session = client_session(server, "pub")
-          log = session.@packet_id_log.should_not be_nil
-          with_drain_held do |gate|
-            publish(io, topic: "a/b", payload: "1".to_slice, qos: 1u8, packet_id: 1u16, expect_response: false)
-            publish(io, topic: "a/b", payload: "2".to_slice, qos: 2u8, packet_id: 7u16, expect_response: false)
-            pingpong(io) # both routed, the PUBACK ahead of the barrier
-            disconnect(io)
-            wait_for { session.client.nil? }
-            release_drain(gate)
-          end
-          wait_for { log_size(log) == 4 + 4 }
-        end
-      end
-    end
-
-    it "records a held packet id queued behind an acknowledgement that fails with a non-IO error" do
+    it "closes the connection when an acknowledgement fails with a non-IO error" do
       with_server do |server|
         offline_subscriber(server)
         with_client_io(server) do |io|
@@ -180,7 +161,7 @@ module MqttSpecs
           with_drain_held do |gate|
             publish(io, topic: "a/b", payload: "1".to_slice, qos: 1u8, packet_id: 1u16, expect_response: false)
             publish(io, topic: "a/b", payload: "2".to_slice, qos: 2u8, packet_id: 7u16, expect_response: false)
-            pingpong(io) # both routed, the PUBACK ahead of the barrier
+            pingpong(io) # both routed and recorded
             pointerof(client.@io).value = MQTT::Protocol::IO.new(NonIOErrorWriteIO.new(client.@io.io))
             release_drain(gate)
           end
@@ -190,7 +171,7 @@ module MqttSpecs
       end
     end
 
-    it "records a held packet id from the old connection's writer after a takeover" do
+    it "keeps a held packet id over a takeover before its PUBREC" do
       with_server(clean_dir: false) do |server|
         offline_subscriber(server)
         with_client_io(server) do |io|
@@ -199,11 +180,11 @@ module MqttSpecs
           log = session.@packet_id_log.should_not be_nil
           with_drain_held do |gate|
             publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16, expect_response: false)
-            pingpong(io) # routed, the barrier waits in the old writer
+            pingpong(io) # routed and recorded
             with_client_io(server) do |io2|
               connect(io2, client_id: "pub", clean_session: false) # takeover
               release_drain(gate)
-              wait_for { log_size(log) == 4 + 4 }
+              log_size(log).should eq 4 + 4
               # The PUBREC is the old connection's; the new one gets nothing
               expect_no_packet(io2)
               disconnect(io2)
@@ -227,37 +208,6 @@ module MqttSpecs
       end
     end
 
-    # The old writer's barrier outlives a takeover: the client releases the
-    # id on the new connection and reuses it before that barrier fires.
-    it "records a reused packet id only for the routing its barrier was queued for" do
-      with_server do |server|
-        with_client_io(server) do |io|
-          connect(io, client_id: "pub", clean_session: false)
-          # Its first QoS 2 PUBLISH makes the durable session a queue
-          publish(io, topic: "a/b", qos: 2u8, packet_id: 1u16)
-          pubrel(io, 1u16)
-          read_packet(io).should be_a(MQTT::Protocol::PubComp)
-          disconnect(io)
-        end
-        session = server.vhosts["/"].session("mqtt.pub")
-        log = session.@packet_id_log.should_not be_nil
-        base = log_size(log)
-        session.publish_received(7u16).should be_true
-        stale = session.publish_routed(7u16).should_not be_nil
-        session.pubrel_received(7u16).should be_true
-        session.publish_received(7u16).should be_true
-        current = session.publish_routed(7u16).should_not be_nil
-        # Never recorded, so its release writes nothing either
-        log_size(log).should eq base
-        session.record_publish_received(7u16, stale)
-        log_size(log).should eq base # its routing may not be durable yet
-        session.record_publish_received(7u16, current)
-        log_size(log).should eq base + 4
-        session.record_publish_received(7u16, current)
-        log_size(log).should eq base + 4
-      end
-    end
-
     it "records a held packet id when the broker shuts down before its PUBREC" do
       gate = ::Channel(Nil).new
       io = nil
@@ -268,8 +218,8 @@ module MqttSpecs
           connect(pub_io, client_id: "pub", clean_session: false)
           LavinMQ::Persister.drain_gate = gate
           publish(pub_io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16, expect_response: false)
-          pingpong(pub_io) # routed, the barrier still waits for the drain
-        end                # a graceful shutdown, with the drain still held
+          pingpong(pub_io) # routed and recorded, the PUBREC waits for the drain
+        end                # a shutdown with the drain still held, as a crash
       ensure
         release_drain(gate)
         io.try &.close
@@ -299,7 +249,7 @@ module MqttSpecs
           log = session.@packet_id_log.should_not be_nil
           with_drain_held do
             publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16, expect_response: false)
-            pingpong(io) # routed, the barrier is still queued in the client
+            pingpong(io) # routed and recorded, the PUBREC waits for the drain
             session.close
             File.size(log.@path).should eq 4 + 4 # closed, so truncated to it
           end
@@ -330,7 +280,7 @@ module MqttSpecs
       end
     end
 
-    it "costs two drains for a pipelined burst of QoS 2 publishes" do
+    it "costs one drain for a pipelined burst of QoS 2 publishes" do
       with_server do |server|
         offline_subscriber(server)
         with_client_io(server) do |io|
@@ -340,14 +290,37 @@ module MqttSpecs
             (1u16..3u16).each do |id|
               publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: id, expect_response: false)
             end
-            pingpong(io) # all three are routed
-            step_drain(gate)
-            # All three ids recorded after the first drain, not one per drain
-            wait_for { log_size(log) == 4 + 3 * 4 }
+            pingpong(io) # all three are routed and recorded
+            log_size(log).should eq 4 + 3 * 4
             step_drain(gate)
             Array.new(3) { read_packet(io).as(MQTT::Protocol::PubRec).packet_id }.should eq [1u16, 2u16, 3u16]
           end
         end
+      end
+    end
+
+    it "records a release and a reuse of the same packet id in order" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub", clean_session: false)
+          # Its first QoS 2 PUBLISH makes the durable session a queue
+          publish(io, topic: "a/b", qos: 2u8, packet_id: 1u16)
+          pubrel(io, 1u16)
+          read_packet(io).should be_a(MQTT::Protocol::PubComp)
+          publish(io, topic: "a/b", qos: 2u8, packet_id: 7u16)
+          pubrel(io, 7u16)
+          read_packet(io).should be_a(MQTT::Protocol::PubComp)
+          publish(io, topic: "a/b", qos: 2u8, packet_id: 7u16)
+          disconnect(io)
+        end
+        log = server.vhosts["/"].session("mqtt.pub").@packet_id_log.should_not be_nil
+        # A copy, as loading resizes the file the live log still maps
+        copy = File.tempname("packet_ids")
+        File.copy(log.@path, copy)
+        reloaded = LavinMQ::MQTT::PacketIdLog.new(copy, nil, nil)
+        reloaded.awaiting_pubrel.should eq Set{7u16}
+        reloaded.close
+        File.delete?(copy)
       end
     end
 
@@ -936,6 +909,86 @@ module MqttSpecs
           pubrel(io, 5u16)
           read_packet(io).should be_a(MQTT::Protocol::PubComp)
           expect_no_packet(io) # not routed a second time
+        end
+      end
+    end
+  end
+
+  # The PUBLISH_RECEIVED record is written as the message is routed, and
+  # both are made durable by one drain. A process crash keeps both, but after
+  # a reboot the record can be on disk without its message.
+  # The data dir is per example
+  def self.boot_id_path : String
+    File.join(LavinMQ::Config.instance.data_dir, LavinMQ::BootId::FILE)
+  end
+
+  describe "inbound QoS 2 after a reboot" do
+    it "releases held inbound packet ids, so a re-sent PUBLISH is routed again rather than lost" do
+      with_server(clean_dir: false) do |server|
+        offline_subscriber(server)
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub", clean_session: false)
+          publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16) # held, no PUBREL
+          disconnect(io)
+        end
+      end
+      File.write(boot_id_path, "an-earlier-boot")
+      with_server(clean_dir: false) do |server|
+        server.vhosts["/"].session("mqtt.pub").@awaiting_pubrel.should be_empty
+      end
+      # Released durably: the same boot now, and still not held
+      with_server do |server|
+        server.vhosts["/"].session("mqtt.pub").@awaiting_pubrel.should be_empty
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub", clean_session: false)
+          publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16, dup: true)
+          pubrel(io, 7u16)
+          read_packet(io).should be_a(MQTT::Protocol::PubComp)
+          disconnect(io)
+        end
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          # At least once: the message survived, and so did its re-send
+          Array.new(2) { String.new(read_publish(io).payload) }.should eq ["1", "1"]
+        end
+      end
+    end
+
+    it "keeps held inbound packet ids written by a release without a boot id" do
+      with_server(clean_dir: false) do |server|
+        offline_subscriber(server)
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub", clean_session: false)
+          publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16)
+          disconnect(io)
+        end
+      end
+      File.delete(boot_id_path)
+      with_server do |server|
+        server.vhosts["/"].session("mqtt.pub").@awaiting_pubrel.should eq Set{7u16}
+        File.exists?(boot_id_path).should be_true
+      end
+    end
+
+    it "keeps the outbound packet ids, which wait for their drain before the send" do
+      with_server(clean_dir: false) do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2u8}))
+          with_client_io(server) do |pub_io|
+            connect(pub_io, client_id: "pub")
+            publish(pub_io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 1u16, expect_response: false)
+          end
+          read_publish(io)
+          disconnect(io)
+        end
+      end
+      File.write(boot_id_path, "an-earlier-boot")
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          read_publish(io).dup?.should be_true
+          disconnect(io)
         end
       end
     end

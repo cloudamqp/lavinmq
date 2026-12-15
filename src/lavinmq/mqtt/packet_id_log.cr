@@ -5,6 +5,7 @@ require "../persister"
 require "../clustering/replicator"
 require "../error"
 require "../rough_time"
+require "../boot_id"
 
 module LavinMQ
   module MQTT
@@ -201,7 +202,18 @@ module LavinMQ
         mfile = map(@path, MIN_CAPACITY)
         @mfile = mfile
         valid = scan(mfile.to_slice)
-        if valid && mfile.to_slice[valid..].all?(&.zero?)
+        # A PUBLISH_RECEIVED record is written right after its routing, and
+        # only the drain before the PUBREC makes both durable, so after a
+        # reboot the record can be on disk without the message, and keeping
+        # it would dedupe away the client's re-send. Dropped, it costs at most
+        # a duplicate: a client that got its PUBREC sends PUBREL, which is
+        # answered either way.
+        if BootId.loading_after_reboot? && !@awaiting_pubrel.empty?
+          Log.info { "#{@path}: host rebooted, releasing #{@awaiting_pubrel.size} held inbound QoS 2 packet ids" }
+          @awaiting_pubrel.clear
+          # Durably, before anything is written under this boot
+          compact
+        elsif valid && mfile.to_slice[valid..].all?(&.zero?)
           mfile.resize(valid)
           # Connected followers get the valid content only this way
           @replicator.try &.replace_file(mfile)

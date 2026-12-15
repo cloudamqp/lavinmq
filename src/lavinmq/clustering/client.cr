@@ -273,6 +273,9 @@ module LavinMQ
           @created_dirs.clear
         end
         Log.info { "Fully synchronised in #{full_sync_time.total_seconds} seconds" }
+        # Synced and in stream order from here, so promoted in this boot it
+        # can keep the held QoS 2 packet ids
+        BootId.store(@data_dir)
       end
 
       # Forget the data dir as the previous connection left it. The sync ahead

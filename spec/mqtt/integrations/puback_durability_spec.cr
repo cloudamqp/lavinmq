@@ -244,8 +244,7 @@ module MqttSpecs
           subscribe(sub_io, topic_filters: mk_topic_filters({"a/b", 2}))
           with_client_io(server) do |pub_io|
             connect(pub_io, client_id: "pub")
-            # A durable publisher's PUBREC waits a second drain, for the packet
-            # id log, so the segment is in the first one
+            # The PUBREC waits for the drain that syncs the segment
             with_drain_held do |gate|
               publish(pub_io, topic: "a/b", payload: "a".to_slice, qos: 2u8, packet_id: 1u16, expect_response: false)
               step_drain(gate)

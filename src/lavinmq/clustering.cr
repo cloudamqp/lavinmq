@@ -1,6 +1,7 @@
 require "log"
 require "socket"
 require "digest/sha1"
+require "./boot_id"
 
 module LavinMQ
   module Clustering
@@ -12,8 +13,9 @@ module LavinMQ
     FSYNC_PREFIX = '$'
 
     # This node's own files in the data dir, never replicated nor restored:
-    # the data dir lock and the clustering identity
-    NODE_LOCAL_FILES = {".lock", ".clustering_id"}
+    # the data dir lock, the clustering identity and the boot it was last
+    # consistent with, see `BootId`
+    NODE_LOCAL_FILES = {".lock", ".clustering_id", BootId::FILE}
 
     class Error < Exception; end
 
