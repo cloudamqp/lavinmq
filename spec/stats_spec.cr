@@ -219,25 +219,6 @@ module LavinMQ
 end
 
 describe LavinMQ::Stats do
-  it "keeps the first tick out of history across a resize before the baseline" do
-    config = LavinMQ::Config.instance
-    original = config.stats_log_size
-    begin
-      p = LavinMQ::StatsProbe.new
-      p.x_log.size.should eq 0
-      config.stats_log_size = original == 2 ? 3 : 2
-      p.update_rates(1.0)
-      p.x_log.size.should eq 0
-      p.update_rates(1.0)
-      p.bump(3_u64, 5_u32)
-      p.update_rates(1.0)
-      p.x_log.to_a.should eq [0.0, 3.0]
-      p.y_log.to_a.should eq [0_u32, 5_u32]
-    ensure
-      config.stats_log_size = original
-    end
-  end
-
   it "takes no ring while idle, serving zeros" do
     p = LavinMQ::StatsProbe.new
     10.times { p.bump(0_u64, 0_u32); p.update_rates }

@@ -22,23 +22,8 @@ module LavinMQ
       @_stats_log_capacity : Int32 = Config.instance.stats_log_size
       @_stats_buffered = 0 # columns holding a ring
       @_stats_log_head = Atomic(Int32).new(0) # read by views on any thread
-      # -1 until the first tick establishes a baseline. This is the only
-      # field written on idle channels. Keep it on pointer-free pages with
-      # the generational GC so those writes don't force a rescan of every
-      # channel on each minor collection.
-      {% if flag?(:gc_lavinmq) %}
-        @_stats_log_size = Pointer(Atomic(Int32)).malloc(1, Atomic(Int32).new(-1))
-
-        private def _stats_size
-          @_stats_log_size
-        end
-      {% else %}
-        @_stats_log_size = Atomic(Int32).new(-1)
-
-        private def _stats_size
-          pointerof(@_stats_log_size)
-        end
-      {% end %}
+      @_stats_log_size = Atomic(Int32).new(0)
+      @_stats_baselined = false # the first tick is no sample, see update_rates
 
       {% for c in tracked %}
         @{{ c[:name] }}_count = Atomic(UInt64).new(0_u64)
@@ -79,7 +64,7 @@ module LavinMQ
       end
 
       private def _stats_view(ring : Pointer(T), last : T) : StatLogView(T) forall T
-        size = Math.max(0, _stats_size.value.get(:acquire))
+        size = @_stats_log_size.get(:acquire)
         head = @_stats_log_head.get(:acquire)
         StatLogView.new(ring, head, size, last)
       end
@@ -111,13 +96,17 @@ module LavinMQ
       def update_rates(interval : Float64 = Config.instance.stats_interval / 1000.0) : Nil
         cap = Config.instance.stats_log_size
         _stats_resize(cap) if cap != @_stats_log_capacity
-        size = _stats_size.value.get(:relaxed)
+        size = @_stats_log_size.get(:relaxed)
         if !stats_log_buffered? && _stats_idle?
-          _stats_size.value.set(size + 1, :release) if size < cap
+          if !@_stats_baselined
+            @_stats_baselined = true
+          elsif size < cap
+            @_stats_log_size.set(size + 1, :release)
+          end
           return
         end
         head = @_stats_log_head.get(:relaxed)
-        tail = head + Math.max(0, size)
+        tail = head + size
         tail -= cap if tail >= cap
         # An object's first tick spans a partial interval (handshake, declare-time traffic), so
         # it only sets the baseline: the values are current, but the log starts with the next
@@ -140,8 +129,12 @@ module LavinMQ
           @_stats_buffered += 1 if {{ c[:ivar] }}.record({{ c[:name] }}, tail, sampled, cap)
         {% end %}
 
+        unless @_stats_baselined
+          @_stats_baselined = true
+          return
+        end
         if size < cap
-          _stats_size.value.set(size + 1, :release)
+          @_stats_log_size.set(size + 1, :release)
         else
           head += 1
           head -= cap if head >= cap
@@ -173,12 +166,12 @@ module LavinMQ
       # A reloaded stats_log_size: the newest samples move to the front of new rings
       private def _stats_resize(cap : Int32) : Nil
         head = @_stats_log_head.get(:relaxed)
-        size = _stats_size.value.get(:relaxed)
+        size = @_stats_log_size.get(:relaxed)
         {% for c in columns %}
-          @_stats_buffered -= 1 if {{ c[:ivar] }}.resize(head, Math.max(0, size), @_stats_log_capacity, cap)
+          @_stats_buffered -= 1 if {{ c[:ivar] }}.resize(head, size, @_stats_log_capacity, cap)
         {% end %}
         @_stats_log_head.set(0, :release)
-        _stats_size.value.set(Math.min(size, cap), :release)
+        @_stats_log_size.set(Math.min(size, cap), :release)
         @_stats_log_capacity = cap
       end
     end
