@@ -12,23 +12,11 @@ module LavinMQ
 
     Log = LavinMQ::Log.for "boot_id"
 
-    @@loading_after_reboot = false
-
-    # True while `load` loads a data directory last written before a reboot
-    def self.loading_after_reboot? : Bool
-      @@loading_after_reboot
-    end
-
     # Loads `data_dir` in the block, telling whether it was last written
     # before a reboot, then records the current boot. Only once everything is
     # loaded: until then a crash must count as a reboot again.
-    def self.load(data_dir : String, & : -> T) : T forall T
-      @@loading_after_reboot = rebooted?(data_dir)
-      result = begin
-        yield
-      ensure
-        @@loading_after_reboot = false
-      end
+    def self.load(data_dir : String, & : Bool -> T) : T forall T
+      result = yield rebooted?(data_dir)
       store(data_dir)
       result
     end

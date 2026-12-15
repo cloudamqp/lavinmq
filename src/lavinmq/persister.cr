@@ -60,6 +60,7 @@ module LavinMQ
       getter files = Array(MFile).new
       getter paths = Set(String).new
       getter? syncfs = false
+      property? recovered = false
       # Callers of #sync, released by the drain that synced for them
       getter waiters = Array(::Channel(Nil)).new
       # Emptied segments to unlink once this batch is synced, and the callers
@@ -108,8 +109,8 @@ module LavinMQ
     {% end %}
 
     # The files written before this process started, or while sync was
-    # disabled, aren't marked dirty, so the next drain that something is
-    # unlinked after syncs the whole filesystem
+    # disabled, aren't marked dirty. Sync the filesystem before relying on
+    # those writes to confirm recovered work or unlink a moved message.
     @unmarked_writes = true
     # The directories with files, or that are themselves, still to be
     # unlinked, with how many, see #flush_unlinks
@@ -167,6 +168,12 @@ module LavinMQ
     # drain, so many new entries in one directory cost one fsync.
     def mark_dirty(path : String) : Nil
       @pending.lock &.add_path(path)
+    end
+
+    # A recovered acknowledgement may depend on files written by the previous
+    # process. The first drain covers them all, even if the retry writes nothing.
+    def mark_recovered : Nil
+      @pending.lock &.recovered=(true)
     end
 
     # Makes *mfile* and *path* durable in a drain of their own, without
@@ -344,7 +351,7 @@ module LavinMQ
       dirs = Set(String).new
       batch.files.each { |f| dirs << File.dirname(f.path) if f.take_created! }
       syncfs = batch.syncfs? || !batch.waiters.empty? ||
-               (@unmarked_writes && batch.after_sync?) ||
+               (@unmarked_writes && (batch.recovered? || batch.after_sync?)) ||
                batch.files.size + batch.paths.size + dirs.size > Config.instance.syncfs_threshold
       paths = batch.files.map(&.path).concat(batch.paths).concat(dirs) unless syncfs
       replicator = @replicator

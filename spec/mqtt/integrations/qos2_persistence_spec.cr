@@ -129,17 +129,23 @@ module MqttSpecs
             pingpong(io) # the PUBLISH is routed
             disconnect(io)
             wait_for { session.client.nil? }
+            # The persister still has this file in its pending batch.
+            log.@mfile.should_not(be_nil).closed?.should be_true
             release_drain(gate)
           end
-          wait_for { log_size(log) > 4 }
+          wait_for { server.persister.last_sync.try &.paths.includes?(log.@path) }
         end
       end
       with_server do |server|
+        log = server.vhosts["/"].session("mqtt.pub").@packet_id_log.should_not be_nil
+        log.@mfile.should_not(be_nil).closed?.should be_true
         with_client_io(server) do |io|
           connect(io, client_id: "pub", clean_session: false)
           publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16, dup: true)
+          log.@mfile.should_not(be_nil).closed?.should be_true
           pubrel(io, 7u16)
           read_packet(io).should be_a(MQTT::Protocol::PubComp)
+          log.@mfile.should_not(be_nil).closed?.should be_false
           disconnect(io)
         end
         with_client_io(server) do |io|
@@ -228,8 +234,12 @@ module MqttSpecs
         with_client_io(server) do |pub_io|
           connect(pub_io, client_id: "pub", clean_session: false)
           publish(pub_io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16, dup: true)
+          # Neither the segment nor the log is marked dirty by a duplicate.
+          # The new persister must cover both before confirming it.
+          server.persister.last_sync.should_not(be_nil).syncfs.should be_true
           pubrel(pub_io, 7u16)
           read_packet(pub_io).should be_a(MQTT::Protocol::PubComp)
+          server.persister.last_sync.should_not(be_nil).syncfs.should be_false
           disconnect(pub_io)
         end
         with_client_io(server) do |sub_io|

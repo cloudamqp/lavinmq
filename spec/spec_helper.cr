@@ -88,7 +88,7 @@ class LavinMQ::Server
     @persister = LavinMQ::Persister.new(@data_dir)
     @users = LavinMQ::Auth::UserStore.new(@data_dir, @replicator)
     @authenticator = LavinMQ::Auth::Chain.create(@config, @users)
-    @vhosts = LavinMQ::BootId.load(@data_dir) { LavinMQ::VHostStore.new(@data_dir, @users, @replicator, @persister) }
+    @vhosts = LavinMQ::VHostStore.new(@data_dir, @users, @replicator, @persister)
     @parameters = LavinMQ::ParameterStore(LavinMQ::Parameter).new(@data_dir, "parameters.json", @replicator)
     apply_parameter
     start_log_exchange

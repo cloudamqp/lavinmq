@@ -21,6 +21,39 @@ ensure
 end
 
 describe LavinMQ::MQTT::PacketIdLog do
+  it "reopens at the same offset while the previous mapping still awaits a sync" do
+    with_log_path do |path|
+      persister = LavinMQ::Persister.new(File.dirname(path))
+      log = PacketIdLog.new(path, nil, persister)
+      log.publish_received(7u16)
+      log.release_mapping
+      log.publish_sent(7u16, LavinMQ::SegmentPosition.new(1u32, 4u32, 0u32))
+      persister.drain_soon
+      wait_for { persister.last_sync.try &.paths.includes?(path) }
+      log.close
+      recovered = PacketIdLog.new(path, nil, nil)
+      recovered.awaiting_pubrel.should eq Set{7u16}
+      recovered.publish_sent.keys.should eq [7u16]
+    ensure
+      recovered.try &.close
+      log.try &.close
+      persister.try &.close
+    end
+  end
+
+  it "refuses to append to a log truncated while offline" do
+    with_log_path do |path|
+      log = PacketIdLog.new(path, nil, nil)
+      log.publish_received(7u16)
+      log.release_mapping
+      File.open(path, "r+", &.truncate(PacketIdLog::HEADER_SIZE))
+      expect_raises(PacketIdLog::Error) { log.pubrel_received(7u16) }
+      log.awaiting_pubrel.should eq Set{7u16}
+      File.size(path).should eq PacketIdLog::HEADER_SIZE
+      log.close
+    end
+  end
+
   it "reloads held ids in both directions" do
     with_log_path do |path|
       log = PacketIdLog.new(path, nil, nil)

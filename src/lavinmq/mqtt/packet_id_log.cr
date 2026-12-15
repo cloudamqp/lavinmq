@@ -5,7 +5,6 @@ require "../persister"
 require "../clustering/replicator"
 require "../error"
 require "../rough_time"
-require "../boot_id"
 
 module LavinMQ
   module MQTT
@@ -53,8 +52,14 @@ module LavinMQ
 
       # Without `read_file`, a file at `path` is not read, and the first append
       # replaces it with the empty live view
-      def initialize(@path : String, @replicator : Clustering::Replicator?, @persister : Persister?, read_file = true)
-        load if read_file && File.exists?(@path)
+      def initialize(@path : String, @replicator : Clustering::Replicator?, @persister : Persister?, read_file = true, *, after_reboot = false)
+        if read_file && File.exists?(@path)
+          load(after_reboot)
+          # A duplicate PUBLISH can depend on any of the previous process's
+          # destination files. A log with no live ids may have an unsynced release.
+          @persister.try &.mark_recovered
+          release_mapping
+        end
       end
 
       def publish_received(id : UInt16) : Nil
@@ -71,6 +76,14 @@ module LavinMQ
 
       def pubcomp_received(id : UInt16) : Nil
         append(State::PubcompReceived, id) { @publish_sent.delete(id) }
+      end
+
+      # Offline sessions keep their live ids and the logical file size. A
+      # pending MFile#fsync can sync by path, and full sync reads by path too.
+      def release_mapping : Nil
+        @lock.synchronize { @mfile.try &.close }
+      rescue ex : IO::Error | RuntimeError
+        Log.warn(exception: ex) { "Could not release mapping for #{@path}" }
       end
 
       # Compaction runs inside append, under the lock, and never calls close,
@@ -103,6 +116,7 @@ module LavinMQ
           bytes = encode(buf.to_slice, state, id, sp)
           raise IO::Error.new("closed") if @closed
           mfile = @mfile || compact
+          mfile = reopen(mfile) if mfile.closed?
           begin
             mfile.write bytes
           rescue IO::EOFError
@@ -115,6 +129,21 @@ module LavinMQ
         end
       rescue ex : IO::Error | RuntimeError
         raise Error.new("#{@path}: #{ex.message}", cause: ex)
+      end
+
+      # MFile#close truncates to the logical end. Reopening must preserve that
+      # offset and register the new mapping before replicating another append.
+      private def reopen(previous : MFile) : MFile
+        # A writable MFile would create a missing file and grow a short one.
+        raise IO::Error.new("packet id log changed size while idle") if File.size(@path) != previous.size
+        mfile = map(@path, previous.capacity)
+        begin
+          @replicator.try &.register_file(mfile)
+          @mfile = mfile
+        rescue ex
+          mfile.close
+          raise ex
+        end
       end
 
       private def encode(buf : Bytes, state : State, id : UInt16, sp : SegmentPosition?) : Bytes
@@ -197,7 +226,7 @@ module LavinMQ
       # A short or invalid record ends the log: power loss leaves zeros at the
       # tail, and nothing was acted on before its record was durable. After a
       # crash the file is capacity-sized, so the scan stops at the zero tail.
-      private def load : Nil
+      private def load(after_reboot : Bool) : Nil
         check_schema_version
         mfile = map(@path, MIN_CAPACITY)
         @mfile = mfile
@@ -208,7 +237,7 @@ module LavinMQ
         # it would dedupe away the client's re-send. Dropped, it costs at most
         # a duplicate: a client that got its PUBREC sends PUBREL, which is
         # answered either way.
-        if BootId.loading_after_reboot? && !@awaiting_pubrel.empty?
+        if after_reboot && !@awaiting_pubrel.empty?
           Log.info { "#{@path}: host rebooted, releasing #{@awaiting_pubrel.size} held inbound QoS 2 packet ids" }
           @awaiting_pubrel.clear
           # Durably, before anything is written under this boot

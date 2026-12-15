@@ -191,7 +191,8 @@ module LavinMQ
         # The store first, as it registers its files with the replicator
         @msg_store = open_msg_store if segments_on_disk?
         if durable?
-          log = @packet_id_log ||= PacketIdLog.new(File.join(@data_dir, "packet_ids.log"), @replicator, @vhost.persister)
+          log = @packet_id_log ||= PacketIdLog.new(File.join(@data_dir, "packet_ids.log"), @replicator, @vhost.persister,
+            after_reboot: @vhost.loading_after_reboot?)
           @awaiting_pubrel.concat(log.awaiting_pubrel)
         end
         restore_publish_sent
@@ -512,6 +513,7 @@ module LavinMQ
           # connection whose PUBRELs are collected here, or to the next one
           @client = client
           @packet_ids.each_pubrel { |id| pubrels << id } if client
+          @packet_id_log.try &.release_mapping unless client
         end
         if client && !pubrels.empty?
           # Queued, so each leaves once the delete at its PUBREC is durable;

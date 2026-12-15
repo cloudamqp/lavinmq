@@ -525,6 +525,16 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
       # The leader's file is capacity-sized while open, so its logical content
       mfile = log.@mfile.should_not be_nil
       File.read(follower_path).to_slice.should eq mfile.to_slice
+      log.release_mapping
+      mfile.closed?.should be_true
+      replicator.with_file("packet_ids.log") do |file, size|
+        file.should_not be_nil
+        size.should eq mfile.size
+      end
+      log.publish_received(5u16)
+      wait_for { replicator.followers.first?.try &.lag_in_bytes == 0 }
+      File.read(follower_path).to_slice.should eq log.@mfile.should_not(be_nil).to_slice
+      log.pubrel_received(5u16)
       # Past what fits, so it compacts
       (LavinMQ::MQTT::PacketIdLog::MIN_CAPACITY // (2 * LavinMQ::MQTT::PacketIdLog::RECORD_SIZE) + 1).times do
         log.publish_received(3u16)

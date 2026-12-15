@@ -278,7 +278,15 @@ module LavinMQ
 
     Log = LavinMQ::Log.for "vhost"
 
-    def initialize(@name : String, @server_data_dir : String, @users : Auth::UserStore, @replicator : Clustering::Replicator?, @persister : Persister, @description = "", @tags = Array(String).new(0), mqtt_default_group = true)
+    # Whether the definitions being loaded were last written before a host
+    # reboot, see `BootId`. Only during `load!`: what is loaded later is from
+    # this boot.
+    getter? loading_after_reboot : Bool
+
+    def initialize(@name : String, @server_data_dir : String, @users : Auth::UserStore,
+                   @replicator : Clustering::Replicator?, @persister : Persister,
+                   @description = "", @tags = Array(String).new(0), mqtt_default_group = true,
+                   *, @loading_after_reboot = false)
       @log = Logger.new(Log, vhost: @name)
       @dir = Digest::SHA1.hexdigest(@name)
       @data_dir = File.join(@server_data_dir, @dir)
@@ -294,6 +302,7 @@ module LavinMQ
       @upstreams = Federation::UpstreamStore.new(self)
       @definitions = DefinitionsStore.new(self, @data_dir, @replicator, @log)
       load!
+      @loading_after_reboot = false
       @mqtt_broker = MQTT::Broker.new(self)
       spawn check_consumer_timeouts_loop, name: "Consumer timeouts loop"
     end

@@ -19,12 +19,11 @@ describe LavinMQ::BootId do
     with_datadir do |dir|
       File.write(File.join(dir, LavinMQ::BootId::FILE), "an-earlier-boot")
       expect_raises(Exception, "load failed") do
-        LavinMQ::BootId.load(dir) do
-          LavinMQ::BootId.loading_after_reboot?.should be_true
+        LavinMQ::BootId.load(dir) do |rebooted|
+          rebooted.should be_true
           raise "load failed"
         end
       end
-      LavinMQ::BootId.loading_after_reboot?.should be_false
       LavinMQ::BootId.rebooted?(dir).should be_true
       LavinMQ::BootId.load(dir) { }
       LavinMQ::BootId.rebooted?(dir).should be_false
