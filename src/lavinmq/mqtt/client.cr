@@ -401,8 +401,9 @@ module LavinMQ
           queue_ack(PendingAck::PacketType::PubRec, packet_id)
           return
         end
-        # A re-send means our first PUBREC was lost. Its record was written
-        # when the original was routed, so this PUBREC's drain covers it.
+        # A re-send means our first PUBREC was lost, or never sent because
+        # the record failed, which is retried now
+        @session.publish_resent(packet_id)
         queue_ack(PendingAck::PacketType::PubRec, packet_id)
       end
 

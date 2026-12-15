@@ -282,6 +282,17 @@ module LavinMQ
     # reboot, see `BootId`. Only during `load!`: what is loaded later is from
     # this boot.
     getter? loading_after_reboot : Bool
+    # Set when state loaded after a reboot could not be recovered, so the next
+    # start counts as a reboot again, see `BootId.load`
+    @recovery_incomplete = Atomic(Bool).new(false)
+
+    def recovery_incomplete! : Nil
+      @recovery_incomplete.set(true, :relaxed)
+    end
+
+    def recovery_incomplete? : Bool
+      @recovery_incomplete.get(:relaxed)
+    end
 
     def initialize(@name : String, @server_data_dir : String, @users : Auth::UserStore,
                    @replicator : Clustering::Replicator?, @persister : Persister,

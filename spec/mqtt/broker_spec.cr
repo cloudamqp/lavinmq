@@ -136,7 +136,7 @@ module MqttSpecs
             # The new connection was not closed after CONNACK
             pingpong(io2).should be_a(MQTT::Protocol::PingResp)
             # The old connection's `remove_client` may still be waiting to run.
-            wait_for(1.second) { broker.@client_locks.empty? }
+            wait_for(1.second) { broker.@client_locks.lock(&.empty?) }
             disconnect(io2)
           end
         end
@@ -158,7 +158,7 @@ module MqttSpecs
         vhost.connection_created_count.should eq created_before + 1
         vhost.connection_closed_count.should eq closed_before + 1
         vhost.connections_size.should eq 0
-        broker.@client_locks.should be_empty
+        broker.@client_locks.lock(&.empty?).should be_true
       ensure
         reader.try &.close
         writer.try &.close

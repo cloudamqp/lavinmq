@@ -48,10 +48,11 @@ module LavinMQ
       @max_length : Int64? = nil
       @max_length_bytes : Int64? = nil
       # Guards the message store and every packet id: `@packet_ids` and
-      # `@awaiting_pubrel`. A transition of
-      # an id and the store operation that goes with it happen in one hold, so
-      # no other fiber or thread sees one without the other. Never held across
-      # a socket write or a wait for the persister.
+      # `@awaiting_pubrel`. A transition of an id and the store operation that
+      # goes with it happen in one hold, so no other fiber or thread sees one
+      # without the other. Never held across a client socket write or a wait
+      # for the persister, but held across store and log appends, which can
+      # block on replication to a follower.
       @msg_store_lock = Mutex.new(:reentrant)
       # Created by the first subscription, see #msg_store
       @msg_store : SessionMessageStore? = nil
@@ -199,6 +200,9 @@ module LavinMQ
         ensure_deliver_loop unless message_count.zero?
       rescue ex
         @log.error(exception: ex) { "Failed to load session, closing it" }
+        # Its held ids were not released, so a repaired restart in this boot
+        # must not trust them
+        @vhost.recovery_incomplete! if durable? && @vhost.loading_after_reboot?
         close_unloaded
       end
 
@@ -341,8 +345,8 @@ module LavinMQ
             end
             @packet_id_log.try &.delete
             # A session without a store can still have a directory, for its
-            # packet_ids.log
-            FileUtils.rm_rf(@data_dir)
+            # packet_ids.log. Raises, unlike `rm_rf`, to be logged below.
+            FileUtils.rm_r(@data_dir) if Dir.exists?(@data_dir)
           rescue ex
             # Left in the definitions, the name could not be registered again
             # until a restart. What is left on disk is removed when it is.
@@ -1023,6 +1027,16 @@ module LavinMQ
       def publish_routed(packet_id : UInt16) : Nil
         @msg_store_lock.synchronize do
           log_packet_id &.publish_received(packet_id)
+        end
+      end
+
+      # For a re-send of a held id, whose record failed when it was routed if
+      # the log doesn't have it. Retried, as the PUBREC promises a record.
+      def publish_resent(packet_id : UInt16) : Nil
+        @msg_store_lock.synchronize do
+          log_packet_id do |log|
+            log.publish_received(packet_id) unless log.awaiting_pubrel.includes?(packet_id)
+          end
         end
       end
 

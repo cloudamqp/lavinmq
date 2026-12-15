@@ -539,7 +539,9 @@ module LavinMQ
       # Segments the deleted queue emptied can still be about to be unlinked,
       # by their paths
       @vhost.persister.flush_unlinks(dir)
-      FileUtils.rm_rf dir
+      # Raises, unlike `rm_rf`: a declare that removed nothing would load the
+      # deleted queue's messages
+      FileUtils.rm_r dir
     end
 
     private def store_definition(frame, dirty = false, fsync = true)

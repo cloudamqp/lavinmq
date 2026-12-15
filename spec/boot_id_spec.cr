@@ -3,8 +3,8 @@ require "./spec_helper"
 describe LavinMQ::BootId do
   it "tells a reboot from a restart in the same boot" do
     with_datadir do |dir|
-      # No stored boot: a new data directory, or one from an older release
-      LavinMQ::BootId.rebooted?(dir).should be_false
+      # No stored boot can't be told from a reboot
+      LavinMQ::BootId.rebooted?(dir).should be_true
       LavinMQ::BootId.store(dir)
       LavinMQ::BootId.rebooted?(dir).should be_false
       File.write(File.join(dir, LavinMQ::BootId::FILE), "an-earlier-boot")
@@ -25,7 +25,10 @@ describe LavinMQ::BootId do
         end
       end
       LavinMQ::BootId.rebooted?(dir).should be_true
-      LavinMQ::BootId.load(dir) { }
+      # Loaded, but not everything recovered
+      LavinMQ::BootId.load(dir) { false }
+      LavinMQ::BootId.rebooted?(dir).should be_true
+      LavinMQ::BootId.load(dir) { true }
       LavinMQ::BootId.rebooted?(dir).should be_false
     end
   end

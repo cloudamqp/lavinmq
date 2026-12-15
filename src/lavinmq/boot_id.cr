@@ -7,29 +7,31 @@ module LavinMQ
   # disk; a process crash keeps both writes. Node local: never replicated,
   # and kept over a follower's full sync, see `Clustering::NODE_LOCAL_FILES`.
   module BootId
-    FILE   = ".boot_id"
-    SOURCE = "/proc/sys/kernel/random/boot_id"
+    FILE = ".boot_id"
+    # The kernel's boot id. Settable for specs, which run on hosts without one.
+    class_property source = "/proc/sys/kernel/random/boot_id"
 
     Log = LavinMQ::Log.for "boot_id"
 
     # Loads `data_dir` in the block, telling whether it was last written
-    # before a reboot, then records the current boot. Only once everything is
-    # loaded: until then a crash must count as a reboot again.
-    def self.load(data_dir : String, & : Bool -> T) : T forall T
-      result = yield rebooted?(data_dir)
-      store(data_dir)
-      result
+    # before a reboot, then records the current boot if the block returns
+    # true. Only once everything is recovered: until then a restart must count
+    # as a reboot again.
+    def self.load(data_dir : String, & : Bool -> Bool) : Nil
+      store(data_dir) if yield rebooted?(data_dir)
     end
 
-    # Whether the host rebooted since `store` last ran for `data_dir`. False
-    # when that can't be told: no stored id (a new data directory, or one
-    # from a release that had no such file) or no boot id (not Linux).
+    # Whether the host rebooted since `store` last ran for `data_dir`. True
+    # when that can't be told, which only costs duplicates: no kernel boot id
+    # (not Linux), or no readable stored one. A data directory without one
+    # holds no packet id log that the stored id has to vouch for, as both
+    # came in the same release.
     def self.rebooted?(data_dir : String) : Bool
-      current = self.current || return false
+      current = self.current || return true
       stored = begin
         File.read(File.join(data_dir, FILE)).strip
-      rescue File::NotFoundError
-        return false
+      rescue IO::Error
+        return true
       end
       # An empty or torn file counts as another boot's
       stored != current
@@ -46,7 +48,7 @@ module LavinMQ
     end
 
     private def self.current : String?
-      File.read(SOURCE).strip.presence
+      File.read(source).strip.presence
     rescue IO::Error
       nil
     end

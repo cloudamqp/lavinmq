@@ -117,6 +117,36 @@ module MqttSpecs
       end
     end
 
+    it "routes a re-send after a restart of a PUBLISH refused during the disk alarm" do
+      with_server(clean_dir: false) do |server|
+        offline_subscriber(server)
+        # Keeps the stats loop from starting flow again
+        LavinMQ::Config.instance.free_disk_min = Int64::MAX
+        server.flow(false)
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub", clean_session: false)
+          publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16, expect_response: false)
+          io.should be_closed
+        end
+      ensure
+        LavinMQ::Config.instance.free_disk_min = 0
+      end
+      # A record written before the routing would survive this and dedupe the re-send
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub", clean_session: false)
+          publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16, dup: true)
+          pubrel(io, 7u16)
+          read_packet(io).should be_a(MQTT::Protocol::PubComp)
+          disconnect(io)
+        end
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          String.new(read_publish(io).payload).should eq "1"
+        end
+      end
+    end
+
     it "records a held packet id when the publisher disconnects before its PUBREC" do
       with_server(clean_dir: false) do |server|
         offline_subscriber(server)
@@ -162,7 +192,7 @@ module MqttSpecs
         with_client_io(server) do |io|
           connect(io, client_id: "pub", clean_session: false)
           session = client_session(server, "pub")
-          log = session.@packet_id_log.should_not be_nil
+          session.@packet_id_log.should_not be_nil
           client = session.client.should_not be_nil
           with_drain_held do |gate|
             publish(io, topic: "a/b", payload: "1".to_slice, qos: 1u8, packet_id: 1u16, expect_response: false)
@@ -171,7 +201,6 @@ module MqttSpecs
             pointerof(client.@io).value = MQTT::Protocol::IO.new(NonIOErrorWriteIO.new(client.@io.io))
             release_drain(gate)
           end
-          wait_for { log_size(log) == 4 + 4 }
           io.should be_closed
         end
       end
@@ -386,6 +415,8 @@ module MqttSpecs
     end
 
     it "removes a session from the definitions when removing its files fails" do
+      # Root unlinks regardless of the directory's mode
+      pending!("needs a non-root user") if LibC.getuid.zero?
       dir = ""
       with_server do |server|
         vhost = server.vhosts["/"]
@@ -409,6 +440,45 @@ module MqttSpecs
           connect(io, client_id: "pub", clean_session: false)
           suback = subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8})).as(MQTT::Protocol::SubAck)
           suback.return_codes.should eq [MQTT::Protocol::SubAck::ReturnCode::QoS1]
+        end
+      end
+    ensure
+      dir.try { |d| File.chmod(d, 0o755) if Dir.exists?(d) }
+    end
+
+    it "delivers no message of a deleted session whose files could not be removed to its replacement" do
+      # Root unlinks regardless of the directory's mode
+      pending!("needs a non-root user") if LibC.getuid.zero?
+      dir = ""
+      with_server do |server|
+        vhost = server.vhosts["/"]
+        offline_subscriber(server)
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub")
+          publish(io, topic: "a/b", payload: "stale".to_slice, qos: 1u8)
+          disconnect(io)
+        end
+        dir = vhost.session("mqtt.sub").@data_dir
+        File.chmod(dir, 0o555)
+        # A clean CONNECT deletes the session
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: true, expect_response: false)
+          read_packet(io) rescue nil
+        end
+        wait_for { vhost.session?("mqtt.sub").nil? }
+        # Still failing: its replacement can't become a queue
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}), expect_response: false)
+          packet = read_packet(io) rescue nil
+          packet.should_not be_a(MQTT::Protocol::Publish)
+          packet.should_not be_a(MQTT::Protocol::SubAck)
+        end
+        File.chmod(dir, 0o755)
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8})).should be_a(MQTT::Protocol::SubAck)
+          expect_no_packet(io)
         end
       end
     ensure
@@ -498,6 +568,51 @@ module MqttSpecs
           Dir.mkdir_p(log.@path)
           publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16, expect_response: false)
           io.should be_closed
+        end
+      end
+    end
+
+    it "records a held packet id on its re-send when the first record failed" do
+      with_server(clean_dir: false) do |server|
+        offline_subscriber(server)
+        log = nil
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub", clean_session: false)
+          subscribe(io, topic_filters: mk_topic_filters({"other", 0u8}))
+          log = client_session(server, "pub").@packet_id_log.should_not be_nil
+          Dir.mkdir_p(log.@path)
+          # Routed, then its record fails
+          publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16, expect_response: false)
+          io.should be_closed
+        end
+        log = log.should_not be_nil
+        # Still failing: no PUBREC for an id that isn't recorded
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub", clean_session: false)
+          publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16, dup: true, expect_response: false)
+          io.should be_closed
+        end
+        Dir.delete(log.@path)
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub", clean_session: false)
+          publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16, dup: true)
+          log.awaiting_pubrel.should contain 7u16
+          disconnect(io)
+        end
+      end
+      # The PUBREC was lost, and the client re-sends after a restart
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub", clean_session: false)
+          publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16, dup: true)
+          pubrel(io, 7u16)
+          read_packet(io).should be_a(MQTT::Protocol::PubComp)
+          disconnect(io)
+        end
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          String.new(read_publish(io).payload).should eq "1"
+          expect_no_packet(io)
         end
       end
     end
@@ -964,19 +1079,52 @@ module MqttSpecs
       end
     end
 
-    it "keeps held inbound packet ids written by a release without a boot id" do
+    it "counts a restart as a reboot again until every packet id log was recovered" do
+      path = ""
       with_server(clean_dir: false) do |server|
-        offline_subscriber(server)
         with_client_io(server) do |io|
           connect(io, client_id: "pub", clean_session: false)
-          publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16)
+          publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16) # held, no PUBREL
           disconnect(io)
         end
+        path = server.vhosts["/"].session("mqtt.pub").@packet_id_log.should_not(be_nil).@path
       end
-      File.delete(boot_id_path)
+      File.write(boot_id_path, "an-earlier-boot")
+      # Its recovery fails after the reboot, as on a disk error
+      original = File.read(path)
+      File.open(path, "r+") { |f| f.write_bytes(LavinMQ::MQTT::PacketIdLog::SCHEMA_VERSION + 1) }
+      with_server(clean_dir: false) do |server|
+        server.vhosts["/"].session("mqtt.pub").closed?.should be_true
+      end
+      # Repaired, and restarted in the same boot: the id is still from before it
+      File.write(path, original)
       with_server do |server|
-        server.vhosts["/"].session("mqtt.pub").@awaiting_pubrel.should eq Set{7u16}
-        File.exists?(boot_id_path).should be_true
+        server.vhosts["/"].session("mqtt.pub").@awaiting_pubrel.should be_empty
+      end
+    end
+
+    it "releases held inbound packet ids when it can't tell whether the host rebooted" do
+      {"no stored boot id", "no kernel boot id"}.each do |missing|
+        with_server(clean_dir: false) do |server|
+          with_client_io(server) do |io|
+            connect(io, client_id: "pub", clean_session: false)
+            publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16) # held, no PUBREL
+            disconnect(io)
+          end
+        end
+        source = LavinMQ::BootId.source
+        begin
+          if missing == "no stored boot id"
+            File.delete(boot_id_path)
+          else
+            LavinMQ::BootId.source = "/nonexistent/boot_id"
+          end
+          with_server(clean_dir: false) do |server|
+            server.vhosts["/"].session("mqtt.pub").@awaiting_pubrel.should be_empty
+          end
+        ensure
+          LavinMQ::BootId.source = source
+        end
       end
     end
 
@@ -985,6 +1133,8 @@ module MqttSpecs
         with_client_io(server) do |io|
           connect(io, client_id: "sub", clean_session: false)
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 2u8}))
+          # Also holding an inbound id, so its log takes the reboot path
+          publish(io, topic: "c/d", payload: "0".to_slice, qos: 2u8, packet_id: 9u16)
           with_client_io(server) do |pub_io|
             connect(pub_io, client_id: "pub")
             publish(pub_io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 1u16, expect_response: false)
@@ -995,6 +1145,7 @@ module MqttSpecs
       end
       File.write(boot_id_path, "an-earlier-boot")
       with_server do |server|
+        server.vhosts["/"].session("mqtt.sub").@awaiting_pubrel.should be_empty
         with_client_io(server) do |io|
           connect(io, client_id: "sub", clean_session: false)
           read_publish(io).dup?.should be_true

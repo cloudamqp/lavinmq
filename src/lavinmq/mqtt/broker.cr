@@ -43,7 +43,7 @@ module LavinMQ
       def initialize(@vhost : VHost)
         @sessions = Sessions.new(@vhost)
         @clients = Hash(String, Client).new
-        @client_locks = Hash(String, ClientLock).new
+        @client_locks = Sync::Exclusive(Hash(String, ClientLock)).new(Hash(String, ClientLock).new, :unchecked)
         @retain_store = RetainStore.new(File.join(@vhost.data_dir, "mqtt_retained_store"), @vhost.replicator, persister: @vhost.persister)
         @exchange = @vhost.mqtt_exchange
       end
@@ -133,19 +133,24 @@ module LavinMQ
       # never shrinks, so the map keeps the capacity of its largest burst.
       private record ClientLock, mutex : Mutex, users : Int32
 
+      # The map is only held to look up and count, never while waiting for
+      # a client's lock
       private def with_client_lock(client_id : String, &)
-        lock = @client_locks[client_id]?
-        lock = lock ? lock.copy_with(users: lock.users + 1) : ClientLock.new(Mutex.new, 1)
-        @client_locks[client_id] = lock
+        lock = @client_locks.lock do |locks|
+          existing = locks[client_id]?
+          locks[client_id] = existing ? existing.copy_with(users: existing.users + 1) : ClientLock.new(Mutex.new, 1)
+        end
         begin
           lock.mutex.synchronize { yield }
         ensure
-          # Re-read: waiters that arrived meanwhile have raised the count.
-          current = @client_locks[client_id]
-          if current.users > 1
-            @client_locks[client_id] = current.copy_with(users: current.users - 1)
-          else
-            @client_locks.delete(client_id)
+          @client_locks.lock do |locks|
+            # Re-read: waiters that arrived meanwhile have raised the count.
+            current = locks[client_id]
+            if current.users > 1
+              locks[client_id] = current.copy_with(users: current.users - 1)
+            else
+              locks.delete(client_id)
+            end
           end
         end
       end

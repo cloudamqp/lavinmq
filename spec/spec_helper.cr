@@ -41,6 +41,11 @@ end
 LavinMQ::Config.instance.data_dir = "/tmp/lavinmq-spec"
 init_config
 
+# One boot for the whole run, also on hosts without a kernel boot id (macOS)
+# Not removed at exit: the specs themselves run in an `at_exit` handler
+LavinMQ::BootId.source = File.join(Dir.tempdir, "lavinmq-spec-boot-id")
+File.write(LavinMQ::BootId.source, "spec-boot")
+
 # Allow creating custom config objects for specs
 module LavinMQ
   class Config

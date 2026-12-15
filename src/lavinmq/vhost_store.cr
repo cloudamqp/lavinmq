@@ -41,7 +41,10 @@ module LavinMQ
     def initialize(@data_dir : String, @users : Auth::UserStore, @replicator : Clustering::Replicator?, @persister : Persister)
       @vhosts = Hash(String, VHost).new
       @save_lock = Mutex.new
-      BootId.load(@data_dir) { |rebooted| load!(rebooted) }
+      BootId.load(@data_dir) do |rebooted|
+        load!(rebooted)
+        @vhosts.each_value.none?(&.recovery_incomplete?)
+      end
     end
 
     def []?(name : String) : VHost?

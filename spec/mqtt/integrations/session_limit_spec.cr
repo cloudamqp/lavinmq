@@ -35,7 +35,7 @@ module MqttSpecs
         end
         vhost.sessions_size.should eq 0
         # A refused registration must not leave its client lock behind.
-        server.mqtt_server.broker("/").@client_locks.should be_empty
+        server.mqtt_server.broker("/").@client_locks.lock(&.empty?).should be_true
       end
     end
 
