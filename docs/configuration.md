@@ -55,7 +55,7 @@ Not every setting takes effect on reload. The log level, TLS certificates, `auth
 | `tcp_send_timeout` | — | — | Int | `15` | Seconds a client may go without reading what the server sends before it's disconnected (must be positive) |
 | `segment_size` | — | — | Int | `8388608` | Message store segment size (bytes, 8MB) |
 | `sync` | `--no-sync` | `LAVINMQ_SYNC` | Bool | `true` | Sync (fsync/msync/syncfs) data to disk before confirming publishes. Disabling leaves durability to the OS (unsafe). See [Publisher Confirms](publisher-confirms.md#durability-and-synchronization) |
-| `syncfs_threshold` | — | — | Int | `64` | Files a publish confirm depends on above which the whole filesystem is synced (syncfs) instead of each file individually |
+| `syncfs_threshold` | — | — | Int | `64` | Files a batch of publish confirms depends on above which the whole filesystem is always synced (syncfs) instead of each file individually. Below it the broker chooses by how much other unwritten data there is, see [Publisher Confirms](publisher-confirms.md#durability-and-synchronization) |
 | `free_disk_min` | — | — | Int | `0` | Minimum free disk space (bytes). Publishing is blocked when free space drops below this value. |
 | `free_disk_warn` | — | — | Int | `0` | Free disk space warning threshold (bytes) |
 | `max_deleted_definitions` | — | — | Int | `8192` | Deleted definitions before compaction |

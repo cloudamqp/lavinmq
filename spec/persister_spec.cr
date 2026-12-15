@@ -160,6 +160,101 @@ describe LavinMQ::Persister do
     end
   end
 
+  describe "with a known amount of dirty data" do
+    # Declares *count* queues bound to a fanout exchange, and syncs what the
+    # declares marked, so each confirmed publish depends on *count* segments
+    fanout = ->(ch : AMQP::Client::Channel, count : Int32) do
+      x = ch.exchange("fanout", "fanout")
+      count.times { |i| ch.queue("fanout#{i}").bind(x.name, "") }
+      x.publish_confirm "first", ""
+      x
+    end
+
+    it "syncs the whole filesystem when little else than the confirmed publishes is dirty" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          x = fanout.call(ch, 3)
+          LavinMQ::Persister.dirty_bytes = 16_i64 * 1024
+          x.publish_confirm "second", ""
+          last_sync(s).syncfs.should be_true
+        end
+      end
+    end
+
+    it "doesn't count the confirmed publishes themselves as other dirty data" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          x = fanout.call(ch, 3)
+          body = "a" * 1024 * 1024
+          LavinMQ::Persister.dirty_bytes = 3_i64 * body.bytesize
+          x.publish_confirm body, ""
+          last_sync(s).syncfs.should be_true
+        end
+      end
+    end
+
+    it "syncs a single file on its own" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("single")
+          q.publish_confirm "first"
+          LavinMQ::Persister.dirty_bytes = 0i64
+          q.publish_confirm "second"
+          last_sync(s).syncfs.should be_false
+        end
+      end
+    end
+
+    it "syncs each file when more is dirty than the saved fsyncs are worth, until enough are saved" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          x = fanout.call(ch, 3)
+          LavinMQ::Persister.dirty_bytes = 1024_i64 * 1024
+          # A syncfs would save two fsyncs a drain, worth 64 KiB each, and
+          # six in the drain that synced the new segments and directories
+          syncfs = Array(Bool).new(13) do
+            x.publish_confirm "m", ""
+            last_sync(s).syncfs
+          end
+          syncfs.should eq [false] * 4 + [true] + [false] * 7 + [true]
+        end
+      end
+    end
+
+    it "never makes the confirms wait for a syncfs of more than 32 MiB of other data" do
+      with_amqp_server do |s|
+        LavinMQ::Config.instance.syncfs_threshold = 1024
+        with_channel(s) do |ch|
+          x = fanout.call(ch, 600) # saves 599 fsyncs a drain, worth 37 MiB
+          LavinMQ::Persister.dirty_bytes = 40_i64 * 1024 * 1024
+          x.publish_confirm "second", ""
+          last_sync(s).syncfs.should be_false
+          LavinMQ::Persister.dirty_bytes = 30_i64 * 1024 * 1024
+          x.publish_confirm "third", ""
+          last_sync(s).syncfs.should be_true
+        end
+      end
+    end
+  end
+
+  it "reads how much is dirty from the kernel" do
+    meminfo = "MemTotal:       16303428 kB\nDirty:               252 kB\nWriteback:             0 kB\n"
+    LavinMQ::FileSystem.parse_dirty(meminfo.to_slice).should eq 252 * 1024
+    LavinMQ::FileSystem.parse_dirty("MemTotal: 1 kB\nDirty: 0 kB\n".to_slice).should eq 0
+    LavinMQ::FileSystem.parse_dirty("MemTotal: 1 kB\nDirty:".to_slice).should be_nil
+    LavinMQ::FileSystem.parse_dirty("MemTotal: 1 kB\n".to_slice).should be_nil
+    LavinMQ::FileSystem.parse_dirty(Bytes.empty).should be_nil
+    {% if flag?(:linux) %}
+      fd = LavinMQ::FileSystem.open_meminfo
+      begin
+        LavinMQ::FileSystem.dirty_bytes(fd).should_not be_nil
+      ensure
+        LibC.close(fd)
+      end
+    {% end %}
+    LavinMQ::FileSystem.dirty_bytes(-1).should be_nil
+  end
+
   it "syncs the whole data dir instead of exiting when it's out of file descriptors" do
     with_datadir do |data_dir|
       persister = LavinMQ::Persister.new(data_dir)

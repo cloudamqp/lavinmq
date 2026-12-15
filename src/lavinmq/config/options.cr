@@ -311,7 +311,9 @@ module LavinMQ
       property? sync : Bool = true
 
       # Syncing each file costs a device flush, while syncfs also writes out
-      # every other dirty page on the filesystem (e.g. ack files)
+      # every other dirty page on the filesystem (e.g. ack files). Above this
+      # many files a drain always uses syncfs, below it the persister
+      # decides by how much else is dirty (see Persister#syncfs_cheaper?)
       @[IniOpt(section: "main")]
       property syncfs_threshold : Int32 = 64 # files
 

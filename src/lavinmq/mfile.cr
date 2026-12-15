@@ -19,7 +19,7 @@ end
 # not `size` large, only on graceful close is the file truncated to its `size`.
 # The file does not expand further than initial `capacity`, unless manually expanded.
 class MFile < IO
-  private PAGE_SIZE = LibC.sysconf(LibC::SC_PAGESIZE)
+  PAGE_SIZE = LibC.sysconf(LibC::SC_PAGESIZE)
 
   # One PTE page table maps PAGE_SIZE / sizeof(pte_t) entries, 8 bytes each on
   # 64-bit: 2 MiB with 4K pages, 512 MiB with 64K pages.

@@ -25,6 +25,48 @@ module LavinMQ
       {% end %}
     end
 
+    # Opens the kernel's memory statistics for `dirty_bytes`, -1 where there
+    # are none
+    def self.open_meminfo : Int32
+      {% if flag?(:linux) %}
+        LibC.open("/proc/meminfo", LibC::O_RDONLY | LibC::O_CLOEXEC)
+      {% else %}
+        -1
+      {% end %}
+    end
+
+    # How much written data the kernel hasn't written to disk yet, on all
+    # filesystems, or nil if it can't tell. Read with one syscall and without
+    # allocating, it's called for every drain of the persister.
+    def self.dirty_bytes(meminfo_fd : Int32) : Int64?
+      return if meminfo_fd < 0
+      buf = uninitialized UInt8[4096]
+      len = LibC.pread(meminfo_fd, buf.to_unsafe, buf.size, 0)
+      return if len <= 0
+      parse_dirty(buf.to_slice[0, len])
+    end
+
+    # The value of the "Dirty:     252 kB" line of /proc/meminfo, in bytes
+    def self.parse_dirty(meminfo : Bytes) : Int64?
+      key = "\nDirty:".to_slice
+      (0..meminfo.size - key.size).each do |start|
+        next unless meminfo[start, key.size] == key
+        kb = 0i64
+        digits = 0
+        (start + key.size...meminfo.size).each do |i|
+          case byte = meminfo[i]
+          when 0x20 then next if digits.zero?
+          when 0x30..0x39
+            kb = kb * 10 + (byte - 0x30)
+            digits += 1
+            next
+          end
+          break
+        end
+        return digits.zero? ? nil : kb * 1024
+      end
+    end
+
     def self.fsync_dir(path : String) : Nil
       return unless Config.instance.sync?
       File.open(path, &.fsync)
