@@ -53,7 +53,7 @@ module LavinMQ
       # Reuse the original packet id for redeliveries. Otherwise allocate a new one.
       # Returns {packet_id, reusing_packet_id}, or nil if the window is full
       # or all ids are in use.
-      def book(sp : SegmentPosition, qos : UInt8, max_in_window : Int) : {UInt16, Bool}?
+      def reserve(sp : SegmentPosition, qos : UInt8, max_in_window : Int) : {UInt16, Bool}?
         return if @in_window >= max_in_window
         awaiting = qos == 1u8 ? State::AwaitingPubAck : State::AwaitingPubRec
         if !@resend.empty? && (id = @resend.delete(sp))
@@ -67,15 +67,15 @@ module LavinMQ
       end
 
       # Whether `id` still names this delivery of `sp`
-      def booked?(id : UInt16, sp : SegmentPosition) : Bool
+      def reserved?(id : UInt16, sp : SegmentPosition) : Bool
         entry = @entries[id]?
         !entry.nil? && entry.state.in_window? && entry.sp == sp
       end
 
       # Keep the id for the next delivery attempt. Return false if a reconnect
       # or acknowledgement already changed the reservation.
-      def unsend(id : UInt16, sp : SegmentPosition) : Bool
-        return false unless booked?(id, sp)
+      def rollback_delivery(id : UInt16, sp : SegmentPosition) : Bool
+        return false unless reserved?(id, sp)
         to_resend(id, sp)
         true
       end

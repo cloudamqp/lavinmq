@@ -454,7 +454,7 @@ module MqttSpecs
           pointerof(ids.@last_id).value = free
           (1u16..UInt16::MAX).each { |id| ids.unknown_pubrec(id) unless id == free }
           sp = LavinMQ::SegmentPosition.new(1u32, 4u32, 10u32)
-          ids.book(sp, 1u8, UInt16::MAX).should eq({free, false})
+          ids.reserve(sp, 1u8, UInt16::MAX).should eq({free, false})
           # Nothing to requeue for the planted ids on disconnect
           ids.clear
           ids.delete(free)

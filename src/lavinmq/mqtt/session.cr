@@ -184,7 +184,7 @@ module LavinMQ
             after_reboot: @vhost.loading_after_reboot?)
           @awaiting_pubrel.concat(log.awaiting_pubrel)
         end
-        restore_publish_sent
+        restore_outbound_deliveries
         ensure_deliver_loop unless message_count.zero?
       rescue ex
         @log.error(exception: ex) { "Failed to load session, closing it" }
@@ -260,7 +260,7 @@ module LavinMQ
       # Restore outstanding QoS 2 deliveries after a restart. Resend each
       # message with its original id. If the message is already gone,
       # resend only PUBREL. [MQTT-4.4.0-1]
-      private def restore_publish_sent : Nil
+      private def restore_outbound_deliveries : Nil
         log = @packet_id_log || return
         @msg_store_lock.synchronize do
           log.publish_sent.each do |id, sp|
@@ -388,7 +388,7 @@ module LavinMQ
             client.flush
             next @paused.when_false.receive?
           end
-          get_packet do |pub_packet, bytesize|
+          deliver_batch do |pub_packet, bytesize|
             client.send(pub_packet, flush: false)
             # Per message, also within a QoS 2 batch
             if (delivered_bytes &+= bytesize) > Config.instance.yield_each_delivered_bytes
@@ -654,30 +654,30 @@ module LavinMQ
       # Reserve the whole batch under the store lock so a reconnect sees
       # either all of it or none of it. Keep each segment leased through the
       # send because closing the session can unmap it while the socket blocks.
-      private def get_packet(& : Protocol::Publish, UInt32 -> Nil) : Nil
+      private def deliver_batch(& : Protocol::Publish, UInt32 -> Nil) : Nil
         raise ClosedError.new if closed?
         batch = @batch
         sent = 0
         begin
-          @msg_store_lock.synchronize { take_batch(batch) }
+          @msg_store_lock.synchronize { prepare_batch(batch) }
           return if batch.empty?
           # One confirmation covers all the packet ids in a durable QoS 2 batch.
-          waited = recorded?(batch.first[0])
-          if waited && !wait_until_durable
+          requires_sync = requires_durability?(batch.first[0])
+          if requires_sync && !wait_until_durable
             # Requeue under the recorded ids so a restart can retry the batch.
             @persister_stopped = true
             rollback(batch, 0)
             return
           end
-          batch.each do |(env, id, original)|
+          batch.each do |(env, id, reusing_packet_id)|
             sp = env.segment_position
             # A reconnect may have requeued this delivery while we waited
             # for persistence or sent an earlier message in the batch.
-            if waited && id && !@msg_store_lock.synchronize { @packet_ids.booked?(id, sp) }
+            if requires_sync && id && !@msg_store_lock.synchronize { @packet_ids.reserved?(id, sp) }
               sent += 1
               next
             end
-            yield build_packet(env, id, original), sp.bytesize
+            yield build_packet(env, id, reusing_packet_id), sp.bytesize
             sent += 1
             count_delivery(env, id)
             delete_message(sp) unless id
@@ -698,7 +698,7 @@ module LavinMQ
 
       # Take one message under the store lock. For durable QoS 2, reserve
       # and log up to MAX_QOS2_BATCH consecutive deliveries in total.
-      private def take_batch(batch) : Nil
+      private def prepare_batch(batch) : Nil
         env = msg_store.shift_leased? || return
         qos = delivery_qos(env)
         if qos.zero?
@@ -706,32 +706,32 @@ module LavinMQ
           return
         end
         sp = env.segment_position
-        id, original = book(sp, qos) || begin
+        id, reusing_packet_id = reserve(sp, qos) || begin
           env.release
           requeue_without_packet_id(sp)
           return
         end
-        batch << {env, id, original}
-        if recorded?(env)
+        batch << {env, id, reusing_packet_id}
+        if requires_durability?(env)
           loop do
             log_packet_id &.publish_sent(id, sp)
             break if batch.size >= MAX_QOS2_BATCH
             # Reserve before shifting. Requeueing a message for lack of an
             # id would incorrectly mark its first delivery as a retry.
             next_env = msg_store.first?
-            break unless next_env && recorded?(next_env)
+            break unless next_env && requires_durability?(next_env)
             sp = next_env.segment_position
-            id, original = book(sp, 2u8) || break
+            id, reusing_packet_id = reserve(sp, 2u8) || break
             # `first?` and `shift?` read the same message under the lock
             env = msg_store.shift_leased?.not_nil! # ameba:disable Lint/NotNil
-            batch << {env, id, original}
+            batch << {env, id, reusing_packet_id}
           end
         end
         refresh_capacity
       end
 
       # Only durable QoS 2 deliveries need a packet id log entry before sending.
-      private def recorded?(env : Envelope) : Bool
+      private def requires_durability?(env : Envelope) : Bool
         !@packet_id_log.nil? && delivery_qos(env) == 2u8
       end
 
@@ -742,12 +742,12 @@ module LavinMQ
       end
 
       # Under the lock
-      private def book(sp : SegmentPosition, qos : UInt8) : {UInt16, Bool}?
-        booked = @packet_ids.book(sp, qos, Config.instance.max_inflight_messages) || return
+      private def reserve(sp : SegmentPosition, qos : UInt8) : {UInt16, Bool}?
+        reservation = @packet_ids.reserve(sp, qos, Config.instance.max_inflight_messages) || return
         @packet_ids_exhausted = false
         @unacked_count.add(1, :relaxed)
         @unacked_bytesize.add(sp.bytesize, :relaxed)
-        booked
+        reservation
       end
 
       # Requeue unsent messages and preserve their packet ids. [MQTT-4.4.0-1]
@@ -759,7 +759,7 @@ module LavinMQ
           batch.each(start: from, count: batch.size - from) do |(env, id, _)|
             sp = env.segment_position
             if id
-              next unless @packet_ids.unsend(id, sp)
+              next unless @packet_ids.rollback_delivery(id, sp)
               @unacked_count.sub(1, :relaxed)
               @unacked_bytesize.sub(sp.bytesize, :relaxed)
             end

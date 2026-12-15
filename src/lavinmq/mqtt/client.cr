@@ -205,13 +205,13 @@ module LavinMQ
         end
 
         case packet
-        when Protocol::Publish     then recieve_publish(packet)
-        when Protocol::PubAck      then recieve_puback(packet)
-        when Protocol::PubRec      then recieve_pubrec(packet)
-        when Protocol::PubRel      then recieve_pubrel(packet)
-        when Protocol::PubComp     then recieve_pubcomp(packet)
-        when Protocol::Subscribe   then recieve_subscribe(packet)
-        when Protocol::Unsubscribe then recieve_unsubscribe(packet)
+        when Protocol::Publish     then receive_publish(packet)
+        when Protocol::PubAck      then receive_puback(packet)
+        when Protocol::PubRec      then receive_pubrec(packet)
+        when Protocol::PubRel      then receive_pubrel(packet)
+        when Protocol::PubComp     then receive_pubcomp(packet)
+        when Protocol::Subscribe   then receive_subscribe(packet)
+        when Protocol::Unsubscribe then receive_unsubscribe(packet)
         when Protocol::PingReq     then receive_pingreq(packet)
         when Protocol::Disconnect  then return packet
         else                            raise "received unexpected packet: #{packet}"
@@ -252,7 +252,7 @@ module LavinMQ
         send Protocol::PingResp.new
       end
 
-      def recieve_publish(packet : Protocol::Publish)
+      def receive_publish(packet : Protocol::Publish)
         if Config.instance.mqtt_permission_check_enabled? && !user.can_write?(@broker.vhost.name, EXCHANGE)
           Log.debug { "Access refused: user '#{user.name}' does not have permissions" }
           disconnect
@@ -261,7 +261,7 @@ module LavinMQ
         packet_id = packet.packet_id
         # A topic denial acks and drops, it never closes the connection. QoS 2
         # takes a PUBREC, and the PUBREL that follows is answered by
-        # `recieve_pubrel` like any unknown id.
+        # `receive_pubrel` like any unknown id.
         unless @broker.permission_service.can_write?(@permission_context, packet.topic)
           Log.debug { "Publish refused: no topic permission rule allows user '#{@user.name}' (client '#{@client_id}') to write topic '#{packet.topic}'" }
           # Queued like the others, so acknowledgements leave in publish order
@@ -271,7 +271,7 @@ module LavinMQ
           return
         end
         if packet.qos == 2 && packet_id
-          recieve_qos2_publish(packet, packet_id)
+          receive_qos2_publish(packet, packet_id)
           return
         end
         unless @broker.publish(packet, @publish_context)
@@ -372,7 +372,7 @@ module LavinMQ
       # log the id before queuing PUBREC. The persister confirms both writes
       # together. A repeated id only needs another PUBREC. The DUP flag alone
       # cannot tell us whether we saw the first PUBLISH (MQTT 3.3.1.1, Figure 4.3).
-      private def recieve_qos2_publish(packet : Protocol::Publish, packet_id : UInt16)
+      private def receive_qos2_publish(packet : Protocol::Publish, packet_id : UInt16)
         # A durable session needs a queue to recover its packet ids on restart.
         # If registration fails we must disconnect. [MQTT-3.3.5-2]
         @broker.register_session(@session) if @session.durable? && !@session.registered?
@@ -400,15 +400,15 @@ module LavinMQ
         queue_ack(PendingAck::PacketType::PubRec, packet_id)
       end
 
-      def recieve_pubrec(packet : Protocol::PubRec)
+      def receive_pubrec(packet : Protocol::PubRec)
         vhost.event_tick(EventType::ClientAck) if @session.pubrec(packet)
       end
 
-      def recieve_pubcomp(packet : Protocol::PubComp)
+      def receive_pubcomp(packet : Protocol::PubComp)
         @session.pubcomp(packet)
       end
 
-      def recieve_pubrel(packet : Protocol::PubRel)
+      def receive_pubrel(packet : Protocol::PubRel)
         id = packet.packet_id
         unless @session.pubrel_received(id)
           # PUBCOMP is the only answer that lets the client release the id, and
@@ -419,12 +419,12 @@ module LavinMQ
         queue_ack(PendingAck::PacketType::PubComp, id)
       end
 
-      def recieve_puback(packet : Protocol::PubAck)
+      def receive_puback(packet : Protocol::PubAck)
         @session.puback(packet)
         vhost.event_tick(EventType::ClientAck)
       end
 
-      def recieve_subscribe(packet : Protocol::Subscribe)
+      def receive_subscribe(packet : Protocol::Subscribe)
         if Config.instance.mqtt_permission_check_enabled?
           unless user.can_read?(@broker.vhost.name, EXCHANGE) && user.can_write?(@broker.vhost.name, "mqtt.#{client_id}")
             Log.debug { "Access refused: user '#{user.name}' does not have permissions" }
@@ -439,7 +439,7 @@ module LavinMQ
         send(Protocol::SubAck.new(qos, packet.packet_id))
       end
 
-      def recieve_unsubscribe(packet : Protocol::Unsubscribe)
+      def receive_unsubscribe(packet : Protocol::Unsubscribe)
         @broker.unsubscribe(self, packet.topics)
         send(Protocol::UnsubAck.new(packet.packet_id))
       end
