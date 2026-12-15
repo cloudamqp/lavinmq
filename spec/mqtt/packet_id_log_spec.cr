@@ -187,7 +187,7 @@ describe LavinMQ::MQTT::PacketIdLog do
     with_log_path do |path|
       log = PacketIdLog.new(path, nil, nil)
       capacities = [] of Int64
-      # Enough records to fill MIN_CAPACITY, doubling to MAX_CAPACITY, twice
+      # Fast enough to grow to MAX_CAPACITY, and enough records to fill it twice
       (PacketIdLog::MAX_CAPACITY // PacketIdLog::RECORD_SIZE * 2).times do |i|
         id = (1 + i % 50).to_u16
         i.even? ? log.publish_received(id) : log.pubrel_received(id)
@@ -198,6 +198,32 @@ describe LavinMQ::MQTT::PacketIdLog do
       capacities.last.should eq PacketIdLog::MAX_CAPACITY
       capacities.max.should eq PacketIdLog::MAX_CAPACITY
       log.close
+    end
+  end
+
+  describe ".next_capacity" do
+    min = PacketIdLog::MIN_CAPACITY
+    max = PacketIdLog::MAX_CAPACITY
+    interval = PacketIdLog::COMPACTION_INTERVAL
+
+    it "keeps a slow log at MIN_CAPACITY" do
+      PacketIdLog.next_capacity(min, interval * 2).should eq min
+    end
+
+    # 1600 bytes/s, which the old one-second doubling never grew
+    it "grows a moderate-rate log to fill in about COMPACTION_INTERVAL" do
+      capacity = PacketIdLog.next_capacity(min, (min // 1600).seconds)
+      capacity.should be >= 1600 * interval.total_seconds
+      capacity.should be < 2 * 1600 * interval.total_seconds
+    end
+
+    it "caps a fast log at MAX_CAPACITY" do
+      PacketIdLog.next_capacity(min, 1.millisecond).should eq max
+      PacketIdLog.next_capacity(min, Time::Span.zero).should eq max
+    end
+
+    it "shrinks a log whose rate dropped" do
+      PacketIdLog.next_capacity(max, interval * 64).should eq min
     end
   end
 

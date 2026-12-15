@@ -27,10 +27,11 @@ module LavinMQ
       # Capacity of a new file, and the floor of a compacted one. A page
       # multiple, and room for a few thousand records between compactions.
       MIN_CAPACITY = 16 * 1024
-      # A log that fills within a second of its last compaction doubles its
-      # capacity, up to this, so a busy session rarely pays the compaction's
-      # fsyncs and an idle one keeps few written pages mapped
       MAX_CAPACITY = 1024 * 1024
+      # A compacted log is sized to fill in about this long at the rate the
+      # old one filled, so the compactions' fsyncs scale with the rate summed
+      # over all sessions, not with the number of sessions
+      COMPACTION_INTERVAL = 60.seconds
 
       enum State : UInt8
         PublishReceived = 1 # inbound, held until PUBREL
@@ -49,6 +50,7 @@ module LavinMQ
       @closed = false
       @capacity = MIN_CAPACITY
       @compacted_at : Time::Instant? = nil
+      @compacted_size = 0i64
 
       # Without `read_file`, a file at `path` is not read, and the first append
       # replaces it with the empty live view
@@ -177,12 +179,15 @@ module LavinMQ
         FileSystem.mkdir_p(File.dirname(@path)) unless @mfile
         File.delete?(tmp_path)
         now = RoughTime.instant
-        busy = @compacted_at.try { |at| now - at < 1.second }
-        @capacity = busy ? Math.min(@capacity * 2, MAX_CAPACITY) : MIN_CAPACITY
+        @capacity = MIN_CAPACITY
+        if (old = @mfile) && (at = @compacted_at)
+          @capacity = self.class.next_capacity(old.size - @compacted_size, now - at)
+        end
         @compacted_at = now
         mfile = map(tmp_path, Math.max(@capacity, 2 * live + PUBLISH_SENT_SIZE))
         begin
           write_live(mfile)
+          @compacted_size = mfile.size
           FileSystem.durable_rename(mfile, @path)
         rescue ex
           if mfile.path == @path
@@ -196,6 +201,14 @@ module LavinMQ
           raise ex
         end
         adopt(mfile)
+      end
+
+      # Power of two, so a steady rate settles on one capacity
+      def self.next_capacity(appended : Int, elapsed : Time::Span) : Int32
+        return MAX_CAPACITY if elapsed <= Time::Span.zero
+        wanted = appended * (COMPACTION_INTERVAL / elapsed)
+        return MAX_CAPACITY if wanted >= MAX_CAPACITY
+        Math.pw2ceil(Math.max(wanted.to_i, MIN_CAPACITY))
       end
 
       private def adopt(mfile : MFile) : MFile

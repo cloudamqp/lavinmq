@@ -299,15 +299,19 @@ module LavinMQ
       # The ack writer waits for persistence so callers can keep processing
       # packets. Once the read loop exits, no one can stop a new writer.
       # The session resends outstanding PUBRELs on the next connection.
+      # One hold, as other fibers call it too: confirming a seq releases every
+      # lower one, so acks must reach the persister in seq order.
       def queue_ack(type : PendingAck::PacketType, packet_id : UInt16) : Nil
-        return if @read_loop_done
-        unless @ack_mailbox
-          mailbox = @ack_mailbox = ::Channel(UInt64).new(1)
-          spawn ack_writer(mailbox), name: "MQTT client #{@client_id} ack writer"
+        @pending_acks.lock do |pending|
+          next if @read_loop_done
+          unless @ack_mailbox
+            mailbox = @ack_mailbox = ::Channel(UInt64).new(1)
+            spawn ack_writer(mailbox), name: "MQTT client #{@client_id} ack writer"
+          end
+          seq = @ack_seq &+= 1
+          pending.push(PendingAck.new(seq, type, packet_id))
+          enqueue_ack(seq)
         end
-        seq = @ack_seq &+= 1
-        @pending_acks.lock &.push(PendingAck.new(seq, type, packet_id))
-        enqueue_ack(seq)
       end
 
       # A stopped persister never confirms, so the writer would wait forever
@@ -348,8 +352,10 @@ module LavinMQ
       # The writer only uses this connection's socket. After a takeover the
       # client retries its packets and the session resends outstanding PUBRELs.
       private def stop_ack_writer : Nil
-        @read_loop_done = true
-        @ack_mailbox.try &.close
+        @pending_acks.lock do
+          @read_loop_done = true
+          @ack_mailbox.try &.close
+        end
       end
 
       private def ack_packet(pending : PendingAck) : Protocol::Packet
