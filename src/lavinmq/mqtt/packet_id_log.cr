@@ -197,6 +197,7 @@ module LavinMQ
       # tail, and nothing was acted on before its record was durable. After a
       # crash the file is capacity-sized, so the scan stops at the zero tail.
       private def load : Nil
+        check_schema_version
         mfile = map(@path, MIN_CAPACITY)
         @mfile = mfile
         valid = scan(mfile.to_slice)
@@ -211,14 +212,26 @@ module LavinMQ
         end
       end
 
+      # A version we don't know holds ids we can't read, e.g. after a
+      # downgrade. Recreating would drop them silently, so the session fails
+      # to load instead, and the file is left as it is. Read before the file
+      # is mapped, which would grow it.
+      private def check_schema_version : Nil
+        version = File.open(@path) do |f|
+          f.read_bytes(UInt32, IO::ByteFormat::LittleEndian) rescue 0u32
+        end
+        return if version.zero? || version == SCHEMA_VERSION
+        raise Error.new("#{@path}: unknown schema version #{version}")
+      rescue ex : IO::Error
+        raise Error.new("#{@path}: #{ex.message}", cause: ex)
+      end
+
       # Returns the end of the last whole record, or nil for an unusable header
       private def scan(bytes : Bytes) : Int32?
         return if bytes.size < HEADER_SIZE
         version = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[0, HEADER_SIZE])
-        unless version == SCHEMA_VERSION
-          Log.warn { "#{@path}: unknown schema version #{version}, recreating" } unless version.zero?
-          return
-        end
+        # Zero: a file whose header never became durable
+        return unless version == SCHEMA_VERSION
         pos = HEADER_SIZE
         while pos < bytes.size
           state = State.from_value?(bytes[pos]) || break

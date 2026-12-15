@@ -382,6 +382,78 @@ module MqttSpecs
       end
     end
 
+    it "closes a session whose packet id log has an unknown schema version, keeping the log" do
+      path = ""
+      with_server(clean_dir: false) do |server|
+        offline_subscriber(server)
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub", clean_session: false)
+          publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16)
+          disconnect(io)
+        end
+        path = server.vhosts["/"].session("mqtt.pub").@packet_id_log.should_not(be_nil).@path
+      end
+      # As a newer version would write it
+      File.open(path, "r+") { |f| f.write_bytes(LavinMQ::MQTT::PacketIdLog::SCHEMA_VERSION + 1) }
+      before = File.read(path)
+      with_server do |server|
+        server.vhosts["/"].session("mqtt.pub").closed?.should be_true
+        File.read(path).should eq before
+      end
+    end
+
+    it "removes a session from the definitions when removing its files fails" do
+      dir = ""
+      with_server do |server|
+        vhost = server.vhosts["/"]
+        # A publish-only session: a packet id log and no message store
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub", clean_session: false)
+          publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16)
+          disconnect(io)
+        end
+        dir = vhost.session("mqtt.pub").@data_dir
+        # Its files can't be unlinked, as on a disk error
+        File.chmod(dir, 0o555)
+        # A clean CONNECT deletes the session
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub", clean_session: true, expect_response: false)
+          read_packet(io) rescue nil
+        end
+        wait_for { vhost.session?("mqtt.pub").nil? }
+        File.chmod(dir, 0o755)
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub", clean_session: false)
+          suback = subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8})).as(MQTT::Protocol::SubAck)
+          suback.return_codes.should eq [MQTT::Protocol::SubAck::ReturnCode::QoS1]
+        end
+      end
+    ensure
+      dir.try { |d| File.chmod(d, 0o755) if Dir.exists?(d) }
+    end
+
+    it "pauses the session, keeping the subscriber connected, when an outbound packet id cannot be recorded" do
+      with_server do |server|
+        offline_subscriber(server, qos: 2u8)
+        session = server.vhosts["/"].session("mqtt.sub")
+        log = session.@packet_id_log.should_not be_nil
+        with_client_io(server) do |pub_io|
+          connect(pub_io, client_id: "pub")
+          publish(pub_io, topic: "a/b", qos: 2u8, packet_id: 1u16, expect_response: false)
+          pingpong(pub_io)
+        end
+        # Makes the next append raise, as a disk error would
+        pointerof(log.@closed).value = true
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          wait_for { session.state.paused? }
+          expect_no_packet(io)
+          io.should_not be_closed
+          session.message_count.should eq 1
+        end
+      end
+    end
+
     it "fails a session whose message store can't be loaded, owing no PUBREL" do
       dir = ""
       with_server(clean_dir: false) do |server|

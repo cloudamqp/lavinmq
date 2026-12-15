@@ -211,6 +211,8 @@ module LavinMQ
       private def close_unloaded : Nil
         if (replicator = @replicator) && Dir.exists?(@data_dir)
           Dir.each_child(@data_dir) do |name|
+            # Left by a crash mid-write; never read, so not replicated
+            next if name.ends_with?(".tmp")
             path = File.join(@data_dir, name)
             replicator.register_file(path) if File.file?(path)
           end
@@ -352,13 +354,19 @@ module LavinMQ
           # One that never became a queue wrote nothing, and its directory can
           # belong to a queue imported under the same name since
           return true unless @registered
-          @msg_store_lock.synchronize do
-            @msg_store.try &.delete
+          begin
+            @msg_store_lock.synchronize do
+              @msg_store.try &.delete
+            end
+            @packet_id_log.try &.delete
+            # A session without a store can still have a directory, for its
+            # packet_ids.log
+            FileUtils.rm_rf(@data_dir)
+          rescue ex
+            # Left in the definitions, the name could not be registered again
+            # until a restart. What is left on disk is removed when it is.
+            @log.error(exception: ex) { "Failed to delete session files" }
           end
-          @packet_id_log.try &.delete
-          # A session without a store can still have a directory, for its
-          # packet_ids.log
-          FileUtils.rm_rf(@data_dir)
           # Every file registered under it, also those `close_unloaded`
           # registered: a stale packet_ids.log left on a follower would be
           # loaded by a new session with this name after a failover. Under the
@@ -427,6 +435,9 @@ module LavinMQ
         rescue ex : MessageStore::Error
           # The client stays connected: it would only reconnect to the same store
           pause_on_store_error(ex)
+        rescue ex : PacketIdLog::Error
+          # As for the store: a reconnect fails the same way
+          pause_on_store_error(ex)
         rescue ex
           @log.error(exception: ex) { "Failed to deliver message in deliver_loop" }
           if client
@@ -441,7 +452,7 @@ module LavinMQ
       # #resume! tries again, unless the store has data it can't read: then the
       # session has to be deleted. Like a queue's, this pause isn't kept over a
       # restart of the broker.
-      private def pause_on_store_error(ex : MessageStore::Error) : Nil
+      private def pause_on_store_error(ex : MessageStore::Error | PacketIdLog::Error) : Nil
         @store_errors.add(1, :release)
         failed = store_failed?
         log_error = @state_lock.synchronize do
