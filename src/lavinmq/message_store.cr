@@ -304,6 +304,12 @@ module LavinMQ
       end
     end
 
+    # Called after shifting a ready message for removal. MQTT sessions
+    # restore it on failure so a pending delivery keeps its packet id.
+    protected def delete_ready(env : Envelope) : Nil
+      delete(env.segment_position)
+    end
+
     # Deletes all "ready" messages (not unacked)
     def purge(max_count : Int = UInt32::MAX) : UInt32
       purge(max_count) { }
@@ -315,7 +321,7 @@ module LavinMQ
       count = 0u32
       while count < max_count && (env = shift?)
         sp = env.segment_position
-        delete(sp)
+        delete_ready(env)
         yield sp
         count += 1
         break if count >= max_count

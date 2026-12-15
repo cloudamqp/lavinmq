@@ -1059,9 +1059,9 @@ module LavinMQ
       # Under the store lock, delete the message before queuing PUBREL.
       # Otherwise the subscriber could release an id while we still have
       # the message on disk.
-      private def drop_message(sp : SegmentPosition) : Nil
-        msg_store.delete(sp)
-        dropped(sp)
+      private def drop_message(env : Envelope) : Nil
+        msg_store.delete_ready(env)
+        dropped(env.segment_position)
       end
 
       # After the delete of `sp`, see `drop_message`
@@ -1083,7 +1083,7 @@ module LavinMQ
           @msg_store_lock.synchronize do
             while store.size > ml
               env = store.shift? || break
-              drop_message(env.segment_position)
+              drop_message(env)
             end
           end
         end
@@ -1091,7 +1091,7 @@ module LavinMQ
           @msg_store_lock.synchronize do
             while store.bytesize > mlb
               env = store.shift? || break
-              drop_message(env.segment_position)
+              drop_message(env)
             end
           end
         end

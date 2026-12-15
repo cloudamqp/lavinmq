@@ -532,7 +532,7 @@ module MqttSpecs
       LavinMQ::Config.instance.segment_size = segment_size if segment_size
     end
 
-    it "owes no PUBREL for a dropped message whose delete fails" do
+    it "redelivers the original message and id after a failed purge" do
       with_server do |server|
         packet_id = 0u16
         with_client_io(server) do |io|
@@ -546,10 +546,81 @@ module MqttSpecs
         # Requeued on detach, owing a re-send under its original id
         session.@packet_ids[packet_id].should_not(be_nil).state.resend_qos2?.should be_true
         store.raise_store_error_on_delete = true
-        expect_raises(Exception) { session.purge }
+        bytes = store.bytesize
+        expect_raises(LavinMQ::MessageStore::Error) { session.purge }
         store.raise_store_error_on_delete = false
+        session.message_count.should eq 1
+        store.bytesize.should eq bytes
         session.@packet_ids.in_window.should eq 0
         session.@packet_ids[packet_id].should_not(be_nil).state.resend_qos2?.should be_true
+        session.resume!
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          resent = read_publish(io)
+          resent.packet_id.should eq packet_id
+          resent.dup?.should be_true
+          pubrec(io, packet_id)
+          read_packet(io).as(MQTT::Protocol::PubRel).packet_id.should eq packet_id
+          pubcomp(io, packet_id)
+          expect_no_packet(io)
+        end
+      end
+    end
+
+    it "keeps the first delivery unmarked after a failed purge" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub")
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2u8}))
+          session = server.vhosts["/"].session("mqtt.sub")
+          session.pause!
+          publish_two_qos2(server, "a/b")
+          store = session.@msg_store.should_not be_nil
+          store.raise_store_error_on_delete = true
+          expect_raises(LavinMQ::MessageStore::Error) { session.purge }
+          store.raise_store_error_on_delete = false
+          session.resume!
+          first = read_publish(io)
+          first.payload.should eq "0".to_slice
+          first.dup?.should be_false
+          read_publish(io).payload.should eq "1".to_slice
+        end
+      end
+    end
+
+    {"max-length", "max-length-bytes"}.each do |limit|
+      it "retries a failed #{limit} drop and sends PUBREL only after the delete is durable" do
+        with_server do |server|
+          id = 0u16
+          with_client_io(server) do |io|
+            connect(io, client_id: "sub", clean_session: false)
+            id = deliver_qos2(server, io).packet_id.should_not be_nil
+            disconnect(io)
+          end
+          vhost = server.vhosts["/"]
+          session = vhost.session("mqtt.sub")
+          wait_for { session.client.nil? }
+          store = session.@msg_store.should_not be_nil
+          store.raise_store_error_on_delete = true
+          vhost.add_policy("ml", "^mqtt[.]sub$", "queues", {limit => JSON::Any.new(0_i64)}, 0i8)
+          wait_for { session.state.paused? }
+          session.message_count.should eq 1
+          with_client_io(server) do |io|
+            connect(io, client_id: "sub", clean_session: false)
+            pingpong(io)
+            store.raise_store_error_on_delete = false
+            with_drain_held do |gate|
+              session.resume!
+              session.message_count.should eq 0
+              expect_no_packet(io)
+              release_drain(gate)
+              read_packet(io).as(MQTT::Protocol::PubRel).packet_id.should eq id
+            end
+            pubcomp(io, id)
+            pingpong(io)
+            session.@packet_ids.in_window.should eq 0
+          end
+        end
       end
     end
 

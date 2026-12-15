@@ -10,6 +10,26 @@ module LavinMQ
         shift?.try &.lease
       end
 
+      # A purge or queue limit has already shifted this message. Restore
+      # its position and accounting if the ack could not be written.
+      protected def delete_ready(env : Envelope) : Nil
+        super
+      rescue ex : MessageStore::Error
+        raise ex if ex.is_a?(MessageStore::PartialDeleteError)
+        sp = env.segment_position
+        if env.redelivered
+          requeue(sp)
+        else
+          # The store lock covers the shift and delete. Rewind the read
+          # cursor so the first delivery won't be marked as a duplicate.
+          @rfile.pos = sp.position
+          @bytesize += sp.bytesize
+          @size += 1
+          @empty.set(false) if @size == 1
+        end
+        raise ex
+      end
+
       # Whether `sp` is still a message in this store. Positions are never
       # reused, so a missing one is a deleted one. Only exact at load: a
       # delete after that is not reflected in `@deleted`.

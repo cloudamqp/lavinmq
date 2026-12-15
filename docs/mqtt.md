@@ -110,6 +110,10 @@ A session can be paused and resumed like a [queue](queues.md#queue-states), thro
 
 A session whose message store fails is handled like a [queue's](queues.md#message-store-errors). After a temporary error it's paused, with the `paused_reason` `store_error`: fix the cause and resume it. If its message data can't be read, its state is `failed` and a resume is refused. Messages routed to a failed session are dropped, and their publishers still get a PUBACK. [Delete the session](#deleting-a-session) to recover.
 
+If the broker cannot record a deletion at PUBREC, resuming the session retries the deletion before sending PUBREL. If a purge or queue limit encounters the same error, the message stays in the queue. Resume the session to enforce the limit again or retry the purge.
+
+If replication or segment cleanup fails after the broker has written the acknowledgement, it closes the affected session to avoid recording the same deletion twice. Fix the underlying problem and restart the broker to recover the persistent session.
+
 ### Downgrading
 
 LavinMQ versions without QoS 2 support close the connection on a PUBREL. A persistent client in the middle of a QoS 2 publish re-sends its PUBREL on every reconnect [MQTT-4.4.0-1], so it is disconnected, and its Will published, each time. Before downgrading after clients used QoS 2, delete their persistent sessions, or have those clients connect once with `clean_session=true`. Those versions deliver messages stored for a QoS 2 subscription at QoS 1.
