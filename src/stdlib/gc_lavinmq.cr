@@ -787,11 +787,16 @@ module LavinGC
 
   # Frees a large object now. Small ones are left to the next collection.
   def self.free(pointer : Void*) : Nil
-    found = find(pointer.address)
-    return unless found
-    block, start, _ = found
-    return unless @@kinds[block] == K_LARGE && pointer.address == start
+    start = pointer.address
+    offset = start &- @@heap_start
+    # Large objects always start on a block boundary.
+    return unless offset & (BLOCK_SIZE - 1) == 0
+    block = offset >> BLOCK_SHIFT
     lock
+    unless block < @@frontier && @@kinds[block] == K_LARGE
+      unlock
+      return
+    end
     # Or it would run for the next object at this address
     finalizers = pointerof(@@finalizers)
     if finalizers.value.count > 0
@@ -935,6 +940,9 @@ module LavinGC
     @@nmarkers = 1
     # The kernel doesn't track the child's writes
     @@generational = false
+    LibC.close(@@uffd) if @@uffd >= 0
+    LibC.close(@@pagemap) if @@pagemap >= 0
+    @@uffd = @@pagemap = -1
     @@finalizing.set(0, :relaxed)
     LibC.pthread_mutex_init(pointerof(@@lock), nil)
   end
@@ -1027,13 +1035,14 @@ module LavinGC
   {% if flag?(:gc_stress) %}
     # Collects every LAVINMQ_GC_STRESS allocations, to shake out missed roots
     private def self.stress : Nil
-      return if @@stress == 0 || @@disabled != 0
+      return if @@stress == 0
       return unless @@stress_count.add(1_u64, :relaxed) % @@stress == @@stress &- 1
       current_rec
       lock
-      collect(full: @@stress_count.get(:relaxed) // @@stress % 8 == 0)
+      disabled = @@disabled != 0
+      collect(full: @@stress_count.get(:relaxed) // @@stress % 8 == 0) unless disabled
       unlock
-      run_finalizers
+      run_finalizers unless disabled
     end
   {% end %}
 
@@ -1103,7 +1112,10 @@ module LavinGC
   end
 
   def self.on_pause=(callback : UInt64 -> Nil) : Nil
+    raise ArgumentError.new("GC pause callback cannot be a closure") if callback.closure?
+    lock
     @@on_pause = callback.pointer
+    unlock
   end
 
   # Marking. The world is stopped.
@@ -1161,7 +1173,10 @@ module LavinGC
     arg.return_mask = LibLavinGC::PAGE_IS_WRITTEN
     while arg.start < arg.stop
       count = LibC.syscall(SYS_IOCTL, @@pagemap, LibLavinGC::PAGEMAP_SCAN, pointerof(arg))
-      return false if count < 0
+      if count < 0
+        next if Errno.value == Errno::EINTR
+        return false
+      end
       count.times do |i|
         yield @@regions[i].start, @@regions[i].stop
       end
@@ -1378,7 +1393,9 @@ module LavinGC
   private def self.set_mark(index : UInt64, bit : UInt64) : Bool
     marks = @@marks + index
     return false if Atomic::Ops.load(marks, :unordered, false) & bit != 0
-    Atomic::Ops.atomicrmw(:or, marks, bit, :sequentially_consistent, false) & bit == 0
+    # The bit only decides which marker scans the object. The work queue
+    # synchronizes publication of the ranges to scan.
+    Atomic::Ops.atomicrmw(:or, marks, bit, :monotonic, false) & bit == 0
   end
 
   private def self.marked?(address : UInt64) : Bool
@@ -1689,7 +1706,8 @@ module LavinGC
       next unless (object = table.value.keys[slot]) > TOMB
       next if marked?(object)
       next unless found = find(object)
-      _, start, size = found
+      block, start, size = found
+      next if @@flags[block] & F_ATOMIC != 0
       # What it refers to, but not itself
       pointer = Pointer(UInt64).new(start)
       (size >> 3).times do |i|

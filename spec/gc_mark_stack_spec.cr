@@ -246,6 +246,20 @@ describe "GC" do
       GC.collect
     end
 
+    it "rejects pause callbacks that capture local state" do
+      pauses = [] of UInt64
+      expect_raises(ArgumentError) do
+        LavinGC.on_pause = ->(pause : UInt64) { pauses << pause; nil }
+      end
+    end
+
+    it "ignores pointer-shaped data in atomic objects awaiting finalization" do
+      before = GCSpec.atomic_finalized.get
+      GCSpec.atomic_pairs(100)
+      GC.collect
+      (GCSpec.atomic_finalized.get - before).should be > 180
+    end
+
     it "doesn't run the finalizer of an explicitly freed large object on the next one there" do
       before = GCSpec::LargeFinalized.count
       reused = 0
@@ -293,6 +307,24 @@ describe "GC" do
 end
 
 module GCSpec
+  {% if flag?(:gc_lavinmq) %}
+    class_getter atomic_finalized = Atomic(Int32).new(0)
+
+    @[NoInline]
+    def self.atomic_pairs(count : Int32) : Nil
+      finalize = ->(_obj : Void*) { @@atomic_finalized.add(1); nil }
+      count.times do
+        a = GC.malloc_atomic(16)
+        b = GC.malloc_atomic(16)
+        # Scanning either integer would delay the other finalizer by one collection.
+        a.as(UInt64*).value = b.address
+        b.as(UInt64*).value = a.address
+        LavinGC.add_finalizer(a, finalize.pointer)
+        LavinGC.add_finalizer(b, finalize.pointer)
+      end
+    end
+  {% end %}
+
   class Finalized
     class_getter count = Atomic(Int32).new(0)
 
