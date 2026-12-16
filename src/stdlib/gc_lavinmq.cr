@@ -189,8 +189,10 @@ module LavinGC
   @@kinds = uninitialized UInt8*
   @@flags = uninitialized UInt8*
   @@clss = uninitialized UInt8*
-  @@owned = uninitialized UInt8*   # a thread allocates from the block, sweep leaves it alone
-  @@span = uninitialized UInt32*   # K_LARGE and free runs: blocks; K_CONT: blocks back to the first
+  @@owned = uninitialized UInt8* # a thread allocates from the block, sweep leaves it alone
+  # Large objects and free runs store their length, continuation blocks the distance
+  # to the first block, and small blocks the free slots already counted on refill.
+  @@span = uninitialized UInt32*
   @@next = uninitialized UInt32*   # links free runs and partial blocks
   @@marks = uninitialized UInt64*  # 4 words per block; large: bit 0 of the first
   @@olds = uninitialized UInt64*   # the marks of the last full collection
@@ -573,8 +575,12 @@ module LavinGC
     block = @@partial[idx]
     if block != NONE
       @@partial[idx] = @@next[block]
+      # A departing thread already paid for its unused slots. A sweep since
+      # then may have freed more, so only charge the difference.
+      free = free_slots(block, cls) &- @@span[block]
     else
       block = alloc_blocks(1_u64)
+      free = @@class_nobj[cls]
       @@clean_blocks &-= 1 if @@flags[block] & F_DIRTY == 0 && @@clean_blocks > 0
       @@clss[block] = cls.to_u8
       @@flags[block] = atomic ? F_DIRTY | F_ATOMIC : F_DIRTY
@@ -583,15 +589,20 @@ module LavinGC
       (@@olds + block.to_u64 * 4).clear(4)
       @@kinds[block] = K_SMALL
     end
+    @@span[block] = 0_u32
     @@owned[block] = 1_u8
     rec.value.cache[idx] = block &+ 1
-    free = 0_u64
+    count_allocated(free.to_u64 &* @@class_size[cls]) unless free == 0
+    unlock
+    run_finalizers
+  end
+
+  private def self.free_slots(block : UInt32, cls : Int32) : UInt32
+    free = 0_u32
     4.times do |w|
       free &+= (~@@allocs[block.to_u64 * 4 + w] & @@class_mask[cls * 4 + w]).popcount
     end
-    count_allocated(free &* @@class_size[cls])
-    unlock
-    run_finalizers
+    free
   end
 
   @[NoInline]
@@ -879,6 +890,8 @@ module LavinGC
       next if (block = cache[idx]) == 0
       block &-= 1
       @@owned[block] = 0_u8
+      @@span[block] = free_slots(block, idx % NCLASSES)
+      next if @@span[block] == 0
       @@next[block] = @@partial[idx]
       @@partial[idx] = block
     end

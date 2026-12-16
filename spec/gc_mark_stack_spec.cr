@@ -256,6 +256,27 @@ describe "GC" do
   end
 
   {% if flag?(:gc_lavinmq) %}
+    it "counts unused slots only once when threads hand off a partial block" do
+      # Use native threads so starting each one doesn't allocate Crystal objects.
+      GC.disable
+      begin
+        before = GC.stats
+        16.times do
+          ret = LibC.pthread_create(out thread, nil, ->(_arg : Void*) {
+            GC.malloc_atomic(63)
+          }, nil)
+          ret.should eq 0
+          LibC.pthread_join(thread, nil).should eq 0
+        end
+        after = GC.stats
+      ensure
+        GC.enable
+      end
+      # Sixteen 64-byte slots, plus at most one block charged in advance.
+      (after.total_bytes - before.total_bytes).should be <= 16 * 64 + 4096
+      (after.bytes_since_gc - before.bytes_since_gc).should be <= 16 * 64 + 4096
+    end
+
     it "keeps new allocations out of half-full old pointer blocks" do
       unless LavinGC.generational?
         # Or a bug in minor collections would pass unnoticed
