@@ -113,7 +113,6 @@ module LavinMQ::AMQP
       else
         @segment_readers.delete(seg)
         unmap_if_unused(seg)
-        unmap_cold_segments
       end
     end
 
@@ -126,6 +125,9 @@ module LavinMQ::AMQP
     # Unmaps a segment once no consumer is reading from it. The active write
     # segment is kept mapped. Not to be called with an envelope from the
     # segment that isn't leased yet, see #shift_requeued.
+    # Only this segment: going through all of them (#unmap_cold_segments) each
+    # time a consumer changes segment would cost consumers times segments, so
+    # that is left to the next rollover or idle release.
     def unmap_if_unused(seg : UInt32) : Nil
       return if @closed
       mfile = @segments[seg]? || return
@@ -137,7 +139,7 @@ module LavinMQ::AMQP
     # Scans from the nearest indexed position or the last lookup before `pos`
     private def offset_at(seg, pos, retried = false) : Tuple(Int64, UInt32, UInt32)
       return {@last_offset, seg, pos} if @size.zero?
-      mfile = cold_segment(seg)
+      mfile = @segments[seg]
       index = @offset_index.put_if_absent(seg) { [4u32] }
       i = (index.bsearch_index { |p| p > pos } || index.size) - 1
       count = i.to_i64 * OFFSET_INDEX_INTERVAL
@@ -176,11 +178,11 @@ module LavinMQ::AMQP
       msg_offset = @segment_first_offset[segment] || 0i64
       @segments[segment]?.try { |mfile| read_ahead(mfile) }
       loop do
-        rfile = cold_segment?(segment)
+        rfile = @segments[segment]?
         while rfile.nil? || pos == rfile.size # a loop as a segment can be empty
           unmap_if_unused(segment)
           if segment = @segments.each_key.find { |sid| sid > segment }
-            rfile = cold_segment(segment)
+            rfile = @segments[segment]
             read_ahead(rfile)
             pos = 4u32
             msg_offset = @segment_first_offset[segment]
@@ -271,7 +273,7 @@ module LavinMQ::AMQP
 
     private def shift_requeued(cursor) : Envelope?
       while sp = cursor.requeued.shift?
-        if segment = cold_segment?(sp.segment) # segment might have expired since requeued
+        if segment = @segments[sp.segment]? # segment might have expired since requeued
           begin
             msg = BytesMessage.from_bytes(segment.to_slice + sp.position)
             offset, _, _ = offset_at(sp.segment, sp.position)

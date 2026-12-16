@@ -421,7 +421,6 @@ describe LavinMQ::MessageStore do
 
         store.release_idle_pages
         first.unmapped?.should be_true
-        store.@cold_mapped.should be_empty
         # And can be acked while unmapped, which deletes it
         store.delete(sp)
         store.@segments.has_key?(sp.segment).should be_false
@@ -447,7 +446,6 @@ describe LavinMQ::MessageStore do
         first.unmapped?.should be_false
         lock.synchronize { store.release_idle_pages }
         first.unmapped?.should be_true
-        store.@cold_mapped.should be_empty
         store.close
       end
     end
