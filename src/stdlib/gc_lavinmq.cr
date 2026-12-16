@@ -540,11 +540,13 @@ module LavinGC
         allocs = @@allocs + block.to_u64 * 4
         word = 0_u32
         while word < words
-          free = ~allocs[word] & masks[word]
+          # Only the owner writes the bitmap, but find can read it on another thread.
+          allocated = Atomic::Ops.load(allocs + word, :monotonic, false)
+          free = ~allocated & masks[word]
           if free != 0
             bit = free.trailing_zeros_count
             ptr = Pointer(UInt8).new(@@heap_start &+ (block.to_u64 << BLOCK_SHIFT) &+ (word.to_u64 * 64 &+ bit) &* size)
-            allocs[word] |= 1_u64 << bit
+            Atomic::Ops.store(allocs + word, allocated | (1_u64 << bit), :monotonic, false)
             ptr.clear(size) unless atomic
             return ptr.as(Void*)
           end
@@ -574,12 +576,12 @@ module LavinGC
     else
       block = alloc_blocks(1_u64)
       @@clean_blocks &-= 1 if @@flags[block] & F_DIRTY == 0 && @@clean_blocks > 0
-      @@kinds[block] = K_SMALL
       @@clss[block] = cls.to_u8
       @@flags[block] = atomic ? F_DIRTY | F_ATOMIC : F_DIRTY
       (@@allocs + block.to_u64 * 4).clear(4)
       (@@marks + block.to_u64 * 4).clear(4)
       (@@olds + block.to_u64 * 4).clear(4)
+      @@kinds[block] = K_SMALL
     end
     @@owned[block] = 1_u8
     rec.value.cache[idx] = block &+ 1
@@ -612,7 +614,6 @@ module LavinGC
     fatal("allocation too large") if count >= NONE
     block = alloc_blocks(count).to_u64
     ptr = Pointer(UInt8).new(@@heap_start &+ (block << BLOCK_SHIFT))
-    @@kinds[block] = K_LARGE
     @@span[block] = count.to_u32
     @@marks[block * 4] = 0_u64
     @@olds[block * 4] = 0_u64
@@ -627,10 +628,11 @@ module LavinGC
       end
       @@flags[block + i] = flag
       if i > 0
-        @@kinds[block + i] = K_CONT
         @@span[block + i] = i.to_u32
+        @@kinds[block + i] = K_CONT
       end
     end
+    @@kinds[block] = K_LARGE
     # All of it, not only what's asked for: `realloc` lets the object grow
     # into the rest of its last block, and takes that for zeroed
     ptr.clear(count << BLOCK_SHIFT) if dirty && !atomic
@@ -735,7 +737,8 @@ module LavinGC
     end
   end
 
-  # The object *address* points into: its first block, start and size
+  # With the collector lock held. Returns the first block, start and size
+  # of the object containing address.
   private def self.find(address : UInt64) : {UInt64, UInt64, UInt64}?
     offset = address &- @@heap_start
     return unless offset < (@@frontier << BLOCK_SHIFT)
@@ -745,7 +748,8 @@ module LavinGC
       cls = @@clss[block]
       slot = @@slot_table[cls.to_u64 * 256 + ((offset & 4095) >> 4)].to_u64
       return unless slot < @@class_nobj[cls]
-      return unless @@allocs[block * 4 + (slot >> 6)] & (1_u64 << (slot & 63)) != 0
+      allocated = Atomic::Ops.load(@@allocs + block * 4 + (slot >> 6), :monotonic, false)
+      return if allocated & (1_u64 << (slot & 63)) == 0
       size = @@class_size[cls].to_u64
       {block, @@heap_start &+ (block << BLOCK_SHIFT) &+ slot &* size, size}
     when K_LARGE
@@ -757,27 +761,30 @@ module LavinGC
   end
 
   def self.heap_ptr?(pointer : Void*) : Bool
-    !find(pointer.address).nil?
+    return false unless pointer.address &- @@heap_start < (@@max_blocks << BLOCK_SHIFT)
+    lock
+    found = !find(pointer.address).nil?
+    unlock
+    found
   end
 
   def self.realloc(pointer : Void*, size : UInt64) : Void*
     return malloc(size, false) if pointer.null?
+    lock
     found = find(pointer.address)
     fatal("realloc of a pointer that isn't an object") unless found
     block, start, capacity = found
     atomic = @@flags[block] & F_ATOMIC != 0
     large = @@kinds[block] == K_LARGE
     used = start &+ capacity &- pointer.address
-    if large
-      room = start &+ (@@span[block].to_u64 << BLOCK_SHIFT) &- pointer.address
-      if size < room
-        # Scans what's in use only, and keeps what's beyond it zeroed
-        (pointer.as(UInt8*) + size).clear(used &- size) if size < used && !atomic
-        @@allocs[block * 4] = (pointer.address &- start &+ size &+ 8) & ~7_u64
-        return pointer
-      end
-    elsif size < used
-      (pointer.as(UInt8*) + size).clear(used &- size) unless atomic
+    room = large ? start &+ (@@span[block].to_u64 << BLOCK_SHIFT) &- pointer.address : used
+    if large && size < room
+      @@allocs[block * 4] = (pointer.address &- start &+ size &+ 8) & ~7_u64
+    end
+    unlock
+    if size < room
+      # Keep the unused tail zeroed for a later in-place grow.
+      (pointer.as(UInt8*) + size).clear(used &- size) if size < used && !atomic
       return pointer
     end
     fresh = malloc(size, atomic)
