@@ -30,7 +30,8 @@ module LavinMQ
       # The `Broker` class helps keep the MQTT client concise and focused on the protocol.
       def initialize(@vhost : VHost)
         @sessions = Sessions.new(@vhost)
-        @clients = Hash(String, Client).new
+        @clients = Sync::Exclusive(Hash(String, Client)).new(Hash(String, Client).new)
+        @changes = Hash(String, ::Channel(Nil)).new
         @retain_store = RetainStore.new(File.join(@vhost.data_dir, "mqtt_retained_store"), @vhost.replicator, persister: @vhost.persister)
         @exchange = @vhost.mqtt_exchange
       end
@@ -39,70 +40,92 @@ module LavinMQ
         @vhost.mqtt_permission_service
       end
 
-      def session_present?(client_id : String, clean_session) : Bool
-        return false if clean_session
-        session = sessions[client_id]? || return false
-        return false if session.clean_session?
-        true
-      end
-
       # A reconnecting client_id displaces the existing connection in
       # `add_client`, so the connection count doesn't grow
       def connection_limit_reached?(client_id : String) : Bool
-        return false if @clients.has_key?(client_id)
+        return false if @clients.lock(&.has_key?(client_id))
         @vhost.connection_limit_reached?
       end
 
+      # Serialize only connects and disconnects for the same client id. Never
+      # hold the registry lock while waiting for a socket or the old reader.
+      private def change_client(id, &)
+        done = ::Channel(Nil).new
+        previous = @clients.lock do
+          old = @changes[id]?
+          @changes[id] = done
+          old
+        end
+        begin
+          previous.try &.receive?
+          yield
+        ensure
+          @clients.lock { @changes.delete(id) if @changes[id]?.same?(done) }
+          done.close
+        end
+      end
+
       def add_client(io, connection_info, user, packet) : Client
-        if prev_client = @clients[packet.client_id]?
-          prev_client.close(
-            "New client #{connection_info.remote_address} " \
-            "(username=#{packet.username}) connected as #{packet.client_id}")
-          remove_client(prev_client)
-        end
-        client = MQTT::Client.new(io,
-          connection_info,
-          user,
-          self,
-          packet.client_id,
-          ProtocolVersion.from_value(packet.version),
-          packet.clean_session?,
-          packet.keepalive,
-          packet.will)
-        if client.clean_session?
-          sessions[client.client_id]?.try &.delete
-        else
-          # If an existing session exists, reuse it. If no session exists
-          # it will be created on first subscribe
-          if session = sessions[client.client_id]?
-            session.client = client
+        add_client(io, connection_info, user, packet) { }
+      end
+
+      private def add_client(io, connection_info, user, packet, & : Bool ->) : Client
+        id = packet.client_id
+        change_client(id) do
+          if previous = @clients.lock(&.[id]?)
+            previous.stop_reader
+            remove_client(previous)
           end
+          client = MQTT::Client.new(io, connection_info, user, self, id,
+            ProtocolVersion.from_value(packet.version), packet.clean_session?, packet.keepalive, packet.will)
+          session = sessions[id]?
+          if session && (client.clean_session? || session.clean_session?)
+            session.delete
+            session = nil
+          end
+          if session.try(&.unavailable?)
+            raise Protocol::Error::ServerUnavailable.new("Session cannot be resumed")
+          end
+          if @vhost.synchronize_definitions { @vhost.queue?("#{SESSION_PREFIX}#{id}") }
+            raise Protocol::Error::IdentifierRejected.new("Session name already in use")
+          end
+          @clients.lock { |clients| clients[id] = client }
+          @vhost.add_connection client
+          begin
+            yield !session.nil? # CONNACK precedes every resumed delivery
+            session.try &.client = client
+          rescue ex
+            remove_client(client)
+            raise ex
+          end
+          client
         end
-        @clients[packet.client_id] = client
-        @vhost.add_connection client
-        client
       end
 
       def run_client(io, connection_info, user, packet) : Client
-        client = add_client(io, connection_info, user, packet)
+        run_client(io, connection_info, user, packet) { }
+      end
+
+      def run_client(io, connection_info, user, packet, & : Bool ->) : Client
+        client = add_client(io, connection_info, user, packet) { |present| yield present }
         begin
           client.run
         ensure
-          remove_client(client)
+          change_client(client.client_id) { remove_client(client) }
         end
         client
       end
 
-      def remove_client(client)
-        client_id = client.client_id
-        if session = sessions[client_id]?
-          if session.client.nil? || (session.client == client)
-            session.client = nil
-            session.delete if session.clean_session?
-          end
+      private def remove_client(client)
+        removed = @clients.lock do |clients|
+          clients.delete(client.client_id) if clients[client.client_id]?.same?(client)
         end
-        @clients.delete(client_id) if @clients[client_id]? == client
+        return unless removed
         @vhost.rm_connection(client)
+        if session = client.session
+          session.detach(client)
+          session.delete if session.clean_session?
+        end
       end
 
       # Returns false, without storing or routing the packet, during a disk alarm
@@ -126,13 +149,14 @@ module LavinMQ
       end
 
       def grant(session : Session, tf) : Protocol::SubAck::ReturnCode
-        qos = tf.qos.zero? ? 0u8 : 1u8 # downgrade to 1 if > 1
+        qos = tf.qos
         return Protocol::SubAck::ReturnCode::Failure if tf.topic.bytesize > MAX_TOPIC_BYTESIZE
         return Protocol::SubAck::ReturnCode::Failure unless session.subscribe(tf.topic, qos)
         ts = RoughTime.unix_ms
         @retain_store.each(tf.topic) do |topic, body_io, body_bytesize|
           props = AMQP::Properties.new(headers: RETAIN_HEADERS, delivery_mode: qos)
           msg = Message.new(ts, EXCHANGE, topic, props, body_bytesize, body_io)
+          msg.needs_sync = qos == 2
           session.publish(msg)
         end
         Protocol::SubAck::ReturnCode.from_int(qos)

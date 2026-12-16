@@ -92,7 +92,11 @@ module LavinMQ
       # publish parked in a queue's store lock is not disturbed by another
       # client's publish into this exchange.
       def deliver(msg : Message, filter : String, ctx : MQTT::PublishContext) : Bool
-        destinations = @bindings[filter]? || return false
+        destinations = ctx.destinations.clear
+        @vhost.synchronize_definitions do
+          bindings = @bindings[filter]? || return false
+          bindings.each { |destination, _| destinations << destination }
+        end
         outcome = ctx.outcomes[self]?
         @publish_in_count.add(1, :relaxed) unless outcome
         outcome ||= MQTT::PublishContext::Outcome.new(handled: false, counted_unroutable: false)
@@ -102,7 +106,7 @@ module LavinMQ
         message.needs_sync = msg.needs_sync?
         count = 0u32
         rejected = false
-        destinations.each do |destination, _binding_key|
+        destinations.each do |destination|
           case destination
           in AMQP::Queue
             case destination.publish(message)
@@ -111,11 +115,14 @@ module LavinMQ
             in .dropped?                      then nil
             end
           in AMQP::Exchange
-            count += 1 if destination.route_msg(message, ctx.queues, ctx.exchanges).routed?
+            result = destination.route_msg(message, ctx.queues, ctx.exchanges)
+            count += 1 if result.routed?
+            rejected ||= result.rejected?
           end
           message.body_io.rewind
         end
         @publish_out_count.add(count, :relaxed)
+        raise IO::Error.new("MQTT publish rejected by #{@name}") if rejected && ctx.qos2?
         ctx.outcomes[self] = count_unroutable(outcome, handled: count.positive? || rejected)
         count.positive?
       end

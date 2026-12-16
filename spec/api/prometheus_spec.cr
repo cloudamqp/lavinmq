@@ -869,8 +869,10 @@ module PrometheusMqttSpecs
           with_client_io(s) do |io|
             connect(io, client_id: "metrics")
             2.times { publish(io, topic: "a/b", qos: 0u8) }
-            # QoS 2 is answered with a PUBACK like QoS 1 (#2314)
-            publish(io, topic: "a/b", qos: 2u8)
+            publish(io, topic: "a/b", qos: 2u8, packet_id: 7u16)
+            publish(io, topic: "a/b", qos: 2u8, packet_id: 7u16, dup: true)
+            pubrel(io, 7u16)
+            read_packet(io).should be_a(MQTT::Protocol::PubComp)
             # Its PUBACK means the publishes before it are counted
             publish(io, topic: "a/b", qos: 1u8)
             metric_value(http, key, {"qos" => "0"}).should eq 2

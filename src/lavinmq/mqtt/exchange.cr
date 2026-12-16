@@ -22,6 +22,7 @@ module LavinMQ
 
       def publish(packet : Protocol::Publish, ctx : PublishContext) : UInt32
         ctx.reset
+        ctx.qos2 = packet.qos == 2
         @publish_in_count.add(1, :relaxed)
         @vhost.count_mqtt_published(packet.qos)
         properties = AMQP::Properties.new(headers: AMQP::Table.new)
@@ -34,7 +35,8 @@ module LavinMQ
         msg = Message.new(timestamp, EXCHANGE, packet.topic, properties, bodysize, body)
         msg.needs_sync = packet.qos > 0
         count = 0u32
-        @tree.each_entry(packet.topic) do |subscriber, qos, filter|
+        @tree.matches(packet.topic, ctx.matches)
+        ctx.matches.each do |subscriber, qos, filter|
           msg.properties.delivery_mode = Math.min(packet.qos, qos)
           if subscriber.deliver(msg, filter, ctx)
             count += 1
@@ -44,6 +46,9 @@ module LavinMQ
         @unroutable_count.add(1, :relaxed) if count.zero?
         @publish_out_count.add(count, :relaxed)
         count
+      ensure
+        ctx.matches.clear
+        ctx.destinations.clear
       end
 
       # The tree is shared with x-mqtt-topic exchanges, so only MQTT::Session
@@ -75,8 +80,8 @@ module LavinMQ
 
       def bind(destination : MQTT::Session, routing_key : String, arguments = nil) : Bool
         qos = MQTT.qos(arguments)
-        @tree.subscribe(routing_key, destination, qos)
         destination.subscription_bound(routing_key, qos)
+        @tree.subscribe(routing_key, destination, qos)
         true
       end
 

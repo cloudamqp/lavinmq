@@ -224,8 +224,17 @@ module LavinMQ
         return false if queue_or_session?(f.queue_name)
         remove_leftover_queue_dir(f.queue_name) if f.durable
         q = add_queue(f)
-        @vhost.apply_policies([q] of Queue)
-        store_definition(f, fsync: fsync) if f.durable && !f.exclusive
+        begin
+          @vhost.apply_policies([q] of Queue)
+          store_definition(f, fsync: fsync) if f.durable && !f.exclusive
+        rescue ex
+          # Never let a reconnect find a session whose declaration failed.
+          if q.is_a?(MQTT::Session)
+            @sessions.delete(f.queue_name)
+            q.close
+          end
+          raise ex
+        end
         @vhost.event_tick(EventType::QueueDeclared)
         true
       end
@@ -514,6 +523,8 @@ module LavinMQ
       # by their paths
       @vhost.persister.flush_unlinks(dir)
       FileUtils.rm_rf dir
+      raise IO::Error.new("Could not clear previous queue directory #{dir}") if Dir.exists?(dir)
+      FileSystem.fsync_dir(@data_dir)
     end
 
     private def store_definition(frame, dirty = false, fsync = true)

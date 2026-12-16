@@ -12,8 +12,8 @@ module LavinMQ
     FSYNC_PREFIX = '$'
 
     # This node's own files in the data dir, never replicated nor restored:
-    # the data dir lock and the clustering identity
-    NODE_LOCAL_FILES = {".lock", ".clustering_id"}
+    # the data dir lock, clustering identity and last full sync boot
+    NODE_LOCAL_FILES = {".lock", ".clustering_id", ".replica-boot"}
 
     class Error < Exception; end
 

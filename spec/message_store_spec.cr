@@ -1816,14 +1816,14 @@ describe LavinMQ::MQTT::SessionMessageStore do
         persister.enqueue_ack(target, 1u64)
         target.confirmed.receive?
         ack = File.join(dir, "acks.0000000001")
-        persister.last_sync.not_nil!.paths.should contain ack
-        persister.last_sync.not_nil!.paths.should contain dir
+        persister.last_sync.should_not(be_nil).paths.should contain ack
+        persister.last_sync.should_not(be_nil).paths.should contain dir
         # Simulate the durable image if the final ack and both unlinks
         # are lost. The first message still must not come back.
         mktmpdir do |copy|
           Dir.each_child(dir) { |file| File.copy(File.join(dir, file), File.join(copy, file)) }
           image = LavinMQ::MQTT::SessionMessageStore.new(copy, nil)
-          image.shift?.not_nil!.segment_position.should eq second
+          image.shift?.should_not(be_nil).segment_position.should eq second
           image.close
         end
         store.delete(second)
@@ -1832,7 +1832,7 @@ describe LavinMQ::MQTT::SessionMessageStore do
         store.close
         recovered = LavinMQ::MQTT::SessionMessageStore.new(dir, nil)
         recovered.size.should eq 1
-        recovered.shift?.not_nil!.segment_position.should eq last
+        recovered.shift?.should_not(be_nil).segment_position.should eq last
         recovered.close
       ensure
         persister.close

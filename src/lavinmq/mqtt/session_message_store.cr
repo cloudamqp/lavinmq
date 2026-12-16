@@ -1,29 +1,36 @@
 require "../message_store"
 
-module LavinMQ
-  module MQTT
-    # A session's message store, which also holds the packet ids of the messages
-    # the session owes a resuming client. The ids live here so that a message
-    # leaving the store takes its id with it, whichever path removed it.
-    class SessionMessageStore < LavinMQ::MessageStore
-      @packet_ids = Hash(SegmentPosition, UInt16).new
+module LavinMQ::MQTT
+  class SessionMessageStore < LavinMQ::MessageStore
+    def track_acks : Nil
+      return if @durable_acks
+      @durable_acks = true
+      @persister.try &.mark_dirty(@wfile)
+    end
 
-      def remember_packet_id(sp : SegmentPosition, packet_id : UInt16) : Nil
-        @packet_ids[sp] = packet_id
+    # Only called at startup, while @deleted still describes every position
+    # removed on disk. A retired segment is also proof of acknowledgement.
+    def released?(sp : SegmentPosition) : Bool
+      raise UnreadableError.new(@wfile) if failed?
+      return true if deleted?(sp.segment, sp.position)
+      unless segment = @segments[sp.segment]?
+        return true if sp.segment < @wfile_id
+        raise UnreadableError.new(@wfile)
       end
+      if sp.position < 4 || sp.position >= segment.size || self[sp].properties.delivery_mode != 2
+        raise UnreadableError.new(segment)
+      end
+      false
+    end
 
-      def packet_id?(sp : SegmentPosition) : UInt16?
-        @packet_ids[sp]? unless @packet_ids.empty?
-      end
-
-      def forget_packet_id(sp : SegmentPosition) : Nil
-        @packet_ids.delete(sp) unless @packet_ids.empty?
-      end
-
-      def delete(sp) : Nil
-        super
-        forget_packet_id(sp)
-      end
+    # Never retry a delete that has already modified the ack file.
+    def delete(sp) : Nil
+      before = @acks[sp.segment]?.try(&.size) || 0
+      super
+    rescue ex : Error
+      after = @acks[sp.segment]?.try(&.size) || 0
+      mark_failed if after != before || !@segments.has_key?(sp.segment)
+      raise ex
     end
   end
 end

@@ -1,5 +1,6 @@
 require "./session"
 require "./bytes_token_iterator"
+require "sync/rw_lock"
 
 module LavinMQ
   module MQTT
@@ -23,12 +24,18 @@ module LavinMQ
       # published topic.
       @sublevels = Hash(Bytes, SubscriptionTree(T)).new
 
-      def initialize
+      # One lock per tree. Matching readers share it only while copying
+      # matching entries, never across routing or a store operation.
+      def initialize(@lock = Sync::RWLock.new)
         @wildcard_rest.compare_by_identity
         @leafs.compare_by_identity
       end
 
       def subscribe(filter : String, session : T, qos : UInt8)
+        @lock.write { add(filter, session, qos) }
+      end
+
+      private def add(filter : String, session : T, qos : UInt8)
         if filter.index('#').nil? && filter.index('+').nil?
           @non_wildcards[filter][session] = qos
           return
@@ -48,17 +55,21 @@ module LavinMQ
           return
         end
         if current == PLUS
-          plus = (@plus ||= SubscriptionTree(T).new)
+          plus = (@plus ||= SubscriptionTree(T).new(@lock))
           plus.subscribe filter, session, qos
           return
         end
         # dup the token to own it as a persistent hash key (subscribe is cold)
-        sublevel = @sublevels[current]? || (@sublevels[current.dup] = SubscriptionTree(T).new)
+        sublevel = @sublevels[current]? || (@sublevels[current.dup] = SubscriptionTree(T).new(@lock))
         sublevel.subscribe filter, session, qos
         return
       end
 
       def unsubscribe(filter : String, session : T)
+        @lock.write { remove(filter, session) }
+      end
+
+      private def remove(filter : String, session : T)
         if subs = @non_wildcards[filter]?
           unless subs.delete(session).nil?
             # Drop the entry when the last subscriber is gone, otherwise the
@@ -123,6 +134,12 @@ module LavinMQ
         count += @plus.try(&.size) || 0
         @sublevels.each_value { |sublevel| count += sublevel.size }
         count
+      end
+
+      def matches(topic : String, result : Array({T, UInt8, String})) : Nil
+        @lock.read do
+          each_entry(topic) { |s, q, filter| result << {s, q, filter} }
+        end
       end
 
       def each_entry(topic : String, &block : (T, UInt8, String) -> _)

@@ -121,6 +121,9 @@ module LavinMQ
       end
       # 0 is not "unlimited": the capacity gate would never open, so every MQTT
       # session would accept publishes and deliver none of them.
+      unless @max_awaiting_pubrel.positive?
+        raise Error.new("max_awaiting_pubrel must be positive (got #{@max_awaiting_pubrel})")
+      end
       unless @max_inflight_messages.positive?
         raise Error.new("max_inflight_messages must be positive (got #{@max_inflight_messages})")
       end

@@ -22,8 +22,8 @@ module MQTT::Protocol
     end
   end
 
-  {% for packet in %w(PubAck PubRec PubRel) %}
-    struct {{packet.id}}
+  {% for packet in %w[PubAck PubRec PubRel] %}
+    struct {{ packet.id }}
       def self.from_io(io : MQTT::Protocol::IO, flags : Flags, remaining_length : UInt32)
         decode_assert remaining_length == 2, "invalid acknowledgement length"
         previous_def

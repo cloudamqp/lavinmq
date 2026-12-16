@@ -12,6 +12,9 @@ require "./consts"
 require "./permission_service"
 require "./session_message_store"
 require "./subscriber"
+require "./qos2_journal"
+require "./packet_ids"
+require "./session_delivery"
 
 module LavinMQ
   module MQTT
@@ -35,14 +38,17 @@ module LavinMQ
       @max_length : Int64? = nil
       @max_length_bytes : Int64? = nil
       @msg_store_lock = Mutex.new(:reentrant)
-      @msg_store : SessionMessageStore
+      @msg_store : SessionMessageStore?
+      @data_dir : String
+      @packet_ids = PacketIds.new
       @metadata : ::Log::Metadata
       @closed = Atomic(Bool).new(false)
       @deleted = Atomic(Bool).new(false)
-      # Closed once a delete has removed the session from the vhost
-      @deletion_done = ::Channel(Nil).new
+      @deliver_loop_started = false
       @client : MQTT::Client? = nil
-      @client_lock = Mutex.new
+      @journal : QoS2Journal?
+      @journal_path : String
+      @journal_error = false
       @permission_service : PermissionService
       # Derived from the queue name, so a restored session with no client
       # attached still knows its client id.
@@ -93,10 +99,8 @@ module LavinMQ
                                @name : String,
                                @auto_delete = false,
                                arguments : ::AMQ::Protocol::Table = AMQP::Table.new)
-        @count = 0u16
         @client_id = @name.lchop(SESSION_PREFIX)
         @permission_service = @vhost.mqtt_permission_service
-        @unacked = Hash(UInt16, SegmentPosition).new
 
         @metadata = ::Log::Metadata.new(nil, {queue: @name, vhost: @vhost.name})
         @log = Logger.new(Log, @metadata)
@@ -104,18 +108,14 @@ module LavinMQ
           durable? ? @vhost.data_dir : File.join(@vhost.data_dir, "transient"),
           Digest::SHA1.hexdigest(@name)
         )
+        @data_dir = data_dir
         created = durable? && !Dir.exists?(data_dir)
         Dir.mkdir_p(data_dir)
         # Like a queue's, the directory's entry is fsynced with the next
         # confirm, see Queue#make_data_dir
         @vhost.persister.mark_dirty(@vhost.data_dir) if created
         @replicator = durable? ? @vhost.@replicator : nil
-        @msg_store = SessionMessageStore.new(data_dir, @replicator, durable?, metadata: @metadata, persister: @vhost.persister)
-        if @msg_store.failed?
-          @log.error { "Failed, message data can't be loaded. #{unreadable_advice}" }
-          @failure_logged = true
-          @paused.set(true)
-        end
+        @journal_path = File.join(data_dir, "qos2")
         @metadata_file = File.join(data_dir, ".metadata")
         @paused_file = File.join(data_dir, "paused")
         if File.exists?(@paused_file)
@@ -131,7 +131,89 @@ module LavinMQ
         end
         @permission_context = PermissionService::Context.new(username, @client_id)
 
-        spawn deliver_loop, name: "Session#deliver_loop"
+        recover if durable? && !created
+      end
+
+      private def recover : Nil
+        message_store if Dir.children(@data_dir).any?(&.starts_with?("msgs."))
+        journal if File.exists?(@journal_path)
+      rescue ex
+        @log.error(exception: ex) { "Cannot recover MQTT session" }
+        @journal_error = true
+        @replicator.try &.register_file(@journal_path) if File.file?(@journal_path)
+        @paused.set(true)
+      end
+
+      # A publish-only session does not need a segment or delivery fiber.
+      # Created on recovery or first binding, under the store lock.
+      private def message_store : SessionMessageStore
+        if store = @msg_store
+          return store
+        end
+        store = SessionMessageStore.new(@data_dir, @replicator, durable?, metadata: @metadata,
+          persister: @vhost.persister, durable_acks: File.exists?(@journal_path))
+        @msg_store = store
+        if store.failed?
+          @log.error { "Failed, message data can't be loaded. #{unreadable_advice}" }
+          @failure_logged = true
+          @paused.set(true)
+        end
+        store
+      end
+
+      private def start_delivery : Nil
+        return if @deliver_loop_started || !@client
+        store = @msg_store || return
+        return if store.empty? || store_failed?
+        @deliver_loop_started = true
+        spawn deliver_loop(store), name: "Session#deliver_loop"
+      end
+
+      private def journal : QoS2Journal
+        raise IO::Error.new("Session unavailable") if closed? || @journal_error || @journal.try(&.failed?)
+        @journal ||= QoS2Journal.new(@journal_path, @vhost.persister, @replicator).tap do |log|
+          log.open { |id, sp| restore_delivery(id, sp) }
+        end
+      end
+
+      def held?(id) : Bool
+        @msg_store_lock.synchronize { !!@journal.try(&.held?(id)) }
+      end
+
+      # One reader per session, including during takeover. Don't nest locks
+      # between sessions when routing to another subscriber (or ourselves).
+      def receive(client, id, & : ->) : UInt64
+        @msg_store_lock.synchronize do
+          raise ClosedError.new unless @client.same?(client)
+          log = journal
+          return log.receive(id) if log.held?(id)
+          raise IO::Error.new("Too many outstanding publishes") if log.size >= Config.instance.max_awaiting_pubrel
+        end
+        yield
+        @msg_store_lock.synchronize { journal.receive(id) }
+      end
+
+      def release(client, id) : Nil
+        @msg_store_lock.synchronize do
+          raise ClosedError.new if closed? || @journal_error || !@client.same?(client)
+          @journal.try &.release(id)
+        end
+      end
+
+      def confirmed(client, seq) : Nil
+        @msg_store_lock.synchronize do
+          raise ClosedError.new unless @client.same?(client)
+          journal.confirm(seq)
+        end
+      end
+
+      private def restore_delivery(id, sp)
+        store = @msg_store || raise IO::Error.new("Missing MQTT message store")
+        if store.released?(sp)
+          @packet_ids.release(id)
+        else
+          @packet_ids.restore(id, sp)
+        end
       end
 
       def closed?
@@ -139,11 +221,11 @@ module LavinMQ
       end
 
       def consumer_count : UInt32
-        @client.nil? ? 0u32 : 1u32
+        client.nil? ? 0u32 : 1u32
       end
 
       def message_count : UInt32
-        @msg_store.size.to_u32
+        @msg_store_lock.synchronize { @msg_store.try(&.size.to_u32) || 0u32 }
       end
 
       def exclusive? : Bool
@@ -160,86 +242,57 @@ module LavinMQ
         @has_client.close
         @paused.close
         @msg_store_lock.synchronize do
-          @msg_store.close
+          @journal.try &.close
+          @outbound.try &.close
+          @msg_store.try &.close
+          # Never wait for the reader under a session or definitions lock.
+          if client = @client
+            spawn(name: "MQTT session #{@name} close client") do
+              # A normal close lets the current leased send finish. An
+              # explicit delete must also interrupt a blocked socket.
+              client.flush unless @deleted.get
+            rescue IO::Error | OpenSSL::SSL::Error
+            ensure
+              client.close("Session closed")
+            end
+          end
         end
         true
       end
 
       def delete : Bool
-        return false if @deleted.swap(true)
-        begin
-          close
-          @msg_store_lock.synchronize do
-            @msg_store.delete
+        close if clean_session?
+        # The definitions store removes the name and persists the deletion
+        # before calling back here to dispose of the files.
+        @vhost.synchronize_definitions do
+          if @vhost.session?(@name).same?(self)
+            @vhost.delete_queue(@name)
+            return true
           end
-          @replicator.try do |r|
-            r.delete_file(@metadata_file)
-            # Under the lock, so a concurrent #pause! can't replicate the file
-            # after this delete. Removed locally with the store's directory.
-            @state_lock.synchronize { r.delete_file(@paused_file) }
-          end
-          @vhost.delete_queue(@name)
-          # Not waited for: this can run under the definitions lock, which the
-          # client's read loop may be waiting for.
-          if client = @client
-            spawn client.close("Session deleted"), name: "MQTT session #{@name} close client"
-          end
-        ensure
-          @deletion_done.close
+          return false if @deleted.swap(true)
+        end
+        close
+        @vhost.persister.flush_unlinks(@data_dir) if durable?
+        @msg_store_lock.synchronize do
+          @msg_store.try &.delete
+          FileUtils.rm_rf(@data_dir) unless @msg_store
+        end
+        @replicator.try do |r|
+          r.delete_file(@journal_path) if @journal || @journal_error
+          r.delete_file(@metadata_file)
+          # Under the lock, so a concurrent #pause! can't replicate the file
+          # after this delete. Removed locally with the store's directory.
+          @state_lock.synchronize { r.delete_file(@paused_file) }
         end
         true
       end
 
-      def deleting? : Bool
-        @deleted.get
-      end
-
-      # Returns once a delete in progress has removed the session from the vhost
-      def wait_for_deletion : Nil
-        @deletion_done.receive?
+      def unavailable? : Bool
+        @msg_store_lock.synchronize { closed? || @journal_error || !!@journal.try(&.failed?) }
       end
 
       def clean_session?
         @auto_delete
-      end
-
-      private def deliver_loop
-        delivered_bytes = 0_i32
-        loop do
-          break if closed?
-          client = @client
-          if @msg_store.empty?
-            client.try &.flush
-            next @msg_store.empty.when_false.receive?
-          end
-          next @has_client.when_true.receive? if client.nil?
-          unless @has_capacity.value
-            client.flush
-            next @has_capacity.when_true.receive?
-          end
-          if @paused.value
-            client.flush
-            next @paused.when_false.receive?
-          end
-          get_packet do |pub_packet, bytesize|
-            client.send(pub_packet, flush: false)
-            delivered_bytes &+= bytesize
-          end
-          if delivered_bytes > Config.instance.yield_each_delivered_bytes
-            delivered_bytes = 0
-            client.flush
-            Fiber.yield
-          end
-        rescue ex : MessageStore::Error
-          # The client stays connected: it would only reconnect to the same store
-          pause_on_store_error(ex)
-        rescue ex
-          @log.error(exception: ex) { "Failed to deliver message in deliver_loop" }
-          if client
-            client.close("Server force closed client")
-            detach(client)
-          end
-        end
       end
 
       # Nothing more is delivered when the message store fails. Publishes are
@@ -249,7 +302,7 @@ module LavinMQ
       # restart of the broker.
       private def pause_on_store_error(ex : MessageStore::Error) : Nil
         @store_errors.add(1, :release)
-        failed = @msg_store.failed?
+        failed = store_failed?
         log_error = @state_lock.synchronize do
           next false if closed?
           @paused.set(true)
@@ -275,38 +328,21 @@ module LavinMQ
         end
       end
 
-      # A resend keeps the packet id the client already knows [MQTT-4.4.0-1],
-      # unless that id is still in flight - reissuing it would overwrite the
-      # `@unacked` entry holding it - or is `0`, which may not go on the wire
-      # [MQTT-2.3.1-1]. Both fall back to a fresh id.
-      private def delivery_id(sp : SegmentPosition) : UInt16?
-        if id = @msg_store.packet_id?(sp)
-          return id unless id.zero? || @unacked.has_key?(id)
-        end
-        next_id
-      end
-
-      # `@has_capacity` mirrors "the in-flight window has room". Recomputed from
-      # `@unacked` rather than written as a literal, since it is updated from both
-      # the deliver_loop and the client's fiber and a stale `false` parks the
-      # deliver_loop with no ack left to reopen the gate. `swap` rather than `set`
-      # because this runs per delivery and per ack, and `set` takes both channel
-      # locks even when the value is unchanged.
-      private def refresh_capacity : Nil
-        @has_capacity.swap(@unacked.size < Config.instance.max_inflight_messages)
+      private def store_failed? : Bool
+        @journal_error || !!@journal.try(&.failed?) || !!@msg_store.try(&.failed?)
       end
 
       def client : MQTT::Client?
-        @client
+        @msg_store_lock.synchronize { @client }
       end
 
       def client=(client : MQTT::Client?)
-        @client_lock.synchronize { attach(client) }
+        @msg_store_lock.synchronize { attach(client) }
       end
 
       # Detaches *client*, unless another connection has replaced it
       def detach(client : MQTT::Client) : Nil
-        @client_lock.synchronize do
+        @msg_store_lock.synchronize do
           attach(nil) if @client.same?(client)
         end
       end
@@ -315,25 +351,27 @@ module LavinMQ
         return if closed?
         @last_get_time = RoughTime.instant
 
-        # A clean session carries nothing between connections [MQTT-3.1.2-6]. A
-        # persistent one requeues what it owes and remembers the packet ids, to
-        # resend under the ids the client already knows [MQTT-4.4.0-1].
-        unless clean_session?
-          @msg_store_lock.synchronize do
-            @unacked.each do |packet_id, sp|
-              @msg_store.remember_packet_id(sp, packet_id)
-              @msg_store.requeue(sp)
+        if durable? && (store = @msg_store)
+          @packet_ids.requeue(store)
+        end
+        @retry_deletes.try &.clear
+        @unacked_count.set(0, :release)
+        @unacked_bytesize.set(0, :release)
+        @client = client
+        @replaying = 0
+        if client
+          client.session = self
+          client.take_unknown_ids { |id| @packet_ids.reserve_unknown(id) }
+          unless store_failed?
+            @packet_ids.each_release do |id|
+              @replaying += 1
+              client.enqueue_reply(Client::Reply::Replay, id)
             end
           end
         end
-
-        @unacked.clear
-        @unacked_count.set(0, :release)
-        @unacked_bytesize.set(0, :release)
         refresh_capacity
-
-        @client = client
         @has_client.set(!client.nil?)
+        start_delivery
         if client && (username = client.user.name) != @permission_context.username
           @permission_context = PermissionService::Context.new(username, @client_id)
           write_metadata_file(username)
@@ -376,11 +414,11 @@ module LavinMQ
       end
 
       # A concurrent API deletion can make the bind fail.
-      # TODO: Check session identity under the definitions lock before binding.
       # @subscriptions is only written under the definitions lock, by the MQTT
       # exchange, so the lookup and the bind it decides on happen under it too
       def subscribe(tf, qos) : Bool
         @vhost.synchronize_definitions do
+          return false if closed? || !@vhost.session?(@name).same?(self)
           if current = @subscriptions[tf]?
             next true if current == qos
             unbind(tf, MQTT.qos_arguments(current))
@@ -391,6 +429,7 @@ module LavinMQ
 
       def unsubscribe(tf)
         @vhost.synchronize_definitions do
+          return if closed? || !@vhost.session?(@name).same?(self)
           if qos = @subscriptions[tf]?
             unbind(tf, MQTT.qos_arguments(qos))
           end
@@ -406,6 +445,7 @@ module LavinMQ
       # Called by the MQTT exchange for every binding, whether from a
       # SUBSCRIBE, the HTTP API, a definitions import or a restore at startup
       protected def subscription_bound(filter : String, qos : UInt8) : Nil
+        @msg_store_lock.synchronize { message_store unless closed? || @journal_error }
         @subscriptions[filter] = qos
       end
 
@@ -418,26 +458,23 @@ module LavinMQ
       end
 
       def deliver(msg : Message, filter : String, ctx : PublishContext) : Bool
-        publish(msg)
+        publish(msg, ctx.qos2?)
       end
 
       # Returns whether the message was accepted, so the exchange only counts
       # deliveries that happened.
-      def publish(msg : Message) : Bool
-        unless @permission_service.can_read?(@permission_context, msg.routing_key)
-          @log.debug { "Message refused: no topic permission rule allows user '#{@permission_context.username}' to read topic '#{msg.routing_key}'" }
-          return false
-        end
-        return true if msg.properties.delivery_mode == 0 && @client.nil?
-        return false if deleting? || closed?
+      def publish(msg : Message, qos2 = false) : Bool
         @msg_store_lock.synchronize do
-          # Again under the lock: the fiber that held it can close the session
-          # before this one runs, and raising here would fail the whole fan-out
-          return false if closed?
-          # It would be lost with the rest when the session is deleted
-          return false if @msg_store.failed?
-          @msg_store.push(msg)
+          return false if closed? || @deleted.get
+          return false unless @permission_service.can_read?(@permission_context, msg.routing_key)
+          return true if msg.properties.delivery_mode == 0 && @client.nil?
+          if store_failed?
+            raise IO::Error.new("Cannot enqueue in failed MQTT session #{@name}") if qos2 || msg.properties.delivery_mode == 2
+            return false
+          end
+          message_store.push(msg)
           drop_overflow
+          start_delivery unless @deliver_loop_started
         end
         @publish_count.add(1, :relaxed)
         true
@@ -449,92 +486,6 @@ module LavinMQ
 
       private def unbind(rk, arguments)
         @vhost.unbind_queue(@name, EXCHANGE, rk, arguments || AMQP::Table.new)
-      end
-
-      private def get_packet(& : Protocol::Publish, UInt32 -> Nil) : Bool
-        raise ClosedError.new if closed?
-        loop do
-          # The payload is sent straight from the segment, which a close or
-          # delete of the session can unmap while the send is suspended
-          @msg_store.shift_with_lease?(@msg_store_lock) do |env|
-            sp = env.segment_position
-            no_ack = env.message.properties.delivery_mode == 0
-            if no_ack
-              begin
-                packet = build_packet(env, nil)
-                yield packet, sp.bytesize
-                if env.redelivered
-                  @redeliver_count.add(1, :relaxed)
-                else
-                  @deliver_no_ack_count.add(1, :relaxed)
-                end
-              rescue ex # requeue failed delivery
-                @msg_store_lock.synchronize { @msg_store.requeue(sp) }
-                raise ex
-              end
-              delete_message(sp)
-            else
-              booked = false
-              begin
-                id = delivery_id(sp)
-                unless id
-                  @msg_store_lock.synchronize { @msg_store.requeue(sp) }
-                  # Without this the deliver_loop spins: the store is non-empty and
-                  # capacity still reads true. Recomputed rather than closed
-                  # outright, since an ack can free a slot while the requeue above
-                  # waits on a contended @msg_store_lock.
-                  refresh_capacity
-                  return false
-                end
-                packet = build_packet(env, id)
-                # Booked before the send, which yields: the client can ack
-                # before it returns, and an ack that finds no entry closes the
-                # connection.
-                @unacked[id] = sp
-                booked = true
-                @unacked_count.add(1, :relaxed)
-                @unacked_bytesize.add(sp.bytesize, :relaxed)
-                yield packet, sp.bytesize
-                if env.redelivered
-                  @redeliver_count.add(1, :relaxed)
-                else
-                  @deliver_count.add(1, :relaxed)
-                end
-                @msg_store.forget_packet_id(sp)
-                refresh_capacity
-              rescue ex # requeue failed delivery
-                # Nothing to unbook if the client already acked it: the message
-                # is deleted and the counters are settled.
-                if !booked
-                  @msg_store_lock.synchronize { @msg_store.requeue(sp) }
-                elsif @unacked.delete(id)
-                  @msg_store_lock.synchronize { @msg_store.requeue(sp) }
-                  @unacked_count.sub(1, :relaxed)
-                  @unacked_bytesize.sub(sp.bytesize, :relaxed)
-                end
-                raise ex
-              end
-            end
-            return true
-          end || break
-        end
-        false
-      end
-
-      def build_packet(env, packet_id) : Protocol::Publish
-        msg = env.message
-        retained = msg.properties.try &.headers.try &.["mqtt.retain"]? == true
-        qos = msg.properties.delivery_mode || 0u8
-        qos = 1u8 if qos > 1
-        dup = qos.zero? ? false : env.redelivered
-        Protocol::Publish.new(
-          packet_id: packet_id,
-          payload: msg.body,
-          dup: dup,
-          qos: qos,
-          retain: retained,
-          topic: msg.routing_key
-        )
       end
 
       private def apply_policy_argument(key : String, value : JSON::Any) : Bool
@@ -558,69 +509,16 @@ module LavinMQ
         drop_overflow
       end
 
-      def ack(packet : Protocol::PubAck) : Nil
-        id = packet.packet_id
-        if sp = @unacked.delete(id)
-          begin
-            @ack_count.add(1, :relaxed)
-            @unacked_count.sub(1, :relaxed)
-            @unacked_bytesize.sub(sp.bytesize, :relaxed)
-            delete_message(sp)
-          rescue ex : MessageStore::Error
-            # The client isn't disconnected for it. The message stays in its
-            # segment, so it can come back after a restart of the broker.
-            @log.debug(exception: ex) { "Failed to delete #{sp}" }
-            pause_on_store_error(ex)
-          rescue ex
-            raise ::IO::Error.new("Could not acknowledge packet with id '#{id}'", ex)
-          ensure
-            refresh_capacity
-          end
-        else
-          raise ::IO::Error.new("No message inflight for id '#{id}'")
-        end
-      end
-
-      private def next_id : UInt16?
-        return if @unacked.size == Config.instance.max_inflight_messages
-        next_id = @count
-        # Tries each of 1..65535 once, starting after `@count`, so a non-zero
-        # `@count` comes last: it can be the only id left. Packet id 0 is
-        # illegal [MQTT-2.3.1-1].
-        UInt16::MAX.times do
-          next_id = next_id == UInt16::MAX ? 1u16 : next_id + 1u16
-          next if @unacked.has_key?(next_id)
-          return @count = next_id
-        end
-      end
-
-      private def delete_message(sp : SegmentPosition) : Nil
-        @msg_store_lock.synchronize do
-          @msg_store.delete(sp)
-        end
-      end
-
       private def drop_overflow : Nil
-        return unless (ml = @max_length) || (mlb = @max_length_bytes)
-        return if @msg_store.failed? # nothing can be read
-        if ml = @max_length
-          @msg_store_lock.synchronize do
-            while @msg_store.size > ml
-              env = @msg_store.shift? || break
-              delete_message(env.segment_position)
-            end
-          end
-        end
-        if mlb = @max_length_bytes
-          @msg_store_lock.synchronize do
-            while @msg_store.bytesize > mlb
-              env = @msg_store.shift? || break
-              delete_message(env.segment_position)
-            end
+        return unless @max_length || @max_length_bytes
+        @msg_store_lock.synchronize do
+          store = @msg_store || return
+          return if store_failed?
+          while store.size > (@max_length || Int64::MAX) || store.bytesize > (@max_length_bytes || Int64::MAX)
+            break unless discard(store)
           end
         end
       rescue ex : MessageStore::Error
-        # The publish is stored, the limit is enforced again once resumed
         pause_on_store_error(ex)
       end
 
@@ -654,7 +552,7 @@ module LavinMQ
           if File.delete?(@paused_file)
             @replicator.try &.delete_file(@paused_file)
           end
-          if @msg_store.failed?
+          if store_failed?
             raise LavinMQ::Error::PreconditionFailed.new("Message data in session '#{@name}' can't be read, it can't be resumed. #{unreadable_advice}")
           end
           @store_error_logged = false
@@ -664,11 +562,12 @@ module LavinMQ
         # The limits first, which a store error can have stopped: nothing is
         # delivered that they would drop
         errors = @store_errors.get(:acquire)
+        retry_deletes
         drop_overflow
         resumed = @state_lock.synchronize do
           # Not if a store error came meanwhile, from the limits or another
           # path, the store failed, or an operator paused it
-          next false if closed? || @msg_store.failed? || File.exists?(@paused_file)
+          next false if closed? || store_failed? || File.exists?(@paused_file)
           next false unless @store_errors.get(:acquire) == errors
           @paused.set(false)
           true
@@ -678,7 +577,7 @@ module LavinMQ
 
       def state : QueueState
         return QueueState::Closed if closed?
-        return QueueState::Failed if @msg_store.failed? # until it's deleted
+        return QueueState::Failed if store_failed? # until it's deleted
         @paused.value ? QueueState::Paused : QueueState::Running
       end
 
@@ -696,9 +595,14 @@ module LavinMQ
         count = @msg_store_lock.synchronize do
           # What can be read can't be told from what can't, so the session has
           # to be deleted
-          raise_unreadable if @msg_store.failed?
-          purged = @msg_store.purge(max_count)
-          raise_unreadable if @msg_store.failed?
+          raise_unreadable if store_failed?
+          store = @msg_store || return 0u32
+          purged = 0u32
+          while purged < max_count && discard(store)
+            purged += 1
+            Fiber.yield if purged % 1024 == 0
+          end
+          raise_unreadable if store_failed?
           purged
         end
         @log.info { "Purged #{count} messages" }
@@ -706,7 +610,7 @@ module LavinMQ
       rescue ex : MessageStore::Error
         pause_on_store_error(ex)
         # The purge reached data that can't be read
-        raise_unreadable if @msg_store.failed?
+        raise_unreadable if store_failed?
         raise ex
       end
 
@@ -721,7 +625,7 @@ module LavinMQ
       end
 
       def in_use? : Bool
-        !(@msg_store.empty? && @client.nil?)
+        !message_count.zero? || !client.nil?
       end
 
       def match?(durable, exclusive, auto_delete, arguments) : Bool
@@ -752,6 +656,9 @@ module LavinMQ
 
       def details_tuple
         stats = queue_stats_details
+        ready = message_count
+        bytes = @msg_store.try(&.bytesize) || 0u64
+        avg = @msg_store.try(&.avg_bytesize) || 0u32
         {
           name:                         @name,
           durable:                      durable?,
@@ -760,14 +667,14 @@ module LavinMQ
           arguments:                    NamedTuple.new, # "empty" AMQP::Table
           consumers:                    consumer_count,
           vhost:                        @vhost.name,
-          messages:                     @msg_store.size + stats[:messages_unacknowledged],
-          total_bytes:                  @msg_store.bytesize + stats[:message_bytes_unacknowledged],
-          messages_persistent:          durable? ? @msg_store.size + stats[:messages_unacknowledged] : 0,
-          ready:                        @msg_store.size,
-          messages_ready:               @msg_store.size,
-          ready_bytes:                  @msg_store.bytesize,
-          message_bytes_ready:          @msg_store.bytesize,
-          ready_avg_bytes:              @msg_store.avg_bytesize,
+          messages:                     ready + stats[:messages_unacknowledged],
+          total_bytes:                  bytes + stats[:message_bytes_unacknowledged],
+          messages_persistent:          durable? ? ready + stats[:messages_unacknowledged] : 0,
+          ready:                        ready,
+          messages_ready:               ready,
+          ready_bytes:                  bytes,
+          message_bytes_ready:          bytes,
+          ready_avg_bytes:              avg,
           unacked:                      stats[:unacked],
           messages_unacknowledged:      stats[:messages_unacknowledged],
           unacked_bytes:                stats[:unacked_bytes],

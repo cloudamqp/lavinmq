@@ -31,6 +31,14 @@ module LavinMQ
     # Receives publish confirms once the confirmed data is durable
     module ConfirmTarget
       abstract def enqueue_confirm_ack(msgid : UInt64) : Nil
+
+      def requires_sync_baseline? : Bool
+        false
+      end
+
+      def enqueue_confirm_ack(msgid : UInt64, synced : Bool) : Nil
+        enqueue_confirm_ack(msgid)
+      end
     end
 
     private class Batch
@@ -94,6 +102,7 @@ module LavinMQ
     # disabled, aren't marked dirty, so the next drain that something is
     # unlinked after syncs the whole filesystem
     @unmarked_writes = true
+    @sync_disabled = false
     # The directories with files, or that are themselves, still to be
     # unlinked, with how many, see #flush_unlinks
     @unlinking = Sync::Exclusive(Hash(String, Int32)).new(Hash(String, Int32).new(0), :unchecked)
@@ -118,6 +127,24 @@ module LavinMQ
       spawn(name: "Persister unlink loop") { unlink_loop }
     end
 
+    # Once per server, before resuming exchanges from a previous process.
+    @recovery_lock = Mutex.new
+    @recovered = false
+
+    def sync_recovered : Nil
+      @recovery_lock.synchronize do
+        return if @recovered
+        sync
+        @recovered = true
+      end
+    end
+
+    def current_replica? : Bool
+      File.read(File.join(@data_dir, ".replica-boot")) == File.read("/proc/sys/kernel/random/boot_id")
+    rescue File::Error
+      false
+    end
+
     # Every confirm — sync, no-sync, and clustered alike — is routed through the
     # publish confirm loop so each target has exactly one producer of ack
     # frames. `sync` is a runtime-mutable INI option (SIGHUP reloads it); taking
@@ -126,10 +153,12 @@ module LavinMQ
     # Basic.Ack frames out of delivery-tag order (see #2078). The loop skips the
     # actual sync while sync is disabled (see drain), so no-sync only pays a
     # single hop to the loop, not a disk flush.
-    def enqueue_ack(target : ConfirmTarget, id : UInt64)
+    def enqueue_ack(target : ConfirmTarget, id : UInt64) : Bool
       @pending.lock { |batch| batch.acks[target] = id }
       @publish_confirm_requested.try_send true
+      true
     rescue ::Channel::ClosedError
+      false
     end
 
     # Register a file whose written data a later confirm depends on. Must be
@@ -332,7 +361,11 @@ module LavinMQ
       batch.files.each &.clear_needs_msync!
       dirs = Set(String).new
       batch.files.each { |f| dirs << File.dirname(f.path) if f.take_created! }
-      syncfs = batch.syncfs? || !batch.waiters.empty? ||
+      # After a runtime switch back to sync, cumulative confirms must
+      # also cover data from earlier batches whose marks were discarded.
+      synced = Config.instance.sync?
+      recover = synced && @sync_disabled && batch.acks.each_key.any?(&.requires_sync_baseline?)
+      syncfs = recover || batch.syncfs? || !batch.waiters.empty? ||
                (@unmarked_writes && batch.after_sync?) ||
                batch.files.size + batch.paths.size + dirs.size > Config.instance.syncfs_threshold
       paths = batch.files.map(&.path).concat(batch.paths).concat(dirs) unless syncfs
@@ -351,14 +384,18 @@ module LavinMQ
         replicator.followers.each &.request_flush
       end
       begin
-        if Config.instance.sync?
+        if synced
           if paths
             syncfs = fsync_paths(batch.files, batch.paths, dirs)
           else
             syncfs_data_dir
           end
-          @unmarked_writes = false if syncfs
+          if syncfs
+            @unmarked_writes = false
+            @sync_disabled = false
+          end
         else
+          @sync_disabled = true
           @unmarked_writes = true # the marks this batch took are gone
         end
       rescue ex
@@ -390,7 +427,7 @@ module LavinMQ
         end
       end
       batch.acks.each do |target, id|
-        target.enqueue_confirm_ack(id)
+        target.enqueue_confirm_ack(id, synced)
       end
       batch.waiters.each &.close
     end

@@ -651,6 +651,9 @@ module LavinMQ
       readahead_for_writes(wfile)
       @wfile_id = next_id
       @wfile = @segments[next_id] = wfile
+      # Preserve the segment number across a power loss, even when the
+      # message that rolls a mixed MQTT segment is itself unsynced.
+      @persister.try &.mark_dirty(wfile) if @durable_acks
       delete_unused_segments
       wfile
     end

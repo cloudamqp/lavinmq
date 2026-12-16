@@ -137,8 +137,8 @@ module MqttSpecs
           end
           session = server.vhosts["/"].session("mqtt.slow")
           # Published asynchronously, wait for it to be stored in its own segment
-          wait_for { session.@msg_store.@segments.last_value.size > payload.size }
-          segment = session.@msg_store.@segments.last_value
+          wait_for { session.@msg_store.should_not(be_nil).@segments.last_value.size > payload.size }
+          segment = session.@msg_store.should_not(be_nil).@segments.last_value
           # Shifted, and the send is blocked as the subscriber doesn't read
           wait_for { session.message_count.zero? }
           session.close
@@ -172,7 +172,7 @@ module MqttSpecs
           received.should eq payload
           # Still connected, and the message was acked
           pingpong(sub)
-          server.vhosts["/"].session("mqtt.fast").@unacked.should be_empty
+          server.vhosts["/"].session("mqtt.fast").@packet_ids.@entries.should be_empty
           disconnect(sub)
         end
       end
@@ -196,7 +196,7 @@ module MqttSpecs
           session = s
           packet_id, _ = read_publish_up_to_packet_id(sub.io)
           puback(sub, packet_id)
-          wait_for { s.@unacked.empty? }
+          wait_for { s.@packet_ids.@entries.empty? }
           # Gone without reading the payload, so the send fails
         end
         s = session.should_not be_nil

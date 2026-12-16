@@ -18,26 +18,28 @@ Unix domain sockets are also supported via `unix_path` in the `[mqtt]` section. 
 |-----|-----------|----------|
 | 0 (at most once) | Yes | Fire and forget. Messages are not persisted for the session. |
 | 1 (at least once) | Yes | Incoming publishes are acknowledged with PUBACK after the affected durable data is synced, unless synchronization is disabled. |
-| 2 (exactly once) | Downgraded to QoS 1 | LavinMQ does not implement the full QoS 2 handshake. |
+| 2 (exactly once) | Yes | PUBLISH, PUBREC, PUBREL and PUBCOMP in both directions. See [recovery guarantees](mqtt-qos2.md). |
 
-For incoming QoS 1 publishes, PUBACKs are sent in publish order after the broker finishes handling the publish and syncing its affected durable message and retained-message files. In a cluster, the broker also waits for the in-sync followers to acknowledge the replicated writes after synchronization. This uses the same persistence mechanism as [publisher confirms](publisher-confirms.md#durability-and-synchronization).
+For each matching filter the live delivery QoS is the lower of the publication QoS and the subscription grant. For example, a QoS 0 publication reaches a QoS 2 subscriber at QoS 0. Overlapping filters can produce separate deliveries. The retained store keeps only the body, so retained replay continues to use the subscription grant.
 
-Waiting for disk synchronization makes QoS 1 throughput depend on disk latency and the number of publishes the client keeps in flight. QoS 0 does not wait for this synchronization. Setting `sync=false` in `[main]` (or using `--no-sync`) skips local disk synchronization; followers also skip synchronization if it is disabled in their own configuration. A PUBACK then provides no disk durability guarantee on those nodes.
+LavinMQ sends PUBACK for QoS 1 and PUBREC for QoS 2 in publication order after handling the publish and synchronizing the affected durable data. In a cluster this includes the in-sync followers, as for [publisher confirms](publisher-confirms.md#durability-and-synchronization). Acknowledgements cover broker handling. Delivery still depends on subscriptions, session lifetime, permissions and queue policies.
 
-A PUBACK acknowledges the broker's handling of a publish, not delivery to a subscriber. Session lifetime and subscriptions still determine whether messages are retained for later delivery; a publish denied by topic permissions is acknowledged and dropped as described below.
+QoS 2 publishers can pipeline messages. Until PUBREL arrives, repeating a PUBLISH with the same packet ID gets another PUBREC without repeating routing or retained writes. On PUBREL, the broker records the release before replying with PUBCOMP. A later PUBLISH can reuse the ID. An interrupted fan-out or an unproven receipt after power loss can result in duplicate deliveries on retry. See [MQTT QoS 2 recovery](mqtt-qos2.md) for the failure windows.
 
-A PUBLISH with QoS 1 or 2, a SUBSCRIBE or an UNSUBSCRIBE must carry a non-zero packet ID. One with packet ID 0 closes the connection, and the Will is published.
+Setting `sync=false` in `[main]` or using `--no-sync` skips local disk synchronization. Each follower uses its own setting. Acknowledgements provide no power-loss guarantee on unsynced nodes.
+
+Every packet carrying a packet ID must use a non-zero ID. Using zero closes the connection and publishes its Will.
 
 ## Sessions
 
-Each MQTT session is implemented as an internal AMQP queue named `mqtt.<client_id>`. The queue holds the session's pending QoS 1 messages and tracks subscriptions as bindings. This is an implementation detail of how LavinMQ stores session state — MQTT clients never see the queue directly, but it explains why session names share the `mqtt.` prefix and why durability and lifetime follow the AMQP queue model.
+Each MQTT session is implemented as an internal AMQP queue named `mqtt.<client_id>`. The queue holds the session's pending QoS 1 and 2 messages and tracks subscriptions as bindings. This is an implementation detail of how LavinMQ stores session state — MQTT clients never see the queue directly, but it explains why session names share the `mqtt.` prefix and why durability and lifetime follow the AMQP queue model.
 
 ### Clean Sessions
 
 When a client connects with `clean_session=true`:
 
 - Any existing session for the client ID is deleted
-- A new transient (auto-delete) session is created
+- The first subscription creates a transient (auto-delete) session queue. Publisher state stays in memory
 - Subscriptions and unacknowledged messages are discarded on disconnect
 
 ### Persistent Sessions
@@ -47,9 +49,10 @@ When a client connects with `clean_session=false`:
 - The session persists across disconnections
 - Subscriptions are preserved
 - Unacknowledged QoS 1 messages are requeued and redelivered on reconnect, under the packet IDs the client already holds and with the `dup` flag set
+- Unfinished QoS 2 deliveries resume with the original packet ID, including across restart. The broker retransmits PUBLISH with DUP set or repeats PUBREL according to the last completed step
 - The session queue is durable
 
-The reuse of packet IDs on redelivery is remembered in-process only, so after a broker restart the session's outstanding messages are redelivered under fresh packet IDs. If a `max-length` policy or a purge discards a message the session still owes, its packet ID is forgotten along with it; the messages that remain keep theirs.
+QoS 1 packet IDs are remembered in memory only. They can change after a broker restart. If a purge or length limit removes an outstanding queued resend, its payload is discarded. For QoS 2 the broker completes the handshake with PUBREL and keeps the ID reserved until PUBCOMP.
 
 ### Session Takeover
 
@@ -61,19 +64,21 @@ A session can be deleted like a queue, through the HTTP API, the management UI o
 
 ### Session Limits
 
-Sessions count towards the vhost's `max-queues` [limit](vhosts.md#vhost-limits), together with AMQP queues. A session is created on the client's first SUBSCRIBE, so CONNECT still succeeds when the vhost is at the limit, but the SUBSCRIBE is answered with a SUBACK where every topic filter gets return code `0x80` (failure). Clients that already have a session can keep subscribing, since reusing a session consumes no new resource.
+Sessions count towards the vhost's `max-queues` [limit](vhosts.md#vhost-limits), together with AMQP queues. The first SUBSCRIBE or persistent QoS 2 PUBLISH creates the queue. CONNECT can succeed at the limit. A new subscription requiring a queue then gets SUBACK failure for each filter, and a persistent QoS 2 publisher needing a queue is disconnected before routing. Existing sessions can continue.
+
+`max_inflight_messages` limits outgoing deliveries. QoS 2 occupies a slot until PUBCOMP. The independent `max_awaiting_pubrel` limits incoming QoS 2 IDs. At that limit repeats and releases still work, but submitting a new ID closes the connection.
 
 ### Message Delivery
 
 - QoS 0 messages are not enqueued if no consumer (client) is currently connected to the session
-- QoS 1 messages are stored in the session queue and tracked with packet IDs
+- QoS 1 and QoS 2 messages are stored in the session queue and tracked with packet IDs
 - Unacknowledged messages are requeued when a persistent session client disconnects or a new client takes over, and keep their packet IDs for the redelivery. For clean sessions, unacknowledged messages are discarded.
 
 ### Pausing a Session
 
 A session can be paused and resumed like a [queue](queues.md#queue-states), through `PUT /api/queues/:vhost/mqtt.<client_id>/pause` and `/resume`, the management UI and `lavinmqctl`. Both need `configure` permission on `mqtt.<client_id>`. A paused session delivers nothing, but its client stays connected and messages routed to it are still stored. The pause is kept when the broker restarts.
 
-A session whose message store fails is handled like a [queue's](queues.md#message-store-errors). After a temporary error it's paused, with the `paused_reason` `store_error`: fix the cause and resume it. If its message data can't be read, its state is `failed` and a resume is refused. Messages routed to a failed session are dropped, and their publishers still get a PUBACK. [Delete the session](#deleting-a-session) to recover.
+A session whose message store fails is handled like a [queue's](queues.md#message-store-errors). After a temporary error it's paused, with the `paused_reason` `store_error`: fix the cause and resume it. If its message data can't be read, its state is `failed` and a resume is refused. QoS 1 publications to a failed session still get PUBACK. A QoS 2 publish that encounters a failed destination closes the publisher connection without PUBREC. [Delete the session](#deleting-a-session) to recover.
 
 ## Connection Limits
 
@@ -141,7 +146,8 @@ Every MQTT publish whose topic matches `sensors/+/temp` is delivered to `sensor-
 | `port` | `[mqtt]` | `1883` | MQTT listen port |
 | `tls_port` | `[mqtt]` | `8883` | MQTT over TLS port |
 | `unix_path` | `[mqtt]` | (empty) | Unix socket path |
-| `max_inflight_messages` | `[mqtt]` | `65535` | Max unacknowledged messages per session, must be at least `1` |
+| `max_inflight_messages` | `[mqtt]` | `65535` | Maximum outgoing unacknowledged messages per session, must be at least `1` |
+| `max_awaiting_pubrel` | `[mqtt]` | `65535` | Maximum incoming QoS 2 packet IDs awaiting PUBREL per session, must be at least `1` |
 | `max_packet_size` | `[mqtt]` | `268435455` | Max MQTT packet size in bytes |
 | `default_vhost` | `[mqtt]` | `/` | Default vhost for MQTT connections |
 | `client_id_validation` | `[mqtt]` | `none` | Validate client_id against the username: `none` or `username` |
@@ -195,7 +201,7 @@ The client ID has no other role. Membership is decided by the authenticated user
 
 ### Enforcement
 
-- Publish: the connection needs a write rule for the topic. A denied publish is dropped, a QoS 1 publish is still acknowledged, and the connection stays open
+- Publish: the connection needs a write rule for the topic. A denied publish is dropped, QoS 1 and 2 publishes are still acknowledged, and the connection stays open
 - Subscribe: always accepted. Read is enforced when a message is accepted into the session, so a subscription to a filter the user cannot read receives no messages. This matches Mosquitto
 - Will: the connection needs a write rule for the will topic, otherwise the will is dropped
 - Denials are logged at debug level
@@ -260,7 +266,7 @@ Definitions generated from a data directory include the groups in `mqtt_permissi
 ### Upgrading
 
 - A vhost without `mqtt_permissions.json` gets the `default` group, which is written to that file at once, so an upgraded server keeps every topic open until an operator locks a vhost down
-- The `permission_check_enabled` option under `[mqtt]` is unchanged. When it is set, a publish needs write permission on the `mqtt.default` exchange, and a subscribe needs read permission on that exchange and write permission on the `mqtt.<client_id>` session queue. A client that fails this check is disconnected. The topic check runs after it
+- The `permission_check_enabled` option under `[mqtt]` is unchanged. When it is set, a publish needs write permission on the `mqtt.default` exchange, and a subscribe needs read permission on that exchange and write permission on the `mqtt.<client_id>` session queue. A client that fails this check is disconnected. Persistent QoS 2 publishers also need write permission on their session queue
 - A persistent session that existed before the upgrade has no stored username until its device reconnects once. Until then it is checked against `"*"` rules only
 
 ## Authentication
@@ -282,7 +288,6 @@ Note that connecting with a client_id already in use takes over that session, so
 ## Limitations
 
 - Only MQTT 3.1.0 and 3.1.1 are supported. MQTT 5 features (session expiry interval, shared subscriptions, topic aliases, message expiry, user properties, response topics) are not available.
-- QoS 2 is downgraded to QoS 1 — the full four-step QoS 2 handshake (PUBREC/PUBREL/PUBCOMP) is not implemented.
 - Federation and shovels operate at the AMQP layer. There is no MQTT-level bridging between brokers.
 - An AMQP publisher cannot reach MQTT subscribers within the same broker. The other direction is supported through the [`x-mqtt-topic` exchange](#consuming-mqtt-messages-over-amqp).
 - MQTT topics are mapped to AMQP routing keys, so AMQP routing key constraints apply (length and encoding). Topics and topic filters can be at most 255 bytes, while MQTT allows 65535:

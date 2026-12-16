@@ -271,6 +271,15 @@ module LavinMQ
           # everything received so far durable before acking anything
           sync_to_disk
           @created_dirs.clear
+          # After full sync the page cache holds an ordered replica. A
+          # subsequent promotion may rely on that fact until a host reboot.
+          {% if flag?(:linux) %}
+            begin
+              File.write(File.join(@data_dir, ".replica-boot"), File.read("/proc/sys/kernel/random/boot_id"))
+            rescue ex : File::Error
+              Log.warn(exception: ex) { "Cannot record replica boot identity" }
+            end
+          {% end %}
         end
         Log.info { "Fully synchronised in #{full_sync_time.total_seconds} seconds" }
       end

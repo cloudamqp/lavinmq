@@ -203,6 +203,7 @@ describe LavinMQ::Config do
           permission_check_enabled = true
           max_packet_size = 536870910
           max_inflight_messages = 100
+          max_awaiting_pubrel = 150
           default_vhost = /mqtt
           client_id_validation = username
 
@@ -293,6 +294,7 @@ describe LavinMQ::Config do
     config.mqtt_permission_check_enabled?.should be_true
     config.mqtt_max_packet_size.should eq 536870910
     config.max_inflight_messages.should eq 100
+    config.max_awaiting_pubrel.should eq 150
     config.default_mqtt_vhost.should eq "/mqtt"
     config.mqtt_client_id_validation.should eq LavinMQ::MQTT::ClientIdValidation::Username
 
@@ -741,6 +743,21 @@ describe LavinMQ::Config do
       end
       config = LavinMQ::Config.new
       expect_raises(LavinMQ::Config::Error, /max_inflight_messages/) do
+        config.parse(["-c", config_file.path])
+      end
+    end
+  end
+
+  describe "max_awaiting_pubrel" do
+    it "rejects zero" do
+      config_file = File.tempfile do |file|
+        file.print <<-CONFIG
+          [mqtt]
+          max_awaiting_pubrel = 0
+          CONFIG
+      end
+      config = LavinMQ::Config.new
+      expect_raises(LavinMQ::Config::Error, /max_awaiting_pubrel/) do
         config.parse(["-c", config_file.path])
       end
     end

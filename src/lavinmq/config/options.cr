@@ -318,6 +318,9 @@ module LavinMQ
       @[IniOpt(section: "mqtt")]
       property max_inflight_messages : UInt16 = UInt16::MAX # mqtt messages
 
+      @[IniOpt(section: "mqtt")]
+      property max_awaiting_pubrel : UInt16 = UInt16::MAX
+
       @[IniOpt(ini_name: default_vhost, section: "mqtt")]
       property default_mqtt_vhost = "/"
 

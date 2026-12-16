@@ -56,19 +56,19 @@ module MqttSpecs
 
           with_client_io(server) do |io|
             connect(io, client_id: client_id)
-            old_client = broker.@clients[client_id]
+            old_client = broker.@clients.lock(&.[client_id])
 
             with_client_io(server) do |io2|
               connect(io2, client_id: client_id)
               new_client = wait_for do
-                c = broker.@clients[client_id]?
+                c = broker.@clients.lock(&.[client_id]?)
                 c if c && !c.same?(old_client)
               end
 
               io.should be_closed
               wait_for { vhost.connections.none?(&.same?(old_client)) }
 
-              broker.@clients[client_id]?.try(&.same?(new_client)).should be_true
+              broker.@clients.lock(&.[client_id]?).try(&.same?(new_client)).should be_true
               pingpong(io2).should be_a(MQTT::Protocol::PingResp)
             end
           end
@@ -78,6 +78,138 @@ module MqttSpecs
 
     describe "receives connack" do
       describe "with expected flags set" do
+        it "no session present for a persistent client that only published at QoS 0 or 1" do
+          with_server do |server|
+            with_client_io(server) do |io|
+              connect(io, clean_session: false)
+              publish(io, topic: "a/b", qos: 0u8)
+              publish(io, topic: "a/b", qos: 1u8)
+              disconnect(io)
+            end
+            with_client_io(server) do |io|
+              # It held no state, and like on main its session never became a queue
+              connect(io, clean_session: false).as(MQTT::Protocol::Connack).session_present?.should be_false
+            end
+          end
+        end
+
+        # A CONNECT can run while a delete of its session waits for the
+        # followers, before the directory is removed
+        it "does not resume a session from the files of a deleted one" do
+          with_server do |server|
+            vhost = server.vhosts["/"]
+            with_client_io(server) do |io|
+              connect(io, client_id: "a", clean_session: false)
+              subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
+              publish(io, topic: "x/y", qos: 2u8, packet_id: 7u16, expect_response: false)
+              read_packet(io).should be_a(MQTT::Protocol::PubRec)
+              disconnect(io)
+            end
+            with_client_io(server) do |io|
+              connect(io, client_id: "p")
+              publish(io, topic: "a/b", qos: 1u8, packet_id: 1u16)
+            end
+            data_dir = vhost.session("mqtt.a").@data_dir
+            FileUtils.cp_r(data_dir, "#{data_dir}.stash")
+            vhost.delete_queue("mqtt.a")
+            FileUtils.mv("#{data_dir}.stash", data_dir)
+            with_client_io(server) do |io|
+              connect(io, client_id: "a", clean_session: false).as(MQTT::Protocol::Connack).session_present?.should be_false
+              expect_no_packet(io)
+              # The delete finishes, as it does before a SUBSCRIBE can register
+              FileUtils.rm_rf(data_dir)
+              subscribe(io, topic_filters: mk_topic_filters({"a/c", 1u8}))
+              expect_no_packet(io)
+              # Packet id 7 is not held, so this is a new message
+              publish(io, topic: "a/c", qos: 2u8, packet_id: 7u16, expect_response: false)
+              packets = Array.new(2) { read_packet(io) }
+              packets.count(&.is_a?(MQTT::Protocol::Publish)).should eq 1
+            end
+          end
+        end
+
+        it "session present after a durable QoS 2 publish [MQTT-3.2.2-2]" do
+          with_server do |server|
+            with_client_io(server) do |io|
+              connect(io, clean_session: false)
+              publish(io, topic: "a/b", qos: 2u8, packet_id: 7u16)
+              disconnect(io)
+            end
+            with_client_io(server) do |io|
+              connect(io, clean_session: false).as(MQTT::Protocol::Connack).session_present?.should be_true
+              # Still held, so a re-send is answered without routing it again
+              publish(io, topic: "a/b", qos: 2u8, packet_id: 7u16, dup: true)
+              pubrel(io, 7u16)
+              read_packet(io).should be_a(MQTT::Protocol::PubComp)
+            end
+          end
+        end
+
+        it "closes the connection when its session is deleted" do
+          with_server do |server|
+            vhost = server.vhosts["/"]
+            with_client_io(server) do |io|
+              connect(io, client_id: "a", clean_session: false)
+              subscribe(io, topic_filters: mk_topic_filters({"a/b", 0u8}))
+              # A deliberate delete, so the read fiber must not log an error.
+              Log.capture("lmq.mqtt.client", :error) do |logs|
+                vhost.delete_queue("mqtt.a")
+                io.should be_closed
+                wait_for { vhost.connections_size.zero? }
+                logs.empty
+              end
+            end
+            with_client_io(server) do |io|
+              connack = connect(io, client_id: "a", clean_session: false)
+              connack.should be_a(MQTT::Protocol::Connack)
+              connack.as(MQTT::Protocol::Connack).session_present?.should be_false
+            end
+          end
+        end
+
+        it "refuses a reconnect to a session closed by a store error, until the session is deleted" do
+          with_server do |server|
+            vhost = server.vhosts["/"]
+            with_client_io(server) do |io|
+              connect(io, client_id: "a", clean_session: false)
+              subscribe(io, topic_filters: mk_topic_filters({"a/b", 0u8}))
+              # Simulate a session closing while its client is still attached.
+              vhost.session("mqtt.a").close
+              # Its QoS 2 ids are no longer recorded
+              io.should be_closed
+            end
+            wait_for { vhost.connections_size.zero? }
+
+            # A closed session has no state to resume, and attaching to it
+            # would get no deliveries
+            with_client_io(server) do |io|
+              connack = connect(io, client_id: "a", clean_session: false).as(MQTT::Protocol::Connack)
+              connack.return_code.should eq MQTT::Protocol::Connack::ReturnCode::ServerUnavailable
+            end
+            vhost.delete_queue("mqtt.a")
+            with_client_io(server) do |io|
+              connack = connect(io, client_id: "a", clean_session: false).as(MQTT::Protocol::Connack)
+              connack.return_code.should eq MQTT::Protocol::Connack::ReturnCode::Accepted
+              connack.session_present?.should be_false
+              disconnect(io)
+            end
+          end
+        end
+        it "for a client id whose session name is taken by an AMQP queue" do
+          with_server do |server|
+            # What a definitions import of a plain `mqtt.a` queue creates; AMQP
+            # and the HTTP API refuse the prefix.
+            server.vhosts["/"].declare_queue("mqtt.a", true, false)
+            with_client_io(server) do |io|
+              connack = connect(io, client_id: "a")
+              connack.should be_a(MQTT::Protocol::Connack)
+              connack = connack.as(MQTT::Protocol::Connack)
+              connack.return_code.should eq(MQTT::Protocol::Connack::ReturnCode::IdentifierRejected)
+              io.should be_closed
+            end
+          end
+        end
+
         it "no session present when reconnecting a non-clean session with a clean session [MQTT-3.1.2-6]" do
           with_server do |server|
             with_client_io(server) do |io|
