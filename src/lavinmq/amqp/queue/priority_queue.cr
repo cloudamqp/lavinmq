@@ -237,9 +237,9 @@ module LavinMQ::AMQP
         count
       end
 
-      def release_idle_pages : Nil
+      def unmap_idle_segments : Nil
         return if @closed
-        @stores.each &.release_idle_pages
+        @stores.each &.unmap_idle_segments
       end
 
       def purge_all(&on_requeued : SegmentPosition ->)

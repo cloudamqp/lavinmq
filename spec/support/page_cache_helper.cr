@@ -61,12 +61,8 @@ def mapped?(path : String) : Bool
 end
 
 # The access pattern flags ("rr", "sr") of a segment's mapping, or for an
-# unmapped segment the ones its next mapping gets (see MFile#advise)
+# unmapped segment the one its next mapping gets (see MFile#advise)
 def access_flags(mfile : MFile) : Array(String)
-  return vm_flags(mfile.path).select(&.in?("rr", "sr")) if mapped?(mfile.path)
-  case mfile.@access_pattern
-  when .random?     then ["rr"]
-  when .sequential? then ["sr"]
-  else                   [] of String
-  end
+  return ["rr"] unless mapped?(mfile.path)
+  vm_flags(mfile.path).select(&.in?("rr", "sr"))
 end

@@ -1701,10 +1701,10 @@ module LavinMQ::AMQP
     # Not per message: a caught-up consumer empties the queue on every take.
     def release_idle_memory : Nil
       @msg_store_lock.synchronize do
-        @msg_store.release_idle_pages unless closed?
+        @msg_store.unmap_idle_segments unless closed?
       end
     rescue ex : IO::Error
-      @log.warn(exception: ex) { "Releasing idle pages failed" }
+      @log.warn(exception: ex) { "Unmapping idle segments failed" }
     end
 
     private def notify_consumers_empty(is_empty)

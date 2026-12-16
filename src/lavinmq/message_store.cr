@@ -65,7 +65,6 @@ module LavinMQ
           prune_orphaned_acks
           delete_unused_segments
         end
-        readahead_for_writes(@wfile)
         @empty.set empty?
       end
     end
@@ -196,8 +195,8 @@ module LavinMQ
     # The envelope points into the segment, so it's only valid while the lock
     # guarding the store is held, see #shift_with_lease? for using it outside it.
     # Without a lease it's not valid after another call to the store either:
-    # a read that moves on to the next segment, a publish that starts a new
-    # one and #release_idle_pages unmap the segments that aren't in use.
+    # a read that moves on to the next segment and a publish that starts a new
+    # one unmap the segments that aren't in use, #unmap_idle_segments all of them.
     def shift?(consumer = nil) : Envelope? # ameba:disable Metrics/CyclomaticComplexity
       check_readable
       if sp = @requeued.shift?
@@ -438,9 +437,10 @@ module LavinMQ
         count_messages(seg, mfile)
         raise Error.new(mfile) if failed? # a corrupt segment
         mfile.pos = read_pos
-        release_loaded_segment(seg, mfile)
+        mfile.unmap
       end
-      readahead_for_writes(@wfile) # count_messages left it advised for random access
+      # count_messages left it advised for random access, if a delivery kept it mapped
+      readahead_for_writes(@wfile) unless @wfile.unmapped?
       # count_messages adds the msgs that aren't acked to the counters, as at
       # load, but all of them have been read
       @size = 0u32
@@ -461,16 +461,16 @@ module LavinMQ
       file.close
     end
 
-    # Unmaps the pages of the segment being written, for when nothing will
-    # read it soon. Writing keeps them mapped until the segment is full,
-    # which for an idle queue can be never. They stay in the page cache, dirty
-    # ones too, so a later read or msync still finds them.
-    # Also unmaps the segments that were read out of order since they went
-    # cold, see #unmap_cold_segments.
-    def release_idle_pages : Nil
-      return if @closed || @wfile.closed?
-      @wfile.dontneed
-      unmap_cold_segments
+    # Unmaps every segment, also the ones being read and written, and every
+    # ack file, for when nothing will read the queue soon. Writing otherwise keeps its segment
+    # mapped until it's full, which for an idle queue can be never. What was
+    # written stays in the page cache, so a later read or sync still finds it,
+    # and the next read or write maps its segment again. A segment a delivery
+    # has a lease on stays mapped.
+    def unmap_idle_segments : Nil
+      return if @closed
+      @segments.each_value &.unmap
+      @acks.each_value &.unmap
     end
 
     # Whether *mfile* is the segment being read or the one being written.
@@ -483,18 +483,11 @@ module LavinMQ
     # Gives up the mapping of a cold segment, and with it the address space,
     # the page tables and the entry in the kernel's map count
     # (vm.max_map_count) that a long queue otherwise holds for each of its
-    # segments. The next read maps it again (see MFile#unmap). A segment a
-    # delivery has a lease on only has its pages dropped, and is unmapped by a
-    # later #unmap_cold_segments.
+    # segments. The next read maps it again, with random access whatever its
+    # last reader was given (see MFile#unmap). A segment a delivery has a
+    # lease on stays mapped, and is unmapped by a later #unmap_cold_segments.
     private def unmap_cold_segment(seg : UInt32, mfile : MFile) : Nil
-      return if mfile.unmapped? || mfile.closed? || segment_in_use?(seg, mfile)
-      if mfile.unmap
-        # No readahead for the single messages read from it, whatever its
-        # last reader was given (see #open_segment)
-        mfile.advise(MFile::Advice::Random)
-      else
-        mfile.dontneed
-      end
+      mfile.unmap unless mfile.unmapped? || segment_in_use?(seg, mfile)
     end
 
     # Unmaps every cold segment that is mapped: the one the reader or the
@@ -506,17 +499,6 @@ module LavinMQ
     # unmap each.
     private def unmap_cold_segments : Nil
       @segments.each { |seg, mfile| unmap_cold_segment(seg, mfile) }
-    end
-
-    # A segment that was read through while loading: drops its pages, and its
-    # mapping too unless it's read or written next
-    private def release_loaded_segment(seg : UInt32, mfile : MFile) : Nil
-      return if mfile.closed?
-      if segment_in_use?(seg, mfile)
-        mfile.dontneed
-      else
-        unmap_cold_segment(seg, mfile)
-      end
     end
 
     def empty?
@@ -601,6 +583,9 @@ module LavinMQ
       wfile = @wfile
       if wfile.capacity < wfile.size + msg.bytesize
         wfile = open_new_segment(msg.bytesize)
+      elsif wfile.unmapped?
+        # Unmapped at load or when the queue idled, and mapped again here
+        readahead_for_writes(wfile)
       end
       wfile_id = @wfile_id
       sp = SegmentPosition.make(wfile_id, wfile.size.to_u32, msg)
@@ -644,17 +629,16 @@ module LavinMQ
       wfile.advise(MFile::Advice::Random)
     end
 
-    # Segments are mapped without readahead. Readahead on a page fault caches
-    # up to the readahead window (4 MiB on btrfs, 128 KiB on ext4/XFS) around
-    # it: for a slow reader the part it hasn't reached yet, kept for as long
-    # as the queue is read, which with many queues adds up to gigabytes.
-    # Fast readers get readahead back, see #read_fast?, and so does loading
-    # at startup, see #load_stats_from_segments. The segment being written
-    # is the exception, see #readahead_for_writes.
+    # Segments are mapped without readahead, as MFile maps a file, also when
+    # it maps a segment again that was unmapped. Readahead on a page fault
+    # caches up to the readahead window (4 MiB on btrfs, 128 KiB on ext4/XFS)
+    # around it: for a slow reader the part it hasn't reached yet, kept for
+    # as long as the queue is read, which with many queues adds up to
+    # gigabytes. Fast readers get readahead back, see #read_fast?, and so does
+    # loading at startup, see #load_stats_from_segments. The segment being
+    # written is the exception, see #readahead_for_writes.
     private def open_segment(path : String, capacity : Int? = nil) : MFile
-      mfile = MFile.new(path, capacity)
-      mfile.advise(MFile::Advice::Random)
-      mfile
+      MFile.new(path, capacity)
     end
 
     # The last segment isn't full, so it's mapped with room to write to, and
@@ -686,10 +670,10 @@ module LavinMQ
     end
 
     private def open_new_segment(next_msg_size = 0) : MFile
+      finished = @wfile
       unless @wfile_id.zero?
-        write_metadata_file(@wfile_id, @wfile)
-        @wfile.truncate(@wfile.size)
-        @wfile.advise(MFile::Advice::Random) unless @synced_writes
+        write_metadata_file(@wfile_id, finished)
+        finished.truncate(finished.size)
       end
       next_id = @wfile_id + 1
       capacity = Math.max(Config.instance.segment_size, next_msg_size + 4)
@@ -698,8 +682,10 @@ module LavinMQ
       @wfile_id = next_id
       @wfile = @segments[next_id] = wfile
       # The finished segment isn't read until the reader gets to it. Its
-      # last append is replicated and an fsync of it goes by its path.
+      # last append is replicated and it's synced through its descriptor.
       unmap_cold_segments
+      # Still mapped if it's being read: without the readahead it was written with
+      finished.advise(MFile::Advice::Random) unless @synced_writes || finished.unmapped?
       delete_unused_segments
       wfile
     end
@@ -738,11 +724,10 @@ module LavinMQ
     private def open_ack_file(id) : MFile
       path = File.join(@msg_dir, "acks.#{id.to_s.rjust(10, '0')}")
       capacity = Config.instance.segment_size // BytesMessage::MIN_BYTESIZE * 4 + 4
+      # Mapped with random access, as MFile maps a file: page sized folios, so
+      # a sync doesn't rewrite up to 128 KiB of acks for each 4 byte append
+      # (see #open_segment). A page fault still covers 1024 acks.
       mfile = MFile.new(path, capacity, writeonly: true)
-      # Page sized folios, so a sync doesn't rewrite up to 128 KiB of acks
-      # for each 4 byte append (see #open_segment). A page fault
-      # still covers 1024 acks, so it's cheap enough to always do.
-      mfile.advise(MFile::Advice::Random)
       mfile.delete unless @durable # mark as deleted if non-durable
       @replicator.try &.register_file mfile
       mfile
@@ -788,7 +773,8 @@ module LavinMQ
             end
             @replicator.try &.register_file(file)
           end
-          @acks[seg] = open_ack_file(seg)
+          # Mapped again by the next ack of a message in the segment
+          @acks[seg] = open_ack_file(seg).tap &.unmap
           @deleted[seg] = acked.sort! unless acked.empty?
         end
         count += 1
@@ -848,10 +834,10 @@ module LavinMQ
         end
         file.pos = 4
         @segments[seg] = file
-        # Only the first segment is read and the last one written from the
-        # start. Unmapped as they're opened, so that loading a long queue
-        # doesn't have all of its segments mapped at once.
-        file.unmap unless idx == 0 || idx == last_idx
+        # Unmapped as it's opened, so that loading a long queue doesn't have
+        # all of its segments mapped at once, and mapped again by what reads
+        # or writes it: counting its messages, a consumer or a publish.
+        file.unmap
         Fiber.yield
       end
     end
@@ -889,7 +875,7 @@ module LavinMQ
           count_messages(seg, mfile)
         end
         break if failed? # a corrupt segment
-        release_loaded_segment(seg, mfile)
+        mfile.unmap      # if it was read through to be counted
 
         counter &+= 1
         if is_long_queue
@@ -914,13 +900,12 @@ module LavinMQ
 
     # Advises *mfile* for the block, then back to random access (see
     # #open_segment), also when the block raises. A segment a corrupt record
-    # closed is unmapped, so it's left alone. A segment that isn't mapped is
-    # advised when the block reads it, see MFile#advise.
+    # closed is unmapped, so it's left alone.
     private def with_advice(mfile : MFile, advice : MFile::Advice, &)
       mfile.advise(advice)
       yield
     ensure
-      mfile.advise(MFile::Advice::Random) unless mfile.closed?
+      mfile.advise(MFile::Advice::Random) unless mfile.closed? || mfile.unmapped?
     end
 
     # Overridden by specs to see how a segment is advised and cached as its

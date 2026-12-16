@@ -277,7 +277,11 @@ module LavinMQ::AMQP
           begin
             msg = BytesMessage.from_bytes(segment.to_slice + sp.position)
             offset, _, _ = offset_at(sp.segment, sp.position)
-            release_requeued(sp.segment, segment) if cursor.requeued.none? { |r| r.segment == sp.segment }
+            # The envelope points into the segment and isn't leased yet, so
+            # its mapping is left to the next rollover or idle release
+            if !segment_in_use?(sp.segment, segment) && cursor.requeued.none? { |r| r.segment == sp.segment }
+              @offset_index.delete(sp.segment)
+            end
             msg.properties.headers = add_offset_header(msg.properties.headers, offset)
             return Envelope.new(sp, msg, redelivered: true, segment: segment)
           rescue ex
@@ -285,15 +289,6 @@ module LavinMQ::AMQP
           end
         end
       end
-    end
-
-    # The last requeued message of a segment was read. Only its pages are
-    # dropped: the envelope points into the segment and isn't leased yet, so
-    # the mapping is left to #unmap_cold_segments.
-    private def release_requeued(seg : UInt32, mfile : MFile) : Nil
-      return if segment_in_use?(seg, mfile)
-      mfile.dontneed
-      @offset_index.delete(seg)
     end
 
     def next_segment_id(segment) : UInt32?

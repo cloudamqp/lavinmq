@@ -375,19 +375,21 @@ describe LavinMQ::MessageStore do
 
     it "unmaps a segment the writer finished and the one the reader left" do
       with_datadir do |dir|
-        store = LavinMQ::MessageStore.new(dir, nil)
         mapped = MFile.mmap_count
+        store = LavinMQ::MessageStore.new(dir, nil)
+        # Nothing is mapped until it's written or read
+        MFile.mmap_count.should eq mapped
         4.times { |i| store.push(large_message.call('a' + i)) }
         first, second, third, fourth = store.@segments.values
         store.@segments.values.map(&.unmapped?).should eq [false, true, true, false]
-        MFile.mmap_count.should eq mapped + 1
+        MFile.mmap_count.should eq mapped + 2
         # Unmapped segments are still replicated and synced by their size
         second.size.should eq File.size(second.path)
 
         2.times { store.shift?.should_not be_nil }
         store.@rfile.should eq second
         store.@segments.values.map(&.unmapped?).should eq [true, false, true, false]
-        MFile.mmap_count.should eq mapped + 1
+        MFile.mmap_count.should eq mapped + 2
         store.shift?.should_not be_nil
         env = store.shift?.should_not be_nil
         String.new(env.message.body)[0].should eq 'd'
@@ -419,7 +421,7 @@ describe LavinMQ::MessageStore do
           vm_flags(first.path).should contain "rr"
         {% end %}
 
-        store.release_idle_pages
+        store.unmap_idle_segments
         first.unmapped?.should be_true
         # And can be acked while unmapped, which deletes it
         store.delete(sp)
@@ -439,18 +441,18 @@ describe LavinMQ::MessageStore do
           # The reader moves on during the delivery
           lock.synchronize { store.shift?.should_not be_nil }
           first.unmapped?.should be_false
-          lock.synchronize { store.release_idle_pages }
+          lock.synchronize { store.unmap_idle_segments }
           first.unmapped?.should be_false
           env.message.body.all?(&.===('a'.ord)).should be_true
         end.should be_true
         first.unmapped?.should be_false
-        lock.synchronize { store.release_idle_pages }
+        lock.synchronize { store.unmap_idle_segments }
         first.unmapped?.should be_true
         store.close
       end
     end
 
-    it "only maps the first and the last segment when loading" do
+    it "leaves no segment or ack file mapped when loading" do
       with_datadir do |dir|
         store = LavinMQ::MessageStore.new(dir, nil)
         5.times { |i| store.push(large_message.call('a' + i)) }
@@ -464,8 +466,8 @@ describe LavinMQ::MessageStore do
         store = LavinMQ::MessageStore.new(dir, nil)
         store.size.should eq 4
         store.@segments.size.should eq 4 # the acked one is gone
-        store.@segments.values.map(&.unmapped?).should eq [false, true, true, false]
-        MFile.mmap_count.should eq mapped + 2
+        store.@segments.values.map(&.unmapped?).should eq [true, true, true, true]
+        MFile.mmap_count.should eq mapped
         bodies = Array(Char).new
         while env = store.shift?
           bodies << String.new(env.message.body)[0]
@@ -486,12 +488,59 @@ describe LavinMQ::MessageStore do
         store.@segments.values.map(&.unmapped?).should eq [true, false, false]
         store.requeue(sp)
         String.new(store.shift?.should_not(be_nil).message.body)[0].should eq 'a'
-        store.release_idle_pages
-        store.@segments.values.map(&.unmapped?).should eq [true, false, false]
+        store.@segments.values.map(&.unmapped?).should eq [false, false, false]
+        store.unmap_idle_segments
+        store.@segments.values.map(&.unmapped?).should eq [true, true, true]
         String.new(store.shift?.should_not(be_nil).message.body)[0].should eq 'c'
+        store.push(LavinMQ::Message.new("", "rk", "after"))
+        String.new(store.shift?.should_not(be_nil).message.body).should eq "after"
         store.close
       end
     end
+
+    it "unmaps everything when idle, ack files too, and maps what is used again" do
+      with_datadir do |dir|
+        mapped = MFile.mmap_count
+        store = LavinMQ::MessageStore.new(dir, nil)
+        2.times { |i| store.push(LavinMQ::Message.new("", "rk", "m#{i}")) }
+        sp = store.shift?.should_not(be_nil).segment_position
+        store.delete(sp)
+        MFile.mmap_count.should eq mapped + 2 # the segment and its ack file
+        store.unmap_idle_segments
+        MFile.mmap_count.should eq mapped
+        sp = store.shift?.should_not(be_nil).segment_position
+        store.delete(sp)
+        store.push(LavinMQ::Message.new("", "rk", "m2"))
+        MFile.mmap_count.should eq mapped + 2
+        store.close
+        # The acks written before and after are both there
+        store = LavinMQ::MessageStore.new(dir, nil)
+        store.size.should eq 1
+        String.new(store.shift?.should_not(be_nil).message.body).should eq "m2"
+        store.close
+      end
+    end
+
+    {% if flag?(:linux) %}
+      it "gives a write segment that was unmapped its readahead back when it's written" do
+        with_datadir do |dir|
+          store = LavinMQ::MessageStore.new(dir, nil)
+          store.push(LavinMQ::Message.new("", "rk", "m0"))
+          vm_flags(store.@wfile.path).should_not contain "rr"
+          store.unmap_idle_segments
+          store.@wfile.unmapped?.should be_true
+          store.push(LavinMQ::Message.new("", "rk", "m1"))
+          vm_flags(store.@wfile.path).should_not contain "rr"
+          store.close
+          # And after a restart
+          store = LavinMQ::MessageStore.new(dir, nil)
+          store.@wfile.unmapped?.should be_true
+          store.push(LavinMQ::Message.new("", "rk", "m2"))
+          vm_flags(store.@wfile.path).should_not contain "rr"
+          store.close
+        end
+      end
+    {% end %}
 
     it "purges unmapped segments" do
       with_datadir do |dir|
@@ -1760,7 +1809,6 @@ describe LavinMQ::MessageStore do
       it "advises every segment but the write segment random access" do
         with_datadir do |dir|
           store = LavinMQ::MessageStore.new(dir, nil)
-          vm_flags(store.@wfile.path).should_not contain "rr"
           large = "x" * (LavinMQ::Config.instance.segment_size // 2)
           3.times { store.push(LavinMQ::Message.new("", "rk", large)) }
           store.@wfile_id.should_not eq 1
@@ -1768,8 +1816,7 @@ describe LavinMQ::MessageStore do
           store.@segments.each_value { |s| access_flags(s).should eq ["rr"] unless s == store.@wfile }
           store.close
           store = LavinMQ::MessageStore.new(dir, nil)
-          vm_flags(store.@wfile.path).should_not contain "rr"
-          store.@segments.each_value { |s| access_flags(s).should eq ["rr"] unless s == store.@wfile }
+          store.@segments.each_value { |s| access_flags(s).should eq ["rr"] }
           store.close
         end
       end

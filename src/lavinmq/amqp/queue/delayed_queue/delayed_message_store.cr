@@ -64,7 +64,7 @@ module LavinMQ::AMQP
             mark_failed
             return
           end
-          release_loaded_segment(seg_id, mfile)
+          mfile.unmap
         end
         @requeued = requeued
         @size = count

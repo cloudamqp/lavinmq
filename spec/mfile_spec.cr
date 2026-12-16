@@ -258,29 +258,42 @@ describe MFile do
       end
     end
 
-    it "isn't mapped by dontneed or by an access pattern, which the next mapping gets" do
+    {% if flag?(:linux) %}
+      it "is mapped with random access again, whatever it was advised before" do
+        path = File.tempname("mfile_spec")
+        flags = -> do
+          smaps = File.read_lines("/proc/self/smaps")
+          smaps.skip_while { |l| !l.ends_with?(path) }.find!(&.starts_with?("VmFlags:")).split
+        end
+        begin
+          mfile = MFile.new(path, 4096)
+          mfile.write "hello".to_slice
+          flags.call.should contain "rr"
+          flags.call.should contain "dd" # not in core dumps
+          mfile.advise(MFile::Advice::Sequential)
+          flags.call.should contain "sr"
+          mfile.unmap.should be_true
+          String.new(mfile.to_slice).should eq "hello"
+          flags.call.should contain "rr"
+          flags.call.should_not contain "sr"
+          flags.call.should contain "dd"
+          mfile.close
+        ensure
+          File.delete?(path)
+        end
+      end
+    {% end %}
+
+    it "is mapped by advice" do
       path = File.tempname("mfile_spec")
       begin
         mfile = MFile.new(path, 4096)
         mfile.write "hello".to_slice
+        mfile.unmap.should be_true
         mfile.advise(MFile::Advice::Sequential)
-        mfile.unmap.should be_true
-        mfile.dontneed
-        mfile.mapped?.should be_false
-        mfile.advise(MFile::Advice::Random)
-        mfile.mapped?.should be_false
-        String.new(mfile.to_slice).should eq "hello"
-        {% if flag?(:linux) %}
-          smaps = File.read_lines("/proc/self/smaps")
-          flags = smaps.skip_while { |l| !l.ends_with?(path) }.find!(&.starts_with?("VmFlags:")).split
-          flags.should contain "rr"
-          flags.should_not contain "sr"
-          flags.should contain "dd" # not in core dumps, as when first mapped
-        {% end %}
-        mfile.unmap.should be_true
-        mfile.advise(MFile::Advice::WillNeed)
         mfile.mapped?.should be_true
         mfile.close
+        expect_raises(IO::Error, /Closed/) { mfile.advise(MFile::Advice::Normal) }
       ensure
         File.delete?(path)
       end
@@ -376,44 +389,6 @@ describe MFile do
         mfile.read_byte.should eq 'b'.ord
         mfile.read_byte.should be_nil
         mfile.pos.should eq 2
-      end
-    ensure
-      file.delete
-    end
-  end
-
-  describe "madvise chunking" do
-    # madvise(MADV_DONTNEED) over PMD_SIZE or more lets the kernel reclaim the
-    # page table and flush at the wrong address on Linux 7.0.0-rc1 through
-    # 7.1.8 (CVE-2026-74674). The kernel check is `>=`, so exactly PMD_SIZE
-    # triggers it too: measured on arm64, 2 MiB chunks storm, 1 MiB chunks do
-    # not.
-    it "derives PMD_SIZE from the running page size" do
-      page_size = LibC.sysconf(LibC::SC_PAGESIZE)
-      MFile::PMD_SIZE.should eq(page_size.to_i64 * (page_size // 8))
-    end
-
-    it "keeps the DontNeed chunk strictly below PMD_SIZE" do
-      MFile::DONTNEED_CHUNK_SIZE.should be < MFile::PMD_SIZE
-    end
-
-    it "leaves at most one page of headroom, so the chunk is as large as it can be" do
-      page_size = LibC.sysconf(LibC::SC_PAGESIZE)
-      (MFile::PMD_SIZE - MFile::DONTNEED_CHUNK_SIZE).should eq page_size
-    end
-  end
-
-  it "keeps its contents readable after dontneed over several chunks" do
-    file = File.tempfile "mfile_spec"
-    capacity = MFile::DONTNEED_CHUNK_SIZE * 2 + 4096
-    begin
-      MFile.open(file.path, capacity) do |mfile|
-        mfile.write "hello world".to_slice
-        mfile.dontneed
-        mfile.pos = 0
-        buf = Bytes.new(11)
-        mfile.read(buf)
-        String.new(buf).should eq "hello world"
       end
     ensure
       file.delete

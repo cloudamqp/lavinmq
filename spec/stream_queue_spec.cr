@@ -1979,7 +1979,7 @@ describe LavinMQ::AMQP::Stream do
     it "store's unmap_if_unused is a no-op after the store is closed instead of raising" do
       # Regression: MessageStore#close closes each segment's MFile but leaves
       # them in @segments, so an unmap that runs after the store closed used
-      # to hit mfile.dontneed -> IO::Error: Closed mfile.
+      # to raise IO::Error: Closed mfile.
       with_datadir do |data_dir|
         store = LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil)
         msg_size = LavinMQ::Config.instance.segment_size.to_u64 - (LavinMQ::BytesMessage::MIN_BYTESIZE + 5)
@@ -2151,13 +2151,13 @@ describe LavinMQ::AMQP::Stream do
             consumer.cursor.requeue(sp1)
             consumer.cursor.requeue(sp2)
 
+            first.unmapped?.should be_true
             stream.@msg_store_lock.synchronize { store.shift?(consumer.cursor) }
-            StreamSpecHelpers.mapped_rss_kb(first.path).should be > 0
+            first.unmapped?.should be_false
             stream.@msg_store_lock.synchronize { store.shift?(consumer.cursor) }
-            StreamSpecHelpers.mapped_rss_kb(first.path).should eq 0
             # Its mapping goes later, the redelivery reads from it
             first.unmapped?.should be_false
-            stream.@msg_store_lock.synchronize { store.release_idle_pages }
+            stream.@msg_store_lock.synchronize { store.unmap_idle_segments }
             first.unmapped?.should be_true
           end
         end

@@ -25,20 +25,10 @@ end
 # The file descriptor is kept open until the mapping is closed. It's what an
 # unmapped file is mapped from again, also one that has been deleted or
 # renamed meanwhile, so every open MFile uses a file descriptor.
+#
+# A mapping is advised random access, see `#advise` for other access patterns.
 class MFile < IO
   private PAGE_SIZE = LibC.sysconf(LibC::SC_PAGESIZE)
-
-  # One PTE page table maps PAGE_SIZE / sizeof(pte_t) entries, 8 bytes each on
-  # 64-bit: 2 MiB with 4K pages, 512 MiB with 64K pages.
-  PMD_SIZE = PAGE_SIZE.to_i64 * (PAGE_SIZE // 8)
-
-  # madvise(MADV_DONTNEED) over PMD_SIZE or more lets the kernel reclaim the
-  # emptied page table, and that reclaim flushes the TLB at the wrong address on
-  # Linux 7.0.0-rc1 through 7.1.8 (CVE-2026-74674). Whatever maps that address
-  # next then faults in a loop. The check is `>=`, so one page under is the
-  # largest safe call. Only DontNeed zaps PTEs; the other advices set VMA flags,
-  # where chunking would needlessly split the VMA.
-  DONTNEED_CHUNK_SIZE = PMD_SIZE - PAGE_SIZE
 
   getter pos : Int64 = 0i64
   getter size : Int64 = 0i64
@@ -54,9 +44,6 @@ class MFile < IO
   @closed = Atomic(Bool).new(false)
   # Open but without a mapping, see #unmap. @buffer is dangling while set.
   @unmapped = Atomic(Bool).new(false)
-  # The access pattern last advised, for the mapping that replaces one that
-  # was unmapped, see #advise
-  @access_pattern = Advice::Normal
   # Set on the first write after a sync so the Persister registers the file
   # for msync at most once per sync cycle
   @needs_msync = Atomic(Bool).new(false)
@@ -163,13 +150,14 @@ class MFile < IO
     addr = ptr.as(UInt8*)
     @@mmap_count.add(1, :relaxed)
     madvise(Advice::DontDump, addr, length)
+    madvise(Advice::Random, addr, length)
     addr
   end
 
   # Releases the mapping but leaves the file open: the next read or write
-  # maps it again (see #ensure_mapped). Frees the address space and the
-  # mapping (vm.max_map_count) that #dontneed keeps. Pages stay in the page
-  # cache, dirty ones too, so nothing written is lost and #fsync still works.
+  # maps it again (see #ensure_mapped). Frees the address space, the page
+  # tables and the mapping (vm.max_map_count). Pages stay in the page cache,
+  # dirty ones too, so nothing written is lost and #fsync still works.
   #
   # Returns false and keeps the mapping if a reader holds a lease on it.
   # Returns false for a closed file too. A deleted file can be unmapped, it's
@@ -179,7 +167,7 @@ class MFile < IO
   # mapping without a lease: call it with the lock held that those accesses
   # and their #lease calls are made under. Slices from #to_slice that aren't
   # covered by a lease dangle afterwards. The mapping that replaces this one
-  # gets the access pattern last advised (see #advise).
+  # is advised random access, whatever this one was advised (see #advise).
   def unmap : Bool
     @mapping_lock.synchronize do
       return false if closed?
@@ -193,13 +181,12 @@ class MFile < IO
     end
   end
 
-  # Maps a file that #unmap released, with the access pattern it had
+  # Maps a file that #unmap released
   private def remap : Nil
     @mapping_lock.synchronize do
       raise IO::Error.new "Closed mfile" if closed?
       return unless unmapped?
       @buffer = mmap(@fd, @capacity)
-      madvise(@access_pattern, @buffer, @capacity) unless @access_pattern.normal?
       @unmapped.set(false, :release)
     end
   end
@@ -447,31 +434,21 @@ class MFile < IO
     Bytes.new(@buffer + pos, size, read_only: true)
   end
 
-  # The access patterns (Normal, Random, Sequential) are remembered: on an
-  # unmapped file they're only recorded, and given to the mapping when the
-  # file is mapped again, as is the one a file had when it was unmapped.
-  # DontNeed on an unmapped file does nothing, any other advice maps it.
+  # A mapping is advised random access when it's made: no readahead, so a
+  # page fault caches a page and not the readahead window around it, and an
+  # msync writes the pages that changed and not the large folios readahead
+  # caches. Other advice is for a reader or a writer that goes through the
+  # file fast. It applies to the current mapping only: after #unmap the file
+  # is mapped with random access again.
+  # Maps the file if it's unmapped.
   def advise(advice : Advice, length = @capacity) : Nil
-    raise IO::Error.new "Closed mfile" if closed?
-    if advice.normal? || advice.random? || advice.sequential?
-      @access_pattern = advice
-      return if unmapped?
-    elsif advice.dont_need? && unmapped?
-      return
-    end
     ensure_mapped
     madvise(advice, @buffer, length)
   end
 
   private def madvise(advice : Advice, addr : Pointer(UInt8), length) : Nil
-    chunk = advice.dont_need? ? DONTNEED_CHUNK_SIZE : length.to_i64
-    offset = 0i64
-    while offset < length
-      len = Math.min(chunk, length - offset)
-      if LibC.madvise(addr + offset, len, advice) != 0
-        raise IO::Error.from_errno("madvise, addr=#{addr + offset} length=#{len} advice=#{advice.value}")
-      end
-      offset += len
+    if LibC.madvise(addr, length, advice) != 0
+      raise IO::Error.from_errno("madvise, addr=#{addr} length=#{length} advice=#{advice.value}")
     end
   end
 
@@ -480,16 +457,11 @@ class MFile < IO
     Random     = 1
     Sequential = 2
     WillNeed   = 3
-    DontNeed   = 4
     {% if flag?(:linux) %}
       DontDump = 16
     {% else %}
       DontDump = 8 # is called NoCore in BSD/Darwin
     {% end %}
-  end
-
-  def dontneed
-    advise(Advice::DontNeed)
   end
 
   # Resize the file, so that read operations can't happen beyond `new_size`

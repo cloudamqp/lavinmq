@@ -16,9 +16,13 @@ Segment files are accessed via `mmap(MAP_SHARED)` rather than `read`/`write` sys
 
 This avoids the syscall and copy overhead of buffered I/O — hot data is served straight from the page cache as a memory access — and lets LavinMQ keep its memory footprint small while still benefiting from all the RAM the OS chooses to use as cache.
 
-Only the segments in use stay mapped: for a queue the segment being written and the one being read, for a stream the segment being written and those a consumer is positioned in. The other segments are unmapped, when the writer or the reader moves on to the next segment and when a queue or stream is loaded at startup. A queue therefore normally uses two memory map areas (`vm.max_map_count`) for its segments however long it is, plus one for each acknowledgment file.
+Only the segments in use stay mapped: for a queue the segment being written and the one being read, for a stream the segment being written and those a consumer is positioned in. The other segments are unmapped when the writer or the reader moves on to the next segment. A queue therefore normally uses two memory map areas (`vm.max_map_count`) for its segments however long it is, plus one for each acknowledgment file in use.
 
-An unmapped segment is mapped again when a message is read from it, for example a message that is requeued or redelivered, and unmapped again when the reader or the writer next changes segment or the queue goes idle. A segment that a delivery is still reading from stays mapped until the delivery is done.
+An unmapped segment is mapped again when a message is read from it, for example a message that is requeued or redelivered, and unmapped again when the reader or the writer next changes segment. A segment that a delivery is still reading from stays mapped until the delivery is done.
+
+Nothing is mapped for a queue that isn't used. When a queue or stream is loaded at startup all its segments and acknowledgment files are left unmapped, and when a queue goes idle (its consumers have been waiting on the empty queue for a while, or its last consumer leaves) all of them are unmapped. The first publish, delivery or acknowledgment after that maps the file it needs again.
+
+A mapping is advised `MADV_RANDOM`, also when a segment is mapped again: the kernel then reads and syncs single pages instead of its readahead window. Readahead is only given to the segment being written, until a publish to the queue is synced, and to a reader that got through its previous segment at 1 MiB/s or faster.
 
 Streams release a segment as soon as its last reader leaves, for example when a consumer advances to another segment or is cancelled. Unmapping does not delete the segment or its messages; a later reader can load them again from disk. This keeps memory usage during a stream replay from accumulating across all the segments already read.
 
