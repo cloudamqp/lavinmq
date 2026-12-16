@@ -78,15 +78,24 @@ module LavinMQ
         end
       end
 
-      # Tells an authenticated follower so, and reads its id
-      def accept! : Nil
+      # Tells an authenticated follower so, reads its id, and checks whether
+      # to admit it. In version 3 the follower is told if it was refused.
+      def accept!(& : Int32 -> Bool) : Bool
         @socket.write_byte 0u8
         # Version 3 then proves the leader knows the password, see StartV3
         @leader_proof.try { |proof| @socket.write proof }
         @id = @socket.read_bytes Int32, IO::ByteFormat::LittleEndian
+        admitted = yield @id
+        @socket.write_byte(admitted ? 0u8 : 2u8) if @protocol_version >= 3
+        return false unless admitted
         Config.instance.apply_tcp_keepalive(@socket)
         @socket.read_timeout = nil # assumed authed followers are well behaving
         Log.info { "Accepted ID #{@id.to_s(36)}" }
+        true
+      end
+
+      def accept! : Nil
+        accept! { true }
       end
 
       # `caps` (last sync of a joining follower) limits each file to the byte
@@ -235,14 +244,14 @@ module LavinMQ
       # The follower proves it knows the password, then the leader does, in
       # #accept!, see StartV3
       private def authenticate_challenge!(password) : Nil
-        nonce = Random::Secure.random_bytes(CHALLENGE_SIZE)
+        nonce = Random::Secure.random_bytes(NONCE_SIZE)
         @socket.write(StartV3 + nonce)
-        follower_nonce = Bytes.new(CHALLENGE_SIZE)
+        follower_nonce = Bytes.new(NONCE_SIZE)
         @socket.read_fully(follower_nonce)
-        response = Bytes.new(RESPONSE_SIZE)
+        response = Bytes.new(MAC_SIZE)
         @socket.read_fully(response)
         expected = Clustering.challenge_response(password, :follower, nonce, follower_nonce)
-        authenticated!(Crypto::Subtle.constant_time_compare(response, expected))
+        authenticated!(Clustering.verify_mac(response, expected))
         @leader_proof = Clustering.challenge_response(password, :leader, nonce, follower_nonce)
       end
 

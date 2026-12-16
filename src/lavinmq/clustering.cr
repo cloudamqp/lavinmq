@@ -1,5 +1,6 @@
 require "log"
 require "socket"
+require "crypto/subtle"
 require "digest/sha1"
 require "openssl/hmac"
 
@@ -12,11 +13,12 @@ module LavinMQ
     # password, as 2.11.0-rc.1 does.
     StartV2 = Bytes['R'.ord, 'E'.ord, 'P'.ord, 'L'.ord, 'I'.ord, 2, 0, 0]
     # Version 3 keeps v2 replication but authenticates both peers with MACs over
-    # both nonces. The follower verifies the leader before sending its ID.
-    StartV3        = Bytes['R'.ord, 'E'.ord, 'P'.ord, 'L'.ord, 'I'.ord, 3, 0, 0]
-    FSYNC_PREFIX   = '$'
-    CHALLENGE_SIZE = 32
-    RESPONSE_SIZE  = 32 # HMAC-SHA256
+    # both nonces. The follower verifies the leader before sending its ID, then
+    # the leader confirms membership.
+    StartV3      = Bytes['R'.ord, 'E'.ord, 'P'.ord, 'L'.ord, 'I'.ord, 3, 0, 0]
+    FSYNC_PREFIX = '$'
+    NONCE_SIZE   = 32
+    MAC_SIZE     = 32 # HMAC-SHA256
 
     # This node's own files in the data dir, never replicated nor restored:
     # the data dir lock, the clustering identity and the raft state. Losing
@@ -50,29 +52,39 @@ module LavinMQ
       Follower
     end
 
+    def self.hmac(password : String, & : IO::Memory ->) : Bytes
+      io = IO::Memory.new
+      yield io
+      OpenSSL::HMAC.digest(:sha256, password, io.to_slice)
+    end
+
+    def self.verify_mac(actual : Bytes, expected : Bytes) : Bool
+      Crypto::Subtle.constant_time_compare(actual, expected)
+    end
+
     # Bind the MAC to both nonces, the role and the protocol header to prevent
     # reflection and reuse in Raft with the same password.
     def self.challenge_response(password : String, role : Role, leader_nonce : Bytes,
                                 follower_nonce : Bytes) : Bytes
-      signed = IO::Memory.new
-      signed.write StartV3
-      signed.write role.to_s.downcase.to_slice
-      signed.write leader_nonce
-      signed.write follower_nonce
-      OpenSSL::HMAC.digest(:sha256, password, signed.to_slice)
+      hmac(password) do |io|
+        io.write StartV3
+        io.write role.to_s.downcase.to_slice
+        io.write leader_nonce
+        io.write follower_nonce
+      end
     end
 
     class Error < Exception; end
 
-    class InvalidStartHeaderError < Error
-      def initialize(bytes)
-        super("Invalid start header: #{bytes} #{String.new(bytes)} ")
-      end
-    end
-
     class AuthenticationError < Error
       def initialize
         super("Authentication error")
+      end
+    end
+
+    class InvalidStartHeaderError < Error
+      def initialize(slice)
+        super("Invalid start header: #{slice}")
       end
     end
   end

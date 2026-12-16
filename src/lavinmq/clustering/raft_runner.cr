@@ -105,7 +105,6 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     leader = Replication::Client::Leader.parse(URI.parse(uri))
     @client_listeners.forward(leader)
     client = Replication::Client.new(@config, @id, password)
-    client.member_check = -> { @node.self_member? }
     client.downgrade_allowed = false # Raft clusters have no older nodes
     @replication_client.set(client)
     Log.info { "Leader: #{uri}" }

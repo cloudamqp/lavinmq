@@ -152,57 +152,27 @@ module ClientReconnectSpec
       end
     end
 
-    # Removed nodes should back off until readmitted. Both ends log each retry.
-    it "reconnects to a leader that refuses it only when it's a member again" do
-      with_datadir do |data_dir|
-        client = make_client(data_dir, sync: false)
-        member = false
-        client.member_check = -> { member }
-        leader = TCPServer.new("127.0.0.1", 0)
-        connects = Channel(Nil).new(16)
-        spawn(name: "refusing leader") do
-          while socket = leader.accept?
-            socket.close
-            connects.send nil
-          end
-        end
-        spawn(name: "follow") { client.follow("127.0.0.1", leader.local_address.port) }
-        connects.receive
-        select
-        when connects.receive
-          fail "reconnected while not a member"
-        when timeout(2.5.seconds)
-        end
-        member = true
-        select
-        when connects.receive
-        when timeout(3.seconds)
-          fail "didn't reconnect once a member again"
-        end
-      ensure
-        client.try &.close
-        leader.try &.close
-      end
-    end
-
-    # Retry failed handshakes with backoff. The runner keeps this client as long
-    # as the same node leads.
-    it "keeps reconnecting, waiting longer each time, to a leader that fails the handshake" do
+    # Retry failed handshakes and membership refusals with backoff. The runner
+    # keeps this client as long as the same node leads.
+    it "keeps reconnecting, waiting longer each time, to a leader that fails the handshake or refuses membership" do
       with_datadir do |data_dir|
         client = make_client(data_dir, sync: false)
         leader = TCPServer.new("127.0.0.1", 0)
         accepted = Channel(Time::Instant).new(16)
-        spawn(name: "leader without the password") do
-          size = LavinMQ::Clustering::CHALLENGE_SIZE
+        spawn(name: "leader refusing membership") do
+          size = LavinMQ::Clustering::NONCE_SIZE
           while socket = leader.accept?
             accepted.send Time.instant # before the handshake the client fails
             begin
+              nonce = Random::Secure.random_bytes(size)
               socket.write LavinMQ::Clustering::StartV3
-              socket.write Bytes.new(size)
-              # Read all the follower sends, so closing doesn't reset the connection
-              socket.read_fully(Bytes.new(8 + size + LavinMQ::Clustering::RESPONSE_SIZE))
+              socket.write nonce
+              received = Bytes.new(8 + size + LavinMQ::Clustering::MAC_SIZE)
+              socket.read_fully(received)
               socket.write_byte 0u8
-              socket.write Bytes.new(LavinMQ::Clustering::RESPONSE_SIZE) # not the leader's proof
+              socket.write LavinMQ::Clustering.challenge_response("password", :leader, nonce, received[8, size])
+              socket.read_bytes(Int32, IO::ByteFormat::LittleEndian)
+              socket.write_byte 2u8 # not a member
             rescue IO::Error
             ensure
               socket.close

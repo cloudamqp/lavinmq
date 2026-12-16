@@ -1361,18 +1361,21 @@ module ClientSyncSpec
         with_datadir do |data_dir|
           client = make_client(data_dir)
           client_socket, leader_io = UNIXSocket.pair
-          size = LavinMQ::Clustering::CHALLENGE_SIZE
+          size = LavinMQ::Clustering::NONCE_SIZE
           nonce = Random::Secure.random_bytes(size)
-          received = Bytes.new(8 + size + LavinMQ::Clustering::RESPONSE_SIZE)
+          received = Bytes.new(8 + size + LavinMQ::Clustering::MAC_SIZE)
+          id = Channel(Int32).new(1)
           spawn(name: "version 3 leader") do
             leader_io.write LavinMQ::Clustering::StartV3
             leader_io.write nonce
             leader_io.read_fully(received)
             leader_io.write_byte 0u8
             leader_io.write LavinMQ::Clustering.challenge_response("password", :leader, nonce, received[8, size])
+            id.send leader_io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
+            leader_io.write_byte 0u8
           end
           client.authenticate_public(client_socket)
-          leader_io.read_bytes(Int32, IO::ByteFormat::LittleEndian).should eq 1
+          id.receive.should eq 1
           received[0, 8].should eq LavinMQ::Clustering::StartV3
           received[8 + size..].should eq LavinMQ::Clustering.challenge_response("password", :follower, nonce, received[8, size])
           client.protocol_version.should eq 3
@@ -1388,13 +1391,13 @@ module ClientSyncSpec
         with_datadir do |data_dir|
           client = make_client(data_dir)
           client_socket, leader_io = UNIXSocket.pair
-          size = LavinMQ::Clustering::CHALLENGE_SIZE
+          size = LavinMQ::Clustering::NONCE_SIZE
           spawn(name: "rogue leader") do
             leader_io.write LavinMQ::Clustering::StartV3
             leader_io.write Bytes.new(size)
-            leader_io.read_fully(Bytes.new(8 + size + LavinMQ::Clustering::RESPONSE_SIZE))
+            leader_io.read_fully(Bytes.new(8 + size + LavinMQ::Clustering::MAC_SIZE))
             leader_io.write_byte 0u8
-            leader_io.write Bytes.new(LavinMQ::Clustering::RESPONSE_SIZE)
+            leader_io.write Bytes.new(LavinMQ::Clustering::MAC_SIZE)
           end
           expect_raises(LavinMQ::Clustering::Replication::Client::AuthenticationError, /doesn't know the clustering password/) do
             client.authenticate_public(client_socket)

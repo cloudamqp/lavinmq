@@ -256,9 +256,9 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
     socket.write LavinMQ::Clustering::StartV3
     header = Bytes.new(8)
     socket.read_fully(header)
-    leader_nonce = Bytes.new(LavinMQ::Clustering::CHALLENGE_SIZE)
+    leader_nonce = Bytes.new(LavinMQ::Clustering::NONCE_SIZE)
     socket.read_fully(leader_nonce)
-    nonce = Random::Secure.random_bytes(LavinMQ::Clustering::CHALLENGE_SIZE)
+    nonce = Random::Secure.random_bytes(LavinMQ::Clustering::NONCE_SIZE)
     socket.write nonce
     socket.write LavinMQ::Clustering.challenge_response(password, :follower, leader_nonce, nonce)
     socket.read_byte.should eq 0u8 # authenticated, the id isn't sent yet
