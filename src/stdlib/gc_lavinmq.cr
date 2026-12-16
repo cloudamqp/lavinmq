@@ -1968,7 +1968,11 @@ module LavinGC
 
   def self.enable : Nil
     lock
-    @@disabled -= 1 if @@disabled > 0
+    if @@disabled == 0
+      unlock
+      raise "GC is not disabled"
+    end
+    @@disabled -= 1
     unlock
   end
 
