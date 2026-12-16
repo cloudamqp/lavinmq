@@ -5,6 +5,15 @@ require "../src/stdlib/gc_lavinmq"
 
 {% if flag?(:gc_lavinmq) %}
   module LavinGC
+    describe "static roots" do
+      it "excludes the collector's heap base from the scanned segments" do
+        base = pointerof(@@heap_start).address
+        @@nroots.times do |i|
+          (@@root_lo[i] <= base && base < @@root_hi[i]).should be_false
+        end
+      end
+    end
+
     describe "block metadata" do
       it "waits for the allocator to finish before probing or resizing a large object" do
         ptr = GC.malloc(8192)
