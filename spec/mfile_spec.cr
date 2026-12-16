@@ -1,5 +1,6 @@
 require "spec"
 require "../src/lavinmq/mfile"
+require "wait_group"
 
 describe MFile do
   it "can be double closed" do
@@ -50,6 +51,228 @@ describe MFile do
         mfile.release_lease
         mfile.closed?.should be_true
         File.read(path).should eq "hello world"
+      ensure
+        File.delete?(path)
+      end
+    end
+  end
+
+  describe "#unmap" do
+    it "keeps the file open and maps it again on the next access" do
+      path = File.tempname("mfile_spec")
+      begin
+        mfile = MFile.new(path, 4096)
+        mfile.write "hello".to_slice
+        mapped = MFile.mmap_count
+        mfile.unmap.should be_true
+        mfile.mapped?.should be_false
+        mfile.closed?.should be_false
+        MFile.mmap_count.should eq mapped - 1
+        mfile.unmap.should be_true # already unmapped
+        MFile.mmap_count.should eq mapped - 1
+        # Not truncated to its size as on close
+        File.size(path).should eq 4096
+        String.new(mfile.to_slice).should eq "hello"
+        mfile.mapped?.should be_true
+        MFile.mmap_count.should eq mapped
+        # Appends where it left off
+        mfile.unmap.should be_true
+        mfile.write " world".to_slice
+        mfile.close
+        File.read(path).should eq "hello world"
+      ensure
+        File.delete?(path)
+      end
+    end
+
+    it "keeps the read position" do
+      path = File.tempname("mfile_spec")
+      begin
+        mfile = MFile.new(path, 4096)
+        mfile.write "hello".to_slice
+        mfile.read_byte.should eq 'h'.ord
+        mfile.unmap.should be_true
+        mfile.read_byte.should eq 'e'.ord
+        mfile.close
+      ensure
+        File.delete?(path)
+      end
+    end
+
+    it "maps a read only file again" do
+      path = File.tempname("mfile_spec")
+      begin
+        File.write(path, "hello")
+        mfile = MFile.new(path)
+        mfile.unmap.should be_true
+        String.new(mfile.to_slice).should eq "hello"
+        mfile.close
+        File.read(path).should eq "hello"
+      ensure
+        File.delete?(path)
+      end
+    end
+
+    it "keeps the mapping while it's leased" do
+      path = File.tempname("mfile_spec")
+      begin
+        mfile = MFile.new(path, 4096)
+        mfile.write "hello".to_slice
+        slice = mfile.to_slice
+        mfile.lease
+        mfile.unmap.should be_false
+        mfile.mapped?.should be_true
+        String.new(slice).should eq "hello"
+        mfile.release_lease
+        mfile.unmap.should be_true
+        mfile.close
+      ensure
+        File.delete?(path)
+      end
+    end
+
+    it "keeps the mapping of a deleted file, which couldn't be opened again" do
+      path = File.tempname("mfile_spec")
+      mfile = MFile.new(path, 4096)
+      mfile.write "hello".to_slice
+      mfile.delete
+      mfile.unmap.should be_false
+      String.new(mfile.to_slice).should eq "hello"
+      mfile.close
+    end
+
+    it "doesn't unmap a closed file" do
+      path = File.tempname("mfile_spec")
+      begin
+        mfile = MFile.new(path, 4096)
+        mfile.close
+        mfile.unmap.should be_false
+      ensure
+        File.delete?(path)
+      end
+    end
+
+    it "raises instead of recreating a file that was removed while unmapped" do
+      path = File.tempname("mfile_spec")
+      begin
+        mfile = MFile.new(path, 4096)
+        mfile.write "hello".to_slice
+        mfile.unmap.should be_true
+        File.delete(path)
+        expect_raises(File::NotFoundError) { mfile.to_slice }
+        File.exists?(path).should be_false
+        mfile.close
+      ensure
+        File.delete?(path)
+      end
+    end
+
+    it "raises instead of mapping a file that was cut short while unmapped" do
+      path = File.tempname("mfile_spec")
+      begin
+        mfile = MFile.new(path, 8192)
+        mfile.write "hello".to_slice
+        mfile.unmap.should be_true
+        File.open(path, "r+", &.truncate(4096))
+        expect_raises(IO::Error, /Can't map/) { mfile.to_slice }
+        mfile.mapped?.should be_false
+        mfile.close
+      ensure
+        File.delete?(path)
+      end
+    end
+
+    it "truncates to its size when closed while unmapped" do
+      path = File.tempname("mfile_spec")
+      begin
+        mfile = MFile.new(path, 4096)
+        mfile.write "hello".to_slice
+        mapped = MFile.mmap_count
+        mfile.unmap.should be_true
+        mfile.close
+        mfile.closed?.should be_true
+        MFile.mmap_count.should eq mapped - 1 # not counted down twice
+        File.size(path).should eq 5
+        expect_raises(IO::Error, /Closed/) { mfile.to_slice }
+      ensure
+        File.delete?(path)
+      end
+    end
+
+    it "can be truncated while unmapped and maps the new capacity" do
+      path = File.tempname("mfile_spec")
+      begin
+        mfile = MFile.new(path, 8192)
+        mfile.write "hello".to_slice
+        mfile.unmap.should be_true
+        mfile.truncate(4096)
+        mfile.mapped?.should be_false
+        mfile.capacity.should eq 4096
+        File.size(path).should eq 4096
+        String.new(mfile.to_slice).should eq "hello"
+        mfile.close
+      ensure
+        File.delete?(path)
+      end
+    end
+
+    it "fsyncs and flushes without mapping the file" do
+      path = File.tempname("mfile_spec")
+      begin
+        mfile = MFile.new(path, 4096)
+        mfile.write "hello".to_slice
+        mfile.unmap.should be_true
+        mfile.fsync
+        mfile.flush
+        mfile.mapped?.should be_false
+        File.open(path, &.read_string(5)).should eq "hello"
+        mfile.close
+      ensure
+        File.delete?(path)
+      end
+    end
+
+    it "is only mapped by advice that isn't dontneed" do
+      path = File.tempname("mfile_spec")
+      begin
+        mfile = MFile.new(path, 4096)
+        mfile.write "hello".to_slice
+        mfile.unmap.should be_true
+        mfile.dontneed
+        mfile.mapped?.should be_false
+        mfile.advise(MFile::Advice::Sequential)
+        mfile.mapped?.should be_true
+        mfile.close
+      ensure
+        File.delete?(path)
+      end
+    end
+
+    it "is mapped once by threads that access it at the same time" do
+      path = File.tempname("mfile_spec")
+      begin
+        mfile = MFile.new(path, 4096)
+        mfile.write "hello".to_slice
+        mapped = MFile.mmap_count
+        failed = Atomic(Int32).new(0)
+        ctx = Fiber::ExecutionContext::Parallel.new("mfile-remap", 4)
+        200.times do
+          mfile.unmap.should be_true
+          wg = WaitGroup.new(4)
+          4.times do
+            ctx.spawn do
+              failed.add(1) unless String.new(mfile.to_slice) == "hello"
+            rescue
+              failed.add(1)
+            ensure
+              wg.done
+            end
+          end
+          wg.wait
+          MFile.mmap_count.should eq mapped
+        end
+        failed.get.should eq 0
+        mfile.close
       ensure
         File.delete?(path)
       end

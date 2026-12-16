@@ -18,6 +18,10 @@ end
 # If the process crashes the file will be `capacity` large,
 # not `size` large, only on graceful close is the file truncated to its `size`.
 # The file does not expand further than initial `capacity`, unless manually expanded.
+#
+# A file that isn't accessed for a while can give up its mapping with `#unmap`
+# and stay open: it keeps its `size`, `pos` and `capacity`, and is mapped again
+# by the next access. See `#unmap` for what the caller has to guarantee.
 class MFile < IO
   private PAGE_SIZE = LibC.sysconf(LibC::SC_PAGESIZE)
 
@@ -44,13 +48,15 @@ class MFile < IO
   @buffer : Pointer(UInt8)
   @deleted = Atomic(Bool).new(false)
   @closed = Atomic(Bool).new(false)
+  # Open but without a mapping, see #unmap. @buffer is dangling while set.
+  @unmapped = Atomic(Bool).new(false)
   # Set on the first write after a sync so the Persister registers the file
   # for msync at most once per sync cycle
   @needs_msync = Atomic(Bool).new(false)
   # Whether open created the inode, so its directory entry needs an fsync too
   @created = Atomic(Bool).new(false)
-  # Held while msyncing and while unmapping (close/truncate), as msync runs on
-  # the Persister's thread
+  # Held while msyncing and while unmapping or mapping (close/truncate/unmap/
+  # remap), as msync runs on the Persister's thread
   @mapping_lock = Mutex.new(:unchecked)
   # Readers still using the mapping, see #lease and #close
   @leases = Atomic(Int32).new(0)
@@ -67,6 +73,12 @@ class MFile < IO
 
   def deleted?
     @deleted.get(:acquire)
+  end
+
+  # False after #unmap until the next access maps the file again, and after
+  # the mapping is closed
+  def mapped? : Bool
+    !@unmapped.get(:acquire) && !closed?
   end
 
   # Map a file, if no capacity is given the file must exists and
@@ -143,8 +155,59 @@ class MFile < IO
     raise RuntimeError.from_errno("mmap") if ptr == LibC::MAP_FAILED
     addr = ptr.as(UInt8*)
     @@mmap_count.add(1, :relaxed)
-    advise(Advice::DontDump, addr, length)
+    madvise(Advice::DontDump, addr, length)
     addr
+  end
+
+  # Releases the mapping but leaves the file open: the next read or write
+  # maps it again (see #ensure_mapped). Frees the address space and the
+  # mapping (vm.max_map_count) that #dontneed keeps. Pages stay in the page
+  # cache, dirty ones too, so nothing written is lost and #fsync still works.
+  #
+  # Returns false and keeps the mapping if a reader holds a lease on it, or
+  # if the file is deleted, as it then can't be opened again. Returns false
+  # for a closed file too.
+  #
+  # Like #close, this must not run while another thread reads or writes the
+  # mapping without a lease: call it with the lock held that those accesses
+  # and their #lease calls are made under. Slices from #to_slice that aren't
+  # covered by a lease dangle afterwards. The mapping that replaces this one
+  # starts without the advice given to it (see #advise).
+  def unmap : Bool
+    @mapping_lock.synchronize do
+      return false if closed? || deleted?
+      return true if @unmapped.get(:acquire)
+      return false unless @leases.get.zero?
+      code = LibC.munmap(@buffer, @capacity)
+      raise RuntimeError.from_errno("Error unmapping file") if code == -1
+      @@mmap_count.sub(1, :relaxed)
+      @unmapped.set(true, :release)
+      true
+    end
+  end
+
+  # Maps a file that #unmap released. The file is opened by its path, without
+  # creating it: a file that was deleted or cut short meanwhile raises here
+  # instead of being recreated empty or faulting when it's read.
+  private def remap : Nil
+    @mapping_lock.synchronize do
+      raise IO::Error.new "Closed mfile" if closed?
+      return unless @unmapped.get(:acquire)
+      flags = @readonly ? LibC::O_RDONLY : LibC::O_RDWR
+      fd = LibC.open(@path.check_no_null_byte, flags)
+      raise File::Error.from_errno("Error opening file", file: @path) if fd < 0
+      begin
+        code = LibC.fstat(fd, out stat)
+        raise File::Error.from_errno("Unable to get info", file: @path) if code < 0
+        if stat.st_size < @capacity
+          raise IO::Error.new("Can't map #{@path} again, it's #{stat.st_size} bytes but was mapped at #{@capacity}")
+        end
+        @buffer = mmap(fd, @capacity)
+      ensure
+        close_fd(fd)
+      end
+      @unmapped.set(false, :release)
+    end
   end
 
   def delete(*, raise_on_missing = true) : Nil
@@ -187,9 +250,11 @@ class MFile < IO
 
   private def close_mapping(truncate_to_size) : Nil
     return if @closed.swap(true, :acquire_release)
-    code = LibC.munmap(@buffer, @capacity)
-    raise RuntimeError.from_errno("Error unmapping file") if code == -1
-    @@mmap_count.sub(1, :relaxed)
+    unless @unmapped.get(:acquire) # nothing mapped after #unmap
+      code = LibC.munmap(@buffer, @capacity)
+      raise RuntimeError.from_errno("Error unmapping file") if code == -1
+      @@mmap_count.sub(1, :relaxed)
+    end
     if truncate_to_size && !@readonly && !@deleted.get(:acquire)
       code = LibC.truncate(@path.check_no_null_byte, @size)
       # Ignore ENOENT - file may have been deleted by another process
@@ -223,7 +288,7 @@ class MFile < IO
 
     # Unmap the truncated part from the mapping
     # Truncate mapping even if file on disk is deleted
-    unmap_truncated(new_capacity, old_capacity)
+    unmap_truncated(new_capacity, old_capacity) unless @unmapped.get(:acquire)
 
     @capacity = new_capacity
     @size = new_capacity if @size > new_capacity
@@ -249,17 +314,18 @@ class MFile < IO
 
   def flush
     @mapping_lock.synchronize do
-      check_open
-      msync(LibC::MS_ASYNC)
+      raise IO::Error.new "Closed mfile" if closed?
+      # Without a mapping the kernel writes the dirty pages back on its own
+      msync(LibC::MS_ASYNC) unless @unmapped.get(:acquire)
     end
   end
 
-  # Block until the written pages are on disk. A file closed in the meantime
-  # still has its dirty pages in the page cache, so fsync it by path instead,
-  # unless it's deleted and nothing needs to be persisted.
+  # Block until the written pages are on disk. A file closed or unmapped in
+  # the meantime still has its dirty pages in the page cache, so fsync it by
+  # path instead, unless it's deleted and nothing needs to be persisted.
   def fsync : Nil
     @mapping_lock.synchronize do
-      if closed?
+      if closed? || @unmapped.get(:acquire)
         File.open(@path, &.fsync) unless deleted?
       else
         msync(LibC::MS_SYNC)
@@ -290,7 +356,7 @@ class MFile < IO
 
   # Append only
   def write(slice : Bytes) : Nil
-    check_open
+    ensure_mapped
     size = @size
     new_size = size + slice.size
     raise IO::EOFError.new if new_size > @capacity
@@ -300,7 +366,7 @@ class MFile < IO
 
   # Overwrites bytes that are already written, where #write only appends
   def write_at(pos : Int, slice : Bytes) : Nil
-    check_open
+    ensure_mapped
     raise IO::EOFError.new if pos + slice.size > @size
     slice.copy_to(@buffer + pos, slice.size)
   end
@@ -308,7 +374,7 @@ class MFile < IO
   # Overwrites an integer that is already written, encoding it straight into
   # the mapping
   def write_at(pos : Int, value : Int::Primitive, format : IO::ByteFormat = IO::ByteFormat::SystemEndian) : Nil
-    check_open
+    ensure_mapped
     bytesize = sizeof(typeof(value))
     raise IO::EOFError.new if pos + bytesize > @size
     format.encode(value, Bytes.new(@buffer + pos, bytesize))
@@ -318,7 +384,7 @@ class MFile < IO
   # that the next write starts there. Unlike after #resize, nothing of what
   # was written after `pos` is left in the file.
   def erase(pos : Int, upto : Int = @size) : Nil
-    check_open
+    ensure_mapped
     raise IO::Error.new("Can't erase in a read only file") if @readonly
     raise ArgumentError.new("Can't erase #{pos} to #{upto}") if pos > upto || upto > @capacity
     (@buffer + pos).clear(upto - pos)
@@ -326,7 +392,7 @@ class MFile < IO
   end
 
   def read(slice : Bytes)
-    check_open
+    ensure_mapped
     pos = @pos
     len = Math.min(slice.size, @size - pos)
     slice.copy_from(@buffer + pos, len)
@@ -335,7 +401,7 @@ class MFile < IO
   end
 
   def read_byte : UInt8?
-    check_open
+    ensure_mapped
     pos = @pos
     return if pos >= @size
     @pos = pos + 1
@@ -375,18 +441,27 @@ class MFile < IO
   end
 
   def to_slice
-    check_open
+    ensure_mapped
     Bytes.new(@buffer, @size, read_only: true)
   end
 
   def to_slice(pos, size)
-    check_open
+    ensure_mapped
     raise IO::EOFError.new if pos + size > @size
     Bytes.new(@buffer + pos, size, read_only: true)
   end
 
-  def advise(advice : Advice, addr = @buffer, length = @capacity) : Nil
-    check_open
+  # Advice is given to the mapping, so it's gone after #unmap: a file mapped
+  # again starts as it was first mapped, with only DontDump. DontNeed on an
+  # unmapped file does nothing, any other advice maps it.
+  def advise(advice : Advice, length = @capacity) : Nil
+    raise IO::Error.new "Closed mfile" if closed?
+    return if advice.dont_need? && @unmapped.get(:acquire)
+    ensure_mapped
+    madvise(advice, @buffer, length)
+  end
+
+  private def madvise(advice : Advice, addr : Pointer(UInt8), length) : Nil
     chunk = advice.dont_need? ? DONTNEED_CHUNK_SIZE : length.to_i64
     offset = 0i64
     while offset < length
@@ -426,7 +501,7 @@ class MFile < IO
 
   # Read from a specific position in the file
   def read_at(pos, slice)
-    check_open
+    ensure_mapped
     len = Math.min(slice.size, @size - pos)
     slice.copy_from(@buffer + pos, len)
     len
@@ -437,7 +512,10 @@ class MFile < IO
     @path = new_path
   end
 
-  private def check_open
+  # Every access to @buffer goes through this, which maps the file again
+  # after #unmap
+  private def ensure_mapped : Nil
     raise IO::Error.new "Closed mfile" if closed?
+    remap if @unmapped.get(:acquire)
   end
 end
