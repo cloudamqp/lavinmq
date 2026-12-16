@@ -1,7 +1,7 @@
 require "socket"
 require "openssl"
 require "./config"
-require "./client_forwarder"
+require "./proxy_protocol"
 require "./amqp/server"
 require "./mqtt/server"
 require "./http/http_server"
@@ -10,9 +10,12 @@ require "./clustering/replication/client"
 
 module LavinMQ
   # Bind once. The runner serves locally (#serve), forwards to the leader
-  # (#forward), or leaves connections in the backlog (#hold).
+  # (#forward), or leaves connections in the backlog (#hold). Normally a
+  # follower terminates TLS and forwards plaintext.
   class ClientListeners
     Log = LavinMQ::Log.for "listeners"
+
+    CONNECT_TIMEOUT = 5.seconds
 
     enum Kind
       AMQP
@@ -28,6 +31,10 @@ module LavinMQ
       def target_protocol : String
         tls_passthrough ? "#{kind.to_s.downcase}s" : kind.to_s.downcase
       end
+
+      def leader_port(leader : Clustering::Replication::Client::Leader) : Int32?
+        target_port.try { |own| leader.forward_port(target_protocol, own) }
+      end
     end
 
     alias ProtocolServers = {AMQP::Server, MQTT::Server, HTTP::Server}
@@ -35,16 +42,15 @@ module LavinMQ
     @listeners = Array(Listener).new
     # Where connections go: this node's protocol servers, the leader, or nowhere yet
     @route : (ProtocolServers | Clustering::Replication::Client::Leader)? = nil
+    # Forwarded client connections, closed when this node starts to serve or shuts down
+    @forwarded = Set(IO).new
     @lock = Mutex.new
     @closed = false
     # Leave connections in the backlog until a route is available. Wake accept
     # loops on shutdown so they see the closed listeners.
     @accepting = BoolChannel.new(false)
 
-    @forwarder : ClientForwarder
-
     def initialize(@config : Config)
-      @forwarder = ClientForwarder.new(@config)
     end
 
     # Raises Socket::BindError if a port is in use
@@ -96,8 +102,13 @@ module LavinMQ
 
     # Serve locally and close forwarded connections so clients reconnect here.
     def serve(amqp : AMQP::Server, mqtt : MQTT::Server, http : HTTP::Server) : Nil
-      route({amqp, mqtt, http}) || return
-      @forwarder.close_forwarded
+      forwarded = @lock.synchronize do
+        return if @closed
+        @route = {amqp, mqtt, http}
+        @accepting.set(true)
+        @forwarded.dup.tap { @forwarded.clear }
+      end
+      forwarded.each { |io| io.close rescue nil }
       @listeners.each do |l|
         case l.kind
         in .amqp? then amqp.adopt(l.server)
@@ -117,22 +128,22 @@ module LavinMQ
     end
 
     def close : Nil
-      @lock.synchronize do
+      forwarded = @lock.synchronize do
         @closed = true
         @route = nil
         @accepting.set(true)
+        @forwarded.dup.tap { @forwarded.clear }
       end
-      @forwarder.close
+      forwarded.each { |io| io.close rescue nil }
       @listeners.each { |l| l.server.close rescue nil }
     end
 
-    # No dispatch sees the old route once this returns. False when closed.
-    private def route(to) : Bool
+    # No dispatch sees the old route once this returns.
+    private def route(to) : Nil
       @lock.synchronize do
-        return false if @closed
+        return if @closed
         @route = to
         @accepting.set(!to.nil?)
-        true
       end
     end
 
@@ -152,7 +163,9 @@ module LavinMQ
           in ProtocolServers then route
           in Clustering::Replication::Client::Leader
             # Tracked under the lock, so #serve closes it if it comes next
-            return @forwarder.forward(l, client, route)
+            @forwarded << client
+            spawn(name: "Forward #{l.kind} to the leader") { forward_to(l, client, route) }
+            return
           in Nil then nil
           end
         end
@@ -169,6 +182,108 @@ module LavinMQ
         end
         return
       end
+    end
+
+    # Forward as soon as the leader is known. Until replication authenticates,
+    # the leader rejects forwarded AMQP and MQTT connections because it cannot
+    # yet trust the follower's PROXY headers.
+    private def forward_to(l : Listener, client : Socket, leader : Clustering::Replication::Client::Leader) : Nil
+      host = leader.host
+      unless port = l.leader_port(leader)
+        Log.debug { "Closing a #{l.kind} connection to #{l.address}, no port to forward it to" }
+        return client.close
+      end
+      # Bound writes to slow clients so a blocked copy can't hide the leader
+      # closing its connection.
+      client.write_timeout = @config.tcp_send_timeout.seconds
+      set_socket_options(client) if client.is_a?(TCPSocket)
+      forward_connection(l, client, host, port)
+    rescue ex : OpenSSL::SSL::Error
+      Log.debug { "TLS handshake with a #{l.kind} client on #{l.address} failed: #{ex.message}" }
+    rescue ex : Socket::Error | ProxyProtocol::Error
+      Log.warn { "Forwarding a #{l.kind} connection to #{host}: #{ex.message}" }
+    rescue IO::Error | OpenSSL::Error
+    rescue ex
+      Log.warn { "Forwarding a #{l.kind} connection to #{host}: #{ex.inspect}" }
+    ensure
+      client.close rescue nil
+      @lock.synchronize { @forwarded.delete(client) }
+    end
+
+    private def forward_connection(l : Listener, client : Socket, host : String, port : Int32) : Nil
+      # The leader parses it from followers, but HTTP has no place for it
+      tcp_client = client.as?(TCPSocket) unless l.kind.http?
+      # A load balancer's header comes before TLS
+      inbound = inbound_proxy_header(tcp_client) if tcp_client
+      downstream = terminate_tls(l, client)
+      target = TCPSocket.new(host, port, connect_timeout: CONNECT_TIMEOUT)
+      set_socket_options(target)
+      target.write_timeout = @config.tcp_send_timeout.seconds
+      if tcp_client
+        target.write_bytes proxy_header(tcp_client, inbound, downstream), IO::ByteFormat::NetworkEndian
+      end
+      spawn(name: "Forward #{l.kind} from the leader") do
+        IO.copy(target, downstream)
+      rescue IO::Error | OpenSSL::Error
+      ensure
+        target.close rescue nil
+        downstream.close rescue nil
+      end
+      IO.copy(downstream, target)
+    ensure
+      target.try &.close rescue nil
+      downstream.try &.close rescue nil
+    end
+
+    # The leader expects one PROXY header. Reuse a trusted incoming header when
+    # enabled and reject untrusted sources.
+    private def inbound_proxy_header(client : TCPSocket) : (ProxyProtocol::V1 | ProxyProtocol::V2)?
+      return unless @config.tcp_proxy_protocol?
+      # Peeking allocates a buffer for the connection's lifetime. Keep it small
+      # since v1 fits in 107 bytes and v2 uses read_fully. Resume unbuffered
+      # reads after draining it.
+      client.buffer_size = 128
+      ProxyProtocol.read_trusted(client, client.remote_address, @config)
+    end
+
+    # The TLS session with the client, or the client itself when *l* is
+    # plaintext or passes TLS through
+    private def terminate_tls(l : Listener, client : Socket) : IO
+      tls = l.tls
+      return client if tls.nil? || l.tls_passthrough
+      # A client that never completes the handshake mustn't hold the fiber
+      client.read_timeout = ProxyProtocol::HANDSHAKE_TIMEOUT
+      ssl = OpenSSL::SSL::Socket::Server.new(client, tls, sync_close: true)
+      client.read_timeout = nil
+      # IO.copy flushes nothing, and has its own buffer
+      ssl.sync = true
+      ssl.read_buffering = false
+      ssl
+    end
+
+    # Reuse the load balancer's header or build one for the client. After TLS
+    # termination, add an SSL TLV to a v2 header and preserve other TLVs.
+    private def proxy_header(client : TCPSocket, inbound, downstream : IO) : ProxyProtocol::V1 | ProxyProtocol::V2
+      header = inbound || ProxyProtocol::V1.new(client.remote_address, client.local_address)
+      return header unless downstream.is_a?(OpenSSL::SSL::Socket::Server)
+      ssl = ProxyProtocol::V2.ssl_tlv(downstream.tls_version, downstream.cipher)
+      if header.is_a?(ProxyProtocol::V2)
+        tlvs = header.tlvs.reject(&.ssl?) << ssl
+        if (src = header.src) && (dst = header.dst)
+          ProxyProtocol::V2.new(src, dst, tlvs)
+        else # UNSPEC addresses
+          ProxyProtocol::V2.new(client.remote_address, client.local_address, tlvs)
+        end
+      else
+        ProxyProtocol::V2.new(header.src, header.dst, [ssl])
+      end
+    end
+
+    private def set_socket_options(socket : TCPSocket) : Nil
+      socket.sync = true
+      socket.read_buffering = false
+      socket.tcp_nodelay = true
+      @config.apply_tcp_keepalive(socket) unless socket.remote_address.loopback?
     end
   end
 end

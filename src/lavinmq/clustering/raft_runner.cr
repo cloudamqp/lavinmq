@@ -11,18 +11,17 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
 
   getter node : Raft::Node
 
-  @stop_signal = Channel(Nil).new
   @transfer_requests = Channel(Transfer).new(1)
   @transfer_target : Int32? = nil
   @transfer_lock = Mutex.new
   @forming = Atomic(Bool).new(false)
 
-  def initialize(config : Config, client_listeners : ClientListeners)
+  def initialize(config : Config)
     FileSystem.mkdir_p config.data_dir
     storage = Raft::Storage.new(config.data_dir)
     state = load_state(storage)
     @has_data = Clustering.broker_data?(config.data_dir)
-    super(config, state.node_id, client_listeners)
+    super(config, state.node_id)
     @node = Raft::Node.new(storage,
       state: state,
       address: @config.clustering_advertised_address,
@@ -64,7 +63,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     role_loop(service)
   end
 
-  private def stop_coordination : Nil
+  private def stop_coordination(service : BrokerService) : Nil
     hand_over_leadership
     @stop_signal.close
     @node.close
@@ -79,10 +78,10 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
       in Raft::Node::Lead
         lead(role, service)
       in Raft::Node::Follow
-        handle_follow_errors { follow(role) }
+        handle_follow_errors { follow(role, service) }
       in Raft::Node::NoLeader
         Log.warn { "No leader available" } if @replication_client.get
-        stop_following
+        stop_following(service)
         SystemD.notify_status("Waiting for a leader")
       end
       select
@@ -92,30 +91,26 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     end
   ensure
     @node.role.unsubscribe(changed) if changed
-    stop_following
+    stop_following(service)
   end
 
-  private def follow(role : Raft::Node::Follow) : Nil
+  private def follow(role : Raft::Node::Follow, service : BrokerService) : Nil
     uri = role.uri
     if client = @replication_client.get
       return if client.follows?(uri)
-      stop_following
+      stop_following(service)
     end
     raise Error.new("Another node in the cluster is advertising the same URI") if same_node?(uri, @advertised_uri)
     leader = Replication::Client::Leader.parse(URI.parse(uri))
-    @client_listeners.forward(leader)
-    client = Replication::Client.new(@config, @id, password)
-    client.downgrade_allowed = false # Raft clusters have no older nodes
-    @replication_client.set(client)
+    spawn_replication_client(service, uri, leader, password, downgrade_allowed: false) # Raft clusters have no older nodes
     Log.info { "Leader: #{uri}" }
-    spawn client.follow(leader), name: "Replication client #{uri}"
     SystemD.notify_status("Following #{uri}")
   end
 
   # Only the role loop changes the replication client. Wait for its last
   # file writes before starting a broker or following a different leader.
-  private def stop_following : Nil
-    @client_listeners.hold
+  private def stop_following(service : BrokerService) : Nil
+    service.hold
     @replication_client.get.try &.close
     @replication_client.set(nil)
   end
@@ -139,7 +134,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     watcher = WaitGroup.new
     watcher.spawn(name: "Leadership watcher") { watch_leadership(role, leadership_lost, stop_watching) }
     begin
-      stop_following
+      stop_following(service)
       prepare_leadership
       start_serving(service, leadership_lost)
       SystemD.notify_status("Leading")

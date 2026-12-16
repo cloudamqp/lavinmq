@@ -4,7 +4,6 @@ require "systemd"
 require "../stdlib/io_buffered"
 require "../stdlib/fiber"
 require "./broker_service"
-require "./client_listeners"
 require "./data_dir_lock"
 require "./pidfile"
 require "./clustering/etcd_runner"
@@ -37,20 +36,19 @@ module LavinMQ
       acquire_data_dir_lock if @config.data_dir_lock?
       print_data_dir_read_ahead
 
-      listeners = ClientListeners.new(@config)
-      @runner = build_runner(listeners)
-      @service = BrokerService.new(@config, @runner, listeners)
+      @runner = build_runner
+      @service = BrokerService.new(@config, @runner)
       setup_signal_traps
       GCPauseRecorder.install
     end
 
-    private def build_runner(listeners : ClientListeners) : Runner
-      return StandaloneRunner.new(listeners) unless @config.clustering?
+    private def build_runner : Runner
+      return StandaloneRunner.new unless @config.clustering?
 
       Log.info { "Clustering backend: #{@config.clustering_backend_name}" }
       case @config.clustering_backend
-      in .etcd?    then Clustering::EtcdRunner.new(@config, listeners)
-      in .builtin? then Clustering::RaftRunner.new(@config, listeners)
+      in .etcd?    then Clustering::EtcdRunner.new(@config)
+      in .builtin? then Clustering::RaftRunner.new(@config)
       end
     end
 

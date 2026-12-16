@@ -523,13 +523,12 @@ end
 
 # A runner for what only reads its cluster status and metrics
 def spec_runner : LavinMQ::StandaloneRunner
-  LavinMQ::StandaloneRunner.new(LavinMQ::ClientListeners.new(LavinMQ::Config.new))
+  LavinMQ::StandaloneRunner.new
 end
 
 # What a BrokerService that a spec stands in for is made with: it's never bound
-def spec_service_args : {LavinMQ::Config, LavinMQ::Runner, LavinMQ::ClientListeners}
-  config = LavinMQ::Config.new
-  {config, spec_runner, LavinMQ::ClientListeners.new(config)}
+def spec_service_args : {LavinMQ::Config, LavinMQ::Runner}
+  {LavinMQ::Config.new, spec_runner}
 end
 
 # A broker service with lifecycle callbacks and no client listeners.
@@ -538,17 +537,30 @@ class SpecService < LavinMQ::BrokerService
   property on_finish_startup : Proc(Nil)? = nil
   property on_stop : Proc(Nil)? = nil
   property on_close : Proc(Nil)? = nil
+  property on_forward : Proc(Nil)? = nil
+  property on_hold : Proc(Nil)? = nil
+  @held = Atomic(Bool).new(false)
 
   def initialize(&@on_start : LavinMQ::Clustering::Replication::Replicator? -> Nil)
     super(*spec_service_args)
   end
 
-  def start(replicator : LavinMQ::Clustering::Replication::Replicator?) : LavinMQ::ClientListeners::ProtocolServers?
-    @on_start.call(replicator)
-    nil
+  def held? : Bool
+    @held.get
   end
 
-  def finish_startup : Nil
+  def forward(leader : LavinMQ::Clustering::Replication::Client::Leader) : Nil
+    @on_forward.try &.call
+  end
+
+  def hold : Nil
+    @held.set(true)
+    @on_hold.try &.call
+  end
+
+  def start(replicator : LavinMQ::Clustering::Replication::Replicator?, & : ->) : Nil
+    @on_start.call(replicator)
+    yield
     @on_finish_startup.try &.call
   end
 

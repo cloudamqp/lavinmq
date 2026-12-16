@@ -38,29 +38,15 @@ private class FirstWriteServer < LavinMQ::Clustering::Replication::Server
   end
 end
 
-# Starts *service* with *replicator*
-private class ReplicatingService < LavinMQ::BrokerService
-  def initialize(@service : LavinMQ::BrokerService, @replicator : LavinMQ::Clustering::Replication::Server?)
-    super(*spec_service_args)
-  end
-
-  def start(replicator : LavinMQ::Clustering::Replication::Replicator?) : LavinMQ::ClientListeners::ProtocolServers?
-    @service.start(@replicator)
-  end
-
-  def finish_startup : Nil
-    @service.finish_startup
-  end
-end
-
 # Serves with *replicator*, as a clustering runner does
 private class ReplicatingRunner < LavinMQ::StandaloneRunner
   def initialize(@replicator : LavinMQ::Clustering::Replication::Server? = nil)
-    super(LavinMQ::ClientListeners.new(LavinMQ::Config.new))
   end
 
   def run(service : LavinMQ::BrokerService) : Nil
-    super(ReplicatingService.new(service, @replicator))
+    return if @shutdown_done.closed?
+    service.start(@replicator)
+    @shutdown_done.receive?
   end
 
   def shutdown(service : LavinMQ::BrokerService) : Nil
@@ -83,20 +69,22 @@ private class StoppingRunner < ReplicatingRunner
   end
 end
 
-# Trigger shutdown from another fiber during HTTP API startup and check whether
+# Trigger shutdown from another fiber during startup and check whether
 # it closes the broker prematurely.
 private class StoppingMidStartRunner < LavinMQ::StandaloneRunner
   getter closed_under_startup : Bool? = nil
 
   def initialize(@launcher : LavinMQ::Launcher)
-    super(LavinMQ::ClientListeners.new(LavinMQ::Config.new))
   end
 
-  def cluster_admin : LavinMQ::Clustering::ClusterAdmin?
-    spawn(name: "launcher spec stop") { @launcher.shutdown }
-    sleep 100.milliseconds
-    @closed_under_startup = @launcher.@service.server.try &.closed?
-    nil
+  def run(service : LavinMQ::BrokerService) : Nil
+    return if @shutdown_done.closed?
+    service.start(nil) do
+      spawn(name: "launcher spec stop") { @launcher.shutdown }
+      sleep 100.milliseconds
+      @closed_under_startup = @launcher.@service.server.try &.closed?
+    end
+    @shutdown_done.receive?
   end
 end
 
@@ -120,7 +108,6 @@ private class EarlyReturnRunner < LavinMQ::Runner
 
   def run(service : LavinMQ::BrokerService) : Nil
     service.start(nil)
-    service.finish_startup
     @started.close
     @stopping.receive?
   end

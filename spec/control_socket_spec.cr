@@ -2,6 +2,15 @@ require "./spec_helper"
 require "../src/lavinmq/http/control_socket"
 
 # Expose the local broker's HTTP API as BrokerService does while serving.
+private class StatusRunner < LavinMQ::StandaloneRunner
+  def initialize(@status : String)
+  end
+
+  def cluster_status : String?
+    @status
+  end
+end
+
 private def with_control_api(http_server, path, &)
   socket = LavinMQ::HTTP::ControlSocket.new(path)
   socket.bind!
@@ -163,7 +172,8 @@ describe "control socket" do
 
     it "answers GET /api/cluster with the given cluster status while there's no API" do
       socket_path = File.tempname("lavinmqctl-spec", ".sock")
-      socket = LavinMQ::HTTP::ControlSocket.new(socket_path, -> { %({"leader":null}).as(String?) })
+      runner = StatusRunner.new(%({"leader":null}))
+      socket = LavinMQ::HTTP::ControlSocket.new(socket_path, runner)
       socket.bind.should be_true
       client = HTTP::Client.new(UNIXSocket.new(socket_path))
       response = client.get("/api/cluster")

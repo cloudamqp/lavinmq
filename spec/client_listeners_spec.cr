@@ -9,16 +9,10 @@ private def leader_at(host : String, ports : Hash(String, Int32)) : Leader
   Leader.new(host, 5679, ports)
 end
 
-class LavinMQ::ClientForwarder
-  def leader_port_for_spec(l : LavinMQ::ClientListeners::Listener, leader : Leader) : Int32?
-    leader_port(l, leader)
-  end
-end
-
 # The ports it would forward to on *leader*, one per listener
 private class PortListeners < LavinMQ::ClientListeners
   def leader_ports(leader : LavinMQ::Clustering::Replication::Client::Leader) : Array(Int32?)
-    @listeners.map { |l| @forwarder.leader_port_for_spec(l, leader) }
+    @listeners.map(&.leader_port(leader))
   end
 end
 

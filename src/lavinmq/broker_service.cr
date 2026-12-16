@@ -22,7 +22,6 @@ module LavinMQ
     @amqp_server : LavinMQ::AMQP::Server?
     @mqtt_server : LavinMQ::MQTT::Server?
     @http_server : LavinMQ::HTTP::Server?
-    @started_at : Time::Instant?
     # Shutdown must wait for startup to finish. Closing the broker while
     # loading definitions, for example, would make the import fail.
     @lock = Mutex.new
@@ -35,13 +34,9 @@ module LavinMQ
     @mqtt_tls_context : OpenSSL::SSL::Context::Server?
     @http_tls_context : OpenSSL::SSL::Context::Server?
 
-    # *runner* is for the HTTP API and the metrics. *client_listeners* hand
-    # connections to the local protocol servers or forward them to the leader.
-    def initialize(@config : Config, @runner : Runner, @client_listeners : ClientListeners)
-      runner = @runner
-      @control_socket = HTTP::ControlSocket.new(@config.control_unix_path, -> { runner.cluster_status },
-        ->(existing : Bool) { runner.bootstrap_cluster(existing) },
-        ->(addr : String, learner : Bool, timeout : Time::Span) { runner.join_cluster(addr, learner, timeout) })
+    # *runner* is for the HTTP API and the metrics.
+    def initialize(@config : Config, @runner : Runner, @client_listeners = ClientListeners.new(config))
+      @control_socket = HTTP::ControlSocket.new(@config.control_unix_path, @runner)
       @metrics_server = HTTP::MetricsServer.new(@runner) unless @config.metrics_http_port == -1
       if @config.tls_configured?
         @amqp_tls_context = create_tls_context
@@ -73,12 +68,24 @@ module LavinMQ
       end
     end
 
-    # Standalone brokers have no replicator. Return the protocol servers
-    # for the runner to route clients to, or nil if shutdown came first.
-    def start(replicator : Clustering::Replication::Replicator?) : ClientListeners::ProtocolServers?
+    def forward(leader : Clustering::Replication::Client::Leader) : Nil
+      @client_listeners.forward(leader)
+    end
+
+    def hold : Nil
+      @client_listeners.hold
+    end
+
+    # Standalone brokers have no replicator. Yields right before routing
+    # client connections to the newly started protocol servers.
+    def start(replicator : Clustering::Replication::Replicator?) : Nil
+      start(replicator) { }
+    end
+
+    def start(replicator : Clustering::Replication::Replicator?, & : ->) : Nil
       @lock.synchronize do
         return if @closed
-        @started_at = Time.instant
+        started_at = Time.instant
         @control_socket.starting
         @server = server = new_server(replicator)
         load_definitions(server)
@@ -87,17 +94,8 @@ module LavinMQ
         @mqtt_server = mqtt_server = LavinMQ::MQTT::Server.new(server, @config)
         @http_server = http_server = LavinMQ::HTTP::Server.new(server, amqp_server, mqtt_server, @runner,
           @control_socket.path)
-        {amqp_server, mqtt_server, http_server}
-      end
-    end
-
-    # Serves the broker's API over the lavinmqctl socket and its metrics,
-    # once the runner hands client connections to it
-    def finish_startup : Nil
-      @lock.synchronize do
-        return if @closed
-        server = @server || return
-        http_server = @http_server || return
+        yield
+        @client_listeners.serve(amqp_server, mqtt_server, http_server)
         # If it couldn't be bound when the process started, e.g. while another
         # node on this machine had it
         @control_socket.bind
@@ -105,9 +103,7 @@ module LavinMQ
         @metrics_server.try &.broker = server
         SystemD.notify_ready
         Fiber.yield
-        if started_at = @started_at
-          Log.info { "Finished startup in #{(Time.instant - started_at).total_seconds}s" }
-        end
+        Log.info { "Finished startup in #{(Time.instant - started_at).total_seconds}s" }
       end
     end
 

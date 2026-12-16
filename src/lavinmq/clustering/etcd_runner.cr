@@ -12,17 +12,16 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   @releasing_lease = Atomic(Bool).new(false)
   # A node outside the ISR deliberately releases its lease before exiting.
   @stepping_down = Atomic(Bool).new(false)
-  @stop_signal = Channel(Nil).new
   # Serialize monitor updates with promotion and shutdown.
   @follow_lock = Mutex.new
 
-  def self.new(config : Config, client_listeners : ClientListeners)
+  def self.new(config : Config)
     etcd = Etcd.new(config.clustering_etcd_endpoints)
-    new(config, etcd, EtcdCoordinator.new(etcd, config.clustering_etcd_prefix), client_listeners)
+    new(config, etcd, EtcdCoordinator.new(etcd, config.clustering_etcd_prefix))
   end
 
-  def initialize(config : Config, @etcd : Etcd, @coordinator : EtcdCoordinator, client_listeners : ClientListeners)
-    super(config, EtcdRunner.clustering_id(config), client_listeners)
+  def initialize(config : Config, @etcd : Etcd, @coordinator : EtcdCoordinator)
+    super(config, EtcdRunner.clustering_id(config))
   end
 
   def bind : Nil
@@ -59,12 +58,12 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
       # A monitor can outlive its term while it waits on etcd. Give each
       # monitor its own signal to prevent it following after promotion.
       election_won = BoolChannel.new(false)
-      spawn(name: "Follower monitor") { handle_follow_errors { follow_leader_changes(election_won) } }
+      spawn(name: "Follower monitor") { handle_follow_errors { follow_leader_changes(service, election_won) } }
       return lease_watcher.wait unless wait_until_in_sync(lease)
       return lease_watcher.wait if @stopping.get
       return lease_watcher.wait unless win_election
 
-      stop_following(election_won)
+      stop_following(service, election_won)
       ensure_in_isr!
       # Shutdown may have started while waiting for the replication client
       # to close. In that case leave the current ISR intact.
@@ -83,6 +82,16 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   rescue Etcd::LeaseNotFound
     Log.fatal { "Lease not found, etcd may have been reset" }
     exit 3
+  end
+
+  private def accept_followers(server : TCPServer) : Nil
+    AcceptLoop.each(server, "Replication listener", @accepting_followers) do |socket|
+      if replicator = @replicator.get
+        replicator.accept(socket)
+      else
+        socket.close
+      end
+    end
   end
 
   # Losing the election key can fence replication before the lease expires.
@@ -131,9 +140,9 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     exit 3
   end
 
-  private def stop_coordination : Nil
+  private def stop_coordination(service : BrokerService) : Nil
     @stop_signal.close
-    stop_following
+    stop_following(service)
     @releasing_lease.set(true)
     release_lease
   end
@@ -190,10 +199,10 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
 
   # Stop the monitor before holding connections to prevent renewed forwarding.
   # Keep the client visible until its final file writes finish.
-  private def stop_following(election_won : BoolChannel? = nil) : Nil
+  private def stop_following(service : BrokerService, election_won : BoolChannel? = nil) : Nil
     client = @follow_lock.synchronize do
       election_won.try &.set(true)
-      @client_listeners.hold
+      service.hold
       @replication_client.get
     end || return
     client.close
@@ -201,12 +210,12 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   end
 
   # Each election has its own follower monitor.
-  private def follow_leader_changes(election_won : BoolChannel)
+  private def follow_leader_changes(service : BrokerService, election_won : BoolChannel)
     @etcd.elect_listen("#{@config.clustering_etcd_prefix}/leader") do |uri|
       return if election_won.value || @stopping.get
       if client = @replication_client.get
         next if client.follows?(uri) # etcd may repeat the leader on reconnect
-        stop_following
+        stop_following(service)
       end
       if uri.nil? # no leader yet
         Log.warn { "No leader available" }
@@ -221,12 +230,12 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
           raise Error.new("Another node in the cluster is advertising the same URI")
         end
       end
-      follow(uri, election_won) || return
+      follow(service, uri, election_won) || return
     end
   end
 
   # Return false if the monitor was retired while waiting for the secret.
-  private def follow(uri : String, election_won : BoolChannel) : Bool
+  private def follow(service : BrokerService, uri : String, election_won : BoolChannel) : Bool
     Log.info { "Leader: #{uri}" }
     key = "#{@config.clustering_etcd_prefix}/clustering_secret"
     secret = @etcd.get(key)
@@ -240,12 +249,10 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     leader = Replication::Client::Leader.parse(URI.parse(uri))
     client = @follow_lock.synchronize do
       next if election_won.value || @stopping.get
-      @client_listeners.forward(leader)
       # Creating the client takes over checksums.sha1 in the data directory.
-      @replication_client.set(Replication::Client.new(@config, @id, secret))
+      spawn_replication_client(service, uri, leader, secret)
     end
     return false unless client
-    spawn client.follow(leader), name: "Replication client #{uri}"
     SystemD.notify_ready
     true
   end
@@ -254,8 +261,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   # serving stale files and losing confirmed messages.
   private def ensure_in_isr! : Nil
     isr = @coordinator.isr
-    return if isr.nil? # no ISR recorded yet (fresh cluster)
-    return if isr.includes?(@id)
+    return if isr.nil? || isr.includes?(@id)
     Log.fatal { "Won the leader election but is not in the in-sync replica set (ISR: #{isr.to_a}), stepping down" }
     # Release the election key immediately so an in-sync node can win.
     @stepping_down.set(true)
