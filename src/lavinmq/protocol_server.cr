@@ -101,18 +101,13 @@ module LavinMQ
         WaitGroup.wait do |wg|
           sockets.each do |socket|
             wg.spawn(name: "#{@protocol} listener") do
-              case socket
-              when TCPServer
-                if context = tls_contexts[socket]?
-                  listen_tls(socket, context)
-                else
-                  listen_tcp(socket)
-                end
-              when UNIXServer
-                listen_unix(socket)
-              else
-                raise "Unexpected listener '#{socket.class}'"
+              tls = socket.is_a?(TCPServer) ? tls_contexts[socket]? : nil
+              AcceptLoop.each(socket, "#{@protocol} listener") do |client|
+                accept(client.as(Socket), tls)
               end
+            rescue ex : IO::Error | OpenSSL::Error
+              next if closed?
+              abort "Unrecoverable error in listener: #{ex.inspect_with_backtrace}"
             end
           end
         end
@@ -140,36 +135,6 @@ module LavinMQ
         @listening = true
         {@listeners.dup, @tls_contexts.dup}
       end
-    end
-
-    private def listen_tcp(s : TCPServer)
-      AcceptLoop.each(s, "#{@protocol} listener") do |client|
-        next client.close if closed? || @server.closed?
-        accept_tcp(client)
-      end
-    rescue ex : IO::Error
-      return if closed?
-      abort "Unrecoverable error in listener: #{ex.inspect_with_backtrace}"
-    end
-
-    private def listen_unix(s : UNIXServer)
-      AcceptLoop.each(s, "#{@protocol} unix listener") do |client|
-        next client.close if closed? || @server.closed?
-        accept_unix(client)
-      end
-    rescue ex : IO::Error
-      return if closed?
-      abort "Unrecoverable error in unix listener: #{ex.inspect_with_backtrace}"
-    end
-
-    private def listen_tls(s : TCPServer, context : OpenSSL::SSL::Context::Server)
-      AcceptLoop.each(s, "#{@protocol} TLS listener") do |client|
-        next client.close if closed? || @server.closed?
-        accept_tls(client, context)
-      end
-    rescue ex : IO::Error | OpenSSL::Error
-      return if closed?
-      abort "Unrecoverable error in TLS listener: #{ex.inspect_with_backtrace}"
     end
 
     def listeners
