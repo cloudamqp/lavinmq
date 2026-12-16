@@ -23,10 +23,6 @@ module LavinMQ
     # or rolling back .raft_state could let the node vote twice in a term.
     NODE_LOCAL_FILES = {".lock", ".clustering_id", ".raft_state", ".raft_state.tmp"}
 
-    # Replace the old etcd ISR on migration. This marker cannot parse as base 36
-    # IDs, so even 2.11 and 2.12 refuse the stale ISR.
-    MIGRATED_ETCD_ISR = "migrated to the builtin clustering backend"
-
     # Ignore backups, node-local files, sockets and entries that disappear
     # during the scan.
     def self.node_local?(data_dir : String, child : String) : Bool

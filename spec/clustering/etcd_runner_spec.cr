@@ -1004,51 +1004,16 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     end
   end
 
-  it "doesn't start once the builtin backend has taken the cluster over" do
+  it "doesn't start when .raft_state exists in the data dir" do
     with_datadir do |data_dir|
       config = lease_spec_config(data_dir, 5681)
-      config.clustering_etcd_prefix = "migrated-#{Random::Secure.hex(4)}"
-      LavinMQ::Etcd.new(config.clustering_etcd_endpoints).put("#{config.clustering_etcd_prefix}/isr", LavinMQ::Clustering::MIGRATED_ETCD_ISR)
+      File.touch(File.join(data_dir, ".raft_state"))
       runner = LavinMQ::Clustering::EtcdRunner.new(config, no_route)
-      service = SpecService.new { fail "led with the ISR from before the migration" }
+      service = SpecService.new { fail "led with a builtin backend state file in the data dir" }
       runner.bind
       expect_raises(SpecExit) { runner.run(service) }.code.should eq 1
     ensure
       runner.shutdown(service) if runner && service
-    end
-  end
-
-  it "doesn't start with a data dir that has the builtin backend's log" do
-    with_datadir do |data_dir|
-      config = lease_spec_config(data_dir, 5681)
-      storage = LavinMQ::Clustering::Raft::Storage.new(data_dir)
-      storage.save(storage.load_or_create.copy_with(term: 2i64, snapshot_index: 5i64, snapshot_term: 2i64, snapshot_isr: Set{1}))
-      runner = LavinMQ::Clustering::EtcdRunner.new(config, no_route)
-      service = SpecService.new { fail "led with a builtin backend log in the data dir" }
-      runner.bind
-      expect_raises(SpecExit) { runner.run(service) }.code.should eq 1
-    ensure
-      runner.shutdown(service) if runner && service
-    end
-  end
-
-  it "starts with a data dir whose builtin backend state has no log yet" do
-    with_datadir do |data_dir|
-      config = lease_spec_config(data_dir, 5681)
-      LavinMQ::Clustering::Raft::Storage.new(data_dir).load_or_create
-      runner = LavinMQ::Clustering::EtcdRunner.new(config, no_route)
-      led = Channel(Nil).new
-      service = SpecService.new { led.close }
-      runner.bind
-      spawn do
-        runner.run(service)
-      rescue SpecExit
-      end
-      begin
-        await led, "didn't lead"
-      ensure
-        runner.shutdown(service)
-      end
     end
   end
 

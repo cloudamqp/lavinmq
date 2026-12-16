@@ -1,7 +1,6 @@
 require "../etcd"
 require "./runner"
 require "./etcd_coordinator"
-require "./raft/storage"
 require "wait_group"
 
 # Leader election and ISR storage in an external etcd cluster.
@@ -270,44 +269,25 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
 
   # The id in .clustering_id, generated if there's none
   protected def self.clustering_id(config : Config) : Int32
-    stored_clustering_id(config) || begin
+    path = File.join(config.data_dir, ".clustering_id")
+    begin
+      raw = File.read(path).strip
+      raw.to_i?(36) || abort "Error: #{path} doesn't hold a clustering id (#{raw.inspect}). Restore it, or delete it to " \
+                             "start the node with a new id"
+    rescue File::NotFoundError
       id = rand(Int32::MAX)
       FileSystem.mkdir_p config.data_dir
-      FileSystem.replace(File.join(config.data_dir, ".clustering_id"), &.print(id.to_s(36)))
+      FileSystem.replace(path, &.print(id.to_s(36)))
       Log.info { "Generated new clustering ID" }
       id
     end
   end
 
-  # The id in .clustering_id, nil if there's none
-  protected def self.stored_clustering_id(config : Config) : Int32?
-    path = File.join(config.data_dir, ".clustering_id")
-    raw = File.read(path).strip
-    raw.to_i?(36) || abort "Error: #{path} doesn't hold a clustering id (#{raw.inspect}). Restore it, or delete it to " \
-                           "start the node with a new id"
-  rescue File::NotFoundError
-    nil
-  end
-
-  # Reject leftover Raft logs and etcd migration markers. Either could let a
-  # backend reuse a stale ISR.
+  # Reject leftover builtin backend state so a stale Raft log can't be reused later.
   private def refuse_builtin_backend_state : Nil
-    storage = Raft::Storage.new(@config.data_dir)
-    if state = storage.load
-      if state.snapshot_index > 0 || !state.entries.empty?
-        abort "Error: #{storage.path} has the builtin clustering backend's log, from when this node ran with it. " \
-              "If the cluster moved back to the builtin backend, that log's ISR would be out of date, so the etcd " \
-              "backend doesn't use this data dir. Delete #{storage.path} to use it with the etcd backend, " \
-              "see \"Migrating from etcd to the builtin backend\" in docs/clustering.md"
-      end
-    end
-    if @coordinator.migrated?
-      abort "Error: The cluster has moved to the builtin clustering backend, so the etcd backend's ISR " \
-            "(#{@config.clustering_etcd_prefix}/isr) is out of date and the etcd backend doesn't start. To move back " \
-            "to etcd, see \"Migrating from etcd to the builtin backend\" in docs/clustering.md"
-    end
-  rescue ex : Raft::Storage::CorruptError
-    abort "Error: #{ex.message}, it's the builtin clustering backend's state. Delete it to use the data dir with the " \
-          "etcd backend, see \"Migrating from etcd to the builtin backend\" in docs/clustering.md"
+    path = File.join(@config.data_dir, ".raft_state")
+    return unless File.exists?(path)
+    abort "Error: #{path} exists from the builtin clustering backend. Delete it before starting with the etcd " \
+          "backend, see \"Migrating from etcd to the builtin backend\" in docs/clustering.md"
   end
 end

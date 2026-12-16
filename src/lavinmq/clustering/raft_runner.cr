@@ -2,7 +2,6 @@ require "wait_group"
 require "./runner"
 require "./cluster_admin"
 require "./raft/node"
-require "./etcd_runner"
 require "../../stdlib/channel"
 
 # Raft elects a leader and commits the in-sync replica set (ISR).
@@ -17,9 +16,6 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   @transfer_target : Int32? = nil
   @transfer_lock = Mutex.new
   @forming = Atomic(Bool).new(false)
-  # Whether this node took its broker data over from the etcd backend, so it
-  # retires the etcd backend's ISR once it leads, see #retire_etcd_isr
-  @retire_etcd_isr = Atomic(Bool).new(false)
 
   def initialize(config : Config, client_listeners : ClientListeners)
     FileSystem.mkdir_p config.data_dir
@@ -27,9 +23,6 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     state = load_state(storage)
     @has_data = Clustering.broker_data?(config.data_dir)
     super(config, state.node_id, client_listeners)
-    if @has_data && state.snapshot_index.zero? && state.entries.empty? && EtcdRunner.stored_clustering_id(config)
-      @retire_etcd_isr.set(true)
-    end
     @node = Raft::Node.new(storage,
       state: state,
       address: @config.clustering_advertised_address,
@@ -165,7 +158,6 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   private def prepare_leadership : Nil
     ensure_in_isr!
     update_isr(Set{@id})
-    retire_etcd_isr
   end
 
   # Never serve without confirmed messages, even after state corruption.
@@ -369,36 +361,5 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     end
     return "Cannot bootstrap a stopped node or one with Raft state" unless @node.bootstrap
     nil
-  end
-
-  # Mark the etcd ISR stale after the first Raft ISR commits. Until then an etcd
-  # node could still lead with outdated data.
-  private def retire_etcd_isr : Nil
-    return unless @retire_etcd_isr.swap(false)
-    spawn(name: "Retire the etcd ISR") do
-      key = "#{@config.clustering_etcd_prefix}/isr"
-      etcd = Etcd.new(@config.clustering_etcd_endpoints)
-      warned = false
-      loop do
-        etcd.put_once(key, MIGRATED_ETCD_ISR)
-        Log.info { "Marked the etcd backend's ISR (#{key}) as migrated, the etcd backend won't start with it" }
-        break
-      rescue ex : Etcd::Error
-        unless warned
-          Log.warn do
-            "Can't mark the etcd backend's ISR (#{key}) as migrated: #{ex.message}. Retrying, until then a node " \
-            "started with the etcd backend could trust the ISR from before the migration"
-          end
-          warned = true
-        end
-        select
-        when @stop_signal.receive?
-          break
-        when timeout(5.seconds)
-        end
-      end
-    rescue ex : ArgumentError # invalid etcd_endpoints, won't get better
-      Log.warn { "Can't mark the etcd backend's ISR as migrated: #{ex.message}" }
-    end
   end
 end

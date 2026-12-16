@@ -657,23 +657,6 @@ describe LavinMQ::Clustering::RaftRunner do
     end
   end
 
-  # The operator selects the authoritative copy, the etcd ISR isn't consulted.
-  # Its raft state has its clustering id after a restart, but no log
-  it "bootstraps a node from the etcd backend whatever the etcd ISR says and retires it once it leads",
-    tags: %w[etcd slow] do
-    with_etcd do
-      etcd = LavinMQ::Etcd.new("127.0.0.1:12379")
-      etcd.put("lavinmq/isr", 200.to_s(36))
-      with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300], pending: true) do |cluster|
-        cluster.runners.dup.each { |c| cluster.restart(c) }
-        cluster.runners[0].bootstrap_cluster(true).should be_nil
-        cluster.next_leader.should eq cluster.runners[0]
-        # Retired once it leads: the etcd backend refuses to start with it then
-        wait_for { etcd.get("lavinmq/isr") == LavinMQ::Clustering::MIGRATED_ETCD_ISR }
-      end
-    end
-  end
-
   it "bootstraps a node from the etcd backend when etcd is unavailable", tags: "slow" do
     with_runners(data: [0, 1, 2], ids: [100, 200, 300], pending: true) do |cluster|
       cluster.start_all
