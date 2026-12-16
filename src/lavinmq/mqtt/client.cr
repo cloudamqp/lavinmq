@@ -43,7 +43,6 @@ module LavinMQ
       getter? clean_session
       @connected_at = RoughTime.unix_ms
       @channels = Hash(UInt16, Client::Channel).new
-      @session : MQTT::Session?
       @publish_context = PublishContext.new
       @protocol : String
       @publish_seq = 0u64

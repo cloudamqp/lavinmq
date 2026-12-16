@@ -15,7 +15,7 @@ private class ReplacedClient < LavinMQ::MQTT::Client
   end
 
   def send(packet, flush = true)
-    @owner.client = @replacement
+    @owner.attach(@replacement)
     raise IO::Error.new("Closed stream")
   end
 
@@ -93,7 +93,7 @@ module MqttSpecs
           session = vhost.session("mqtt.swap")
           replacement = session.client.should be_a(LavinMQ::MQTT::Client)
           replaced = ReplacedClient.new(session, replacement, vhost.mqtt_broker, server.users["guest"])
-          session.client = replaced
+          session.attach(replaced)
 
           publish_from(server, "a/b", ["first"])
           wait_for { replaced.closed_reason }
