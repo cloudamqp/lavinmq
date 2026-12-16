@@ -109,7 +109,7 @@ When a leader steps down, it disconnects followers to stop confirms, disconnects
 
 The leader sends heartbeats every `heartbeat_interval` (default 250 ms, at most half the election timeout). After `election_timeout` (default 1500 ms) without a heartbeat, voters start an election. A leader that loses contact with a majority for that long steps down.
 
-The leader continues sending heartbeats while saving its election state. If a save takes two election timeouts, the leader steps down even if a majority still responds. Candidates start their election timeout after saving their own vote. Voters reset theirs after saving a vote for a candidate.
+The leader continues sending heartbeats while saving its election state. If a save takes an election timeout, the leader steps down. Candidates start their election timeout after saving their own vote. Voters reset theirs after saving a vote for a candidate.
 
 A voter only backs an ISR voter whose coordination log is at least as recent as its own. Without a majority or an eligible candidate, the cluster waits. The new leader starts with only itself in the ISR and adds followers as they synchronize. On graceful shutdown the leader attempts to hand over to an in-sync voter.
 
@@ -159,17 +159,7 @@ HTTP `202` means the transfer was accepted. Use `--wait` to check that the new l
 2. If the old node leads, [transfer leadership](#transferring-leadership) to the replacement.
 3. On the current leader, run `lavinmqctl remove_cluster_member <old-node>`. Stop the old node and clear its data directory before reusing it.
 
-### Changing a node's address
-
-Keep the data directory and restart with the new `advertised_uri`. The leader temporarily makes the moved voter a learner until it catches up. Keep the other two voters online in a three-voter cluster.
-
-If most addresses change together, voters may lose contact. Pick an ISR voter and run the following on every other voter with the chosen voter's **new cluster address**.
-
-```sh
-lavinmqctl join_cluster node1.example.com:5690
-```
-
-Voters must recognize each other's IDs. After three election timeouts without a leader, they count votes from known members at new addresses. The same majority is still required. The command returns before the election finishes. Check `lavinmqctl cluster_status` and repeat if a node restarts before the new addresses commit.
+To change a node's cluster address when you cannot keep a stable hostname, use the same procedure to add the node at its new address and remove the old one.
 
 ## Recovery
 
@@ -179,7 +169,7 @@ If a node loses its data or you restore a backup, remove its identity file befor
 
 ### Recovering when no ISR member can come back
 
-Use this procedure only if all ISR members are permanently lost. **You may lose confirmed messages.** If addresses changed, try [reconnecting the voters](#changing-a-nodes-address) first.
+Use this procedure only if all ISR members are permanently lost. **You may lose confirmed messages.**
 
 1. Run `lavinmqctl cluster_status` locally on each survivor and choose the node with the most recent data.
 2. Stop all survivors and isolate lost nodes so they cannot return with old state.

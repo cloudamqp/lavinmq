@@ -7,23 +7,7 @@ module LavinMQ::Clustering::Raft
     Leader
   end
 
-  # Persist before sending messages. Keeping the node ID with its vote
-  # prevents a node that lost its vote from voting twice in one term.
-  record HardState, term : Int64, voted_for : Int32?,
-    snapshot_index : Int64, snapshot_term : Int64, snapshot_isr : Set(Int32)?,
-    entries : Array(Entry), snapshot_membership : Membership?, node_id : Int32
-
-  enum TransferResult
-    # TimeoutNow was sent to the target
-    Sent
-    # Send TimeoutNow once the target catches up.
-    Pending
-    NotLeader
-    # See TransferRefusal for why
-    NotEligible
-  end
-
-  # Why Core#transfer_check refused a leadership transfer.
+  # Why Core refused a leadership transfer.
   enum TransferRefusal
     NotLeader
     # The leader needs a commit in its term to know the latest committed ISR.
@@ -32,7 +16,7 @@ module LavinMQ::Clustering::Raft
     NotMember
     NotVoter
     NotInIsr
-    # No reply within the election timeout or connected at the wrong address.
+    # No reply within the election timeout.
     Unresponsive
     NoEligibleVoter
 
@@ -102,15 +86,9 @@ module LavinMQ::Clustering::Raft
   # After committing its term's no-op, the leader changes membership one
   # node at a time. Changes take effect on append and revert on truncation.
   # Removing a member also removes it from the ISR in the same entry.
-  #
-  # Voters normally count only at their registered address. A moved voter
-  # rejoins as a learner until caught up and in sync. After `MOVED_TRUST_AFTER`
-  # election timeouts without a leader, voters trust known IDs at new
-  # addresses to recover quorum. This assumes a move, not a copied data dir.
   class Core
     private record Departing, index : Int64, deadline : Time::Instant, address : String
-    # Committed ISR and membership through `index`, updated by #commit_to.
-    private record Snapshot, index : Int64, term : Int64, isr : Set(Int32)?, membership : Membership?
+    private record PendingTransfer, peer : Int32, deadline : Time::Instant
 
     private class Progress
       property next_index : Int64
@@ -125,11 +103,9 @@ module LavinMQ::Clustering::Raft
       end
     end
 
-    # Allow time for a normal election before trusting moved voters.
-    MOVED_TRUST_AFTER = 3
-
     getter id : Int32
     getter address : String
+    getter uri : String
     getter term = 0i64
     getter voted_for : Int32? = nil
     getter role = Role::Follower
@@ -142,15 +118,12 @@ module LavinMQ::Clustering::Raft
     # majority and may reappear as uncommitted after a crash.
     getter? unsaved_commit = false
 
-    @snapshot = Snapshot.new(0i64, 0i64, nil, nil)
+    @snapshot = Snapshot.new
     @entries = Array(Entry).new
-    @discovered = Hash(Int32, String).new
     # Advertised addresses of connected peers.
     @live = Hash(Int32, String).new
-    @saving_live : Hash(Int32, String)?
     @peers = Array(Int32).new
     @voters = Set(Int32).new
-    private record PendingTransfer, peer : Int32, deadline : Time::Instant
     @transfer_target : PendingTransfer? = nil
     # New entries could make the campaigning target's log stale.
     @timeout_now_until : Time::Instant? = nil
@@ -165,11 +138,6 @@ module LavinMQ::Clustering::Raft
     @election_deadline : Time::Instant
     @heartbeat_due : Time::Instant
     @last_heard_leader : Time::Instant? = nil
-    # Startup or last step-down, whichever came later.
-    @leaderless_since : Time::Instant
-    # Allow moved voters to campaign and count toward quorum until we hear
-    # from a leader or record the new addresses ourselves.
-    @trust_moved = false
 
     # Lets the owner skip publishing state and updating connections when
     # a heartbeat or ack changes neither.
@@ -179,12 +147,10 @@ module LavinMQ::Clustering::Raft
                    @election_timeout : Time::Span, @heartbeat_interval : Time::Span,
                    now : Time::Instant, state : HardState? = nil, @random : Random = Random.new)
       @now = now
-      @leaderless_since = now
       if state
         @term = state.term
         @voted_for = state.voted_for
-        @snapshot = Snapshot.new(state.snapshot_index, state.snapshot_term, state.snapshot_isr,
-          state.snapshot_membership)
+        @snapshot = state.snapshot
         @entries = state.entries.dup
       end
       @election_deadline = now + randomized_election_timeout
@@ -193,70 +159,24 @@ module LavinMQ::Clustering::Raft
     end
 
     def hard_state : HardState
-      HardState.new(@term, @voted_for, @snapshot.index, @snapshot.term, @snapshot.isr, @entries.dup,
-        @snapshot.membership, @id)
+      HardState.new(@term, @voted_for, @snapshot, @entries.dup, @id)
     end
 
-    # The outbox remains frozen during a save. Only contact and loss of
-    # leadership may change, neither of which changes HardState.
-    def heartbeat_during_save(now : Time::Instant) : AppendEntries?
+    # Step down when persistence stalls past the election timeout.
+    def step_down(now : Time::Instant) : Bool
       @now = now
-      return unless @role.leader? && now >= @heartbeat_due
-      @heartbeat_due = now + @heartbeat_interval
-      AppendEntries.new(@id, @term, @uri, 0_i64, 0_i64, Array(Entry).new, 0_i64)
-    end
-
-    # Validate acks against connection events in arrival order. Replay the
-    # events normally after the save, when membership changes are safe.
-    def connection_during_save(id : Int32, address : String, connected : Bool) : Nil
-      return unless @role.leader?
-      live = @saving_live ||= @live.dup
-      if connected
-        live[id] = address
-      elsif live[id]? == address
-        live.delete(id)
-      end
-    end
-
-    def contact_during_save(msg : AppendResponse, now : Time::Instant) : Nil
-      return unless @role.leader? && msg.term == @term
-      return unless connected?(msg.from) && at_home?(msg.from)
-      progress = @progress[msg.from]? || return
-      progress.last_ack = progress.answered = now
-    end
-
-    def supersedes_leader?(msg : Message) : Bool
-      case msg
-      in RequestVote
-        msg.transfer && !msg.pre_vote && msg.term > @term
-      in VoteResponse
-        !(msg.pre_vote && msg.granted) && msg.term > @term
-      in AppendEntries, InstallSnapshot
-        msg.term >= @term
-      in AppendResponse, CatchUp
-        msg.term > @term
-      in TimeoutNow
-        false
-      end
-    end
-
-    def check_saving_leader(now : Time::Instant, force : Bool) : Bool
-      @now = now
-      return false unless @role.leader? && (force || lost_quorum?(now))
+      return false unless @role.leader?
       become_follower(@term, nil)
       @outbox.clear
       true
     end
 
-    # Heartbeats and quorum checks continue while persistence blocks other timers.
-    def save_deadline(now : Time::Instant) : Time::Instant
-      deadline = @heartbeat_due
-      @peers.each do |p|
-        next unless counted?(p)
-        expires = (@progress[p]? || next).last_ack + @election_timeout
-        deadline = expires if now < expires < deadline
+    # Start the response window when the durable vote leaves the outbox.
+    def persisted(now : Time::Instant? = nil) : Nil
+      if now && releasing_vote?
+        @election_deadline = now + randomized_election_timeout
       end
-      deadline
+      @dirty = @unsaved_commit = false
     end
 
     private def releasing_vote? : Bool
@@ -268,15 +188,6 @@ module LavinMQ::Clustering::Raft
         else                   false
         end
       end
-    end
-
-    # Start the response window when the durable vote leaves the outbox.
-    def persisted(now : Time::Instant? = nil) : Nil
-      @saving_live = nil
-      if now && releasing_vote?
-        @election_deadline = now + randomized_election_timeout
-      end
-      @dirty = @unsaved_commit = false
     end
 
     def take_outbox : Array(Tuple(Int32, Message))
@@ -322,12 +233,8 @@ module LavinMQ::Clustering::Raft
       @peers
     end
 
-    private def live_addresses : Hash(Int32, String)
-      @saving_live || @live
-    end
-
     def connected?(id : Int32) : Bool
-      live_addresses.has_key?(id)
+      @live.has_key?(id)
     end
 
     # Removed nodes still awaiting notification.
@@ -343,33 +250,10 @@ module LavinMQ::Clustering::Raft
       @voters.includes?(id)
     end
 
-    # This voter's registered address if it has moved.
-    def moved_from : String?
-      return unless @voters.includes?(@id)
-      listed = latest_membership.try(&.addresses[@id]?) || return
-      listed unless listed == @address
-    end
-
     # Time since last leader contact, even after forgetting the leader.
     def leader_heard_ago(now : Time::Instant) : Time::Span?
       return if @role.leader?
       @last_heard_leader.try { |heard| now - heard }
-    end
-
-    # Time since the latest of startup, step-down or leader contact.
-    def leaderless_for(now : Time::Instant) : Time::Span
-      return Time::Span.zero if @role.leader?
-      now - leaderless_start
-    end
-
-    private def leaderless_start : Time::Instant
-      since = @leaderless_since
-      @last_heard_leader.try { |heard| since = heard if heard > since }
-      since
-    end
-
-    def trusting_moved? : Bool
-      @trust_moved
     end
 
     # Whether the peer replied within the election timeout.
@@ -384,7 +268,7 @@ module LavinMQ::Clustering::Raft
     end
 
     def address_of(id : Int32) : String?
-      live_addresses[id]? || latest_membership.try(&.addresses[id]?) || @departing[id]?.try(&.address)
+      latest_membership.try(&.addresses[id]?) || @departing[id]?.try(&.address) || @live[id]?
     end
 
     # Keep a route to the leader even before a joining node has a membership
@@ -394,30 +278,16 @@ module LavinMQ::Clustering::Raft
       @peers.each { |p| address_of(p).try { |a| addrs << a } }
       @departing.each_value { |d| addrs << d.address }
       @leader.try { |l| address_of(l).try { |a| addrs << a } }
-      @discovered.each_value { |a| addrs << a }
       addrs.delete(@address)
       addrs
-    end
-
-    # Discovery only tells us where to dial. Wait for a connection back
-    # before routing Raft messages to that address.
-    def rediscover(id : Int32, address : String) : Bool
-      m = latest_membership
-      return false unless m && m.includes?(@id) && @peers.includes?(id)
-      return true if @live.has_key?(id)
-      @discovered[id] = address
-      changed
-      true
     end
 
     # The transport allows only one connected address per peer ID.
     def connected(id : Int32, address : String, now : Time::Instant) : Nil
       @now = now
       return if id == @id
-      @discovered.delete(id)
       @live[id] = address
       changed
-      manage_membership
     end
 
     def disconnected(id : Int32, address : String) : Nil
@@ -453,9 +323,7 @@ module LavinMQ::Clustering::Raft
       if m = latest_membership
         isr = isr.select { |id| m.includes?(id) }.to_set
       end
-      append Entry.new(@term, isr)
-      advance_commit
-      broadcast_append
+      replicate Entry.new(@term, isr)
       last_index
     end
 
@@ -471,9 +339,7 @@ module LavinMQ::Clustering::Raft
       return MembershipError::Pending if membership_pending?
       current = latest_membership || return MembershipError::NotServing
       voters = current.voters.dup
-      learners = current.learners.dup
       addresses = current.addresses.dup
-      relocated = current.relocated.dup
       isr = nil
       departing_address = nil
       case change
@@ -481,28 +347,23 @@ module LavinMQ::Clustering::Raft
         address || raise ArgumentError.new("A learner needs an address")
         return MembershipError::AlreadyMember if current.includes?(id)
         return MembershipError::AddressInUse if addresses.values.includes?(address)
-        learners << id
         addresses[id] = address
       in .promote?
-        return MembershipError::NotLearner unless learners.includes?(id)
+        return MembershipError::NotLearner unless current.learner?(id)
         return MembershipError::NotInIsr unless committed_isr.try(&.includes?(id))
         return MembershipError::NotCaughtUp unless caught_up?(id)
-        learners.delete(id)
-        relocated.delete(id)
         voters << id
       in .remove?
         return MembershipError::IsLeader if id == @id
         return MembershipError::UnknownMember unless current.includes?(id)
         departing_address = address_of(id)
         voters.delete(id)
-        learners.delete(id)
-        relocated.delete(id)
         addresses.delete(id)
         isr = latest_isr.try &.dup.tap &.delete(id)
       end
       # Dropped with the entry that removes it, but it's still told so
       progress = @progress[id]?
-      append Entry.new(@term, isr, Membership.new(voters, learners, addresses, relocated))
+      append Entry.new(@term, isr, Membership.new(voters, addresses))
       if departing_address
         @departing[id] = Departing.new(last_index, now + @election_timeout * 5, departing_address)
         changed
@@ -527,59 +388,55 @@ module LavinMQ::Clustering::Raft
           become_follower(@term, nil)
           return
         end
-        manage_membership
         if now >= @heartbeat_due
           @heartbeat_due = now + @heartbeat_interval
           broadcast_append
         end
-      else
-        if waiting_for_moved_voters? && leaderless_for(now) >= @election_timeout * MOVED_TRUST_AFTER
-          @trust_moved = true
-          changed
-        end
-        if now >= @election_deadline
-          @election_deadline = now + randomized_election_timeout
-          forget_leader
-          start_pre_vote(now)
-        end
+      elsif now >= @election_deadline
+        @election_deadline = now + randomized_election_timeout
+        forget_leader
+        start_pre_vote(now)
       end
-    end
-
-    private def waiting_for_moved_voters? : Bool
-      !@trust_moved && !latest_membership.nil?
     end
 
     # The caller can sleep until this deadline unless it receives input.
     def next_deadline(now : Time::Instant) : Time::Instant
-      if @role.leader?
-        deadline = save_deadline(now)
-      else
-        deadline = @election_deadline
-        if waiting_for_moved_voters?
-          deadline = {deadline, leaderless_start + @election_timeout * MOVED_TRUST_AFTER}.min
-        end
-      end
+      deadline = if @role.leader?
+                   leader_deadline(now)
+                 else
+                   @election_deadline
+                 end
       @transfer_target.try { |t| deadline = {deadline, t.deadline}.min }
       @timeout_now_until.try { |t| deadline = {deadline, t}.min }
       @departing.each_value { |d| deadline = {deadline, d.deadline}.min }
       deadline
     end
 
+    private def leader_deadline(now : Time::Instant) : Time::Instant
+      deadline = @heartbeat_due
+      @peers.each do |p|
+        next unless @voters.includes?(p)
+        expires = (@progress[p]? || next).last_ack + @election_timeout
+        deadline = expires if now < expires < deadline
+      end
+      deadline
+    end
+
     # Wait up to one election timeout for the selected voter to catch up
-    # before sending TimeoutNow.
-    def transfer_leadership(target : Int32? = nil) : TransferResult
+    # before sending TimeoutNow. Returns :sent, :pending, or a TransferRefusal.
+    def transfer_leadership(target : Int32? = nil) : Symbol | TransferRefusal
       case peer = transfer_check(target)
       in TransferRefusal
-        peer.not_leader? ? TransferResult::NotLeader : TransferResult::NotEligible
+        peer
       in Int32
         if match_index(peer) == last_index
           @transfer_target = nil
           send_timeout_now(peer)
-          TransferResult::Sent
+          :sent
         else
           @transfer_target = PendingTransfer.new(peer, @now + @election_timeout)
           send_append(peer)
-          TransferResult::Pending
+          :pending
         end
       end
     end
@@ -617,7 +474,7 @@ module LavinMQ::Clustering::Raft
       return TransferRefusal::NotMember unless @peers.includes?(peer)
       return TransferRefusal::NotVoter unless @voters.includes?(peer)
       return TransferRefusal::NotInIsr unless latest_isr.try(&.includes?(peer))
-      TransferRefusal::Unresponsive unless at_home?(peer) && responsive?(peer)
+      TransferRefusal::Unresponsive unless responsive?(peer)
     end
 
     def step(msg : Message, now : Time::Instant) : Nil
@@ -639,7 +496,7 @@ module LavinMQ::Clustering::Raft
       # Our ISR is out of date when the candidate's log is ahead of ours. It
       # only campaigns when it's in the ISR of its own log, see may_campaign?
       vouched = candidate_in_isr || log_ahead?(msg.last_log_index, msg.last_log_term)
-      eligible = up_to_date && vouched && counted?(msg.from)
+      eligible = up_to_date && vouched && @voters.includes?(msg.from)
       sticky = !msg.transfer && leader_recent?(now)
       if msg.pre_vote
         granted = msg.term > @term && !sticky && eligible
@@ -649,8 +506,7 @@ module LavinMQ::Clustering::Raft
         handle_vote(msg, eligible, sticky, now)
       end
       if candidate_in_isr && !up_to_date
-        send msg.from, CatchUp.new(@id, @term, @snapshot.index, @snapshot.term, @snapshot.isr, @entries.dup,
-          @snapshot.membership)
+        send msg.from, CatchUp.new(@id, @term, @snapshot, @entries.dup)
       end
     end
 
@@ -678,8 +534,7 @@ module LavinMQ::Clustering::Raft
           become_follower(msg.term, nil)
           return
         end
-        return unless @pre_voting && msg.granted && msg.term == @term + 1
-        return unless counted?(msg.from)
+        return unless @pre_voting && msg.granted && msg.term == @term + 1 && @voters.includes?(msg.from)
         @pre_votes << msg.from
         start_election(now, transfer: false) if @pre_votes.size >= quorum
         return
@@ -688,8 +543,7 @@ module LavinMQ::Clustering::Raft
         become_follower(msg.term, nil)
         return
       end
-      return unless @role.candidate? && msg.term == @term && msg.granted
-      return unless counted?(msg.from)
+      return unless @role.candidate? && msg.term == @term && msg.granted && @voters.includes?(msg.from)
       @votes << msg.from
       become_leader(now) if @votes.size >= quorum
     end
@@ -723,8 +577,8 @@ module LavinMQ::Clustering::Raft
         return
       end
       accept_leader(msg.term, msg.from, msg.leader_uri, now)
-      install_snapshot(msg.index, msg.snapshot_term, msg.isr, msg.membership)
-      send msg.from, AppendResponse.new(@id, @term, true, msg.index)
+      install_snapshot(msg.snapshot)
+      send msg.from, AppendResponse.new(@id, @term, true, msg.snapshot.index)
     end
 
     # A newer log preserves committed entries. A later term contains them,
@@ -734,24 +588,24 @@ module LavinMQ::Clustering::Raft
       become_follower(msg.term, nil) if msg.term > @term
       return unless @voters.includes?(msg.from)
       return if leader_recent?(now)
-      last = msg.snapshot_index + msg.entries.size
-      last_term = msg.entries.last?.try(&.term) || msg.snapshot_term
-      return unless last_term > self.last_term || (last_term == self.last_term && last > last_index)
-      install_snapshot(msg.snapshot_index, msg.snapshot_term, msg.snapshot_isr, msg.snapshot_membership)
-      merge_entries(msg.snapshot_index, msg.entries)
+      last = msg.snapshot.index + msg.entries.size
+      last_term = msg.entries.last?.try(&.term) || msg.snapshot.term
+      return unless log_ahead?(last, last_term)
+      install_snapshot(msg.snapshot)
+      merge_entries(msg.snapshot.index, msg.entries)
       become_follower(@term, nil) if @role.candidate? || @pre_voting
     end
 
-    private def install_snapshot(index : Int64, term : Int64, isr : Set(Int32)?, membership : Membership?) : Nil
-      return if index <= @snapshot.index
+    private def install_snapshot(snapshot : Snapshot) : Nil
+      return if snapshot.index <= @snapshot.index
       changed
-      if index <= last_index && term_at(index) == term
+      if snapshot.index <= last_index && term_at(snapshot.index) == snapshot.term
         # A resent snapshot may precede entries we've already acknowledged.
-        @entries = @entries[(index - @snapshot.index).to_i..]
+        @entries = @entries[(snapshot.index - @snapshot.index).to_i..]
       else
         @entries.clear
       end
-      @snapshot = Snapshot.new(index, term, isr, membership)
+      @snapshot = snapshot
       @dirty = true
       refresh_membership
     end
@@ -775,12 +629,9 @@ module LavinMQ::Clustering::Raft
         return
       end
       return unless @role.leader? && msg.term == @term
-      # Ignore acks from a different address, including delayed replies.
-      return unless at_home?(msg.from)
       # Removed peers can still acknowledge their removal.
       progress = @progress[msg.from]? || return
       progress.last_ack = progress.answered = now
-      return if msg.probe_reply?
       if msg.success
         if msg.match_index > progress.match_index
           progress.match_index = msg.match_index
@@ -812,19 +663,15 @@ module LavinMQ::Clustering::Raft
         become_follower(term, leader)
       end
       @pre_voting = false
-      changed if @leader != leader || @leader_uri != uri || @trust_moved
+      changed if @leader != leader || @leader_uri != uri
       @leader = leader
       @leader_uri = uri
       @last_heard_leader = now
-      @trust_moved = false
       @election_deadline = now + randomized_election_timeout
     end
 
     private def may_campaign? : Bool
-      return false unless @voters.includes?(@id)
-      # A moved voter normally waits for the leader to relocate it.
-      return false if moved_from && !@trust_moved
-      in_isr?(latest_isr, @id)
+      @voters.includes?(@id) && in_isr?(latest_isr, @id)
     end
 
     # Stop minority followers from forwarding to a lost leader even when
@@ -880,7 +727,6 @@ module LavinMQ::Clustering::Raft
         @dirty = true
       end
       if @role.leader?
-        @leaderless_since = @now
         # Reset the pre-leadership deadline to avoid immediately campaigning
         # against the new leader.
         @election_deadline = @now + randomized_election_timeout
@@ -904,25 +750,15 @@ module LavinMQ::Clustering::Raft
       @departing.clear
       @progress.clear
       @peers.each { |p| @progress[p] = Progress.new(last_index + 1, now) }
-      membership = if latest_membership.nil?
-                     Membership.new(Set{@id}, Set(Int32).new, {@id => @address})
-                   elsif @trust_moved && !membership_pending?
-                     # Record new addresses in the first entry unless a prior
-                     # change is pending. In that case #manage_membership
-                     # finishes recovery after it commits.
-                     moved_addresses_membership
-                   end
-      @trust_moved = false unless membership_pending?
-      append Entry.new(@term, latest_isr ? nil : Set{@id}, membership)
-      @term_start_index = last_index
-      advance_commit
+      membership = Membership.new(Set{@id}, {@id => @address}) if latest_membership.nil?
+      @term_start_index = last_index + 1
       @heartbeat_due = now + @heartbeat_interval
-      broadcast_append
+      replicate Entry.new(@term, latest_isr ? nil : Set{@id}, membership)
     end
 
     private def lost_quorum?(now : Time::Instant) : Bool
       acked = self_vote + @peers.count do |p|
-        counted?(p) && (pr = @progress[p]?) && now - pr.last_ack < @election_timeout
+        @voters.includes?(p) && (pr = @progress[p]?) && now - pr.last_ack < @election_timeout
       end
       acked < quorum
     end
@@ -933,70 +769,8 @@ module LavinMQ::Clustering::Raft
       !@leader.nil? && !heard.nil? && now - heard < @election_timeout
     end
 
-    # Relocate one member at a time and promote it again once eligible.
-    private def manage_membership : Nil
-      return if !serving_leader? || membership_pending?
-      m = latest_membership || return
-      if @trust_moved
-        @trust_moved = false
-        changed
-        moved_addresses_membership.try { |moved| append_membership(moved) }
-        return
-      end
-      @live.each do |id, address|
-        next if !m.includes?(id) || m.addresses[id]? == address
-        relocate(m, id, address)
-        return
-      end
-      m.relocated.each do |id|
-        next unless m.learners.includes?(id) && committed_isr.try(&.includes?(id)) && caught_up?(id)
-        propose_membership(MembershipChange::Promote, id, @now)
-        return
-      end
-    end
-
-    # Demoting one voter preserves quorum overlap even if a copy of the
-    # data directory is still running at the old address.
-    private def relocate(m : Membership, id : Int32, address : String) : Nil
-      voters = m.voters.dup
-      learners = m.learners.dup
-      relocated = m.relocated.dup
-      if voters.delete(id)
-        learners << id
-        relocated << id
-      end
-      addresses = m.addresses.dup
-      addresses[id] = address
-      append_membership Membership.new(voters, learners, addresses, relocated)
-    end
-
-    # Update addresses without changing roles. Nil if none moved.
-    private def moved_addresses_membership : Membership?
-      m = latest_membership || return
-      addresses = m.addresses.dup
-      addresses[@id] = @address if m.includes?(@id)
-      @live.each { |id, address| addresses[id] = address if m.includes?(id) }
-      return if addresses == m.addresses
-      m.copy_with(addresses: addresses)
-    end
-
-    private def append_membership(membership : Membership) : Nil
-      append Entry.new(@term, nil, membership)
-      advance_commit
-      broadcast_append
-    end
-
     private def membership_pending? : Bool
       @entries.any?(&.membership)
-    end
-
-    # Reject only known address mismatches outside recovery. A restarting
-    # peer may not have reconnected, and a removed peer can still ack removal.
-    private def at_home?(id : Int32) : Bool
-      return true if id == @id || @trust_moved
-      address = live_addresses[id]? || return true
-      expected = latest_membership.try(&.addresses[id]?) || return true
-      expected == address
     end
 
     private def in_isr?(isr : Set(Int32)?, node_id : Int32) : Bool
@@ -1011,16 +785,21 @@ module LavinMQ::Clustering::Raft
       term > last_term || (term == last_term && index > last_index)
     end
 
+    private def replicate(entry : Entry) : Nil
+      append entry
+      advance_commit
+      broadcast_append
+    end
+
     private def broadcast_append : Nil
       @peers.each { |p| send_append(p) }
       @departing.each_key { |p| send_append(p) }
     end
 
     private def expire_departing(now : Time::Instant) : Nil
-      expired = @departing.select { |_, d| now >= d.deadline }.keys
-      return if expired.empty?
-      expired.each { |id| @departing.delete(id) }
-      refresh_membership
+      before = @departing.size
+      @departing.reject! { |_, d| now >= d.deadline }
+      refresh_membership if @departing.size != before
     end
 
     private def tracked?(id : Int32) : Bool
@@ -1031,10 +810,6 @@ module LavinMQ::Clustering::Raft
       @peers.select { |p| @voters.includes?(p) }
     end
 
-    private def counted?(peer : Int32) : Bool
-      @voters.includes?(peer) && at_home?(peer)
-    end
-
     private def self_vote : Int32
       @voters.includes?(@id) ? 1 : 0
     end
@@ -1043,10 +818,8 @@ module LavinMQ::Clustering::Raft
     private def refresh_membership : Nil
       if m = latest_membership
         @voters = m.voters.dup
-        @peers = m.members.reject(@id)
-        @discovered.reject! { |id, _| !m.includes?(@id) || !@peers.includes?(id) }
+        @peers = m.addresses.keys.reject!(@id)
       else
-        @discovered.clear
         @voters.clear
         @peers.clear
       end
@@ -1059,8 +832,7 @@ module LavinMQ::Clustering::Raft
     private def send_append(peer : Int32) : Nil
       next_index = @progress[peer]?.try(&.next_index) || last_index + 1
       if next_index <= @snapshot.index
-        send peer, InstallSnapshot.new(@id, @term, @uri, @snapshot.index, @snapshot.term, @snapshot.isr,
-          @snapshot.membership)
+        send peer, InstallSnapshot.new(@id, @term, @uri, @snapshot)
         return
       end
       prev = next_index - 1
@@ -1072,7 +844,7 @@ module LavinMQ::Clustering::Raft
       n = last_index
       while n > @snapshot.index
         break if term_at(n) != @term # only entries of the current term are committed by counting
-        replicated = self_vote + @peers.count { |p| counted?(p) && match_index(p) >= n }
+        replicated = self_vote + @peers.count { |p| @voters.includes?(p) && match_index(p) >= n }
         if replicated >= quorum
           commit_to n
           return

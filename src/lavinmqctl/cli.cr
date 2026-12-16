@@ -730,7 +730,7 @@ class LavinMQCtl
     handle_response(resp, 204)
   end
 
-  @[Cmd("Join a cluster or reconnect to a member at its cluster address", "<address> [--learner] [--timeout=seconds]", section: "Cluster")]
+  @[Cmd("Join a cluster through a member at its cluster address", "<address> [--learner] [--timeout=seconds]", section: "Cluster")]
   @[Opt("--learner", "Leave this node as a non-voting learner", options: "learner", value: "true")]
   @[Opt("--timeout=seconds", "How long to wait for synchronization (60)", options: "timeout")]
   private def join_cluster

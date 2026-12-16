@@ -43,7 +43,7 @@ private def form_cluster(launchers)
   client = HTTP::Client.new(UNIXSocket.new(path))
   response = client.post("/api/cluster/join?address=#{address}&timeout=10")
   response.status_code.should eq(204), response.body
-  leader.status.should_not(be_nil).membership.should_not(be_nil).voters.should contain follower.id
+  leader.node.status.should_not(be_nil).membership.should_not(be_nil).voters.should contain follower.id
 ensure
   client.try &.close
 end
@@ -183,7 +183,7 @@ describe LavinMQ::Clustering::Runner do
         first = first.should_not(be_nil)
         {first, 1 - first}.each do |from|
           to = 1 - from
-          plan = runners[from].request_transfer.as(LavinMQ::Clustering::RaftRunner::Transfer)
+          plan = runners[from].request_transfer.as(LavinMQ::Clustering::Raft::Transfer)
           plan.target.should eq runners[to].id
           runners[from].schedule_transfer(plan)
           # The old leader follows the new one, in the same process
@@ -192,7 +192,7 @@ describe LavinMQ::Clustering::Runner do
               next true if serving.call(to) && following.call(from) && in_sync.call(from)
               # It serves again if the target hasn't answered it within an
               # election timeout when it hands over, as on a busy CI runner
-              if (again = runners[from].request_transfer).is_a?(LavinMQ::Clustering::RaftRunner::Transfer)
+              if (again = runners[from].request_transfer).is_a?(LavinMQ::Clustering::Raft::Transfer)
                 runners[from].schedule_transfer(again)
               end
               false

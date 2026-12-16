@@ -1,51 +1,87 @@
+require "json"
+
 module LavinMQ::Clustering::Raft
-  # IDs survive address changes. Only voters count toward quorum.
-  # Relocated voters rejoin as learners until caught up and in sync.
-  record Membership, voters : Set(Int32), learners : Set(Int32), addresses : Hash(Int32, String),
-    relocated = Set(Int32).new do
+  # IDs survive restarts. Only voters count toward quorum. Any member not in
+  # `voters` is a non-voting learner.
+  record Membership, voters : Set(Int32), addresses : Hash(Int32, String) do
+    include JSON::Serializable
+
     def members : Set(Int32)
-      voters | learners
+      addresses.keys.to_set
+    end
+
+    def learners : Set(Int32)
+      addresses.keys.reject { |id| voters.includes?(id) }.to_set
     end
 
     def includes?(id : Int32) : Bool
-      voters.includes?(id) || learners.includes?(id)
+      addresses.has_key?(id)
+    end
+
+    def voter?(id : Int32) : Bool
+      voters.includes?(id)
+    end
+
+    def learner?(id : Int32) : Bool
+      addresses.has_key?(id) && !voters.includes?(id)
     end
   end
 
   # Each non-nil field replaces the entire ISR or membership. A no-op changes
   # neither, so compaction only needs the latest value of each.
-  record Entry, term : Int64, isr : Set(Int32)?, membership : Membership? = nil
+  record Entry, term : Int64, isr : Set(Int32)?, membership : Membership? = nil do
+    include JSON::Serializable
+  end
+
+  # Committed ISR and membership through `index`.
+  record Snapshot, index : Int64 = 0_i64, term : Int64 = 0_i64,
+    isr : Set(Int32)? = nil, membership : Membership? = nil do
+    include JSON::Serializable
+  end
+
+  # Persist before sending messages. Keeping the node ID with its vote
+  # prevents a node that lost its vote from voting twice in one term.
+  record HardState, term : Int64, voted_for : Int32?,
+    snapshot : Snapshot, entries : Array(Entry), node_id : Int32 do
+    include JSON::Serializable
+  end
 
   # `from` is the sender's clustering id. Messages are one-way: replies are
   # sent back as their own message over the sender's outbound connection.
   record RequestVote, from : Int32, term : Int64,
-    last_log_index : Int64, last_log_term : Int64, pre_vote : Bool, transfer : Bool
+    last_log_index : Int64, last_log_term : Int64, pre_vote : Bool, transfer : Bool do
+    include JSON::Serializable
+  end
 
-  record VoteResponse, from : Int32, term : Int64, granted : Bool, pre_vote : Bool
+  record VoteResponse, from : Int32, term : Int64, granted : Bool, pre_vote : Bool do
+    include JSON::Serializable
+  end
 
   record AppendEntries, from : Int32, term : Int64, leader_uri : String,
-    prev_index : Int64, prev_term : Int64, entries : Array(Entry), commit : Int64
+    prev_index : Int64, prev_term : Int64, entries : Array(Entry), commit : Int64 do
+    include JSON::Serializable
+  end
 
   # On failure match_index is a hint of the follower's last index.
   record AppendResponse, from : Int32, term : Int64, success : Bool, match_index : Int64 do
-    # Empty probes sent while saving carry no log progress.
-    def probe_reply? : Bool
-      success && match_index.zero?
-    end
+    include JSON::Serializable
   end
 
-  record InstallSnapshot, from : Int32, term : Int64, leader_uri : String,
-    index : Int64, snapshot_term : Int64, isr : Set(Int32)?, membership : Membership? = nil
+  record InstallSnapshot, from : Int32, term : Int64, leader_uri : String, snapshot : Snapshot do
+    include JSON::Serializable
+  end
 
   # Sent by a leader shutting down gracefully, so an up-to-date follower
   # campaigns at once instead of waiting out its election timeout.
-  record TimeoutNow, from : Int32, term : Int64
+  record TimeoutNow, from : Int32, term : Int64 do
+    include JSON::Serializable
+  end
 
   # A voter's whole log, sent to an in-ISR candidate whose log is older, see
   # Core#handle_catch_up.
-  record CatchUp, from : Int32, term : Int64,
-    snapshot_index : Int64, snapshot_term : Int64, snapshot_isr : Set(Int32)?, entries : Array(Entry),
-    snapshot_membership : Membership? = nil
+  record CatchUp, from : Int32, term : Int64, snapshot : Snapshot, entries : Array(Entry) do
+    include JSON::Serializable
+  end
 
   alias Message = RequestVote | VoteResponse | AppendEntries | AppendResponse | InstallSnapshot | TimeoutNow |
                   CatchUp
@@ -65,179 +101,36 @@ module LavinMQ::Clustering::Raft
     end
 
     def encode(msg : Message, io : IO) : Nil
-      case msg
-      in RequestVote
-        io.write_byte 1u8
-        io.write_bytes msg.from, Format
-        io.write_bytes msg.term, Format
-        io.write_bytes msg.last_log_index, Format
-        io.write_bytes msg.last_log_term, Format
-        io.write_byte msg.pre_vote ? 1u8 : 0u8
-        io.write_byte msg.transfer ? 1u8 : 0u8
-      in VoteResponse
-        io.write_byte 2u8
-        io.write_bytes msg.from, Format
-        io.write_bytes msg.term, Format
-        io.write_byte msg.granted ? 1u8 : 0u8
-        io.write_byte msg.pre_vote ? 1u8 : 0u8
-      in AppendEntries
-        io.write_byte 3u8
-        io.write_bytes msg.from, Format
-        io.write_bytes msg.term, Format
-        write_str io, msg.leader_uri
-        io.write_bytes msg.prev_index, Format
-        io.write_bytes msg.prev_term, Format
-        io.write_bytes msg.commit, Format
-        write_entries io, msg.entries
-      in AppendResponse
-        io.write_byte 4u8
-        io.write_bytes msg.from, Format
-        io.write_bytes msg.term, Format
-        io.write_byte msg.success ? 1u8 : 0u8
-        io.write_bytes msg.match_index, Format
-      in InstallSnapshot
-        io.write_byte 5u8
-        io.write_bytes msg.from, Format
-        io.write_bytes msg.term, Format
-        write_str io, msg.leader_uri
-        io.write_bytes msg.index, Format
-        io.write_bytes msg.snapshot_term, Format
-        write_isr io, msg.isr
-        write_membership io, msg.membership
-      in TimeoutNow
-        io.write_byte 6u8
-        io.write_bytes msg.from, Format
-        io.write_bytes msg.term, Format
-      in CatchUp
-        io.write_byte 7u8
-        io.write_bytes msg.from, Format
-        io.write_bytes msg.term, Format
-        io.write_bytes msg.snapshot_index, Format
-        io.write_bytes msg.snapshot_term, Format
-        write_isr io, msg.snapshot_isr
-        write_entries io, msg.entries
-        write_membership io, msg.snapshot_membership
-      end
+      type = case msg
+             in RequestVote     then 1u8
+             in VoteResponse    then 2u8
+             in AppendEntries   then 3u8
+             in AppendResponse  then 4u8
+             in InstallSnapshot then 5u8
+             in TimeoutNow      then 6u8
+             in CatchUp         then 7u8
+             end
+      io.write_byte type
+      msg.to_json(io)
     end
 
     def decode(bytes : Bytes) : Message
-      decode(IO::Memory.new(bytes, writable: false), bytes.size)
-    end
-
-    # A message of *size* bytes from *io*
-    def decode(io : IO, size : Int32) : Message
-      type = io.read_byte || raise IO::EOFError.new
-      from = io.read_bytes Int32, Format
-      term = io.read_bytes Int64, Format
-      case type
-      when 1
-        RequestVote.new(from, term, io.read_bytes(Int64, Format), io.read_bytes(Int64, Format),
-          read_bool(io), read_bool(io))
-      when 2
-        VoteResponse.new(from, term, read_bool(io), read_bool(io))
-      when 3
-        leader_uri = read_str(io)
-        prev_index = io.read_bytes Int64, Format
-        prev_term = io.read_bytes Int64, Format
-        commit = io.read_bytes Int64, Format
-        AppendEntries.new(from, term, leader_uri, prev_index, prev_term, read_entries(io, size), commit)
-      when 4
-        AppendResponse.new(from, term, read_bool(io), io.read_bytes(Int64, Format))
-      when 5
-        leader_uri = read_str(io)
-        InstallSnapshot.new(from, term, leader_uri, io.read_bytes(Int64, Format),
-          io.read_bytes(Int64, Format), read_isr(io), read_membership(io))
-      when 6
-        TimeoutNow.new(from, term)
-      when 7
-        CatchUp.new(from, term, io.read_bytes(Int64, Format),
-          io.read_bytes(Int64, Format), read_isr(io), read_entries(io, size), read_membership(io))
-      else
-        raise IO::Error.new("Unknown raft message type #{type}")
-      end
-    end
-
-    def write_isr(io, isr : Set(Int32)?) : Nil
-      if isr
-        io.write_bytes isr.size, Format
-        isr.each { |id| io.write_bytes id, Format }
-      else
-        io.write_bytes -1, Format
-      end
-    end
-
-    def read_isr(io) : Set(Int32)?
-      size = io.read_bytes Int32, Format
-      return if size < 0
-      raise IO::Error.new("Invalid ISR size #{size}") if size > MAX_FRAME // 4
-      set = Set(Int32).new(size)
-      size.times { set << io.read_bytes(Int32, Format) }
-      set
-    end
-
-    def write_membership(io, membership : Membership?) : Nil
-      unless membership
-        io.write_byte 0u8
-        return
-      end
-      io.write_byte 1u8
-      write_isr io, membership.voters
-      write_isr io, membership.learners
-      write_isr io, membership.relocated
-      io.write_bytes membership.addresses.size, Format
-      membership.addresses.each do |id, addr|
-        io.write_bytes id, Format
-        write_str io, addr
-      end
-    end
-
-    def read_membership(io) : Membership?
-      return unless read_bool(io)
-      voters = read_ids(io)
-      learners = read_ids(io)
-      relocated = read_ids(io)
-      size = io.read_bytes Int32, Format
-      raise IO::Error.new("Invalid member count #{size}") unless 0 <= size <= MAX_FRAME // 8
-      addresses = Hash(Int32, String).new(initial_capacity: size)
-      size.times { addresses[io.read_bytes(Int32, Format)] = read_str(io) }
-      Membership.new(voters, learners, addresses, relocated)
-    end
-
-    private def read_ids(io) : Set(Int32)
-      read_isr(io) || raise IO::Error.new("Missing member ids")
-    end
-
-    def write_entries(io, entries : Array(Entry)) : Nil
-      io.write_bytes entries.size, Format
-      entries.each do |e|
-        io.write_bytes e.term, Format
-        write_isr io, e.isr
-        write_membership io, e.membership
-      end
-    end
-
-    # `max` bounds the count by what the input could possibly hold.
-    def read_entries(io, max : Int32) : Array(Entry)
-      count = io.read_bytes Int32, Format
-      raise IO::Error.new("Invalid entry count #{count}") unless 0 <= count <= max
-      Array(Entry).new(count) do
-        Entry.new(io.read_bytes(Int64, Format), read_isr(io), read_membership(io))
-      end
-    end
-
-    def write_str(io, str : String) : Nil
-      io.write_bytes str.bytesize, Format
-      io.write str.to_slice
-    end
-
-    def read_str(io) : String
-      len = io.read_bytes Int32, Format
-      raise IO::Error.new("Invalid string length #{len}") unless 0 <= len <= MAX_FRAME
-      io.read_string(len)
-    end
-
-    def read_bool(io) : Bool
-      (io.read_byte || raise IO::EOFError.new) != 0
+      raise IO::EOFError.new if bytes.empty?
+      parser = JSON::PullParser.new(String.new(bytes[1..]))
+      msg = case bytes[0]
+            when 1 then RequestVote.new(parser)
+            when 2 then VoteResponse.new(parser)
+            when 3 then AppendEntries.new(parser)
+            when 4 then AppendResponse.new(parser)
+            when 5 then InstallSnapshot.new(parser)
+            when 6 then TimeoutNow.new(parser)
+            when 7 then CatchUp.new(parser)
+            else        raise IO::Error.new("Unknown raft message type #{bytes[0]}")
+            end
+      raise IO::Error.new("Trailing bytes in raft frame") unless parser.kind.eof?
+      msg
+    rescue ex : JSON::ParseException
+      raise IO::Error.new("Invalid raft message: #{ex.message}", cause: ex)
     end
   end
 end

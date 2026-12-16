@@ -5,17 +5,18 @@ require "../../../src/lavinmq/clustering/raft/transport"
 private alias Raft = LavinMQ::Clustering::Raft
 
 private def new_node(dir : String, id : Int32, address : String,
-                     heartbeat = 20.milliseconds) : Raft::Node
-  storage = Raft::Storage.new(dir)
+                     election_timeout = 100.milliseconds, heartbeat = 20.milliseconds,
+                     storage : Raft::Storage = Raft::Storage.new(dir)) : Raft::Node
   Raft::Node.new(storage, state: storage.load_or_create(id),
     address: address, uri: "tcp://#{address}",
-    election_timeout: 100.milliseconds, heartbeat_interval: heartbeat)
+    election_timeout: election_timeout, heartbeat_interval: heartbeat)
 end
 
 private def save_voters(dir, id, addrs)
   addresses = addrs.map_with_index { |a, i| {i + 1, a} }.to_h
-  membership = Raft::Membership.new(addresses.keys.to_set, Set(Int32).new, addresses)
-  Raft::Storage.new(dir).save(Raft::HardState.new(1, nil, 1, 1, Set{1}, [] of Raft::Entry, membership, id))
+  membership = Raft::Membership.new(addresses.keys.to_set, addresses)
+  snap = Raft::Snapshot.new(1, 1, Set{1}, membership)
+  Raft::Storage.new(dir).save(Raft::HardState.new(1, nil, snap, [] of Raft::Entry, id))
 end
 
 private class TCPRaftCluster
@@ -24,15 +25,17 @@ private class TCPRaftCluster
   @servers = Hash(String, TCPServer).new
   @addrs : Array(String)
 
-  def initialize(size : Int32, @password = "secret", @heartbeat : Time::Span = 20.milliseconds)
+  def initialize(size : Int32, @password = "secret", @election_timeout : Time::Span = 100.milliseconds,
+                 @heartbeat : Time::Span = 20.milliseconds, @storages = Hash(Int32, Raft::Storage).new)
     size.times { @servers["x#{@servers.size}"] = TCPServer.new("127.0.0.1", 0) }
     listeners = @servers.values
     @servers.clear
     @addrs = listeners.map { |s| "127.0.0.1:#{s.local_address.port}" }
     @addrs.each_with_index do |addr, i|
       @servers[addr] = listeners[i]
-      dirs << (dir = File.tempname("raft-node-spec"))
+      dir = @storages[i + 1]?.try(&.dir) || File.tempname("raft-node-spec")
       Dir.mkdir_p dir
+      dirs << dir
       save_voters(dir, i + 1, @addrs)
       start(addr, i)
     end
@@ -40,35 +43,17 @@ private class TCPRaftCluster
 
   def start(addr : String, index = @addrs.index!(addr), id = index + 1, dir = dirs[index]) : Raft::Node
     server = @servers[addr]? || (@servers[addr] = TCPServer.new("127.0.0.1", addr.split(':').last.to_i))
-    node = @nodes[addr] = new_node(dir, id, addr, heartbeat: @heartbeat)
+    storage = @storages[id]? || Raft::Storage.new(dir)
+    state = storage.load || storage.load_or_create(id)
+    node = @nodes[addr] = Raft::Node.new(storage, state: state,
+      address: addr, uri: "tcp://#{addr}",
+      election_timeout: @election_timeout, heartbeat_interval: @heartbeat)
     node.run(server, @password)
     node
   end
 
   def address(index : Int32) : String
     @addrs[index]
-  end
-
-  # Restarts a node on a new port with its data dir. Returns the new address.
-  def move(addr : String) : String
-    index = @addrs.index!(addr)
-    stop(addr)
-    server = TCPServer.new("127.0.0.1", 0)
-    new_addr = "127.0.0.1:#{server.local_address.port}"
-    @addrs[index] = new_addr
-    @servers[new_addr] = server
-    start(new_addr, index)
-    new_addr
-  end
-
-  # Reserve new ports before releasing the old ones to avoid reusing them.
-  def move_all : Array(String)
-    servers = @addrs.map { TCPServer.new("127.0.0.1", 0) }
-    @addrs.each { |a| stop(a) }
-    @addrs = servers.map { |s| "127.0.0.1:#{s.local_address.port}" }
-    @addrs.each_with_index { |a, i| @servers[a] = servers[i] }
-    @addrs.each_with_index { |a, i| start(a, i) }
-    @addrs
   end
 
   # Starts a node with a new data dir that isn't part of the cluster.
@@ -116,61 +101,9 @@ private class TCPRaftCluster
   end
 end
 
-# Simulate peers that grant every vote. A stall delays the node past the
-# election timeout with a stale message queued ahead of the acks.
-private class StallingTransport < Raft::Transport
-  property stall : Time::Span? = nil
-  # When false, followers answer appends without taking any entries
-  property? ack = true
-  # When true, followers don't answer appends at all, but still vote
-  property? drop_appends = false
-  @node : Raft::Node? = nil
-
-  def initialize(@node_ids : Hash(String, Int32))
-  end
-
-  def node=(node : Raft::Node)
-    @node = node
-    @node_ids.each { |addr, id| node.deliver Raft::Connected.new(id, addr) }
-  end
-
-  def send(to : String, msg : Raft::Message) : Nil
-    node = @node.should_not(be_nil)
-    id = @node_ids[to]? || return
-    case msg
-    when Raft::RequestVote
-      node.deliver Raft::VoteResponse.new(id, msg.term, true, pre_vote: msg.pre_vote)
-    when Raft::AppendEntries
-      return if drop_appends?
-      unless ack?
-        # From another fiber: the leader resends right away and would fill
-        # its event queue from its own fiber
-        nack = Raft::AppendResponse.new(id, msg.term, true, msg.prev_index)
-        spawn { sleep 5.milliseconds; node.deliver nack }
-        return
-      end
-      ack = Raft::AppendResponse.new(id, msg.term, true, msg.prev_index + msg.entries.size)
-      # Probes are sent by the event loop even when both queues are full.
-      # Never block the loop trying to send a reply to itself.
-      return node.try_deliver_probe(ack) if ack.probe_reply?
-      if (stall = @stall) && !msg.entries.empty?
-        @stall = nil
-        node.deliver Raft::AppendResponse.new(id, 0, false, 0)
-        node.deliver ack
-        ts = LibC::Timespec.new(tv_sec: 0, tv_nsec: stall.total_nanoseconds.to_i64)
-        LibC.nanosleep(pointerof(ts), nil) # blocks like a slow fsync
-      else
-        node.deliver ack
-      end
-    end
-  end
-
-  def close : Nil
-  end
-end
-
-private def with_raft_cluster(size = 3, heartbeat = 20.milliseconds, &)
-  cluster = TCPRaftCluster.new(size, heartbeat: heartbeat)
+private def with_raft_cluster(size = 3, election_timeout = 100.milliseconds, heartbeat = 20.milliseconds,
+                              storages = Hash(Int32, Raft::Storage).new, &)
+  cluster = TCPRaftCluster.new(size, election_timeout: election_timeout, heartbeat: heartbeat, storages: storages)
   yield cluster
 ensure
   cluster.try &.close
@@ -188,73 +121,35 @@ private def on_current_leader(cluster, & : Raft::Node -> Raft::MembershipError?)
   result
 end
 
-private def stalling_node(dir)
-  save_voters(dir, 1, ["a", "b", "c"])
-  new_node(dir, 1, "a")
-end
-
 private class BlockingStorage < Raft::Storage
-  getter directories = Channel(File).new(2)
+  getter directories = Channel(File).new(4)
   getter started = Channel(Nil).new(1)
   getter release = Channel(Nil).new
 
   def save(state : Raft::HardState, directory : File) : Nil
     directories.try_send(directory)
     if !@release.closed? && state.entries.any? { |e| e.isr == Set{1, 2} }
-      started.send(nil)
+      started.try_send(nil)
       release.receive?
     end
     super
   end
 end
 
-class LavinMQ::Clustering::Raft::Node
-  def try_deliver_probe(reply : AppendResponse) : Nil
-    @events.try_send?(reply)
-  end
-
-  # Queue in order with the membership change without waiting for commit.
-  def enqueue_isr(isr : Set(Int32), reply : Channel(Bool)) : Nil
-    committed = Channel(Bool).new(1)
-    lost = enqueue(Propose.new(isr, committed)) || raise "expected a leader"
-    spawn { reply.send(await(committed, false, lost)) }
-  end
-end
-
-private def with_blocked_save(transfer = false, superseded = false, peers = {"b" => 2, "c" => 3}, &)
+private def with_blocked_save(&)
   with_datadir do |dir|
-    save_voters(dir, 1, ["a", "b", "c"])
-    if transfer
-      disk = Raft::Storage.new(dir)
-      disk.save(disk.load.should_not(be_nil).copy_with(snapshot_isr: Set{1, 2}))
-    end
     storage = BlockingStorage.new(dir)
-    node = Raft::Node.new(storage, state: storage.load.should_not(be_nil),
-      address: "a", uri: "tcp://a", election_timeout: 300.milliseconds, heartbeat_interval: 30.milliseconds)
-    transport = StallingTransport.new(peers)
-    transport.node = node
-    node.run(transport)
-    begin
-      wait_for { node.serving? }
+    with_raft_cluster(3, election_timeout: 400.milliseconds, heartbeat: 40.milliseconds,
+      storages: {1 => storage.as(Raft::Storage)}) do |c|
+      leader = c.wait_for_leader
       reply = Channel(Bool).new(1)
-      if superseded
-        status = node.status.should_not(be_nil)
-        higher = status.term + 1
-        entry = Raft::Entry.new(higher, Set{1, 2})
-        node.deliver Raft::AppendEntries.new(2, higher, "tcp://b", status.last_index, status.term, [entry], status.last_index)
-      elsif transfer
-        node.transfer_leadership(2).sent?.should be_true
-        node.enqueue_isr(Set{1}, reply)
-        # Removal writes the remaining ISR while the proposal is deferred.
-        spawn { node.remove_member(3) }
-      else
-        spawn { reply.send(node.propose_isr(Set{1, 2})) }
-      end
+      spawn { reply.send(leader.propose_isr(Set{1, 2})) }
       await storage.started, "save never started"
-      yield node, storage, reply
-    ensure
-      storage.release.close
-      node.close
+      begin
+        yield leader, storage, reply
+      ensure
+        storage.release.close
+      end
     end
   end
 end
@@ -270,125 +165,48 @@ describe Raft::Node do
     directory.closed?.should be_true
   end
 
-  it "keeps quorum during a slow save but steps down if the disk stays stuck" do
-    with_blocked_save do |node, _, reply|
-      sleep 390.milliseconds
+  it "keeps heartbeats alive during a slow save and replicates once it finishes" do
+    with_blocked_save do |node, storage, reply|
+      # Longer than several heartbeats, shorter than election_timeout (400ms)
+      sleep 150.milliseconds
       node.metrics.should_not(be_nil).is_leader.should be_true
       node.committed_isr.should eq Set{1}
-      wait_for { !node.leader? }
-      reply.receive.should be_false
-    end
-  end
-
-  it "answers requests queued during a save on step-down, even if the disk stays blocked" do
-    with_blocked_save do |node, _, _|
-      queued = Channel(Bool).new(1)
-      node.enqueue_isr(Set{1}, queued)
-      node.deliver Raft::AppendResponse.new(2, node.term + 1, false, 0)
-      await(queued, "proposal waited for storage", 1.second).should be_false
-      # Requests arriving after step-down must also be refused immediately.
-      responses = Channel(Bool).new(4)
-      spawn { responses.send(!node.propose_isr(Set{1})) }
-      spawn { responses.send(node.remove_member(3) == Raft::MembershipError::NotLeader) }
-      spawn { responses.send(node.transfer_leadership == Raft::TransferResult::NotLeader) }
-      spawn { responses.send(node.transfer_check == Raft::TransferRefusal::NotLeader) }
-      4.times { await(responses, "request waited for storage", 1.second).should be_true }
-    end
-  end
-
-  it "revokes leadership before waiting for a higher term to reach disk" do
-    with_blocked_save(superseded: true) do |node, _, _|
-      node.serving?.should be_false
-      result = Channel(Bool).new(1)
-      spawn { result.send(node.propose_isr(Set{1})) }
-      await(result, "proposal waited for the new term to reach disk", 1.second).should be_false
-    end
-  end
-
-  it "releases an ISR caller blocked on enqueue when both queues are full at step-down" do
-    with_blocked_save do |node, _, _|
-      (2 * Raft::Node::EVENT_QUEUE_SIZE).times { node.deliver Raft::Disconnected.new(3, "c") }
-      node.leader?.should be_true
-      result = Channel(Bool).new(1)
-      spawn { result.send(node.propose_isr(Set{1})) }
-      await(result, "proposal waited for space in the event queue", 1.second).should be_false
-    end
-  end
-
-  it "keeps rejected probe replies out of the backlog during a save" do
-    with_blocked_save do |node, _, _|
-      node.deliver Raft::Disconnected.new(3, "c")
-      # A full backlog would prevent the leader from answering status.
-      {node.term, node.term - 1}.each do |term|
-        probe = Raft::AppendResponse.new(3, term, true, 0)
-        Raft::Node::EVENT_QUEUE_SIZE.times { node.deliver probe }
-        node.status.should_not(be_nil).role.leader?.should be_true
-      end
-    end
-  end
-
-  it "persists a higher term from a probe reply after the blocked save" do
-    with_blocked_save do |node, storage, reply|
-      higher = node.term + 1
-      node.deliver Raft::AppendResponse.new(2, higher, true, 0)
-      await(reply, "leader did not step down", 1.second).should be_false
       storage.release.close
-      wait_for(1.second) { node.term == higher }
-      storage.load.should_not(be_nil).term.should eq higher
-    end
-  end
-
-  it "ignores a higher-term TimeoutNow during a save" do
-    with_blocked_save do |node, storage, reply|
-      node.deliver Raft::TimeoutNow.new(2, node.term + 1)
-      node.status.should_not(be_nil).role.leader?.should be_true
-      storage.release.send(nil)
-      await(reply, "proposal never committed", 1.second).should be_true
-    end
-  end
-
-  it "counts probes from a reconnected voter while the save is blocked" do
-    with_blocked_save(peers: {"b" => 2}) do |node, storage, reply|
-      node.deliver Raft::Disconnected.new(2, "b")
-      node.deliver Raft::Connected.new(2, "b")
-      sleep 390.milliseconds
-      node.serving?.should be_true
-      storage.release.send(nil)
       await(reply, "proposal never committed").should be_true
-    end
-  end
-
-  it "ignores probes from a voter reconnected at the wrong address during a save" do
-    with_blocked_save(peers: {"b" => 2}) do |node, _, reply|
-      node.deliver Raft::Disconnected.new(2, "b")
-      node.deliver Raft::Connected.new(2, "other")
-      await(reply, "stale contact kept leadership", 500.milliseconds).should be_false
-      node.serving?.should be_false
-    end
-  end
-
-  it "stops serving on a higher term before the save completes" do
-    with_blocked_save do |node, _, reply|
-      node.deliver Raft::AppendResponse.new(2, node.term + 1, false, 0)
-      wait_for(250.milliseconds) { !node.serving? }
-      reply.receive.should be_false
-    end
-  end
-
-  it "fails proposals deferred during transfer on step-down even while disk is blocked" do
-    with_blocked_save(transfer: true) do |node, _, reply|
-      node.deliver Raft::AppendResponse.new(2, node.term + 1, false, 0)
-      await(reply, "deferred proposal still waiting for storage", 1.second).should be_false
-    end
-  end
-
-  it "replicates a blocked proposal only after the save completes" do
-    with_blocked_save do |node, storage, reply|
-      sleep 390.milliseconds
-      node.committed_isr.should eq Set{1}
-      storage.release.send(nil)
-      reply.receive.should be_true
       wait_for { node.committed_isr == Set{1, 2} }
+    end
+  end
+
+  it "steps down if a save stalls past the election timeout, even while disk stays blocked" do
+    with_blocked_save do |node, _, reply|
+      wait_for(2.seconds) { !node.leader? }
+      await(reply, "proposal waited for storage", 1.second).should be_false
+      # Requests arriving after step-down are refused immediately.
+      node.propose_isr(Set{1}).should be_false
+      node.remove_member(3).should eq Raft::MembershipError::NotLeader
+      node.transfer_leadership.should eq Raft::TransferRefusal::NotLeader
+      node.transfer_check.should eq Raft::TransferRefusal::NotLeader
+    end
+  end
+
+  it "releases an ISR caller blocked on enqueue when the event queue is full at step-down" do
+    with_blocked_save do |node, _, _|
+      Raft::Node::EVENT_QUEUE_SIZE.times { node.deliver Raft::Disconnected.new(3, "c") }
+      result = Channel(Bool).new(1)
+      spawn { result.send(node.propose_isr(Set{1})) }
+      await(result, "proposal waited for space in the event queue", 2.seconds).should be_false
+    end
+  end
+
+  it "answers status and metrics immediately even when the event queue is full" do
+    with_datadir do |dir|
+      node = new_node(dir, 1, "127.0.0.1:1")
+      Raft::Node::EVENT_QUEUE_SIZE.times { node.deliver Raft::Disconnected.new(2, "127.0.0.1:2") }
+      node.status.should_not be_nil
+      node.metrics.should_not be_nil
+      node.close
+      node.status.should be_nil
+      node.metrics.should be_nil
     end
   end
 
@@ -408,18 +226,18 @@ describe Raft::Node do
       leader_addr = c.nodes.key_for(leader)
       wait_for(5.seconds) do
         term = leader.term
-        leader.role.get == Raft::Node::Lead.new(term) &&
+        leader.role == Raft::Node::Lead.new(term) &&
           c.nodes.each_value.all? do |n|
-            n == leader || n.role.get == Raft::Node::Follow.new("tcp://#{leader_addr}", term)
+            n == leader || n.role == Raft::Node::Follow.new("tcp://#{leader_addr}", term)
           end
       end
       follower = c.nodes.each_value.find! { |n| n != leader }
-      changed = follower.role.subscribe
+      follower.role_changed.try_receive? # drain any earlier notification
       c.stop(leader_addr)
       # Its next role, whichever it is, notifies it
-      await changed, "follower's role didn't change"
-      follower.role.get.should_not eq Raft::Node::Follow.new("tcp://#{leader_addr}", leader.term)
-      leader.role.get.should be_a Raft::Node::NoLeader # stopped
+      await follower.role_changed, "follower's role didn't change"
+      follower.role.should_not eq Raft::Node::Follow.new("tcp://#{leader_addr}", leader.term)
+      leader.role.should be_a Raft::Node::NoLeader # stopped
     end
   end
 
@@ -458,61 +276,26 @@ describe Raft::Node do
     end
   end
 
-  it "counts the entries a leader appended itself among pending proposals" do
-    dir = File.tempname("raft-node-spec")
-    Dir.mkdir_p dir
-    transport = StallingTransport.new({"b" => 2, "c" => 3})
-    transport.ack = false
-    node = stalling_node(dir)
-    transport.node = node
-    node.run(transport)
-    # Its first no-op, which no caller proposed, can't commit
-    wait_for { node.metrics.try &.is_leader }
-    node.metrics.should_not(be_nil).proposals_pending.should be > 0
-  ensure
-    node.try &.close
-    FileUtils.rm_rf dir if dir
+  it "counts uncommitted entries among pending proposals" do
+    with_raft_cluster(3, election_timeout: 500.milliseconds, heartbeat: 50.milliseconds) do |c|
+      leader = c.wait_for_leader
+      c.nodes.keys.each { |addr| c.stop(addr) unless c.nodes[addr] == leader }
+      spawn { leader.propose_isr(Set{1, 2}) }
+      wait_for { leader.metrics.try { |m| m.is_leader && m.proposals_pending > 0 } }
+    end
   end
 
   it "counts the same node elected again in a later term as a leader change" do
-    dir = File.tempname("raft-node-spec")
-    Dir.mkdir_p dir
-    transport = StallingTransport.new({"b" => 2, "c" => 3})
-    node = stalling_node(dir)
-    transport.node = node
-    node.run(transport)
-    wait_for { node.serving? }
-    first = node.metrics.should_not(be_nil)
-    first.leader_changes.should eq 1
-    # No followers answering: it steps down on losing its quorum, and the
-    # votes they still grant elect it again
-    transport.drop_appends = true
-    wait_for { node.metrics.try { |m| m.is_leader && m.term > first.term && m.leader_changes > 1 } }
-  ensure
-    node.try &.close
-    FileUtils.rm_rf dir if dir
-  end
-
-  {"doesn't answer" => 0, "doesn't take requests" => Raft::Node::EVENT_QUEUE_SIZE}.each do |stuck, queued|
-    it "gives up on status and metrics when the event loop #{stuck}" do
-      dir = File.tempname("raft-node-spec")
-      Dir.mkdir_p dir
-      # Not run, like an event loop stuck in an fsync while events queue up
-      node = new_node(dir, 1, "127.0.0.1:1")
-      queued.times { node.deliver Raft::Disconnected.new(2, "127.0.0.1:2") }
-      gave_up = Channel(Bool).new(2)
-      spawn { gave_up.send node.status.nil? }
-      spawn { gave_up.send node.metrics.nil? }
-      2.times do
-        select
-        when nil_answer = gave_up.receive
-          nil_answer.should be_true
-        when timeout(3.seconds)
-          fail "a reader hung"
-        end
-      end
-    ensure
-      FileUtils.rm_rf dir if dir
+    with_raft_cluster do |c|
+      leader = c.wait_for_leader
+      first = leader.metrics.should_not(be_nil)
+      first.leader_changes.should eq 1
+      # Only node 1 is in the ISR, so losing quorum and regaining peers re-elects it in a higher term
+      others = c.nodes.keys.reject(c.nodes.key_for(leader))
+      others.each { |addr| c.stop(addr) }
+      wait_for { !leader.leader? }
+      others.each { |addr| c.start(addr) }
+      wait_for { leader.metrics.try { |m| m.is_leader && m.term > first.term && m.leader_changes > first.leader_changes } }
     end
   end
 
@@ -525,7 +308,7 @@ describe Raft::Node do
       wait_for do
         leader = c.wait_for_leader
         term = leader.status.should_not(be_nil).term
-        leader.transfer_leadership.sent?
+        leader.transfer_leadership == :sent
       end
       # Appended after TimeoutNow, the target would campaign with a log
       # that's behind, and the others would refuse it
@@ -575,7 +358,8 @@ describe Raft::Node do
         # A leader that was just elected knows its followers have caught up
         # once they have acked an entry of its term
         status && follower_status && status.role.leader? && follower_status.role.follower? &&
-          follower_status.leader == status.id && status.caught_up.size == 2
+          follower_status.leader == status.id &&
+          status.addresses.each_key.all? { |id| status.caught_up?(id) }
       end
       status = status.should_not(be_nil)
       follower_status = follower_status.should_not(be_nil)
@@ -600,7 +384,7 @@ describe Raft::Node do
       local["leader_heard_ago_ms"].as_i64.should be < 1000
       local["members"].as_a.map(&.["match_index"]).uniq!.should eq [nil]
       follower.add_learner("127.0.0.1:1").should eq Raft::MembershipError::NotLeader
-      follower.transfer_leadership.should eq Raft::TransferResult::NotLeader
+      follower.transfer_leadership.should eq Raft::TransferRefusal::NotLeader
       follower.member?(1).should be_true
       follower.member?(99).should be_false
     end
@@ -614,22 +398,6 @@ describe Raft::Node do
     spawn { node.close; done.close }
     await done, "close hung", 1.second
   ensure
-    FileUtils.rm_rf dir if dir
-  end
-
-  it "handles acks that queued up while stalled before checking the quorum" do
-    dir = File.tempname("raft-node-spec")
-    Dir.mkdir_p dir
-    transport = StallingTransport.new({"b" => 2, "c" => 3})
-    node = stalling_node(dir)
-    transport.node = node
-    node.run(transport)
-    wait_for { node.serving? }
-    transport.stall = 250.milliseconds
-    node.propose_isr(Set{1, 2, 3}).should be_true
-    node.serving?.should be_true
-  ensure
-    node.try &.close
     FileUtils.rm_rf dir if dir
   end
 
@@ -662,7 +430,7 @@ describe Raft::Node do
       peer = c.nodes.key_for(follower)
       _, joining = c.start_extra(40)
       joining.join_cluster(peer, true, 5.seconds).should be_nil
-      wait_for { joining.membership.try &.learners.includes?(40) }
+      wait_for { joining.membership.try &.learner?(40) }
       joining.join_cluster(peer, false, 500.milliseconds).should_not(be_nil).should contain "Timed out"
       leader.membership.should_not(be_nil).learners.should contain 40
       c.propose_isr(Set{1, 2, 3, 40})
@@ -682,17 +450,13 @@ describe Raft::Node do
       dir = c.new_dir
       address, _ = c.start_extra(40, dir)
       c.stop(address)
-      pending = Raft::Membership.new(original.voters, Set{40}, original.addresses.merge({40 => address}))
+      pending = Raft::Membership.new(original.voters, original.addresses.merge({40 => address}))
       entries = [Raft::Entry.new(1, nil, pending)]
-      Raft::Storage.new(dir).save(Raft::HardState.new(1, nil, 1, 1, Set{1}, entries, original, 40))
+      Raft::Storage.new(dir).save(Raft::HardState.new(1, nil, Raft::Snapshot.new(1, 1, Set{1}, original), entries, 40))
       joining = c.start(address, 0, 40, dir)
-      foreign_address, foreign = c.start_extra(41)
-      foreign.bootstrap.should be_true
-      joining.join_cluster(foreign_address, true, 5.seconds).should_not(be_nil).should contain "same cluster"
-      foreign.membership.should_not(be_nil).learners.should be_empty
       joining.join_cluster(c.nodes.key_for(leader), true, 5.seconds).should be_nil
-      wait_for { leader.membership.try &.learners.includes?(40) }
-      wait_for { Raft::Storage.new(dir).load.try &.snapshot_membership.try &.learners.includes?(40) }
+      wait_for { leader.membership.try &.learner?(40) }
+      wait_for { Raft::Storage.new(dir).load.try &.snapshot.membership.try &.learner?(40) }
     end
   end
 
@@ -714,7 +478,7 @@ describe Raft::Node do
       address, joining = c.start_extra(40)
       joining.join_cluster(c.address(0), true, 5.seconds).should be_nil
       leader.remove_member(40).should be_nil
-      wait_for { !joining.self_member? }
+      wait_for { joining.membership.try { |m| !m.includes?(40) } }
       joining.join_cluster(c.address(0), true, 5.seconds).should_not(be_nil).should contain "removed"
       client = Raft::TCPTransport.new("secret", 40, address, ->(_event : Raft::TransportEvent) { })
       client.request_join(c.address(0), Raft::JoinAction::Promote, 5.seconds).result.refused?.should be_true
@@ -758,47 +522,7 @@ describe Raft::Node do
       c.wait_for_leader
       addr, learner = c.start_extra(40)
       on_current_leader(c, &.add_learner(addr)).should be_nil
-      wait_for(5.seconds) { learner.membership.try &.learners.includes?(40) }
-    end
-  end
-
-  it "refuses discovery across clusters sharing the same password" do
-    with_raft_cluster(1) do |c|
-      leader = c.wait_for_leader
-      _, other = c.start_extra(40)
-      other.bootstrap.should be_true
-      other.join_cluster(c.address(0), false, 5.seconds).should_not(be_nil).should contain "same cluster"
-      leader.membership.should_not(be_nil).voters.should eq Set{1}
-      other.membership.should_not(be_nil).voters.should eq Set{40}
-    end
-  end
-
-  it "cannot elect a leader after rediscovering only a minority of voters" do
-    with_raft_cluster(5) do |c|
-      c.wait_for_leader
-      voters = c.move_all
-      first = c.nodes[voters.first]
-      first.join_cluster(voters[1], false, 5.seconds).should be_nil
-      wait_for { first.metrics.try &.peers[2]? }
-      sleep 600.milliseconds # beyond the timeout for trusting moved voters
-      c.nodes.values.none?(&.leader?).should be_true
-      first.membership.should_not(be_nil).voters.should eq Set{1, 2, 3, 4, 5}
-    end
-  end
-
-  it "elects a leader after every node moved at once using join_cluster" do
-    with_raft_cluster do |c|
-      c.wait_for_leader
-      wait_for { c.nodes.values.all? { |n| n.membership.try(&.voters.size) == 3 } }
-      new_addrs = c.move_all
-      new_addrs.skip(1).each do |address|
-        c.nodes[address].join_cluster(new_addrs.first, false, 5.seconds).should be_nil
-      end
-      leader = c.wait_for_leader
-      wait_for(5.seconds) do
-        m = leader.membership
-        !m.nil? && m.voters.size == 3 && (1..3).all? { |id| m.addresses[id]? == new_addrs[id - 1] }
-      end
+      wait_for(5.seconds) { learner.membership.try &.learner?(40) }
     end
   end
 
@@ -811,10 +535,10 @@ describe Raft::Node do
     node.run(server, "secret")
     node.bootstrap.should be_true
     state = Raft::Storage.new(dir).load.should_not(be_nil)
-    state.snapshot_membership.should eq Raft::Membership.new(Set{1}, Set(Int32).new, {1 => addr})
+    state.snapshot.membership.should eq Raft::Membership.new(Set{1}, {1 => addr})
     node.bootstrap.should be_false
     wait_for(5.seconds) { node.serving? }
-    node.membership.should eq Raft::Membership.new(Set{1}, Set(Int32).new, {1 => addr})
+    node.membership.should eq Raft::Membership.new(Set{1}, {1 => addr})
   ensure
     node.try &.close
     server.try &.close
@@ -963,8 +687,8 @@ describe Raft::TCPTransport do
     # Larger than the initial read buffer, with addresses that differ per size
     big = ->(n : Int32) do
       addresses = (1..n).to_h { |i| {i, "node-#{n}-#{i}.example.com:5679"} }
-      membership = Raft::Membership.new(addresses.keys.to_set, Set(Int32).new, addresses)
-      Raft::InstallSnapshot.new(2, 3, "tcp://client:5679", 9, 2, Set{1, 2}, membership).as(Raft::Message)
+      membership = Raft::Membership.new(addresses.keys.to_set, addresses)
+      Raft::InstallSnapshot.new(2, 3, "tcp://client:5679", Raft::Snapshot.new(9, 2, Set{1, 2}, membership)).as(Raft::Message)
     end
     sent = [big.call(300), Raft::TimeoutNow.new(2, 3), big.call(200), big.call(400), Raft::AppendResponse.new(2, 3, true, 9)]
     sent.each { |msg| client.send(addr, msg) }
@@ -1005,8 +729,6 @@ describe Raft::TCPTransport do
     rogue.try &.close
   end
 
-  # Frames are decoded straight from the socket, leftovers would be read as
-  # the start of the next one
   it "drops a connection with a frame longer than its message" do
     server = TCPServer.new("127.0.0.1", 0)
     addr = "127.0.0.1:#{server.local_address.port}"
@@ -1027,7 +749,8 @@ describe Raft::TCPTransport do
     signed.write "raw:1".to_slice
     socket.write client_nonce
     socket.write_bytes 2, Raft::Codec::Format
-    Raft::Codec.write_str socket, "raw:1"
+    socket.write_bytes "raw:1".bytesize, Raft::Codec::Format
+    socket.write "raw:1".to_slice
     socket.write OpenSSL::HMAC.digest(:sha256, "secret", signed.to_slice)
     socket.read_byte.should eq 1 # accepted
     socket.read_bytes Int32, Raft::Codec::Format
@@ -1036,7 +759,7 @@ describe Raft::TCPTransport do
     msg = Raft::Codec.encode(Raft::TimeoutNow.new(2, 3))
     socket.write_bytes (msg.size + 3).to_u32, Raft::Codec::Format
     socket.write msg
-    socket.write Bytes.new(3)
+    socket.write "bad".to_slice
     socket.flush
     select
     when event = events.receive
@@ -1107,11 +830,11 @@ describe Raft::Storage do
     with_datadir do |dir|
       storage = Raft::Storage.new(dir)
       storage.load.should be_nil
-      members = Raft::Membership.new(Set{1, 2, 3}, Set{4}, {1 => "a:1", 2 => "b:1", 3 => "c:1", 4 => "d:1"}, Set{4})
-      state = Raft::HardState.new(7, 2, 3, 6, Set{1, 2}, [
+      members = Raft::Membership.new(Set{1, 2, 3}, {1 => "a:1", 2 => "b:1", 3 => "c:1", 4 => "d:1"})
+      state = Raft::HardState.new(7, 2, Raft::Snapshot.new(3, 6, Set{1, 2}, members), [
         Raft::Entry.new(7, nil),
-        Raft::Entry.new(7, Set{2}, Raft::Membership.new(Set{1, 2}, Set(Int32).new, {1 => "a:1", 2 => "b:1"})),
-      ], members, node_id: 42)
+        Raft::Entry.new(7, Set{2}, Raft::Membership.new(Set{1, 2}, {1 => "a:1", 2 => "b:1"})),
+      ], node_id: 42)
       storage.save(state)
       storage.load.should eq state
       # The checksum is the body's CRC32, little endian
@@ -1124,7 +847,7 @@ describe Raft::Storage do
   it "refuses a state of another version" do
     with_datadir do |dir|
       storage = Raft::Storage.new(dir)
-      storage.save(Raft::HardState.new(7, 2, 0, 0, nil, [] of Raft::Entry, nil, node_id: 42))
+      storage.save(Raft::HardState.new(7, 2, Raft::Snapshot.new, [] of Raft::Entry, node_id: 42))
       body = raft_state_body(storage)
       body[Raft::Storage::MAGIC.bytesize] = Raft::Storage::VERSION - 1
       write_raft_state(storage, body)
@@ -1135,14 +858,10 @@ describe Raft::Storage do
   it "refuses a state with a valid checksum that doesn't match the format" do
     with_datadir do |dir|
       storage = Raft::Storage.new(dir)
-      storage.save(Raft::HardState.new(7, 2, 0, 0, nil, [] of Raft::Entry, nil, node_id: 42))
+      storage.save(Raft::HardState.new(7, 2, Raft::Snapshot.new, [] of Raft::Entry, node_id: 42))
       body = raft_state_body(storage)
       write_raft_state(storage, body[0, body.size - 1])
       expect_raises(Raft::Storage::CorruptError) { storage.load }
-      invalid_count = body.dup
-      IO::ByteFormat::LittleEndian.encode(-1, invalid_count[invalid_count.size - 4, 4])
-      write_raft_state(storage, invalid_count)
-      expect_raises(Raft::Storage::CorruptError, /Invalid entry count/) { storage.load }
       write_raft_state(storage, body)
       File.open(storage.path, "a", &.write_byte(0u8))
       expect_raises(Raft::Storage::CorruptError, /bytes after the state/) { storage.load }
@@ -1152,7 +871,7 @@ describe Raft::Storage do
   it "detects a corrupt state file" do
     with_datadir do |dir|
       storage = Raft::Storage.new(dir)
-      storage.save(Raft::HardState.new(7, nil, 0, 0, nil, [] of Raft::Entry, nil, node_id: 42))
+      storage.save(Raft::HardState.new(7, nil, Raft::Snapshot.new, [] of Raft::Entry, node_id: 42))
       bytes = File.read(storage.path).to_slice.dup
       bytes[10] ^= 0xff
       File.write(storage.path, bytes)
@@ -1165,29 +884,27 @@ end
 
 describe Raft::Codec do
   it "round-trips every message type, with and without a membership" do
-    members = Raft::Membership.new(Set{1, 2}, Set{3}, {1 => "a:5679", 2 => "b:5679", 3 => "c:5679"}, Set{3})
+    members = Raft::Membership.new(Set{1, 2}, {1 => "a:5679", 2 => "b:5679", 3 => "c:5679"})
     entries = [Raft::Entry.new(3, nil, members), Raft::Entry.new(3, Set{1})]
+    snap = Raft::Snapshot.new(8, 2, Set{42}, members)
+    snap_no_members = Raft::Snapshot.new(8, 2, Set{42})
     msgs = [
       Raft::AppendEntries.new(1, 3, "tcp://a:5679", 8, 2, entries, 7),
-      Raft::InstallSnapshot.new(1, 3, "tcp://a:5679", 8, 2, Set{42}, members),
-      Raft::CatchUp.new(2, 3, 8, 2, nil, entries, members),
+      Raft::InstallSnapshot.new(1, 3, "tcp://a:5679", snap),
+      Raft::CatchUp.new(2, 3, Raft::Snapshot.new(8, 2, nil, members), entries),
       Raft::RequestVote.new(1, 3, 9, 2, pre_vote: true, transfer: false),
       Raft::VoteResponse.new(2, 3, true, pre_vote: false),
       Raft::AppendEntries.new(1, 3, "tcp://a:5679", 8, 2, [Raft::Entry.new(3, nil), Raft::Entry.new(3, Set{1, 42})], 7),
       Raft::AppendResponse.new(2, 3, false, 5),
-      Raft::InstallSnapshot.new(1, 3, "tcp://a:5679", 8, 2, Set{42}),
+      Raft::InstallSnapshot.new(1, 3, "tcp://a:5679", snap_no_members),
       Raft::TimeoutNow.new(1, 3),
-      Raft::CatchUp.new(2, 3, 8, 2, Set{42}, [Raft::Entry.new(3, Set{7})]),
+      Raft::CatchUp.new(2, 3, snap_no_members, [Raft::Entry.new(3, Set{7})]),
     ] of Raft::Message
     msgs.each { |m| Raft::Codec.decode(Raft::Codec.encode(m)).should eq m }
   end
 
-  it "rejects an implausible member count" do
-    membership = Raft::Membership.new(Set{1}, Set(Int32).new, {1 => "a"})
-    bytes = Raft::Codec.encode(Raft::InstallSnapshot.new(1, 3, "u", 8, 2, nil, membership))
-    # the address count is followed by the one address: id, length and "a"
-    offset = bytes.size - (4 + 4 + 4 + 1)
-    bytes[offset, 4].copy_from(Bytes[0xff, 0xff, 0xff, 0x7f])
-    expect_raises(IO::Error) { Raft::Codec.decode(bytes) }
+  it "rejects invalid JSON or unknown message types" do
+    expect_raises(IO::Error) { Raft::Codec.decode(Bytes[99u8, '{'.ord.to_u8, '}'.ord.to_u8]) }
+    expect_raises(IO::Error) { Raft::Codec.decode(Bytes[6u8, '{'.ord.to_u8]) }
   end
 end

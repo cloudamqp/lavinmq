@@ -54,6 +54,24 @@ private class EventLog
 end
 
 # Runs the role loop on roles the spec sets, without raft
+class LavinMQ::Clustering::Raft::Node
+  def role=(role : BrokerRole) : Nil
+    changed = @core_lock.synchronize do
+      next false if @role == role
+      if role.is_a?(Lead)
+        end_leadership_locked if @role.is_a?(Lead)
+        @leadership_lost = Channel(Nil).new
+        @leadership_term = role.term
+      elsif @role.is_a?(Lead)
+        end_leadership_locked
+      end
+      @role = role
+      true
+    end
+    @role_changed.try_send?(nil) if changed
+  end
+end
+
 private class LoopRunner < LavinMQ::Clustering::RaftRunner
   def run(service : LavinMQ::BrokerService) : Nil
     role_loop(service)
@@ -163,7 +181,7 @@ private class RunnerCluster
     @password = Random::Secure.hex(16)
     unless pending
       addresses = ports.map_with_index { |port, i| {i + 1, "127.0.0.1:#{port}"} }.to_h
-      membership = LavinMQ::Clustering::Raft::Membership.new(addresses.keys.to_set, Set(Int32).new, addresses)
+      membership = LavinMQ::Clustering::Raft::Membership.new(addresses.keys.to_set, addresses)
     end
     ports.each do |port|
       add_node(port, data.includes?(@dirs.size), membership)
@@ -183,8 +201,8 @@ private class RunnerCluster
     dir = File.tempname("lavinmq", "runner-spec")
     Dir.mkdir_p dir
     if membership
-      state = LavinMQ::Clustering::Raft::HardState.new(1, nil, 1, 1, Set{1},
-        [] of LavinMQ::Clustering::Raft::Entry, membership, @dirs.size + 1)
+      snap = LavinMQ::Clustering::Raft::Snapshot.new(1, 1, Set{1}, membership)
+      state = LavinMQ::Clustering::Raft::HardState.new(1, nil, snap, [] of LavinMQ::Clustering::Raft::Entry, @dirs.size + 1)
       LavinMQ::Clustering::Raft::Storage.new(dir).save(state)
     end
     if data
@@ -328,10 +346,10 @@ describe LavinMQ::Clustering::RaftRunner do
       runner = LoopRunner.new(loop_runner_config(data_dir))
       service = logging_service(log) { }
       runner.while_running(service) do
-        runner.node.role.set(RaftNode::Follow.new("tcp://127.0.0.1:1", 1))
+        runner.node.role = RaftNode::Follow.new("tcp://127.0.0.1:1", 1)
         wait_for { runner.replication_client.try &.follows?("tcp://127.0.0.1:1") }
         log.to_a.last.should eq "forward"
-        runner.node.role.set(RaftNode::NoLeader.new(2))
+        runner.node.role = RaftNode::NoLeader.new(2)
         wait_for { runner.replication_client.nil? }
         log.to_a.last.should eq "hold"
       end
@@ -344,9 +362,9 @@ describe LavinMQ::Clustering::RaftRunner do
       runner = LoopRunner.new(loop_runner_config(data_dir))
       service = logging_service(log) { }
       runner.while_running(service) do
-        runner.node.role.set(RaftNode::Lead.new(1))
+        runner.node.role = RaftNode::Lead.new(1)
         wait_for { log.to_a.includes?("started") }
-        runner.node.role.set(RaftNode::Follow.new("tcp://127.0.0.1:1", 2))
+        runner.node.role = RaftNode::Follow.new("tcp://127.0.0.1:1", 2)
         wait_for { runner.replication_client }
         # No connection reaches the stopping broker, nor is one forwarded before it stopped
         events = log.to_a
@@ -362,12 +380,12 @@ describe LavinMQ::Clustering::RaftRunner do
       startups = 0
       service = logging_service(log) do
         if (startups += 1) == 1
-          runner.node.role.set(RaftNode::Follow.new("tcp://127.0.0.1:1", 2))
-          runner.node.role.set(RaftNode::Lead.new(3))
+          runner.node.role = RaftNode::Follow.new("tcp://127.0.0.1:1", 2)
+          runner.node.role = RaftNode::Lead.new(3)
         end
       end
       runner.while_running(service) do
-        runner.node.role.set(RaftNode::Lead.new(1))
+        runner.node.role = RaftNode::Lead.new(1)
         wait_for { log.to_a.count("started") == 2 }
         # The leader of term 2 is never followed
         log.to_a.should_not contain "forward"
@@ -382,11 +400,11 @@ describe LavinMQ::Clustering::RaftRunner do
       runner = LoopRunner.new(loop_runner_config(data_dir))
       service = logging_service(log) { }
       term = runner.node.term
-      runner.node.role.set(RaftNode::Lead.new(term))
+      runner.node.role = RaftNode::Lead.new(term)
       runner.while_running(service) do
         wait_for { log.to_a.includes?("started") }
         # The scripted node has no peers and stays in the same role.
-        runner.schedule_transfer(LavinMQ::Clustering::RaftRunner::Transfer.new(2, "peer:5679", term))
+        runner.schedule_transfer(LavinMQ::Clustering::Raft::Transfer.new(2, "peer:5679", term))
         wait_for { log.to_a.count("started") == 2 }
         log.to_a.reject { |event| event == "hold" }.should eq ["start", "started", "stop", "start", "started"]
       end
@@ -397,7 +415,7 @@ describe LavinMQ::Clustering::RaftRunner do
     with_datadir do |data_dir|
       config = loop_runner_config(data_dir)
       runner = LoopRunner.new(config)
-      runner.node.role.set(RaftNode::Follow.new("tcp://localhost:5685", 1))
+      runner.node.role = RaftNode::Follow.new("tcp://localhost:5685", 1)
       ex = expect_raises(SpecExit) { runner.run(SpecService.new { }) }
       ex.code.should eq 36
     end
@@ -406,7 +424,7 @@ describe LavinMQ::Clustering::RaftRunner do
   it "makes no replication client once stopping" do
     with_datadir do |data_dir|
       runner = LoopRunner.new(loop_runner_config(data_dir))
-      runner.node.role.set(RaftNode::Follow.new("tcp://127.0.0.1:1", 1))
+      runner.node.role = RaftNode::Follow.new("tcp://127.0.0.1:1", 1)
       service = SpecService.new { fail "served once stopped" }
       runner.shutdown(service)
       runner.run(service)
@@ -795,7 +813,7 @@ describe LavinMQ::Clustering::RaftRunner do
       a.node.membership.should_not(be_nil).voters.should contain(d.id)
 
       a.request_transfer("localhost:1").should be_a String # not a member
-      plan = a.request_transfer(d_addr).as(LavinMQ::Clustering::RaftRunner::Transfer)
+      plan = a.request_transfer(d_addr).as(LavinMQ::Clustering::Raft::Transfer)
       plan.target.should eq d.id
       plan.address.should eq d_addr
       # A second request before the step down can't override the accepted one
@@ -808,7 +826,7 @@ describe LavinMQ::Clustering::RaftRunner do
       # election timeout when it's handed over, as on a busy CI runner
       2.times do
         break if leader == d
-        a.schedule_transfer(a.request_transfer(d_addr).as(LavinMQ::Clustering::RaftRunner::Transfer))
+        a.schedule_transfer(a.request_transfer(d_addr).as(LavinMQ::Clustering::Raft::Transfer))
         leader = cluster.next_leader(10.seconds)
         cluster.demotions.receive.should eq({a, false})
       end
@@ -825,7 +843,7 @@ describe LavinMQ::Clustering::RaftRunner do
       d.node.membership.should_not(be_nil).members.should_not contain(a.id)
 
       # It's told, disconnected and refused when it comes back
-      wait_for(10.seconds) { !a.node.self_member? }
+      wait_for(10.seconds) { a.node.membership.try { |m| !m.includes?(a.id) } }
       wait_for(10.seconds) { d.@replicator.get.should_not(be_nil).all_followers.none? { |f| f.id == a.id } }
       sleep 2.5.seconds # a few reconnect attempts
       d.@replicator.get.should_not(be_nil).all_followers.none? { |f| f.id == a.id }.should be_true
@@ -843,7 +861,7 @@ describe LavinMQ::Clustering::RaftRunner do
       # The ISR the replicator keeps, as it would overwrite one set here while
       # followers sync
       wait_for(10.seconds) { leader.node.committed_isr == cluster.runners.map(&.id).to_set }
-      claimed = leader.request_transfer(cluster.address(other)).as(LavinMQ::Clustering::RaftRunner::Transfer)
+      claimed = leader.request_transfer(cluster.address(other)).as(LavinMQ::Clustering::Raft::Transfer)
       # As when a request raced with losing leadership and this node leads again
       leader.schedule_transfer(claimed.copy_with(term: claimed.term - 1))
       receive_within(cluster.demotions, 1.second).should be_nil
@@ -851,31 +869,12 @@ describe LavinMQ::Clustering::RaftRunner do
       # and its claim is released, so it doesn't get in the way of one
       # requested now
       plan = leader.request_transfer(cluster.address(other))
-      plan.should be_a(LavinMQ::Clustering::RaftRunner::Transfer)
-      plan = plan.as(LavinMQ::Clustering::RaftRunner::Transfer)
+      plan.should be_a(LavinMQ::Clustering::Raft::Transfer)
+      plan = plan.as(LavinMQ::Clustering::Raft::Transfer)
       SpecLog.info { "Handing over leadership to #{plan.address}" }
       leader.schedule_transfer(plan)
       receive_within(cluster.demotions, 5.seconds).should eq({leader, false})
       cluster.next_leader.should eq other
-    end
-  end
-
-  it "takes a follower back at a new cluster address with its data dir", tags: "slow" do
-    with_runners do |cluster|
-      cluster.start_all
-      a = cluster.next_leader
-      wait_for(10.seconds) { a.node.committed_isr == cluster.runners.map(&.id).to_set }
-      b = cluster.runners.find! { |c| c != a }
-      b.shutdown
-      port = cluster.reserve_port
-      config = cluster.configs[cluster.runners.index!(b)]
-      config.clustering_port = port
-      cluster.restart(b)
-      wait_for(10.seconds) do
-        m = a.node.membership
-        !m.nil? && m.addresses[b.id]? == "127.0.0.1:#{port}" && m.voters.includes?(b.id)
-      end
-      wait_for(10.seconds) { a.node.committed_isr.try(&.includes?(b.id)) }
     end
   end
 end

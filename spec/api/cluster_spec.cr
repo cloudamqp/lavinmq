@@ -17,7 +17,7 @@ private def with_cluster_api(&)
     config.clustering_port = port
     config.clustering_advertised_uri = "tcp://127.0.0.1:#{config.clustering_port}"
     config.metrics_http_port = -1
-    runner = LavinMQ::Clustering::RaftRunner.new(config, LavinMQ::ClientListeners.new(config))
+    runner = LavinMQ::Clustering::RaftRunner.new(config)
     serving = Channel(Nil).new
     service = SpecService.new { serving.send nil }
     runner.bind
@@ -128,16 +128,15 @@ describe LavinMQ::HTTP::ClusterController do
   end
 
   it "finds a member by its host name alone when it has the default port, like it was added" do
-    membership = LavinMQ::Clustering::Raft::Membership.new(Set{1}, Set{4}, {1 => "node1:5679", 4 => "node4:5679", 5 => "[::1]:5679"})
+    membership = LavinMQ::Clustering::Raft::Membership.new(Set{1}, {1 => "node1:5679", 4 => "node4:5679", 5 => "[::1]:5679"})
     status = LavinMQ::Clustering::Raft::Status.new(1, "node1:5679", LavinMQ::Clustering::Raft::Role::Leader, 1_i64, 1, membership,
-      Hash(Int32, Int64).new, 0_i64, Set(Int32).new, nil)
-    admin = LavinMQ::Clustering::ClusterAdmin
-    admin.resolve(status, "node4").should eq 4
-    admin.resolve(status, "node4:5679").should eq 4
-    admin.resolve(status, "4").should eq 4
-    admin.resolve(status, "[::1]").should eq 5
-    admin.resolve(status, "node4:5681").should be_nil
-    admin.resolve(status, "node9").should be_nil
+      Hash(Int32, Int64).new, 0_i64, nil)
+    status.resolve("node4").should eq 4
+    status.resolve("node4:5679").should eq 4
+    status.resolve("4").should eq 4
+    status.resolve("[::1]").should eq 5
+    status.resolve("node4:5681").should be_nil
+    status.resolve("node9").should be_nil
   end
 
   it "refuses to hand over leadership to a node that isn't an eligible voter" do

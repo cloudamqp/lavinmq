@@ -101,7 +101,7 @@ Run `bootstrap_cluster` and `join_cluster` on the node being configured. Both us
 | Command | Description |
 |---------|-------------|
 | `bootstrap_cluster [--use-existing-data]` | Create a cluster on exactly one pending node. Use `--use-existing-data` only when this node holds the authoritative copy of the broker data. |
-| `join_cluster <address> [--learner] [--timeout=<seconds>]` | Join through an existing member. Joining can overwrite local data. The node becomes a voter once synchronized unless you specify `--learner`. The timeout defaults to 60 seconds. Rerun to resume an interrupted join or [reconnect existing members](clustering.md#changing-a-nodes-address). |
+| `join_cluster <address> [--learner] [--timeout=<seconds>]` | Join through an existing member. Joining can overwrite local data. The node becomes a voter once synchronized unless you specify `--learner`. The timeout defaults to 60 seconds. Rerun to resume an interrupted join. |
 
 For membership changes and transfers, use the leader's control socket or `--uri` with any node. Followers forward management HTTP requests to the leader. See [Changing the cluster membership](clustering.md#changing-the-cluster-membership).
 

@@ -17,7 +17,7 @@ end
 
 class LavinMQ::Clustering::Raft::Node
   def serving? : Bool
-    role.get.is_a?(Lead)
+    role.is_a?(Lead)
   end
 end
 
