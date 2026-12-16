@@ -75,10 +75,14 @@ class MFile < IO
     @deleted.get(:acquire)
   end
 
-  # False after #unmap until the next access maps the file again, and after
-  # the mapping is closed
+  # True after #unmap until the next access maps the file again
+  def unmapped? : Bool
+    @unmapped.get(:acquire)
+  end
+
+  # False while unmapped and after the mapping is closed
   def mapped? : Bool
-    !@unmapped.get(:acquire) && !closed?
+    !unmapped? && !closed?
   end
 
   # Map a file, if no capacity is given the file must exists and
@@ -176,7 +180,7 @@ class MFile < IO
   def unmap : Bool
     @mapping_lock.synchronize do
       return false if closed? || deleted?
-      return true if @unmapped.get(:acquire)
+      return true if unmapped?
       return false unless @leases.get.zero?
       code = LibC.munmap(@buffer, @capacity)
       raise RuntimeError.from_errno("Error unmapping file") if code == -1
@@ -192,7 +196,7 @@ class MFile < IO
   private def remap : Nil
     @mapping_lock.synchronize do
       raise IO::Error.new "Closed mfile" if closed?
-      return unless @unmapped.get(:acquire)
+      return unless unmapped?
       flags = @readonly ? LibC::O_RDONLY : LibC::O_RDWR
       fd = LibC.open(@path.check_no_null_byte, flags)
       raise File::Error.from_errno("Error opening file", file: @path) if fd < 0
@@ -250,7 +254,7 @@ class MFile < IO
 
   private def close_mapping(truncate_to_size) : Nil
     return if @closed.swap(true, :acquire_release)
-    unless @unmapped.get(:acquire) # nothing mapped after #unmap
+    unless unmapped? # nothing mapped after #unmap
       code = LibC.munmap(@buffer, @capacity)
       raise RuntimeError.from_errno("Error unmapping file") if code == -1
       @@mmap_count.sub(1, :relaxed)
@@ -288,7 +292,7 @@ class MFile < IO
 
     # Unmap the truncated part from the mapping
     # Truncate mapping even if file on disk is deleted
-    unmap_truncated(new_capacity, old_capacity) unless @unmapped.get(:acquire)
+    unmap_truncated(new_capacity, old_capacity) unless unmapped?
 
     @capacity = new_capacity
     @size = new_capacity if @size > new_capacity
@@ -316,7 +320,7 @@ class MFile < IO
     @mapping_lock.synchronize do
       raise IO::Error.new "Closed mfile" if closed?
       # Without a mapping the kernel writes the dirty pages back on its own
-      msync(LibC::MS_ASYNC) unless @unmapped.get(:acquire)
+      msync(LibC::MS_ASYNC) unless unmapped?
     end
   end
 
@@ -325,7 +329,7 @@ class MFile < IO
   # path instead, unless it's deleted and nothing needs to be persisted.
   def fsync : Nil
     @mapping_lock.synchronize do
-      if closed? || @unmapped.get(:acquire)
+      if closed? || unmapped?
         File.open(@path, &.fsync) unless deleted?
       else
         msync(LibC::MS_SYNC)
@@ -456,7 +460,7 @@ class MFile < IO
   # unmapped file does nothing, any other advice maps it.
   def advise(advice : Advice, length = @capacity) : Nil
     raise IO::Error.new "Closed mfile" if closed?
-    return if advice.dont_need? && @unmapped.get(:acquire)
+    return if advice.dont_need? && unmapped?
     ensure_mapped
     madvise(advice, @buffer, length)
   end
@@ -516,6 +520,6 @@ class MFile < IO
   # after #unmap
   private def ensure_mapped : Nil
     raise IO::Error.new "Closed mfile" if closed?
-    remap if @unmapped.get(:acquire)
+    remap if unmapped?
   end
 end

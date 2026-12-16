@@ -64,7 +64,9 @@ describe MFile do
         mfile = MFile.new(path, 4096)
         mfile.write "hello".to_slice
         mapped = MFile.mmap_count
+        mfile.unmapped?.should be_false
         mfile.unmap.should be_true
+        mfile.unmapped?.should be_true
         mfile.mapped?.should be_false
         mfile.closed?.should be_false
         MFile.mmap_count.should eq mapped - 1
