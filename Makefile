@@ -15,6 +15,11 @@ ifeq ($(GC),lavinmq)
 override LIBGC :=
 override CRYSTAL_FLAGS += -Dgc_none -Dgc_lavinmq
 SPEC_FLAGS := -Dgc_none -Dgc_lavinmq
+# Standalone specs may not require the collector. Only add it for explicit
+# paths (including file:line), since any input disables spec discovery.
+ifneq ($(wildcard $(subst :, ,$(SPEC))),)
+SPEC_GC := src/stdlib/gc_lavinmq.cr
+endif
 endif
 ifneq ($(LIBGC),)
 export CRYSTAL_LIBRARY_PATH := $(abspath $(dir $(LIBGC))):$(shell crystal env CRYSTAL_LIBRARY_PATH)
@@ -140,7 +145,7 @@ lint-openapi:
 
 .PHONY: test
 test: lib views $(LIBGC)
-	crystal spec $(SPEC_FLAGS) --order random --verbose $(if $(TAGS),--tag '$(TAGS)') $(SPEC)
+	crystal spec $(SPEC_FLAGS) --order random --verbose $(if $(TAGS),--tag '$(TAGS)') $(SPEC_GC) $(SPEC)
 
 .PHONY: format
 format:
