@@ -39,7 +39,7 @@ module LavinMQ
       # the persister's cumulative confirm releases every PUBACK up to it.
       record PendingPubAck, seq : UInt64, packet_id : UInt16
 
-      getter log, name, user, client_id, socket, connection_info
+      getter log, name, user, client_id, socket, connection_info, session_name
       getter? clean_session
       @connected_at = RoughTime.unix_ms
       @channels = Hash(UInt16, Client::Channel).new
@@ -83,6 +83,7 @@ module LavinMQ
                      @keepalive : UInt16 = 30,
                      @will : Protocol::Will? = nil)
         @protocol = protocol_version.name
+        @session_name = MQTT.session_name(@client_id)
         @permission_context = PermissionService::Context.new(@user.name, @client_id)
         @lock = Mutex.new
         @waitgroup = WaitGroup.new(1)
@@ -174,10 +175,10 @@ module LavinMQ
         end
 
         case packet
-        when Protocol::Publish     then recieve_publish(packet)
-        when Protocol::PubAck      then recieve_puback(packet)
-        when Protocol::Subscribe   then recieve_subscribe(packet)
-        when Protocol::Unsubscribe then recieve_unsubscribe(packet)
+        when Protocol::Publish     then receive_publish(packet)
+        when Protocol::PubAck      then receive_puback(packet)
+        when Protocol::Subscribe   then receive_subscribe(packet)
+        when Protocol::Unsubscribe then receive_unsubscribe(packet)
         when Protocol::PingReq     then receive_pingreq(packet)
         when Protocol::Disconnect  then return packet
         else                            raise "received unexpected packet: #{packet}"
@@ -214,19 +215,17 @@ module LavinMQ
         @io.io.is_a?(LavinMQ::WebSocketIO)
       end
 
-      def receive_pingreq(packet : Protocol::PingReq)
+      private def receive_pingreq(packet : Protocol::PingReq)
         send Protocol::PingResp.new
       end
 
-      def recieve_publish(packet : Protocol::Publish)
-        if Config.instance.mqtt_permission_check_enabled? && !user.can_write?(@broker.vhost.name, EXCHANGE)
-          Log.debug { "Access refused: user '#{user.name}' does not have permissions" }
+      private def receive_publish(packet : Protocol::Publish)
+        unless can_publish?
           disconnect
           return
         end
         # A topic denial acks and drops, it never closes the connection.
-        unless @broker.permission_service.can_write?(@permission_context, packet.topic)
-          Log.debug { "Publish refused: no topic permission rule allows user '#{@user.name}' (client '#{@client_id}') to write topic '#{packet.topic}'" }
+        unless can_publish_to?(packet.topic)
           # Queued like the others, as PUBACKs must be sent in publish order
           if packet.qos > 0 && (packet_id = packet.packet_id)
             enqueue_puback(packet_id)
@@ -245,6 +244,19 @@ module LavinMQ
         if packet.qos > 0 && (packet_id = packet.packet_id)
           enqueue_puback(packet_id)
         end
+      end
+
+      private def can_publish? : Bool
+        return true unless Config.instance.mqtt_permission_check_enabled?
+        return true if user.can_write?(@broker.vhost.name, EXCHANGE)
+        Log.debug { "Access refused: user '#{user.name}' does not have permissions" }
+        false
+      end
+
+      private def can_publish_to?(topic : String) : Bool
+        return true if vhost.mqtt_permission_service.can_write?(@permission_context, topic)
+        Log.debug { "Publish refused: no topic permission rule allows user '#{@user.name}' (client '#{@client_id}') to write topic '#{topic}'" }
+        false
       end
 
       # QoS 1 publishes are acked like publish confirms, once durable. The
@@ -290,24 +302,23 @@ module LavinMQ
         end
       end
 
-      def recieve_puback(packet : Protocol::PubAck)
+      private def receive_puback(packet : Protocol::PubAck)
         # No session means we never delivered anything to ack
-        unless session = @broker.sessions[@client_id]?
+        unless @broker.ack(self, packet)
           @log.warn { "Received PubAck from client without a session" }
           disconnect
           return
         end
-        session.ack(packet)
         vhost.event_tick(EventType::ClientAck)
       end
 
       # Also required to own a session, which only subscriptions need
       def can_subscribe? : Bool
         return true unless Config.instance.mqtt_permission_check_enabled?
-        user.can_read?(vhost.name, EXCHANGE) && user.can_write?(vhost.name, "#{SESSION_PREFIX}#{@client_id}")
+        user.can_read?(vhost.name, EXCHANGE) && user.can_write?(vhost.name, @session_name)
       end
 
-      def recieve_subscribe(packet : Protocol::Subscribe)
+      private def receive_subscribe(packet : Protocol::Subscribe)
         unless can_subscribe?
           Log.debug { "Access refused: user '#{user.name}' does not have permissions" }
           disconnect
@@ -320,8 +331,8 @@ module LavinMQ
         send(Protocol::SubAck.new(qos, packet.packet_id))
       end
 
-      def recieve_unsubscribe(packet : Protocol::Unsubscribe)
-        @broker.unsubscribe(client_id, packet.topics)
+      private def receive_unsubscribe(packet : Protocol::Unsubscribe)
+        @broker.unsubscribe(self, packet.topics)
         send(Protocol::UnsubAck.new(packet.packet_id))
       end
 
@@ -362,14 +373,7 @@ module LavinMQ
 
       private def publish_will
         if will = @will
-          if Config.instance.mqtt_permission_check_enabled? && !user.can_write?(@broker.vhost.name, EXCHANGE)
-            Log.debug { "Access refused: user '#{user.name}' does not have permissions" }
-            return
-          end
-          unless @broker.permission_service.can_write?(@permission_context, will.topic)
-            Log.debug { "Will publish refused: no topic permission rule allows user '#{@user.name}' (client '#{@client_id}') to write topic '#{will.topic}'" }
-            return
-          end
+          return unless can_publish? && can_publish_to?(will.topic)
           published = @broker.publish(Protocol::Publish.new(
             topic: will.topic,
             payload: will.payload,

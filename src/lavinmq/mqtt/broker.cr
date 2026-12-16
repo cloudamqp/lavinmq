@@ -14,29 +14,20 @@ module LavinMQ
     # connection factory handle like a packet that can't be decoded
     class TopicTooLong < ::MQTT::Protocol::Error::PacketDecode; end
 
+    # The MQTT broker of one vhost. It keeps track of the vhost's MQTT clients,
+    # and replaces a client when another one connects with the same client id.
+    # It decides when sessions are created, attached, detached and deleted.
+    # It routes publishes, and sends retained messages to new subscriptions.
     class Broker
-      getter vhost, sessions
+      getter vhost
+      private getter sessions
       Log = LavinMQ::Log.for "mqtt.broker"
 
-      # The `Broker` class acts as an intermediary between the `Server` and MQTT connections.
-      # It is initialized by the `Server` and manages client connections, sessions, and message exchange.
-      # Responsibilities include:
-      # - Handling client connections and disconnections
-      # - Managing client sessions (clean and persistent)
-      # - Publishing messages to the exchange
-      # - Subscribing and unsubscribing clients to/from topics
-      # - Handling the retain store
-      # - Interfacing with the virtual host (vhost) and the exchange to route messages
-      # The `Broker` class helps keep the MQTT client concise and focused on the protocol.
       def initialize(@vhost : VHost)
         @sessions = Sessions.new(@vhost)
         @clients = Hash(String, Client).new
         @retain_store = RetainStore.new(File.join(@vhost.data_dir, "mqtt_retained_store"), @vhost.replicator, persister: @vhost.persister)
         @exchange = @vhost.mqtt_exchange
-      end
-
-      def permission_service : PermissionService
-        @vhost.mqtt_permission_service
       end
 
       def session_present?(client_id : String, clean_session) : Bool
@@ -79,7 +70,7 @@ module LavinMQ
       # this one registered, to replace it.
       private def open_session(client : Client) : Nil
         if client.clean_session?
-          sessions[client.client_id]?.try &.delete
+          sessions[client]?.try &.delete
         else
           # The session exists from CONNECT on, even if empty [MQTT-3.1.2-4].
           # If it can't be created now, the first SUBSCRIBE tries again.
@@ -101,7 +92,7 @@ module LavinMQ
 
       def remove_client(client)
         client_id = client.client_id
-        if (session = sessions[client_id]?) && session.detach(client)
+        if (session = sessions[client]?) && session.detach(client)
           session.delete if session.clean_session?
         end
         @clients.delete(client_id) if @clients[client_id]? == client
@@ -142,11 +133,18 @@ module LavinMQ
         Protocol::SubAck::ReturnCode.from_int(qos)
       end
 
-      def unsubscribe(client_id, topics)
-        session = sessions[client_id]? || return
+      def unsubscribe(client, topics)
+        session = sessions[client]? || return
         topics.each do |tf|
           session.unsubscribe(tf)
         end
+      end
+
+      # Returns false if the client has no session
+      def ack(client : Client, packet : Protocol::PubAck) : Bool
+        session = sessions[client]? || return false
+        session.ack(packet)
+        true
       end
 
       def close
