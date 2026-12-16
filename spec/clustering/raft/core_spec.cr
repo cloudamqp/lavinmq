@@ -179,6 +179,48 @@ private def three_voters : Raft::Membership
 end
 
 describe Raft::Core do
+  it "gives the candidate a full election timeout after saving its own vote" do
+    now = Time.instant
+    state = Raft::HardState.new(1, nil, 1, 1, Set{1}, [] of Raft::Entry, three_voters, 1)
+    candidate = Raft::Core.new(1, "n1", "tcp://n1", 1.second, 100.milliseconds, now, state)
+    now += 3.seconds
+    candidate.tick(now)
+    candidate.take_outbox
+    candidate.step(Raft::VoteResponse.new(2, 2, true, true), now)
+    candidate.dirty?.should be_true
+    now += 1500.milliseconds
+    candidate.persisted(now)
+    candidate.take_outbox
+    candidate.next_deadline(now).should be >= now + 1.second
+    now += 800.milliseconds
+    candidate.tick(now)
+    candidate.take_outbox.should be_empty
+    candidate.step(Raft::VoteResponse.new(2, 2, true, false), now)
+    candidate.role.leader?.should be_true
+  end
+
+  it "gives a voter a full election timeout after saving a granted vote" do
+    now = Time.instant
+    state = Raft::HardState.new(1, nil, 1, 1, Set{1, 2}, [] of Raft::Entry, three_voters, 2)
+    voter = Raft::Core.new(2, "n2", "tcp://n2", 1.second, 100.milliseconds, now, state)
+    voter.step(Raft::RequestVote.new(1, 2, 1, 1, pre_vote: false, transfer: false), now)
+    voter.dirty?.should be_true
+    now += 1500.milliseconds
+    voter.persisted(now)
+    voter.take_outbox.should eq [{1, Raft::VoteResponse.new(2, 2, true, false)}]
+    voter.next_deadline(now).should be >= now + 1.second
+  end
+
+  it "routes probes to the address a peer reconnected from during a save" do
+    sim = SimCluster.new(3)
+    sim.run_until { sim.leader.try &.serving_leader? }
+    leader = sim.leader.should_not(be_nil)
+    peer = leader.peers.first
+    leader.connection_during_save(peer, "n#{peer}", connected: false)
+    leader.connection_during_save(peer, "moved", connected: true)
+    leader.address_of(peer).should eq "moved"
+  end
+
   it "elects exactly one leader" do
     sim = SimCluster.new(3)
     sim.run_until { sim.leader }
@@ -346,6 +388,25 @@ describe Raft::Core do
       sim.isolated << old.id
       sim.advance_by_deadlines(SimCluster::ELECTION + SimCluster::HEARTBEAT)
       old.role.leader?.should be_false
+    end
+
+    it "rechecks quorum between heartbeats while saving" do
+      sim = SimCluster.new(3)
+      sim.run_until { sim.leader.try &.serving_leader? }
+      leader = sim.leader.should_not(be_nil)
+      leader.propose(Set{1, 2, 3}, sim.now)
+      a, b = leader.peers
+      leader.contact_during_save(Raft::AppendResponse.new(a, leader.term, true, 0), sim.now + 5.milliseconds)
+      leader.contact_during_save(Raft::AppendResponse.new(b, leader.term, true, 0), sim.now + 10.milliseconds)
+
+      # Both acks expire before the next heartbeat, 20 ms from now.
+      now = sim.now + SimCluster::ELECTION
+      leader.heartbeat_during_save(now).should_not be_nil
+      leader.save_deadline(now).should eq now + 5.milliseconds
+      leader.check_saving_leader(now + 5.milliseconds, force: false).should be_false
+      leader.save_deadline(now + 5.milliseconds).should eq now + 10.milliseconds
+      leader.check_saving_leader(now + 10.milliseconds, force: false).should be_true
+      leader.role.follower?.should be_true
     end
 
     it "doesn't count a peer's expired ack as its next deadline" do

@@ -147,6 +147,7 @@ module LavinMQ::Clustering::Raft
     @discovered = Hash(Int32, String).new
     # Advertised addresses of connected peers.
     @live = Hash(Int32, String).new
+    @saving_live : Hash(Int32, String)?
     @peers = Array(Int32).new
     @voters = Set(Int32).new
     private record PendingTransfer, peer : Int32, deadline : Time::Instant
@@ -196,7 +197,85 @@ module LavinMQ::Clustering::Raft
         @snapshot.membership, @id)
     end
 
-    def persisted : Nil
+    # The outbox remains frozen during a save. Only contact and loss of
+    # leadership may change, neither of which changes HardState.
+    def heartbeat_during_save(now : Time::Instant) : AppendEntries?
+      @now = now
+      return unless @role.leader? && now >= @heartbeat_due
+      @heartbeat_due = now + @heartbeat_interval
+      AppendEntries.new(@id, @term, @uri, 0_i64, 0_i64, Array(Entry).new, 0_i64)
+    end
+
+    # Validate acks against connection events in arrival order. Replay the
+    # events normally after the save, when membership changes are safe.
+    def connection_during_save(id : Int32, address : String, connected : Bool) : Nil
+      return unless @role.leader?
+      live = @saving_live ||= @live.dup
+      if connected
+        live[id] = address
+      elsif live[id]? == address
+        live.delete(id)
+      end
+    end
+
+    def contact_during_save(msg : AppendResponse, now : Time::Instant) : Nil
+      return unless @role.leader? && msg.term == @term
+      return unless connected?(msg.from) && at_home?(msg.from)
+      progress = @progress[msg.from]? || return
+      progress.last_ack = progress.answered = now
+    end
+
+    def supersedes_leader?(msg : Message) : Bool
+      case msg
+      in RequestVote
+        msg.transfer && !msg.pre_vote && msg.term > @term
+      in VoteResponse
+        !(msg.pre_vote && msg.granted) && msg.term > @term
+      in AppendEntries, InstallSnapshot
+        msg.term >= @term
+      in AppendResponse, CatchUp
+        msg.term > @term
+      in TimeoutNow
+        false
+      end
+    end
+
+    def check_saving_leader(now : Time::Instant, force : Bool) : Bool
+      @now = now
+      return false unless @role.leader? && (force || lost_quorum?(now))
+      become_follower(@term, nil)
+      @outbox.clear
+      true
+    end
+
+    # Heartbeats and quorum checks continue while persistence blocks other timers.
+    def save_deadline(now : Time::Instant) : Time::Instant
+      deadline = @heartbeat_due
+      @peers.each do |p|
+        next unless counted?(p)
+        expires = (@progress[p]? || next).last_ack + @election_timeout
+        deadline = expires if now < expires < deadline
+      end
+      deadline
+    end
+
+    private def releasing_vote? : Bool
+      @outbox.any? do |_, msg|
+        next false unless msg.term == @term
+        case msg
+        when RequestVote  then !msg.pre_vote
+        when VoteResponse then !msg.pre_vote && msg.granted
+        else                   false
+        end
+      end
+    end
+
+    # Start the response window when the durable vote leaves the outbox.
+    def persisted(now : Time::Instant? = nil) : Nil
+      @saving_live = nil
+      if now && releasing_vote?
+        @election_deadline = now + randomized_election_timeout
+      end
       @dirty = @unsaved_commit = false
     end
 
@@ -243,8 +322,12 @@ module LavinMQ::Clustering::Raft
       @peers
     end
 
+    private def live_addresses : Hash(Int32, String)
+      @saving_live || @live
+    end
+
     def connected?(id : Int32) : Bool
-      @live.has_key?(id)
+      live_addresses.has_key?(id)
     end
 
     # Removed nodes still awaiting notification.
@@ -301,7 +384,7 @@ module LavinMQ::Clustering::Raft
     end
 
     def address_of(id : Int32) : String?
-      @live[id]? || latest_membership.try(&.addresses[id]?) || @departing[id]?.try(&.address)
+      live_addresses[id]? || latest_membership.try(&.addresses[id]?) || @departing[id]?.try(&.address)
     end
 
     # Keep a route to the leader even before a joining node has a membership
@@ -469,13 +552,7 @@ module LavinMQ::Clustering::Raft
     # The caller can sleep until this deadline unless it receives input.
     def next_deadline(now : Time::Instant) : Time::Instant
       if @role.leader?
-        deadline = @heartbeat_due
-        # Recheck quorum when the earliest counted ack expires.
-        @peers.each do |p|
-          next unless counted?(p)
-          expires = (@progress[p]? || next).last_ack + @election_timeout
-          deadline = expires if now < expires < deadline
-        end
+        deadline = save_deadline(now)
       else
         deadline = @election_deadline
         if waiting_for_moved_voters?
@@ -703,6 +780,7 @@ module LavinMQ::Clustering::Raft
       # Removed peers can still acknowledge their removal.
       progress = @progress[msg.from]? || return
       progress.last_ack = progress.answered = now
+      return if msg.probe_reply?
       if msg.success
         if msg.match_index > progress.match_index
           progress.match_index = msg.match_index
@@ -916,7 +994,7 @@ module LavinMQ::Clustering::Raft
     # peer may not have reconnected, and a removed peer can still ack removal.
     private def at_home?(id : Int32) : Bool
       return true if id == @id || @trust_moved
-      address = @live[id]? || return true
+      address = live_addresses[id]? || return true
       expected = latest_membership.try(&.addresses[id]?) || return true
       expected == address
     end

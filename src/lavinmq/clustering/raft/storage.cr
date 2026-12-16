@@ -17,10 +17,10 @@ module LavinMQ::Clustering::Raft
 
     class CorruptError < Exception; end
 
+    getter dir : String
     getter path : String
 
-    def initialize(dir : String)
-      @dir = dir
+    def initialize(@dir : String)
       @path = File.join(dir, ".raft_state")
     end
 
@@ -44,7 +44,11 @@ module LavinMQ::Clustering::Raft
     # The saved state, or a new one with a new id, or *id* if given, saved
     # before anyone learns the id, so it's never another id after a restart
     def load_or_create(id : Int32? = nil) : HardState
-      load || HardState.new(0, nil, 0, 0, nil, Array(Entry).new, nil, id || new_id).tap { |state| save(state) }
+      state = load || HardState.new(0, nil, 0, 0, nil, Array(Entry).new, nil, id || new_id)
+      # A previous process may have failed to sync the rename. Establish a
+      # durable directory entry before participating in elections.
+      save(state)
+      state
     end
 
     # Without a voting record, assign a new ID to prevent double voting.
@@ -58,15 +62,20 @@ module LavinMQ::Clustering::Raft
     end
 
     def save(state : HardState) : Nil
+      File.open(@dir) { |directory| save(state, directory) }
+    end
+
+    # The node's storage worker keeps the directory open across saves.
+    def save(state : HardState, directory : File) : Nil
       tmp = "#{@path}.tmp"
       File.open(tmp, "w") do |f|
         io = IO::Digest.new(f, Digest::CRC32.new, IO::Digest::DigestMode::Write)
         encode(io, state)
         f.write_bytes crc32(io), Format
-        f.fsync
+        f.fsync(flush_metadata: false)
       end
       File.rename(tmp, @path)
-      File.open(@dir, &.fsync)
+      directory.fsync
     end
 
     private def encode(io, state : HardState) : Nil

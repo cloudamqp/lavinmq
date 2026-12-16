@@ -27,7 +27,12 @@ module LavinMQ::Clustering::Raft
     prev_index : Int64, prev_term : Int64, entries : Array(Entry), commit : Int64
 
   # On failure match_index is a hint of the follower's last index.
-  record AppendResponse, from : Int32, term : Int64, success : Bool, match_index : Int64
+  record AppendResponse, from : Int32, term : Int64, success : Bool, match_index : Int64 do
+    # Empty probes sent while saving carry no log progress.
+    def probe_reply? : Bool
+      success && match_index.zero?
+    end
+  end
 
   record InstallSnapshot, from : Int32, term : Int64, leader_uri : String,
     index : Int64, snapshot_term : Int64, isr : Set(Int32)?, membership : Membership? = nil

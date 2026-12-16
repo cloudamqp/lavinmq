@@ -109,6 +109,8 @@ When a leader steps down, it disconnects followers to stop confirms, disconnects
 
 The leader sends heartbeats every `heartbeat_interval` (default 250 ms, at most half the election timeout). After `election_timeout` (default 1500 ms) without a heartbeat, voters start an election. A leader that loses contact with a majority for that long steps down.
 
+The leader continues sending heartbeats while saving its election state. If a save takes two election timeouts, the leader steps down even if a majority still responds. Candidates start their election timeout after saving their own vote. Voters reset theirs after saving a vote for a candidate.
+
 A voter only backs an ISR voter whose coordination log is at least as recent as its own. Without a majority or an eligible candidate, the cluster waits. The new leader starts with only itself in the ISR and adds followers as they synchronize. On graceful shutdown the leader attempts to hand over to an in-sync voter.
 
 ### etcd elections

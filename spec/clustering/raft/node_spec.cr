@@ -136,7 +136,7 @@ private class StallingTransport < Raft::Transport
 
   def send(to : String, msg : Raft::Message) : Nil
     node = @node.should_not(be_nil)
-    id = @node_ids[to]
+    id = @node_ids[to]? || return
     case msg
     when Raft::RequestVote
       node.deliver Raft::VoteResponse.new(id, msg.term, true, pre_vote: msg.pre_vote)
@@ -150,6 +150,9 @@ private class StallingTransport < Raft::Transport
         return
       end
       ack = Raft::AppendResponse.new(id, msg.term, true, msg.prev_index + msg.entries.size)
+      # Probes are sent by the event loop even when both queues are full.
+      # Never block the loop trying to send a reply to itself.
+      return node.try_deliver_probe(ack) if ack.probe_reply?
       if (stall = @stall) && !msg.entries.empty?
         @stall = nil
         node.deliver Raft::AppendResponse.new(id, 0, false, 0)
@@ -190,7 +193,205 @@ private def stalling_node(dir)
   new_node(dir, 1, "a")
 end
 
+private class BlockingStorage < Raft::Storage
+  getter directories = Channel(File).new(2)
+  getter started = Channel(Nil).new(1)
+  getter release = Channel(Nil).new
+
+  def save(state : Raft::HardState, directory : File) : Nil
+    directories.try_send(directory)
+    if !@release.closed? && state.entries.any? { |e| e.isr == Set{1, 2} }
+      started.send(nil)
+      release.receive?
+    end
+    super
+  end
+end
+
+class LavinMQ::Clustering::Raft::Node
+  def try_deliver_probe(reply : AppendResponse) : Nil
+    @events.try_send?(reply)
+  end
+
+  # Queue in order with the membership change without waiting for commit.
+  def enqueue_isr(isr : Set(Int32), reply : Channel(Bool)) : Nil
+    committed = Channel(Bool).new(1)
+    lost = enqueue(Propose.new(isr, committed)) || raise "expected a leader"
+    spawn { reply.send(await(committed, false, lost)) }
+  end
+end
+
+private def with_blocked_save(transfer = false, superseded = false, peers = {"b" => 2, "c" => 3}, &)
+  with_datadir do |dir|
+    save_voters(dir, 1, ["a", "b", "c"])
+    if transfer
+      disk = Raft::Storage.new(dir)
+      disk.save(disk.load.should_not(be_nil).copy_with(snapshot_isr: Set{1, 2}))
+    end
+    storage = BlockingStorage.new(dir)
+    node = Raft::Node.new(storage, state: storage.load.should_not(be_nil),
+      address: "a", uri: "tcp://a", election_timeout: 300.milliseconds, heartbeat_interval: 30.milliseconds)
+    transport = StallingTransport.new(peers)
+    transport.node = node
+    node.run(transport)
+    begin
+      wait_for { node.serving? }
+      reply = Channel(Bool).new(1)
+      if superseded
+        status = node.status.should_not(be_nil)
+        higher = status.term + 1
+        entry = Raft::Entry.new(higher, Set{1, 2})
+        node.deliver Raft::AppendEntries.new(2, higher, "tcp://b", status.last_index, status.term, [entry], status.last_index)
+      elsif transfer
+        node.transfer_leadership(2).sent?.should be_true
+        node.enqueue_isr(Set{1}, reply)
+        # Removal writes the remaining ISR while the proposal is deferred.
+        spawn { node.remove_member(3) }
+      else
+        spawn { reply.send(node.propose_isr(Set{1, 2})) }
+      end
+      await storage.started, "save never started"
+      yield node, storage, reply
+    ensure
+      storage.release.close
+      node.close
+    end
+  end
+end
+
 describe Raft::Node do
+  it "reuses the directory descriptor across saves and closes it on shutdown" do
+    directory = with_blocked_save do |_, storage, _|
+      first = storage.directories.try_receive?.should_not(be_nil)
+      storage.directories.try_receive?.should be(first)
+      first.closed?.should be_false
+      first
+    end
+    directory.closed?.should be_true
+  end
+
+  it "keeps quorum during a slow save but steps down if the disk stays stuck" do
+    with_blocked_save do |node, _, reply|
+      sleep 390.milliseconds
+      node.metrics.should_not(be_nil).is_leader.should be_true
+      node.committed_isr.should eq Set{1}
+      wait_for { !node.leader? }
+      reply.receive.should be_false
+    end
+  end
+
+  it "answers requests queued during a save on step-down, even if the disk stays blocked" do
+    with_blocked_save do |node, _, _|
+      queued = Channel(Bool).new(1)
+      node.enqueue_isr(Set{1}, queued)
+      node.deliver Raft::AppendResponse.new(2, node.term + 1, false, 0)
+      await(queued, "proposal waited for storage", 1.second).should be_false
+      # Requests arriving after step-down must also be refused immediately.
+      responses = Channel(Bool).new(4)
+      spawn { responses.send(!node.propose_isr(Set{1})) }
+      spawn { responses.send(node.remove_member(3) == Raft::MembershipError::NotLeader) }
+      spawn { responses.send(node.transfer_leadership == Raft::TransferResult::NotLeader) }
+      spawn { responses.send(node.transfer_check == Raft::TransferRefusal::NotLeader) }
+      4.times { await(responses, "request waited for storage", 1.second).should be_true }
+    end
+  end
+
+  it "revokes leadership before waiting for a higher term to reach disk" do
+    with_blocked_save(superseded: true) do |node, _, _|
+      node.serving?.should be_false
+      result = Channel(Bool).new(1)
+      spawn { result.send(node.propose_isr(Set{1})) }
+      await(result, "proposal waited for the new term to reach disk", 1.second).should be_false
+    end
+  end
+
+  it "releases an ISR caller blocked on enqueue when both queues are full at step-down" do
+    with_blocked_save do |node, _, _|
+      (2 * Raft::Node::EVENT_QUEUE_SIZE).times { node.deliver Raft::Disconnected.new(3, "c") }
+      node.leader?.should be_true
+      result = Channel(Bool).new(1)
+      spawn { result.send(node.propose_isr(Set{1})) }
+      await(result, "proposal waited for space in the event queue", 1.second).should be_false
+    end
+  end
+
+  it "keeps rejected probe replies out of the backlog during a save" do
+    with_blocked_save do |node, _, _|
+      node.deliver Raft::Disconnected.new(3, "c")
+      # A full backlog would prevent the leader from answering status.
+      {node.term, node.term - 1}.each do |term|
+        probe = Raft::AppendResponse.new(3, term, true, 0)
+        Raft::Node::EVENT_QUEUE_SIZE.times { node.deliver probe }
+        node.status.should_not(be_nil).role.leader?.should be_true
+      end
+    end
+  end
+
+  it "persists a higher term from a probe reply after the blocked save" do
+    with_blocked_save do |node, storage, reply|
+      higher = node.term + 1
+      node.deliver Raft::AppendResponse.new(2, higher, true, 0)
+      await(reply, "leader did not step down", 1.second).should be_false
+      storage.release.close
+      wait_for(1.second) { node.term == higher }
+      storage.load.should_not(be_nil).term.should eq higher
+    end
+  end
+
+  it "ignores a higher-term TimeoutNow during a save" do
+    with_blocked_save do |node, storage, reply|
+      node.deliver Raft::TimeoutNow.new(2, node.term + 1)
+      node.status.should_not(be_nil).role.leader?.should be_true
+      storage.release.send(nil)
+      await(reply, "proposal never committed", 1.second).should be_true
+    end
+  end
+
+  it "counts probes from a reconnected voter while the save is blocked" do
+    with_blocked_save(peers: {"b" => 2}) do |node, storage, reply|
+      node.deliver Raft::Disconnected.new(2, "b")
+      node.deliver Raft::Connected.new(2, "b")
+      sleep 390.milliseconds
+      node.serving?.should be_true
+      storage.release.send(nil)
+      await(reply, "proposal never committed").should be_true
+    end
+  end
+
+  it "ignores probes from a voter reconnected at the wrong address during a save" do
+    with_blocked_save(peers: {"b" => 2}) do |node, _, reply|
+      node.deliver Raft::Disconnected.new(2, "b")
+      node.deliver Raft::Connected.new(2, "other")
+      await(reply, "stale contact kept leadership", 500.milliseconds).should be_false
+      node.serving?.should be_false
+    end
+  end
+
+  it "stops serving on a higher term before the save completes" do
+    with_blocked_save do |node, _, reply|
+      node.deliver Raft::AppendResponse.new(2, node.term + 1, false, 0)
+      wait_for(250.milliseconds) { !node.serving? }
+      reply.receive.should be_false
+    end
+  end
+
+  it "fails proposals deferred during transfer on step-down even while disk is blocked" do
+    with_blocked_save(transfer: true) do |node, _, reply|
+      node.deliver Raft::AppendResponse.new(2, node.term + 1, false, 0)
+      await(reply, "deferred proposal still waiting for storage", 1.second).should be_false
+    end
+  end
+
+  it "replicates a blocked proposal only after the save completes" do
+    with_blocked_save do |node, storage, reply|
+      sleep 390.milliseconds
+      node.committed_isr.should eq Set{1}
+      storage.release.send(nil)
+      reply.receive.should be_true
+      wait_for { node.committed_isr == Set{1, 2} }
+    end
+  end
+
   it "elects a leader over TCP and replicates the ISR" do
     with_raft_cluster do |c|
       c.propose_isr(Set{1, 2, 3})
@@ -887,6 +1088,21 @@ private def write_raft_state(storage : Raft::Storage, body : Bytes) : Nil
 end
 
 describe Raft::Storage do
+  it "rewrites the recovered state before relying on possibly cached bytes" do
+    with_datadir do |dir|
+      storage = Raft::Storage.new(dir)
+      base = storage.load_or_create(42)
+      vote = base.copy_with(term: 2_i64, voted_for: 7, entries: [Raft::Entry.new(2, Set{42})])
+      storage.save(vote)
+      path = storage.path
+      File.open(path) do |cached|
+        Raft::Storage.new(dir).load_or_create.should eq vote
+        cached.info.same_file?(File.info(path)).should be_false
+        cached.getb_to_end.should eq File.read(path).to_slice
+      end
+    end
+  end
+
   it "round-trips the hard state" do
     with_datadir do |dir|
       storage = Raft::Storage.new(dir)
