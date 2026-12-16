@@ -3,10 +3,13 @@ require "../../src/stdlib/io_buffered"
 require "../../src/stdlib/io_buffered_discard"
 
 describe IO::BufferPool do
-  it "reuses released buffers" do
+  it "reuses released buffers after a collection" do
     pool = IO::BufferPool.new(1024)
     buf = pool.acquire
     pool.release(buf)
+    before = GC.prof_stats.gc_no
+    GC.collect
+    GC.prof_stats.gc_no.should be > before
     pool.acquire.should eq buf
     pool.stats[:allocated].should eq 1
     pool.stats[:reused].should eq 1
