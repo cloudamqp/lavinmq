@@ -467,17 +467,27 @@ module LavinGC
   end
 
   protected def self.add_segments(info : LibC::DlPhdrInfo*) : Nil
+    base = pointerof(@@heap_start).address
     info.value.phnum.times do |i|
       phdr = info.value.phdr + i
       next unless phdr.value.type == LibLavinGC::PT_LOAD && phdr.value.flags & LibLavinGC::PF_W != 0
       lo = (info.value.addr &+ phdr.value.vaddr &+ 7) & ~7_u64
       hi = (info.value.addr &+ phdr.value.vaddr &+ phdr.value.memsz) & ~7_u64
-      next if hi <= lo
-      fatal("too many data segments") if @@nroots == 256
-      @@root_lo[@@nroots] = lo
-      @@root_hi[@@nroots] = hi
-      @@nroots += 1
+      # Scanning the collector's own heap base would keep the first object alive.
+      if lo <= base && base < hi
+        add_root(lo, base)
+        lo = base &+ sizeof(UInt64)
+      end
+      add_root(lo, hi)
     end
+  end
+
+  private def self.add_root(lo : UInt64, hi : UInt64) : Nil
+    return if hi <= lo
+    fatal("too many data segments") if @@nroots == 256
+    @@root_lo[@@nroots] = lo
+    @@root_hi[@@nroots] = hi
+    @@nroots += 1
   end
 
   def self.fatal(message : String) : NoReturn
