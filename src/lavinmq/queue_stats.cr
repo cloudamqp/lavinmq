@@ -12,27 +12,33 @@ module LavinMQ::AMQP
         {"ack", "deliver", "deliver_no_ack", "deliver_get", "confirm", "get", "get_no_ack", "publish", "redeliver", "reject", "return_unroutable", "dedup"},
         {"message_count", "unacked_count"})
 
-      # Set once the stats loop has unmapped the message store's files, until
-      # the queue or session is used again. Only the stats loop reads and
-      # writes it.
-      @unmapped_as_idle = false
+      # Whether the last stats tick found nothing published, delivered or
+      # acked since the tick before (see Stats#_stats_idle?). Written by the
+      # stats loop, read by the fiber that unmaps idle message stores.
+      @idle = Atomic(Bool).new(false)
 
-      # Called by the stats loop. A queue or session nothing was published to,
-      # delivered from or acked in since the tick before the last one (see
-      # Stats#_stats_idle?) has its segments and ack files unmapped: without a
-      # consumer nothing else does, and one that is only published to now and
-      # then would keep its write segment mapped. Once per idle period, so
-      # that an idle one costs the stats loop nothing more.
       def update_rates(interval : Float64 = Config.instance.stats_interval / 1000.0) : Nil
         idle = _stats_idle?
         previous_def
-        if !idle
-          @unmapped_as_idle = false
-        elsif !@unmapped_as_idle
-          @unmapped_as_idle = true
-          release_idle_memory
-        end
+        # Only written when it changes: idle objects must not dirty their cache lines
+        @idle.set(idle, :relaxed) unless @idle.get(:relaxed) == idle
       end
+    end
+
+    # Whether the stats loop found the queue or session idle while files of
+    # its message store may be mapped. Without a consumer nothing else unmaps
+    # them, and one that is only published to now and then would keep its
+    # write segment mapped. Any mapping counts, also one made by a read that
+    # the stats don't see, like a basic.recover. Thread safe.
+    def idle_mapped? : Bool
+      @idle.get(:relaxed) && @msg_store.mapped?
+    end
+
+    # Unmaps the files of the message store if #idle_mapped?. Takes the lock
+    # that guards the message store, which can block: not for the stats loop,
+    # see VHost#unmap_idle_loop.
+    def unmap_if_idle : Nil
+      release_idle_memory if idle_mapped?
     end
 
     # Unmaps the message store's files, which are mapped again when used

@@ -984,6 +984,47 @@ describe LavinMQ::AMQP::Stream do
     end
   end
 
+  it "keeps a requeued message whose segment can't be mapped" do
+    with_datadir do |dir|
+      store = LavinMQ::AMQP::StreamMessageStore.new(dir, nil)
+      StreamSpecHelpers.push(store, 2, 100)
+      cursor = store.cursor(LavinMQ::AMQP::StreamOffset::First.new)
+      sp = store.shift?(cursor).should_not(be_nil).segment_position
+      cursor.requeue(sp)
+      store.unmap_idle_segments
+      with_failing_mmap do
+        2.times { expect_raises(LavinMQ::MessageStore::Error) { store.shift?(cursor) } }
+      end
+      store.failed?.should be_false
+      cursor.requeued.to_a.should eq [sp]
+      env = store.shift?(cursor).should_not be_nil
+      env.redelivered.should be_true
+      env.segment_position.should eq sp
+      cursor.close
+      store.close
+    end
+  end
+
+  {% if flag?(:linux) %}
+    it "closes its files when it can't be set up after its segments were loaded" do
+      with_datadir do |dir|
+        store = LavinMQ::AMQP::StreamMessageStore.new(dir, nil)
+        StreamSpecHelpers.push(store, 2, 100)
+        store.close
+        # The offsets file can't be opened
+        File.delete(File.join(dir, "consumer_offsets"))
+        Dir.mkdir(File.join(dir, "consumer_offsets"))
+        mapped = MFile.mmap_count
+        open_fds_in(dir).should eq 0
+        3.times do
+          expect_raises(File::Error) { LavinMQ::AMQP::StreamMessageStore.new(dir, nil) }
+        end
+        open_fds_in(dir).should eq 0
+        MFile.mmap_count.should eq mapped
+      end
+    end
+  {% end %}
+
   it "redelivers requeued messages with their offset, in any order" do
     queue_name = Random::Secure.hex
     data = "x" * 1000

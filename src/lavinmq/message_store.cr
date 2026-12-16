@@ -34,6 +34,12 @@ module LavinMQ
     @rfile_since : Time::Instant = RoughTime.instant
     # Set once a publish to this store is synced, see #readahead_for_writes
     @synced_writes = false
+    # Set when the write segment was unmapped, at load or as the store idled:
+    # its next mapping is advised for random access, whether a write or a
+    # read makes it. Reset by #readahead_for_writes.
+    @write_readahead_lost = true
+    # Set by the segments and ack files as they are mapped, see #mapped?
+    @mapped = MFile::MappedFlag.new
     getter closed
     getter bytesize = 0u64
     getter size = 0u32
@@ -199,7 +205,9 @@ module LavinMQ
     # one unmap the segments that aren't in use, #unmap_idle_segments all of them.
     def shift?(consumer = nil) : Envelope? # ameba:disable Metrics/CyclomaticComplexity
       check_readable
-      if sp = @requeued.shift?
+      if sp = @requeued.first?
+        map_segment(sp)
+        @requeued.shift?
         begin
           segment = @segments[sp.segment]
           msg = BytesMessage.from_bytes(segment.to_slice + sp.position)
@@ -250,6 +258,21 @@ module LavinMQ
       rescue ex
         @log.error(exception: ex) { "shift? failed: #{state_snapshot}" }
         raise read_failed(@rfile, ex)
+      end
+    end
+
+    # Maps the segment of a requeued message before its position is taken off
+    # the requeued store. A segment that can't be mapped, as when the process
+    # has as many mappings as vm.max_map_count allows, can be mapped later:
+    # the message stays requeued, where reading it first and failing would
+    # drop it (see #shift?).
+    private def map_segment(sp : SegmentPosition) : Nil
+      segment = @segments[sp.segment]? || return
+      return if segment.closed?
+      begin
+        segment.map
+      rescue ex : RuntimeError
+        raise Error.new(segment, cause: ex)
       end
     end
 
@@ -439,8 +462,9 @@ module LavinMQ
         mfile.pos = read_pos
         mfile.unmap
       end
-      # count_messages left it advised for random access, if a delivery kept it mapped
-      readahead_for_writes(@wfile) unless @wfile.unmapped?
+      # The write segment is advised for random access when it's mapped again,
+      # and count_messages left it so if a delivery kept it mapped
+      @write_readahead_lost = true
       # count_messages adds the msgs that aren't acked to the counters, as at
       # load, but all of them have been read
       @size = 0u32
@@ -469,9 +493,23 @@ module LavinMQ
     # has a lease on stays mapped.
     def unmap_idle_segments : Nil
       return if @closed
+      # Cleared first: a file that another thread maps from here on sets it
+      @mapped.clear
+      all = true
       # Most are unmapped already, and are skipped without taking their lock
-      @segments.each_value { |mfile| mfile.unmap unless mfile.unmapped? }
-      @acks.each_value { |mfile| mfile.unmap unless mfile.unmapped? }
+      @segments.each_value { |mfile| all = false unless mfile.unmapped? || mfile.unmap }
+      @acks.each_value { |mfile| all = false unless mfile.unmapped? || mfile.unmap }
+      # One a delivery has a lease on is unmapped by the next call
+      @mapped.set unless all
+      # Whoever maps the write segment next, it's mapped for random access
+      @write_readahead_lost = true
+    end
+
+    # Whether a segment or an ack file may be mapped: one was mapped since
+    # #unmap_idle_segments last unmapped them all. Thread safe, for a caller
+    # that hasn't taken the lock that guards the store.
+    def mapped? : Bool
+      @mapped.set?
     end
 
     # Whether *mfile* is the segment being read or the one being written.
@@ -584,8 +622,9 @@ module LavinMQ
       wfile = @wfile
       if wfile.capacity < wfile.size + msg.bytesize
         wfile = open_new_segment(msg.bytesize)
-      elsif wfile.unmapped?
-        # Unmapped at load or when the queue idled, and mapped again here
+      elsif @write_readahead_lost
+        # Unmapped at load or when the queue idled, and mapped again by this
+        # write or by a read before it: with random access either way
         readahead_for_writes(wfile)
       end
       wfile_id = @wfile_id
@@ -622,6 +661,7 @@ module LavinMQ
     # message. Once a publish to the store is synced, its write segments are
     # mapped without readahead and a sync only writes the pages that changed.
     private def readahead_for_writes(wfile : MFile) : Nil
+      @write_readahead_lost = false
       wfile.advise(MFile::Advice::Normal) unless @synced_writes
     end
 
@@ -639,7 +679,7 @@ module LavinMQ
     # loading at startup, see #load_stats_from_segments. The segment being
     # written is the exception, see #readahead_for_writes.
     private def open_segment(path : String, capacity : Int? = nil) : MFile
-      MFile.new(path, capacity)
+      MFile.new(path, capacity, mapped_flag: @mapped)
     end
 
     # The last segment isn't full, so it's mapped with room to write to, and
@@ -728,7 +768,7 @@ module LavinMQ
       # Mapped with random access, as MFile maps a file: page sized folios, so
       # a sync doesn't rewrite up to 128 KiB of acks for each 4 byte append
       # (see #open_segment). A page fault still covers 1024 acks.
-      mfile = MFile.new(path, capacity, writeonly: true)
+      mfile = MFile.new(path, capacity, writeonly: true, mapped_flag: @mapped)
       mfile.delete unless @durable # mark as deleted if non-durable
       @replicator.try &.register_file mfile
       mfile

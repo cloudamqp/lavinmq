@@ -242,6 +242,10 @@ module LavinMQ::AMQP
         @stores.each &.unmap_idle_segments
       end
 
+      def mapped? : Bool
+        @stores.any? &.mapped?
+      end
+
       def purge_all(&on_requeued : SegmentPosition ->)
         @stores.each(&.purge_all(&on_requeued))
         @empty.set true

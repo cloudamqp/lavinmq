@@ -180,9 +180,10 @@ module MqttSpecs
         # The tick that sees the publish isn't idle, nor the one after it,
         # whose rate is the first that is zero
         server.update_stats_rates
+        Fiber.yield # to the fiber that unmaps
         wfile.unmapped?.should be_false
         3.times { server.update_stats_rates }
-        wfile.unmapped?.should be_true
+        should_eventually(be_true) { wfile.unmapped? }
 
         with_client_io(server) do |io|
           connect(io, clean_session: false)
@@ -193,8 +194,8 @@ module MqttSpecs
           wfile.unmapped?.should be_false
           store.@acks.each_value &.unmapped?.should(be_false)
           4.times { server.update_stats_rates }
-          wfile.unmapped?.should be_true
-          store.@acks.each_value &.unmapped?.should(be_true)
+          should_eventually(be_true) { wfile.unmapped? }
+          store.@acks.each_value &.unmapped?.should(be_true) # with the segment
           disconnect(io)
         end
       end

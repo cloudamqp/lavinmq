@@ -30,6 +30,25 @@ end
 class MFile < IO
   private PAGE_SIZE = LibC.sysconf(LibC::SC_PAGESIZE)
 
+  # Set by the files it's given to (see .new) each time one of them is mapped.
+  # Tells the owner of many files whether any of them may be mapped without
+  # going through them, also when another thread mapped it.
+  class MappedFlag
+    @set = Atomic(Bool).new(false)
+
+    def set : Nil
+      @set.set(true, :release)
+    end
+
+    def clear : Nil
+      @set.set(false, :release)
+    end
+
+    def set? : Bool
+      @set.get(:acquire)
+    end
+  end
+
   getter pos : Int64 = 0i64
   getter size : Int64 = 0i64
   getter capacity : Int64 = 0i64
@@ -55,6 +74,7 @@ class MFile < IO
   # Readers still using the mapping, see #lease and #close
   @leases = Atomic(Int32).new(0)
   @close_requested = Atomic(Bool).new(false)
+  @mapped_flag : MappedFlag?
   @@mmap_count = Atomic(Int64).new(0)
 
   def self.mmap_count : Int64
@@ -82,7 +102,8 @@ class MFile < IO
   # Map a file, if no capacity is given the file must exists and
   # the file will be mapped as readonly
   # The file won't be truncated if the capacity is smaller than current size
-  def initialize(@path : String, capacity : Int? = nil, @writeonly = false)
+  # *mapped_flag* is set each time the file is mapped, also by this.
+  def initialize(@path : String, capacity : Int? = nil, @writeonly = false, @mapped_flag : MappedFlag? = nil)
     @readonly = capacity.nil?
     raise ArgumentError.new("can't be both read only and write only") if @readonly && @writeonly
     @fd = fd = open_fd
@@ -149,6 +170,7 @@ class MFile < IO
     raise RuntimeError.from_errno("mmap") if ptr == LibC::MAP_FAILED
     addr = ptr.as(UInt8*)
     @@mmap_count.add(1, :relaxed)
+    @mapped_flag.try &.set
     madvise(Advice::DontDump, addr, length)
     madvise(Advice::Random, addr, length)
     addr
@@ -179,6 +201,14 @@ class MFile < IO
       @unmapped.set(true, :release)
       true
     end
+  end
+
+  # Maps the file if #unmap released its mapping, as the next read or write
+  # would. Raises if it can't be mapped, as when the process has as many
+  # mappings as vm.max_map_count allows: for a caller that has to know before
+  # it changes state that the read depends on.
+  def map : Nil
+    ensure_mapped
   end
 
   # Maps a file that #unmap released

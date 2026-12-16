@@ -1841,7 +1841,7 @@ describe LavinMQ::AMQP::Queue do
           100.times { msgs.receive }
           wfile.unmapped?.should be_false
           4.times { s.update_stats_rates }
-          wfile.unmapped?.should be_true
+          should_eventually(be_true) { wfile.unmapped? }
           # Mapped again by the next publish
           q.publish body
           msgs.receive
@@ -1877,18 +1877,81 @@ describe LavinMQ::AMQP::Queue do
           # The tick that sees the publishes isn't idle, nor the one after it,
           # whose rate is the first that is zero
           s.update_stats_rates
+          Fiber.yield # to the fiber that unmaps
           wfile.unmapped?.should be_false
           3.times { s.update_stats_rates }
-          wfile.unmapped?.should be_true
+          should_eventually(be_true) { wfile.unmapped? }
           # Mapped again by a publish, and unmapped again when that is over
           q.publish_confirm "3 #{body}"
           wfile.unmapped?.should be_false
           4.times { s.update_stats_rates }
-          wfile.unmapped?.should be_true
+          should_eventually(be_true) { wfile.unmapped? }
           4.times do |i|
             msg = q.get(no_ack: true).should_not be_nil
             msg.body_io.to_s.should eq "#{i} #{body}"
           end
+        end
+      end
+    end
+
+    it "unmaps an idle queue again after a basic.recover read its unacked messages" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("idle-recover")
+          queue = s.vhosts["/"].queue("idle-recover")
+          wfile = queue.@msg_store.@wfile
+          q.publish_confirm body
+          deliveries = Channel(Nil).new(2)
+          q.subscribe(no_ack: false) { deliveries.send nil }
+          deliveries.receive
+          4.times { s.update_stats_rates }
+          should_eventually(be_true) { wfile.unmapped? }
+          # Redelivered to its consumer, which reads it from the segment
+          # without a change to what the stats loop sees
+          ch.basic_recover(requeue: false)
+          deliveries.receive
+          wfile.unmapped?.should be_false
+          s.update_stats_rates
+          should_eventually(be_true) { wfile.unmapped? }
+        end
+      end
+    end
+
+    it "doesn't hold up the stats loop when the lock of an idle queue's store is held" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("idle-locked")
+          queue = s.vhosts["/"].queue("idle-locked")
+          wfile = queue.@msg_store.@wfile
+          q.publish_confirm body
+          locked = Channel(Nil).new
+          release = Channel(Nil).new
+          # As a publish that waits for a follower with the lock held
+          spawn do
+            queue.@msg_store_lock.synchronize do
+              locked.send nil
+              release.receive?
+            end
+          end
+          locked.receive
+          begin
+            ticked = Channel(Nil).new
+            spawn do
+              4.times { s.update_stats_rates }
+              ticked.send nil
+            end
+            select
+            when ticked.receive
+            when timeout(5.seconds)
+              fail "the stats loop waited for the lock of the store"
+            end
+            Fiber.yield # to the fiber that unmaps
+            wfile.unmapped?.should be_false
+          ensure
+            release.close
+          end
+          # Unmapped once the lock is free
+          should_eventually(be_true) { wfile.unmapped? }
         end
       end
     end
@@ -1913,7 +1976,7 @@ describe LavinMQ::AMQP::Queue do
           should_eventually(be_true) { queue.consumers_empty? }
           wfile.unmapped?.should be_false
           4.times { s.update_stats_rates }
-          wfile.unmapped?.should be_true
+          should_eventually(be_true) { wfile.unmapped? }
           # The backlog is still readable, the segment is mapped again
           (51...100).each do |i|
             msg = q.get(no_ack: true).should_not be_nil
@@ -1937,7 +2000,7 @@ describe LavinMQ::AMQP::Queue do
           wfiles.each(&.unmapped?.should(be_false))
           q.unsubscribe(tag)
           4.times { s.update_stats_rates }
-          wfiles.each(&.unmapped?.should(be_true))
+          should_eventually(be_true) { wfiles.all?(&.unmapped?) }
         end
       end
     end

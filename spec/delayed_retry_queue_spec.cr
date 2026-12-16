@@ -23,6 +23,21 @@ end
 
 # Parks dead-lettering inside #publish_internal until released. In the AMQP
 # namespace because AMQP::Exchange#bind refuses destinations outside it.
+{% if flag?(:linux) %}
+  # Records how a segment is advised while it's read with other advice than
+  # its mapping has, as when the index is built
+  class AdviceOnIndexStore < LavinMQ::AMQP::DelayedQueue::DelayedMessageStore
+    class_getter advice_on_index = Array({String, Array(String)}).new
+
+    private def with_advice(mfile : MFile, advice : MFile::Advice, &)
+      super(mfile, advice) do
+        @@advice_on_index << {mfile.path, vm_flags(mfile.path)}
+        yield
+      end
+    end
+  end
+{% end %}
+
 class LavinMQ::AMQP::BlockingDeadLetterQueue < LavinMQ::AMQP::Queue
   getter entered = ::Channel(Nil).new(1)
   getter release = ::Channel(Nil).new
@@ -550,26 +565,41 @@ describe "Retry Queue" do
           store = LavinMQ::AMQP::DelayedQueue::DelayedMessageStore.new(dir, nil)
           headers = AMQ::Protocol::Table.new({"x-delay" => 1000})
           props = AMQ::Protocol::Properties.new(headers: headers)
-          # Three messages a segment, so the index only reads three headers of it
           body = "x" * (LavinMQ::Config.instance.segment_size // 4)
           5.times { store.push(LavinMQ::Message.new("ex", "rk", body, props)) }
-          first = store.@segments.first_value
-          path = first.path
-          pages = first.size // LibC.sysconf(LibC::SC_PAGESIZE)
+          path = store.@segments.first_value.path
           store.close
-          # It has a meta file and no acks, so only the index reads it
-          evict_from_page_cache(path)
-          cached_pages(path).should be < 4
-          store = LavinMQ::AMQP::DelayedQueue::DelayedMessageStore.new(dir, nil)
+          AdviceOnIndexStore.advice_on_index.clear
+          store = AdviceOnIndexStore.new(dir, nil)
           store.size.should eq 5
-          # Page faults alone would cache the pages of the three headers
-          cached_pages(path).should be > pages // 2
+          # It has a meta file and no acks, so only the index reads it
+          advice = AdviceOnIndexStore.advice_on_index.select { |p, _| p == path }.map(&.last)
+          advice.size.should eq 1
+          advice.first.should contain "sr"
           # And it's left unmapped, with random access for when it's read
           store.@segments.first_value.unmapped?.should be_true
           store.close
         end
       end
     {% end %}
+
+    it "keeps a delayed message whose segment can't be mapped" do
+      with_datadir do |dir|
+        store = LavinMQ::AMQP::DelayedQueue::DelayedMessageStore.new(dir, nil)
+        headers = AMQ::Protocol::Table.new({"x-delay" => 1})
+        props = AMQ::Protocol::Properties.new(headers: headers)
+        store.push(LavinMQ::Message.new("ex", "rk", "delayed", props))
+        store.unmap_idle_segments
+        with_failing_mmap do
+          2.times { expect_raises(LavinMQ::MessageStore::Error) { store.shift_delayed? } }
+        end
+        store.failed?.should be_false
+        env = store.shift_delayed?.should_not be_nil
+        String.new(env.message.body).should eq "delayed"
+        store.shift_delayed?.should be_nil
+        store.close
+      end
+    end
 
     it "loads as failed with a record that can't be decoded, and isn't read or written" do
       with_datadir do |dir|

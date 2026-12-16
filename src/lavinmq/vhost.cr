@@ -46,16 +46,25 @@ module LavinMQ
     # Updates every object's rates, then the vhost's own and the message totals they summed
     def update_rates(interval : Float64 = Config.instance.stats_interval / 1000.0) : Nil
       ready = unacked = 0_u64
+      unmap = false
       each_queue do |q|
         q.update_rates(interval)
+        unmap ||= q.idle_mapped?
         ready += q.message_count
         unacked += q.unacked_count
       end
       each_exchange(&.update_rates(interval))
       each_session do |s|
         s.update_rates(interval)
+        unmap ||= s.idle_mapped?
         ready += s.message_count
         unacked += s.unacked_count
+      end
+      if unmap
+        select
+        when @unmap_idle.send(nil)
+        else # already woken
+        end
       end
       each_connection do |c|
         c.update_rates(interval)
@@ -291,6 +300,35 @@ module LavinMQ
       load!
       @mqtt_broker = MQTT::Broker.new(self)
       spawn check_consumer_timeouts_loop, name: "Consumer timeouts loop"
+      spawn unmap_idle_loop, name: "Unmap idle loop"
+    end
+
+    # Woken by #update_rates when a queue or session is idle with files mapped
+    @unmap_idle = ::Channel(Nil).new(1)
+
+    # Unmaps the message stores of idle queues and sessions (see
+    # QueueStats#idle_mapped?). Not done by the stats loop that finds them:
+    # unmapping takes the lock that guards the store, which can be held for
+    # long, e.g. by a publish waiting for a follower, and the stats loop also
+    # stops publishers when the disk is about to fill up. One that is still
+    # idle and mapped at the next tick is tried again.
+    private def unmap_idle_loop
+      loop do
+        select
+        when @unmap_idle.receive
+        when closed.when_true.receive?
+          return
+        end
+        # Copies, as unmapping can block
+        queues.each { |q| unmap_if_idle(q) }
+        sessions.each { |s| unmap_if_idle(s) }
+      end
+    end
+
+    private def unmap_if_idle(queue : Queue | MQTT::Session) : Nil
+      queue.unmap_if_idle
+    rescue ex
+      @log.error(exception: ex) { "Failed to unmap idle #{queue.name}" }
     end
 
     private def check_consumer_timeouts_loop

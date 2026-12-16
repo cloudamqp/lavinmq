@@ -23,9 +23,14 @@ module LavinMQ::AMQP
     @last_cleanup_lowest_offset : Int64? = nil
 
     def initialize(dir : String, capacity : Int, @replicator : Clustering::Replicator?)
-      @mfile = MFile.new(File.join(dir, "consumer_offsets"), capacity)
-      @replicator.try &.register_file @mfile
-      restore_positions
+      @mfile = mfile = MFile.new(File.join(dir, "consumer_offsets"), capacity)
+      begin
+        @replicator.try &.register_file mfile
+        restore_positions
+      rescue ex
+        mfile.close # the caller gets nothing to close
+        raise ex
+      end
     end
 
     # Current size of the offsets file on disk.

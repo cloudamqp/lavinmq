@@ -27,12 +27,21 @@ module LavinMQ::AMQP
 
     def initialize(*args, **kwargs)
       super
+      # The caller gets no store to close if any of this fails, so the files
+      # super opened are closed here (see MessageStore#close_on_error)
       # A store that failed to load isn't counted, so its last offset isn't
       # known and nothing is dropped from it. Nothing is published to it either.
-      @last_offset = failed? ? 0i64 : get_last_offset
-      @consumer_offsets = ConsumerOffsets.new(@msg_dir, Config.instance.segment_size, @replicator)
-      store_offset_after_dropped_segment unless failed?
-      drop_overflow
+      @last_offset = close_on_error { failed? ? 0i64 : get_last_offset }
+      @consumer_offsets = close_on_error do
+        ConsumerOffsets.new(@msg_dir, Config.instance.segment_size, @replicator)
+      end
+      begin
+        store_offset_after_dropped_segment unless failed?
+        drop_overflow
+      rescue ex
+        close # the offsets file too
+        raise ex
+      end
     end
 
     def close : Nil
@@ -272,7 +281,9 @@ module LavinMQ::AMQP
     end
 
     private def shift_requeued(cursor) : Envelope?
-      while sp = cursor.requeued.shift?
+      while sp = cursor.requeued.first?
+        map_segment(sp) # before the position is taken, see MessageStore#map_segment
+        cursor.requeued.shift?
         if segment = @segments[sp.segment]? # segment might have expired since requeued
           begin
             msg = BytesMessage.from_bytes(segment.to_slice + sp.position)

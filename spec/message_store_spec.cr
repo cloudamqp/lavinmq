@@ -400,6 +400,56 @@ describe LavinMQ::MessageStore do
       end
     end
 
+    it "keeps a requeued message whose segment can't be mapped" do
+      with_datadir do |dir|
+        store = LavinMQ::MessageStore.new(dir, nil)
+        2.times { |i| store.push(LavinMQ::Message.new("", "rk", "m#{i}")) }
+        sp = store.shift?.should_not(be_nil).segment_position
+        store.requeue(sp)
+        store.unmap_idle_segments
+        with_failing_mmap do
+          2.times { expect_raises(LavinMQ::MessageStore::Error) { store.shift? } }
+        end
+        store.failed?.should be_false
+        store.size.should eq 2
+        env = store.shift?.should_not be_nil
+        env.redelivered.should be_true
+        String.new(env.message.body).should eq "m0"
+        String.new(store.shift?.should_not(be_nil).message.body).should eq "m1"
+        store.close
+      end
+    end
+
+    it "knows whether any of its files may be mapped" do
+      with_datadir do |dir|
+        store = LavinMQ::MessageStore.new(dir, nil)
+        store.unmap_idle_segments
+        store.mapped?.should be_false
+        store.push(LavinMQ::Message.new("", "rk", "m0"))
+        store.mapped?.should be_true
+        store.unmap_idle_segments
+        store.mapped?.should be_false
+        # A read maps too, and so does an ack
+        env = store.shift?.should_not be_nil
+        store.mapped?.should be_true
+        store.unmap_idle_segments
+        store.mapped?.should be_false
+        store.delete(env.segment_position)
+        store.mapped?.should be_true
+        store.unmap_idle_segments
+        # A segment that a delivery holds stays mapped, for the next call to unmap
+        store.push(LavinMQ::Message.new("", "rk", "m1"))
+        lock = Mutex.new
+        store.shift_with_lease?(lock) do |_env|
+          lock.synchronize { store.unmap_idle_segments }
+          store.mapped?.should be_true
+        end.should be_true
+        store.unmap_idle_segments
+        store.mapped?.should be_false
+        store.close
+      end
+    end
+
     it "reads a requeued message from an unmapped segment, which is unmapped again when idle" do
       with_datadir do |dir|
         store = LavinMQ::MessageStore.new(dir, nil)
@@ -522,6 +572,26 @@ describe LavinMQ::MessageStore do
     end
 
     {% if flag?(:linux) %}
+      it "gives the write segment its readahead back when a read mapped it before the write" do
+        with_datadir do |dir|
+          store = LavinMQ::MessageStore.new(dir, nil)
+          store.push(LavinMQ::Message.new("", "rk", "m0"))
+          store.unmap_idle_segments
+          store.shift?.should_not be_nil
+          vm_flags(store.@wfile.path).should contain "rr"
+          store.push(LavinMQ::Message.new("", "rk", "m1"))
+          vm_flags(store.@wfile.path).should_not contain "rr"
+          store.close
+          # And after a restart
+          store = LavinMQ::MessageStore.new(dir, nil)
+          store.shift?.should_not be_nil
+          vm_flags(store.@wfile.path).should contain "rr"
+          store.push(LavinMQ::Message.new("", "rk", "m2"))
+          vm_flags(store.@wfile.path).should_not contain "rr"
+          store.close
+        end
+      end
+
       it "gives a write segment that was unmapped its readahead back when it's written" do
         with_datadir do |dir|
           store = LavinMQ::MessageStore.new(dir, nil)

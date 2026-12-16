@@ -94,7 +94,9 @@ module LavinMQ::AMQP
 
       def shift_delayed?(consumer = nil) : Envelope?
         check_readable
-        sp = @requeued.shift? || return
+        sp = @requeued.first? || return
+        map_segment(sp) # before the position is taken, see MessageStore#map_segment
+        @requeued.shift?
         segment = @segments[sp.segment]
         begin
           msg = BytesMessage.from_bytes(segment.to_slice + sp.position)
