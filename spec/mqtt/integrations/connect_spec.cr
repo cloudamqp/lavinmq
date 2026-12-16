@@ -74,6 +74,37 @@ module MqttSpecs
           end
         end
       end
+
+      it "replaces a client whose session is still being created" do
+        with_server do |server|
+          broker = server.mqtt_server.broker("/")
+          vhost = server.vhosts["/"]
+          # Holding the definitions lock stalls the session's creation, like a
+          # cluster waiting for its followers
+          lock = vhost.@definitions.not_nil!("definitions not initialized").@definitions_lock
+          lock.lock
+          locked = true
+          begin
+            with_client_io(server) do |io|
+              connect(io, client_id: "slow-session")
+              with_client_io(server) do |io2|
+                connect(io2, client_id: "slow-session")
+                lock.unlock
+                locked = false
+
+                io.should be_closed
+                wait_for do
+                  client = broker.@clients["slow-session"]?
+                  client && vhost.session?("mqtt.slow-session").try(&.client).same?(client)
+                end
+                pingpong(io2).should be_a(MQTT::Protocol::PingResp)
+              end
+            end
+          ensure
+            lock.unlock if locked
+          end
+        end
+      end
     end
 
     describe "receives connack" do
@@ -151,6 +182,20 @@ module MqttSpecs
               connack = connect(io, clean_session: false)
               connack.should be_a(MQTT::Protocol::Connack)
               connack = connack.as(MQTT::Protocol::Connack)
+              connack.session_present?.should be_true
+            end
+          end
+        end
+
+        it "session present when reconnecting a non-clean session that never subscribed [MQTT-3.1.2-4]" do
+          with_server do |server|
+            with_client_io(server) do |io|
+              connack = connect(io, clean_session: false).should be_a(MQTT::Protocol::Connack)
+              connack.session_present?.should be_false
+              disconnect(io)
+            end
+            with_client_io(server) do |io|
+              connack = connect(io, clean_session: false).should be_a(MQTT::Protocol::Connack)
               connack.session_present?.should be_true
             end
           end

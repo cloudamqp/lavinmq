@@ -80,6 +80,21 @@ module MqttSpecs
         end
       end
 
+      it "doesn't create a session at CONNECT for a user that can't subscribe" do
+        with_server do |server|
+          server.users.create("publisher", "pass")
+          # Write on the MQTT exchange only, not on the session's name
+          server.users.add_permission("publisher", "/", /.*/, /.*/, /^mqtt\.default$/)
+
+          with_client_io(server) do |io|
+            connack = connect(io, username: "publisher", password: "pass".to_slice, client_id: "publisher", clean_session: false)
+            connack.as(MQTT::Protocol::Connack).return_code.should eq MQTT::Protocol::Connack::ReturnCode::Accepted
+            pingpong(io).should be_a(MQTT::Protocol::PingResp)
+            server.vhosts["/"].session?("mqtt.publisher").should be_nil
+          end
+        end
+      end
+
       it "should allow operations when user has full permissions" do
         with_server do |server|
           server.users.create("full_user", "pass")
