@@ -203,6 +203,17 @@ module LavinMQ
         @auto_delete
       end
 
+      # Called by the stats loop when nothing was published to, delivered from
+      # or acked in the session for a while (see QueueStats): the segments
+      # and ack files are unmapped, and mapped again when used.
+      def release_idle_memory : Nil
+        @msg_store_lock.synchronize do
+          @msg_store.unmap_idle_segments unless closed?
+        end
+      rescue ex : IO::Error
+        @log.warn(exception: ex) { "Unmapping idle segments failed" }
+      end
+
       private def deliver_loop
         delivered_bytes = 0_i32
         loop do

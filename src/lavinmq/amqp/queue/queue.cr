@@ -1702,30 +1702,9 @@ module LavinMQ::AMQP
       end
     end
 
-    # Set once the stats loop has unmapped the queue's files, until the queue
-    # is used again. Only the stats loop reads and writes it.
-    @unmapped_as_idle = false
-
-    # Called by the stats loop. A queue nothing was published to, delivered
-    # from or acked in since the tick before the last one (see
-    # Stats#_stats_idle?) has its segments and ack files unmapped: without a
-    # consumer nothing else does, and a queue that is only published to now
-    # and then would keep its write segment mapped. Once per idle period, so
-    # an idle queue costs the stats loop nothing more.
-    def update_rates(interval : Float64 = Config.instance.stats_interval / 1000.0) : Nil
-      idle = _stats_idle?
-      previous_def
-      if !idle
-        @unmapped_as_idle = false
-      elsif !@unmapped_as_idle
-        @unmapped_as_idle = true
-        release_idle_memory
-      end
-    end
-
     # Called when nothing is expected to read the queue soon: a consumer's
     # deliver loop idled out on the empty queue, the last consumer left, or
-    # the stats loop found the queue idle (see #update_rates).
+    # the stats loop found the queue idle (see QueueStats).
     # Not per message: a caught-up consumer empties the queue on every take.
     def release_idle_memory : Nil
       @msg_store_lock.synchronize do
