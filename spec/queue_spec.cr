@@ -1851,6 +1851,22 @@ describe LavinMQ::AMQP::Queue do
       end
     end
 
+    it "has nothing mapped for a queue with messages after a restart" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("idle-restart", durable: true)
+          3.times { q.publish_confirm body }
+        end
+        restart_server(s)
+        store = s.vhosts["/"].queue("idle-restart").@msg_store
+        store.@segments.each_value(&.unmapped?.should(be_true))
+        with_channel(s) do |ch|
+          q = ch.queue("idle-restart", durable: true)
+          3.times { q.get(no_ack: true).should_not be_nil }
+        end
+      end
+    end
+
     it "unmaps the write segment when the last consumer leaves" do
       with_amqp_server do |s|
         with_channel(s) do |ch|

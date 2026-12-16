@@ -376,7 +376,13 @@ module LavinMQ::AMQP
       handle_arguments
       init_retry_queue if settings.delayed_retry_min
       ensure_queue_expire_fiber
-      start_message_expire_loop if should_start_expire_fiber?
+      if should_start_expire_fiber?
+        start_message_expire_loop
+      else
+        # Checking the first message for a TTL mapped its segment, and nothing
+        # reads the queue until it gets a consumer
+        release_idle_memory
+      end
     end
 
     private def restore_state : Nil
