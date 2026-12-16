@@ -264,6 +264,10 @@ describe "GC" do
     (GCSpec::Finalized.count - before).should be > 900
   end
 
+  it "rejects enabling an already enabled collector" do
+    expect_raises(Exception, "GC is not disabled") { GC.enable }
+  end
+
   {% if flag?(:gc_lavinmq) %}
     it "counts unused slots only once when threads hand off a partial block" do
       # Use native threads so starting each one doesn't allocate Crystal objects.
