@@ -5,6 +5,38 @@ require "../src/stdlib/gc_lavinmq"
 
 {% if flag?(:gc_lavinmq) %}
   module LavinGC
+    describe "releasing free pages" do
+      it "splits even an exact PMD at the last page for MADV_DONTNEED" do
+        {4096_u64, 16384_u64, 65536_u64}.each do |page|
+          pmd = page * (page // 8)
+          stop = pmd >> BLOCK_SHIFT
+          flags = Bytes.new(stop.to_i, F_DIRTY)
+          calls = [] of {UInt64, UInt64}
+          released = release_pages(0_u64, stop, page, flags.to_unsafe) do |offset, bytes|
+            calls << {offset, bytes}
+            true
+          end
+          calls.should eq [{0_u64, pmd - page}, {pmd - page, page}]
+          released.should eq stop
+          flags.all?(0_u8).should be_true
+        end
+      end
+
+      it "leaves a failed chunk dirty and still releases the tail" do
+        # With 4 KiB pages a full chunk spans 511 blocks.
+        flags = Bytes.new(1025, F_DIRTY | F_AGED)
+        released = release_pages(1_u64, 1024_u64, 4096_u64, flags.to_unsafe) do |offset, _|
+          offset != 512_u64 * 4096
+        end
+        released.should eq 512
+        flags[0].should eq(F_DIRTY | F_AGED)
+        flags[1, 511].all?(0_u8).should be_true
+        flags[512, 511].all?(F_DIRTY | F_AGED).should be_true
+        flags[1023].should eq 0
+        flags[1024].should eq(F_DIRTY | F_AGED)
+      end
+    end
+
     describe "weak link liveness" do
       it "distinguishes freed heap addresses from link storage outside the heap" do
         ptr = GC.malloc(8192)

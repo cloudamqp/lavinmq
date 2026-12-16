@@ -1894,13 +1894,30 @@ module LavinGC
 
   # Returns the memory of blocks that stayed free for a whole cycle to the OS
   private def self.release(first : UInt64, stop : UInt64) : Nil
-    lo = ((first << BLOCK_SHIFT) &+ @@os_page &- 1) & ~(@@os_page &- 1)
-    hi = (stop << BLOCK_SHIFT) & ~(@@os_page &- 1)
-    return unless hi > lo
-    # Still holds the old contents if that fails, as it does for locked memory
-    return unless LibC.madvise(Pointer(Void).new(@@heap_start &+ lo), hi &- lo, LibC::MADV_DONTNEED) == 0
-    (lo >> BLOCK_SHIFT).upto((hi >> BLOCK_SHIFT) &- 1) { |block| @@flags[block] = 0_u8 }
-    @@clean_blocks &+= (hi &- lo) >> BLOCK_SHIFT
+    released = release_pages(first, stop, @@os_page, @@flags) do |offset, bytes|
+      LibC.madvise(Pointer(Void).new(@@heap_start &+ offset), bytes, LibC::MADV_DONTNEED) == 0
+    end
+    @@clean_blocks &+= released
+  end
+
+  private def self.release_pages(first : UInt64, stop : UInt64, page : UInt64, flags : UInt8*, & : UInt64, UInt64 -> Bool) : UInt64
+    lo = ((first << BLOCK_SHIFT) &+ page &- 1) & ~(page &- 1)
+    hi = (stop << BLOCK_SHIFT) & ~(page &- 1)
+    # As in MFile, keep MADV_DONTNEED strictly below PMD_SIZE to avoid
+    # broken TLB flushes on Linux (CVE-2026-74674). Each PTE is 8 bytes.
+    chunk = page &* (page >> 3) &- page
+    released = 0_u64
+    while lo < hi
+      bytes = Math.min(chunk, hi &- lo)
+      # A failed chunk, e.g. locked memory, can still hold its old contents.
+      if yield lo, bytes
+        blocks = bytes >> BLOCK_SHIFT
+        (flags + (lo >> BLOCK_SHIFT)).clear(blocks)
+        released &+= blocks
+      end
+      lo &+= bytes
+    end
+    released
   end
 
   {% if flag?(:gc_stress) %}
