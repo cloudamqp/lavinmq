@@ -2117,7 +2117,7 @@ describe LavinMQ::AMQP::Stream do
         end
       end
 
-      it "keeps an older segment mapped until its last requeued message is redelivered" do
+      it "keeps an older segment mapped until its last requeued message is redelivered, then unmaps it" do
         queue_name = Random::Secure.hex
         # Two messages per segment
         data = Bytes.new(LavinMQ::Config.instance.segment_size // 3)
@@ -2155,6 +2155,10 @@ describe LavinMQ::AMQP::Stream do
             StreamSpecHelpers.mapped_rss_kb(first.path).should be > 0
             stream.@msg_store_lock.synchronize { store.shift?(consumer.cursor) }
             StreamSpecHelpers.mapped_rss_kb(first.path).should eq 0
+            # Its mapping goes later, the redelivery reads from it
+            first.unmapped?.should be_false
+            stream.@msg_store_lock.synchronize { store.release_idle_pages }
+            first.unmapped?.should be_true
           end
         end
       end
@@ -2171,7 +2175,8 @@ describe LavinMQ::AMQP::Stream do
           end
           stream = s.vhosts["/"].queue(queue_name).as(LavinMQ::AMQP::Stream)
           first = stream.stream_msg_store.@segments.first_value
-          mapped_rss_kb(first.path).should eq 0
+          first.unmapped?.should be_true
+          mapped?(first.path).should be_false
         end
       end
 
@@ -2185,18 +2190,21 @@ describe LavinMQ::AMQP::Stream do
             store = s.vhosts["/"].queue(queue_name).as(LavinMQ::AMQP::Stream).stream_msg_store
             first, second, third = store.@segments.values
             third.should eq store.@wfile
-            store.@segments.each_value { |segment| vm_flags(segment.path).should contain "rr" }
+            store.@segments.each_value { |segment| access_flags(segment).should eq ["rr"] }
 
-            received = Channel(Nil).new(3)
+            received = Channel(AMQP::Client::DeliverMessage).new(3)
             ch.prefetch 1
             q.subscribe(no_ack: false, args: AMQP::Client::Arguments.new({"x-stream-offset": "first"})) do |msg|
-              msg.ack
-              received.send nil
+              received.send msg
             end
-            3.times { received.receive }
+            msg = received.receive
             vm_flags(first.path).should contain "rr" # no read before it to go by
+            msg.ack
+            msg = received.receive
             vm_flags(second.path).should_not contain "rr"
             vm_flags(second.path).should_not contain "sr"
+            msg.ack
+            received.receive.ack
             vm_flags(third.path).should contain "rr" # the write segment
           end
         end
@@ -2231,7 +2239,8 @@ describe LavinMQ::AMQP::Stream do
             stream = s.vhosts["/"].queue(queue_name).as(LavinMQ::AMQP::Stream)
             store = stream.stream_msg_store
             first = store.@segments.first_value
-            vm_flags(first.path).should contain "rr"
+            mapped?(first.path).should be_false
+            access_flags(first).should eq ["rr"]
             stream.@msg_store_lock.synchronize { store.find_offset(LavinMQ::AMQP::StreamOffset::Absolute.new(1)) }
             vm_flags(first.path).should_not contain "rr"
             vm_flags(first.path).should_not contain "sr"

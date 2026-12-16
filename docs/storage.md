@@ -16,7 +16,13 @@ Segment files are accessed via `mmap(MAP_SHARED)` rather than `read`/`write` sys
 
 This avoids the syscall and copy overhead of buffered I/O — hot data is served straight from the page cache as a memory access — and lets LavinMQ keep its memory footprint small while still benefiting from all the RAM the OS chooses to use as cache.
 
-Streams release a segment's resident pages as soon as its last reader leaves, for example when a consumer advances to another segment or is cancelled. The active write segment is excluded from this cleanup. Releasing pages does not delete the segment or its messages; a later reader can load them again from disk. This keeps memory usage during a stream replay from accumulating across all the segments already read.
+Only the segments in use stay mapped: for a queue the segment being written and the one being read, for a stream the segment being written and those a consumer is positioned in. The other segments are unmapped, when the writer or the reader moves on to the next segment and when a queue or stream is loaded at startup. A queue therefore normally uses two memory map areas (`vm.max_map_count`) for its segments however long it is, plus one for each acknowledgment file.
+
+An unmapped segment is mapped again when a message is read from it, for example a message that is requeued or redelivered, and unmapped again when the reader or the writer next changes segment or the queue goes idle. A segment that a delivery is still reading from stays mapped until the delivery is done.
+
+Streams release a segment as soon as its last reader leaves, for example when a consumer advances to another segment or is cancelled. Unmapping does not delete the segment or its messages; a later reader can load them again from disk. This keeps memory usage during a stream replay from accumulating across all the segments already read.
+
+The segments of non-durable queues are the exception. Their files are unlinked when they are created and can't be opened again, so they stay mapped and only have their resident pages released.
 
 ### Read Ahead
 

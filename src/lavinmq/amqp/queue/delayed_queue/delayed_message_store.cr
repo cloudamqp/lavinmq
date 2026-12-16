@@ -64,6 +64,7 @@ module LavinMQ::AMQP
             mark_failed
             return
           end
+          release_loaded_segment(seg_id, mfile)
         end
         @requeued = requeued
         @size = count
@@ -77,7 +78,7 @@ module LavinMQ::AMQP
       def first_delayed? : Envelope?
         check_readable
         sp = @requeued.first? || return
-        seg = @segments[sp.segment]
+        seg = cold_segment(sp.segment)
         begin
           msg = BytesMessage.from_bytes(seg.to_slice + sp.position)
           Envelope.new(sp, msg, redelivered: true, segment: seg)
@@ -89,7 +90,7 @@ module LavinMQ::AMQP
       def shift_delayed?(consumer = nil) : Envelope?
         check_readable
         sp = @requeued.shift? || return
-        segment = @segments[sp.segment]
+        segment = cold_segment(sp.segment)
         begin
           msg = BytesMessage.from_bytes(segment.to_slice + sp.position)
           @bytesize -= sp.bytesize

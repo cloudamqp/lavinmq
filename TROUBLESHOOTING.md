@@ -229,7 +229,7 @@ sudo lsof -p $(pgrep lavinmq) | wc -l
 
 ### Memory Map Areas (Linux)
 
-LavinMQ uses memory-mapped files for message storage (1 mmap per connection + 1 per message segment). With many connections or queues, you can hit the OS limit (~65k default).
+LavinMQ uses memory-mapped files for message storage (1 mmap per connection + 1 per message segment in use: the segment a queue writes to and the one it reads from, plus its acknowledgment files; non-durable queues keep all their segments mapped). With many connections or queues, you can hit the OS limit (~65k default).
 
 ```sh
 # Check current limit

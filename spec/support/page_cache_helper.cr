@@ -51,3 +51,22 @@ def mapped_rss_kb(path : String) : Int32
   end
   fail "#{path} isn't mapped"
 end
+
+# Whether the file at `path` is mapped in this process
+def mapped?(path : String) : Bool
+  File.each_line("/proc/self/smaps") do |line|
+    return true if line.matches?(/^[0-9a-f]+-[0-9a-f]+ /) && line.ends_with?(" #{path}")
+  end
+  false
+end
+
+# The access pattern flags ("rr", "sr") of a segment's mapping, or for an
+# unmapped segment the ones its next mapping gets (see MFile#advise)
+def access_flags(mfile : MFile) : Array(String)
+  return vm_flags(mfile.path).select(&.in?("rr", "sr")) if mapped?(mfile.path)
+  case mfile.@access_pattern
+  when .random?     then ["rr"]
+  when .sequential? then ["sr"]
+  else                   [] of String
+  end
+end

@@ -50,6 +50,9 @@ class MFile < IO
   @closed = Atomic(Bool).new(false)
   # Open but without a mapping, see #unmap. @buffer is dangling while set.
   @unmapped = Atomic(Bool).new(false)
+  # The access pattern last advised, for the mapping that replaces one that
+  # was unmapped, see #advise
+  @access_pattern = Advice::Normal
   # Set on the first write after a sync so the Persister registers the file
   # for msync at most once per sync cycle
   @needs_msync = Atomic(Bool).new(false)
@@ -176,7 +179,7 @@ class MFile < IO
   # mapping without a lease: call it with the lock held that those accesses
   # and their #lease calls are made under. Slices from #to_slice that aren't
   # covered by a lease dangle afterwards. The mapping that replaces this one
-  # starts without the advice given to it (see #advise).
+  # gets the access pattern last advised (see #advise).
   def unmap : Bool
     @mapping_lock.synchronize do
       return false if closed? || deleted?
@@ -210,6 +213,7 @@ class MFile < IO
       ensure
         close_fd(fd)
       end
+      madvise(@access_pattern, @buffer, @capacity) unless @access_pattern.normal?
       @unmapped.set(false, :release)
     end
   end
@@ -455,12 +459,18 @@ class MFile < IO
     Bytes.new(@buffer + pos, size, read_only: true)
   end
 
-  # Advice is given to the mapping, so it's gone after #unmap: a file mapped
-  # again starts as it was first mapped, with only DontDump. DontNeed on an
-  # unmapped file does nothing, any other advice maps it.
+  # The access patterns (Normal, Random, Sequential) are remembered: on an
+  # unmapped file they're only recorded, and given to the mapping when the
+  # file is mapped again, as is the one a file had when it was unmapped.
+  # DontNeed on an unmapped file does nothing, any other advice maps it.
   def advise(advice : Advice, length = @capacity) : Nil
     raise IO::Error.new "Closed mfile" if closed?
-    return if advice.dont_need? && unmapped?
+    if advice.normal? || advice.random? || advice.sequential?
+      @access_pattern = advice
+      return if unmapped?
+    elsif advice.dont_need? && unmapped?
+      return
+    end
     ensure_mapped
     madvise(advice, @buffer, length)
   end

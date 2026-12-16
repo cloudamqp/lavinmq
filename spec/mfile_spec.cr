@@ -234,15 +234,27 @@ describe MFile do
       end
     end
 
-    it "is only mapped by advice that isn't dontneed" do
+    it "isn't mapped by dontneed or by an access pattern, which the next mapping gets" do
       path = File.tempname("mfile_spec")
       begin
         mfile = MFile.new(path, 4096)
         mfile.write "hello".to_slice
+        mfile.advise(MFile::Advice::Sequential)
         mfile.unmap.should be_true
         mfile.dontneed
         mfile.mapped?.should be_false
-        mfile.advise(MFile::Advice::Sequential)
+        mfile.advise(MFile::Advice::Random)
+        mfile.mapped?.should be_false
+        String.new(mfile.to_slice).should eq "hello"
+        {% if flag?(:linux) %}
+          smaps = File.read_lines("/proc/self/smaps")
+          flags = smaps.skip_while { |l| !l.ends_with?(path) }.find!(&.starts_with?("VmFlags:")).split
+          flags.should contain "rr"
+          flags.should_not contain "sr"
+          flags.should contain "dd" # not in core dumps, as when first mapped
+        {% end %}
+        mfile.unmap.should be_true
+        mfile.advise(MFile::Advice::WillNeed)
         mfile.mapped?.should be_true
         mfile.close
       ensure

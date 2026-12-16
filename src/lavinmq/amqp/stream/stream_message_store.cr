@@ -113,24 +113,31 @@ module LavinMQ::AMQP
       else
         @segment_readers.delete(seg)
         unmap_if_unused(seg)
+        unmap_cold_segments
       end
     end
 
-    # Drops a segment's pages from memory once no consumer is reading from it.
-    # The active write segment is kept mapped.
+    # Streams don't use the inherited @rfile: a segment is in use while it's
+    # written or a consumer is positioned in it
+    private def segment_in_use?(seg : UInt32, mfile : MFile) : Bool
+      mfile == @wfile || @segment_readers.has_key?(seg)
+    end
+
+    # Unmaps a segment once no consumer is reading from it. The active write
+    # segment is kept mapped. Not to be called with an envelope from the
+    # segment that isn't leased yet, see #shift_requeued.
     def unmap_if_unused(seg : UInt32) : Nil
       return if @closed
-      return if @segment_readers.has_key?(seg)
       mfile = @segments[seg]? || return
-      return if mfile == @wfile
-      mfile.dontneed
+      return if segment_in_use?(seg, mfile)
+      unmap_cold_segment(seg, mfile)
       @offset_index.delete(seg)
     end
 
     # Scans from the nearest indexed position or the last lookup before `pos`
     private def offset_at(seg, pos, retried = false) : Tuple(Int64, UInt32, UInt32)
       return {@last_offset, seg, pos} if @size.zero?
-      mfile = @segments[seg]
+      mfile = cold_segment(seg)
       index = @offset_index.put_if_absent(seg) { [4u32] }
       i = (index.bsearch_index { |p| p > pos } || index.size) - 1
       count = i.to_i64 * OFFSET_INDEX_INTERVAL
@@ -169,11 +176,11 @@ module LavinMQ::AMQP
       msg_offset = @segment_first_offset[segment] || 0i64
       @segments[segment]?.try { |mfile| read_ahead(mfile) }
       loop do
-        rfile = @segments[segment]?
+        rfile = cold_segment?(segment)
         while rfile.nil? || pos == rfile.size # a loop as a segment can be empty
           unmap_if_unused(segment)
           if segment = @segments.each_key.find { |sid| sid > segment }
-            rfile = @segments[segment]
+            rfile = cold_segment(segment)
             read_ahead(rfile)
             pos = 4u32
             msg_offset = @segment_first_offset[segment]
@@ -264,11 +271,11 @@ module LavinMQ::AMQP
 
     private def shift_requeued(cursor) : Envelope?
       while sp = cursor.requeued.shift?
-        if segment = @segments[sp.segment]? # segment might have expired since requeued
+        if segment = cold_segment?(sp.segment) # segment might have expired since requeued
           begin
             msg = BytesMessage.from_bytes(segment.to_slice + sp.position)
             offset, _, _ = offset_at(sp.segment, sp.position)
-            unmap_if_unused(sp.segment) if cursor.requeued.none? { |r| r.segment == sp.segment }
+            release_requeued(sp.segment, segment) if cursor.requeued.none? { |r| r.segment == sp.segment }
             msg.properties.headers = add_offset_header(msg.properties.headers, offset)
             return Envelope.new(sp, msg, redelivered: true, segment: segment)
           rescue ex
@@ -276,6 +283,15 @@ module LavinMQ::AMQP
           end
         end
       end
+    end
+
+    # The last requeued message of a segment was read. Only its pages are
+    # dropped: the envelope points into the segment and isn't leased yet, so
+    # the mapping is left to #unmap_cold_segments.
+    private def release_requeued(seg : UInt32, mfile : MFile) : Nil
+      return if segment_in_use?(seg, mfile)
+      mfile.dontneed
+      @offset_index.delete(seg)
     end
 
     def next_segment_id(segment) : UInt32?
@@ -302,11 +318,6 @@ module LavinMQ::AMQP
       @size += 1
       @segment_last_ts[sp.segment] = msg.timestamp
       sp
-    end
-
-    # Streams don't use the inherited @rfile, so unmap unless a consumer is reading it
-    private def unmap_finished_segment(seg : UInt32, mfile : MFile) : Nil
-      mfile.dontneed unless @segment_readers.has_key?(seg)
     end
 
     private def open_new_segment(next_msg_size = 0) : MFile
