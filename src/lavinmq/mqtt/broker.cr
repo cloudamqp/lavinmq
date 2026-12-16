@@ -119,7 +119,7 @@ module LavinMQ
       def subscribe(client, topics) : Array(Protocol::SubAck::ReturnCode)
         session = sessions.declare(client)
         unless session
-          Log.warn { "Rejecting subscribe from client_id=#{client.client_id}, queue limit in vhost '#{@vhost.name}' (#{@vhost.max_queues}) is reached" }
+          Log.debug { "Rejecting subscribe from client_id=#{client.client_id}, it has no session" }
           return topics.map { Protocol::SubAck::ReturnCode::Failure }
         end
         topics.map { |tf| grant(session, tf) }

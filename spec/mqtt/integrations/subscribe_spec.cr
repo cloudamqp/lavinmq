@@ -211,6 +211,19 @@ module MqttSpecs
       end
     end
 
+    it "grants Failure when a queue has the session's name" do
+      with_server do |server|
+        server.vhosts["/"].declare_queue("mqtt.taken", true, false)
+        with_client_io(server) do |io|
+          connect(io, client_id: "taken")
+          ack = subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
+            .should be_a(MQTT::Protocol::SubAck)
+          ack.return_codes.should eq [MQTT::Protocol::SubAck::ReturnCode::Failure]
+          pingpong(io).should be_a(MQTT::Protocol::PingResp)
+        end
+      end
+    end
+
     it "keeps the subscriptions of a persistent session after a restart" do
       with_server do |server|
         with_client_io(server) do |io|

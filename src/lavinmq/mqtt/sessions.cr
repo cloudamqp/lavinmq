@@ -4,6 +4,8 @@ require "../vhost"
 module LavinMQ
   module MQTT
     class Sessions
+      Log = LavinMQ::Log.for "mqtt.sessions"
+
       def initialize(@vhost : VHost)
       end
 
@@ -22,17 +24,26 @@ module LavinMQ
         @vhost.session("#{SESSION_PREFIX}#{client_id}")
       end
 
-      # Returns nil if creating the session would exceed the vhost's max-queues
-      # limit. An existing session is always returned, reusing one consumes no
-      # new resource.
+      # Returns nil if the session can't be created: the vhost's max-queues
+      # limit is reached, or an AMQP queue has the session's name. An existing
+      # session is always returned, reusing one consumes no new resource.
       def declare(client : Client) : Session?
-        self[client.client_id]? || begin
-          return if @vhost.queue_limit_reached?
-          @vhost.declare_queue("#{SESSION_PREFIX}#{client.client_id}", !client.@clean_session, client.@clean_session, AMQP::Table.new({"x-queue-type": "mqtt"}))
-          session = self[client.client_id]
-          session.client = client
-          session
+        if session = self[client.client_id]?
+          return session
         end
+        name = "#{SESSION_PREFIX}#{client.client_id}"
+        if @vhost.queue_exists?(name)
+          Log.warn { "No session for client_id=#{client.client_id}, a queue named '#{name}' exists in vhost '#{@vhost.name}'" }
+          return
+        end
+        if @vhost.queue_limit_reached?
+          Log.warn { "No session for client_id=#{client.client_id}, queue limit in vhost '#{@vhost.name}' (#{@vhost.max_queues}) is reached" }
+          return
+        end
+        @vhost.declare_queue(name, !client.clean_session?, client.clean_session?, AMQP::Table.new({"x-queue-type": "mqtt"}))
+        session = self[client.client_id]? || return
+        session.client = client
+        session
       end
     end
   end
