@@ -544,6 +544,33 @@ describe "Retry Queue" do
       io.to_slice
     end
 
+    {% if flag?(:linux) %}
+      it "reads a segment with readahead when it builds its index" do
+        with_datadir do |dir|
+          store = LavinMQ::AMQP::DelayedQueue::DelayedMessageStore.new(dir, nil)
+          headers = AMQ::Protocol::Table.new({"x-delay" => 1000})
+          props = AMQ::Protocol::Properties.new(headers: headers)
+          # Three messages a segment, so the index only reads three headers of it
+          body = "x" * (LavinMQ::Config.instance.segment_size // 4)
+          5.times { store.push(LavinMQ::Message.new("ex", "rk", body, props)) }
+          first = store.@segments.first_value
+          path = first.path
+          pages = first.size // LibC.sysconf(LibC::SC_PAGESIZE)
+          store.close
+          # It has a meta file and no acks, so only the index reads it
+          evict_from_page_cache(path)
+          cached_pages(path).should be < 4
+          store = LavinMQ::AMQP::DelayedQueue::DelayedMessageStore.new(dir, nil)
+          store.size.should eq 5
+          # Page faults alone would cache the pages of the three headers
+          cached_pages(path).should be > pages // 2
+          # And it's left unmapped, with random access for when it's read
+          store.@segments.first_value.unmapped?.should be_true
+          store.close
+        end
+      end
+    {% end %}
+
     it "loads as failed with a record that can't be decoded, and isn't read or written" do
       with_datadir do |dir|
         File.write(File.join(dir, "msgs.0000000001"), corrupt_segment.call)

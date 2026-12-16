@@ -37,32 +37,37 @@ module LavinMQ::AMQP
         count = 0u32
         bytesize = 0u64
         @segments.each do |seg_id, mfile|
-          mfile.pos = 4
-          loop do
-            pos = mfile.pos.to_u32
-            break if pos == mfile.size
-            if deleted?(seg_id, pos)
-              BytesMessage.skip(mfile)
-              next
+          # Read through in order, like when its messages are counted at load
+          # (see MessageStore#count_messages): with the random access a segment
+          # is mapped with it would be read from disk a page fault at a time
+          with_advice(mfile, MFile::Advice::Sequential) do
+            mfile.pos = 4
+            loop do
+              pos = mfile.pos.to_u32
+              break if pos == mfile.size
+              if deleted?(seg_id, pos)
+                BytesMessage.skip(mfile)
+                next
+              end
+              ts = IO::ByteFormat::SystemEndian.decode(Int64, mfile.to_slice(pos, 8))
+              break if ts.zero? # This means that the rest of the file is zero, so break.
+              msg = BytesMessage.from_bytes(mfile.to_slice + pos)
+              sp = SegmentPosition.make(seg_id, pos, msg)
+              mfile.seek(sp.bytesize, IO::Seek::Current)
+              count += 1
+              bytesize += msg.bytesize
+              requeued.insert(sp, msg.timestamp)
+            rescue ex : IO::EOFError | IndexError
+              @log.warn(exception: ex) { "Corrupt data at segment #{seg_id} pos #{pos}, skipping rest of segment" }
+              break
+            rescue ex : OverflowError | AMQ::Protocol::Error
+              # Like a record the load can't decode, also stored headers with a
+              # field type that isn't known, see MessageStore#produce_metadata.
+              # A segment with a meta file isn't read record by record at load.
+              @log.error { "Could not index segment #{seg_id} at pos #{pos}: #{ex}" }
+              mark_failed
+              return
             end
-            ts = IO::ByteFormat::SystemEndian.decode(Int64, mfile.to_slice(pos, 8))
-            break if ts.zero? # This means that the rest of the file is zero, so break.
-            msg = BytesMessage.from_bytes(mfile.to_slice + pos)
-            sp = SegmentPosition.make(seg_id, pos, msg)
-            mfile.seek(sp.bytesize, IO::Seek::Current)
-            count += 1
-            bytesize += msg.bytesize
-            requeued.insert(sp, msg.timestamp)
-          rescue ex : IO::EOFError | IndexError
-            @log.warn(exception: ex) { "Corrupt data at segment #{seg_id} pos #{pos}, skipping rest of segment" }
-            break
-          rescue ex : OverflowError | AMQ::Protocol::Error
-            # Like a record the load can't decode, also stored headers with a
-            # field type that isn't known, see MessageStore#produce_metadata.
-            # A segment with a meta file isn't read record by record at load.
-            @log.error { "Could not index segment #{seg_id} at pos #{pos}: #{ex}" }
-            mark_failed
-            return
           end
           mfile.unmap
         end
