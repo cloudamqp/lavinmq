@@ -1867,6 +1867,33 @@ describe LavinMQ::AMQP::Queue do
       end
     end
 
+    it "unmaps a queue that is published to but has no consumer, once the stats loop finds it idle" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("idle-published")
+          queue = s.vhosts["/"].queue("idle-published")
+          wfile = queue.@msg_store.@wfile
+          3.times { |i| q.publish_confirm "#{i} #{body}" }
+          wfile.unmapped?.should be_false
+          # The tick that sees the publishes isn't idle, nor the one after it,
+          # whose rate is the first that is zero
+          s.update_stats_rates
+          wfile.unmapped?.should be_false
+          3.times { s.update_stats_rates }
+          wfile.unmapped?.should be_true
+          # Mapped again by a publish, and unmapped again when that is over
+          q.publish_confirm "3 #{body}"
+          wfile.unmapped?.should be_false
+          4.times { s.update_stats_rates }
+          wfile.unmapped?.should be_true
+          4.times do |i|
+            msg = q.get(no_ack: true).should_not be_nil
+            msg.body_io.to_s.should eq "#{i} #{body}"
+          end
+        end
+      end
+    end
+
     it "unmaps the write segment when the last consumer leaves" do
       with_amqp_server do |s|
         with_channel(s) do |ch|

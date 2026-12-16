@@ -469,8 +469,9 @@ module LavinMQ
     # has a lease on stays mapped.
     def unmap_idle_segments : Nil
       return if @closed
-      @segments.each_value &.unmap
-      @acks.each_value &.unmap
+      # Most are unmapped already, and are skipped without taking their lock
+      @segments.each_value { |mfile| mfile.unmap unless mfile.unmapped? }
+      @acks.each_value { |mfile| mfile.unmap unless mfile.unmapped? }
     end
 
     # Whether *mfile* is the segment being read or the one being written.
