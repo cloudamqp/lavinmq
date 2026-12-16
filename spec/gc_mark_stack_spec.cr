@@ -5,6 +5,42 @@ require "../src/stdlib/gc_lavinmq"
 
 {% if flag?(:gc_lavinmq) %}
   module LavinGC
+    describe "block metadata" do
+      it "waits for the allocator to finish before probing or resizing a large object" do
+        ptr = GC.malloc(8192)
+        inside = (ptr.as(UInt8*) + 4096).as(Void*)
+        {-> { GC.is_heap_ptr(inside) }, -> { GC.realloc(ptr, 9000) == ptr }}.each do |operation|
+          ready = Atomic(Bool).new(false)
+          go = Atomic(Bool).new(false)
+          finished = Atomic(Bool).new(false)
+          thread = Thread.new("gc-spec-metadata") do
+            ready.set(true)
+            until go.swap(false)
+              Thread.yield
+            end
+            finished.set(operation.call)
+          end
+          until ready.get
+            Thread.yield
+          end
+          lock
+          begin
+            go.set(true)
+            while go.get
+              Thread.yield
+            end
+            100.times { Thread.yield }
+            premature = finished.get
+          ensure
+            unlock
+          end
+          thread.join
+          premature.should be_false
+          finished.get.should be_true
+        end
+      end
+    end
+
     describe "releasing free pages" do
       it "splits even an exact PMD at the last page for MADV_DONTNEED" do
         {4096_u64, 16384_u64, 65536_u64}.each do |page|
@@ -41,8 +77,12 @@ require "../src/stdlib/gc_lavinmq"
       it "distinguishes freed heap addresses from link storage outside the heap" do
         ptr = GC.malloc(8192)
         GC.free(ptr)
-        marked?(ptr.address).should be_false
-        marked?(pointerof(ptr).address).should be_true
+        lock
+        freed = marked?(ptr.address)
+        outside = marked?(pointerof(ptr).address)
+        unlock
+        freed.should be_false
+        outside.should be_true
       end
     end
 
