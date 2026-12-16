@@ -75,6 +75,8 @@ class MFile < IO
   @leases = Atomic(Int32).new(0)
   @close_requested = Atomic(Bool).new(false)
   @mapped_flag : MappedFlag?
+  # Set by every read and write, see #used?
+  @used = Atomic(Bool).new(false)
   @@mmap_count = Atomic(Int64).new(0)
 
   def self.mmap_count : Int64
@@ -201,6 +203,12 @@ class MFile < IO
       @unmapped.set(true, :release)
       true
     end
+  end
+
+  # Whether the file was read or written since this was last called. For the
+  # owner of many files to tell the ones in use from those it can unmap.
+  def used? : Bool
+    @used.get(:relaxed) && @used.swap(false, :relaxed)
   end
 
   # Maps the file if #unmap released its mapping, as the next read or write
@@ -521,5 +529,7 @@ class MFile < IO
   private def ensure_mapped : Nil
     raise IO::Error.new "Closed mfile" if closed?
     remap if unmapped?
+    # Only written when it changes, this is on the path of every read and write
+    @used.set(true, :relaxed) unless @used.get(:relaxed)
   end
 end

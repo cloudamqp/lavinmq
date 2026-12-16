@@ -529,15 +529,25 @@ module LavinMQ
       mfile.unmap unless mfile.unmapped? || segment_in_use?(seg, mfile)
     end
 
-    # Unmaps every cold segment that is mapped: the one the reader or the
-    # writer just left, one a requeued or redelivered message was read from
-    # since, or one a delivery had a lease on the last time.
+    # Unmaps the cold segments that are mapped: *left*, the one the reader or
+    # the writer just left, and the ones a message was read from, or a
+    # delivery had a lease on, before the previous call but not since.
+    # One that was read since the previous call stays mapped: messages are
+    # still being read from it, like requeued ones or the delayed messages of
+    # a delayed exchange, which are read in the order they expire from all
+    # its segments. Unmapping those each time would map them again right
+    # away, with a page fault for every message read after it.
     # Goes through all the segments, so it's not called per message but when
-    # the reader or the writer moves to a new segment and when the queue
-    # idles. A message read from a cold segment therefore doesn't cost an
-    # unmap each.
-    private def unmap_cold_segments : Nil
-      @segments.each { |seg, mfile| unmap_cold_segment(seg, mfile) }
+    # the reader or the writer moves to a new segment. A message read from a
+    # cold segment therefore doesn't cost an unmap each.
+    private def unmap_cold_segments(left : MFile) : Nil
+      @segments.each do |seg, mfile|
+        next if mfile.unmapped? || segment_in_use?(seg, mfile)
+        # used? is asked of every mapped cold segment, so that it tells what
+        # was read since this call
+        used = mfile.used?
+        mfile.unmap if mfile == left || !used
+      end
     end
 
     def empty?
@@ -602,12 +612,13 @@ module LavinMQ
         if id != @wfile_id && read_fast?(@rfile, @rfile_since)
           rfile.advise(MFile::Advice::Sequential)
         end
+        left = @rfile
         @rfile_id = id
         @rfile = rfile
         @rfile_since = RoughTime.instant
         # What was read from the segment the reader left is unacked or acked,
         # and only read again if it's requeued or redelivered
-        unmap_cold_segments
+        unmap_cold_segments(left)
         @log.debug { "select_next_read_segment: #{prev_id} -> #{id}, segments=#{@segments.keys}" }
         rfile
       else
@@ -724,7 +735,7 @@ module LavinMQ
       @wfile = @segments[next_id] = wfile
       # The finished segment isn't read until the reader gets to it. Its
       # last append is replicated and it's synced through its descriptor.
-      unmap_cold_segments
+      unmap_cold_segments(finished)
       # Still mapped if it's being read: without the readahead it was written with
       finished.advise(MFile::Advice::Random) unless @synced_writes || finished.unmapped?
       delete_unused_segments

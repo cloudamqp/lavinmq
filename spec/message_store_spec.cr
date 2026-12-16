@@ -400,6 +400,28 @@ describe LavinMQ::MessageStore do
       end
     end
 
+    it "keeps a cold segment mapped while messages are read from it between rollovers" do
+      with_datadir do |dir|
+        store = LavinMQ::MessageStore.new(dir, nil)
+        3.times { |i| store.push(large_message.call('a' + i)) }
+        first = store.@segments.first_value
+        sp = store.shift?.should_not(be_nil).segment_position
+        store.shift?.should_not be_nil
+        first.unmapped?.should be_true
+        2.times do |i|
+          String.new(store[sp].body)[0].should eq 'a'
+          first.unmapped?.should be_false
+          # A rollover, which unmaps the cold segments that weren't read since the last one
+          store.push(large_message.call('d' + i))
+          first.unmapped?.should be_false
+        end
+        store.push(large_message.call('f'))
+        first.unmapped?.should be_true
+        String.new(store[sp].body)[0].should eq 'a'
+        store.close
+      end
+    end
+
     it "keeps a requeued message whose segment can't be mapped" do
       with_datadir do |dir|
         store = LavinMQ::MessageStore.new(dir, nil)
