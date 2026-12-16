@@ -265,7 +265,9 @@ describe LavinMQ::Etcd, tags: "etcd" do
       current = etcd.election_campaign(key, "node-b", etcd.lease_grant(10).id)
       etcd.lease_grant(10, id)
       spawn { etcd.election_campaign(key, "node-a", id) rescue nil }
-      sleep 0.5.seconds
+      until etcd.get(old.key) # the same lease id has its campaign key again
+        sleep 10.milliseconds
+      end
       etcd.put_if_election_leader("#{key}/isr", "1,2", current)
 
       expect_raises(LavinMQ::Etcd::StaleLeadership) do
