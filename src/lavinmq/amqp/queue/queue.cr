@@ -1698,13 +1698,15 @@ module LavinMQ::AMQP
       elsif now_empty
         # Check if fiber needs to restart for message expiration
         ensure_expire_fiber
-        release_idle_memory
+        # The segments stay mapped: the next consumer may be about to arrive,
+        # and the stats loop unmaps them if the queue idles (see QueueStats)
       end
     end
 
     # Called when nothing is expected to read the queue soon: a consumer's
-    # deliver loop idled out on the empty queue, the last consumer left, or
-    # the stats loop found the queue idle (see QueueStats).
+    # deliver loop idled out on the empty queue, or the stats loop found the
+    # queue idle (see QueueStats). Not when the last consumer leaves: mapping
+    # the files again for each consumer slows down consumers that come and go.
     # Not per message: a caught-up consumer empties the queue on every take.
     def release_idle_memory : Nil
       @msg_store_lock.synchronize do

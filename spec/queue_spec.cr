@@ -1894,7 +1894,7 @@ describe LavinMQ::AMQP::Queue do
       end
     end
 
-    it "unmaps the write segment when the last consumer leaves" do
+    it "keeps the segments mapped when the last consumer leaves, for the stats loop to unmap" do
       with_amqp_server do |s|
         with_channel(s) do |ch|
           q = ch.queue("idle-pages-left")
@@ -1911,7 +1911,10 @@ describe LavinMQ::AMQP::Queue do
           wait_for { acked.get == 50 }
           wfile.unmapped?.should be_false
           q.unsubscribe(tag)
-          should_eventually(be_true) { wfile.unmapped? }
+          should_eventually(be_true) { queue.consumers_empty? }
+          wfile.unmapped?.should be_false
+          4.times { s.update_stats_rates }
+          wfile.unmapped?.should be_true
           # The backlog is still readable, the segment is mapped again
           (51...100).each do |i|
             msg = q.get(no_ack: true).should_not be_nil
@@ -1934,7 +1937,8 @@ describe LavinMQ::AMQP::Queue do
           should_eventually(eq 0) { s.vhosts["/"].queue("idle-pages-prio").message_count }
           wfiles.each(&.unmapped?.should(be_false))
           q.unsubscribe(tag)
-          should_eventually(be_true) { wfiles.all?(&.unmapped?) }
+          4.times { s.update_stats_rates }
+          wfiles.each(&.unmapped?.should(be_true))
         end
       end
     end
