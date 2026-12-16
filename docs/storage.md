@@ -22,7 +22,7 @@ An unmapped segment is mapped again when a message is read from it, for example 
 
 Streams release a segment as soon as its last reader leaves, for example when a consumer advances to another segment or is cancelled. Unmapping does not delete the segment or its messages; a later reader can load them again from disk. This keeps memory usage during a stream replay from accumulating across all the segments already read.
 
-The segments of non-durable queues are the exception. Their files are unlinked when they are created and can't be opened again, so they stay mapped and only have their resident pages released.
+Every segment and acknowledgment file keeps a file descriptor open, mapped or not. An unmapped segment is mapped again from it, which also works for the segments of non-durable queues, whose files are unlinked when they are created. A queue therefore uses one file descriptor for each of its segments, about one per `segment_size` of messages it holds, so the file descriptor limit has to allow for the size of the queues as well as for the number of connections.
 
 ### Read Ahead
 

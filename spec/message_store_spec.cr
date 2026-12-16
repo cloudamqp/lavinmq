@@ -478,18 +478,19 @@ describe LavinMQ::MessageStore do
       end
     end
 
-    it "keeps the segments of a non-durable store mapped, they can't be opened again" do
+    it "unmaps the segments of a non-durable store too, whose files are unlinked" do
       with_datadir do |dir|
         store = LavinMQ::MessageStore.new(dir, nil, durable: false)
         3.times { |i| store.push(large_message.call('a' + i)) }
-        store.@segments.values.map(&.unmapped?).should eq [false, false, false]
+        store.@segments.values.map(&.unmapped?).should eq [false, true, false]
         sp = store.shift?.should_not(be_nil).segment_position
         store.shift?.should_not be_nil
-        store.release_idle_pages
-        store.@segments.values.map(&.unmapped?).should eq [false, false, false]
-        store.@cold_mapped.should be_empty
+        store.@segments.values.map(&.unmapped?).should eq [true, false, false]
         store.requeue(sp)
         String.new(store.shift?.should_not(be_nil).message.body)[0].should eq 'a'
+        store.release_idle_pages
+        store.@segments.values.map(&.unmapped?).should eq [true, false, false]
+        String.new(store.shift?.should_not(be_nil).message.body)[0].should eq 'c'
         store.close
       end
     end

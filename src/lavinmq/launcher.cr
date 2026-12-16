@@ -41,7 +41,7 @@ module LavinMQ
       Log.info { "FD limit: #{fd_limit}" }
       if fd_limit < 1025
         Log.warn { "The file descriptor limit is very low, consider raising it." }
-        Log.warn { "You need one for each connection and two for each durable queue, and some more." }
+        Log.warn { "You need one for each connection and one for each message segment (#{@config.segment_size.humanize_bytes} of messages) and ack file of a queue, and some more." }
       end
       Dir.mkdir_p @config.data_dir
       acquire_data_dir_lock if @config.data_dir_lock?

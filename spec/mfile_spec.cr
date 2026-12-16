@@ -133,14 +133,36 @@ describe MFile do
       end
     end
 
-    it "keeps the mapping of a deleted file, which couldn't be opened again" do
+    it "maps a deleted file again, from its file descriptor" do
       path = File.tempname("mfile_spec")
       mfile = MFile.new(path, 4096)
       mfile.write "hello".to_slice
       mfile.delete
-      mfile.unmap.should be_false
+      mfile.unmap.should be_true
+      mfile.fsync # nothing to persist
+      mfile.unmapped?.should be_true
       String.new(mfile.to_slice).should eq "hello"
+      mfile.write " world".to_slice
+      mfile.unmap.should be_true
+      String.new(mfile.to_slice).should eq "hello world"
       mfile.close
+    end
+
+    it "maps a renamed file again" do
+      path = File.tempname("mfile_spec")
+      renamed = "#{path}.renamed"
+      begin
+        mfile = MFile.new(path, 4096)
+        mfile.write "hello".to_slice
+        mfile.unmap.should be_true
+        mfile.rename(renamed)
+        String.new(mfile.to_slice).should eq "hello"
+        mfile.close
+        File.read(renamed).should eq "hello"
+      ensure
+        File.delete?(path)
+        File.delete?(renamed) if renamed
+      end
     end
 
     it "doesn't unmap a closed file" do
@@ -154,35 +176,37 @@ describe MFile do
       end
     end
 
-    it "raises instead of recreating a file that was removed while unmapped" do
-      path = File.tempname("mfile_spec")
-      begin
-        mfile = MFile.new(path, 4096)
-        mfile.write "hello".to_slice
-        mfile.unmap.should be_true
-        File.delete(path)
-        expect_raises(File::NotFoundError) { mfile.to_slice }
-        File.exists?(path).should be_false
-        mfile.close
-      ensure
-        File.delete?(path)
+    {% if flag?(:linux) %}
+      it "holds one file descriptor until it's closed, mapped or not" do
+        path = File.tempname("mfile_spec")
+        # Descriptors of this process that are open on the file
+        open_fds = -> do
+          Dir.children("/proc/self/fd").count do |fd|
+            File.readlink("/proc/self/fd/#{fd}") == path
+          rescue File::Error
+            false # closed since it was listed
+          end
+        end
+        begin
+          mfile = MFile.new(path, 4096)
+          open_fds.call.should eq 1
+          mfile.unmap.should be_true
+          mfile.to_slice
+          open_fds.call.should eq 1
+          mfile.lease
+          mfile.close
+          open_fds.call.should eq 1
+          mfile.release_lease
+          open_fds.call.should eq 0
+          # A file that can't be mapped doesn't leave its descriptor open
+          File.write(path, "")
+          expect_raises(RuntimeError, /mmap/) { MFile.new(path) }
+          open_fds.call.should eq 0
+        ensure
+          File.delete?(path)
+        end
       end
-    end
-
-    it "raises instead of mapping a file that was cut short while unmapped" do
-      path = File.tempname("mfile_spec")
-      begin
-        mfile = MFile.new(path, 8192)
-        mfile.write "hello".to_slice
-        mfile.unmap.should be_true
-        File.open(path, "r+", &.truncate(4096))
-        expect_raises(IO::Error, /Can't map/) { mfile.to_slice }
-        mfile.mapped?.should be_false
-        mfile.close
-      ensure
-        File.delete?(path)
-      end
-    end
+    {% end %}
 
     it "truncates to its size when closed while unmapped" do
       path = File.tempname("mfile_spec")

@@ -502,9 +502,7 @@ module LavinMQ
     # space and the entry in the kernel's map count (vm.max_map_count) that a
     # long queue otherwise holds for each of its segments. The next read maps
     # it again (see MFile#unmap). A segment a delivery has a lease on stays
-    # mapped and is tried again by #unmap_cold_segments. The segments of a
-    # non-durable store are unlinked when created and can't be mapped again,
-    # so they only have their pages dropped.
+    # mapped and is tried again by #unmap_cold_segments.
     private def unmap_cold_segment(seg : UInt32, mfile : MFile) : Nil
       return if mfile.closed? || segment_in_use?(seg, mfile)
       if mfile.unmap
@@ -514,7 +512,7 @@ module LavinMQ
         return
       end
       mfile.dontneed
-      @cold_mapped << seg unless mfile.deleted? || @cold_mapped.includes?(seg)
+      @cold_mapped << seg unless @cold_mapped.includes?(seg)
     end
 
     # Unmaps the cold segments that are still or again mapped. Not per
@@ -526,7 +524,7 @@ module LavinMQ
       @cold_mapped.reject! do |seg|
         mfile = @segments[seg]? || next true
         next true if mfile.closed? || segment_in_use?(seg, mfile)
-        next mfile.deleted? unless mfile.unmap
+        next false unless mfile.unmap
         mfile.advise(MFile::Advice::Random)
         true
       end

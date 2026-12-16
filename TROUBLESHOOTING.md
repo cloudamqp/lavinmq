@@ -215,7 +215,7 @@ ps -o pid,rss,vsz -p $(pgrep lavinmq)
 
 ### File Descriptors
 
-LavinMQ uses file descriptors for client connections and temporarily during queue operations. High churn can cause FD exhaustion.
+LavinMQ uses a file descriptor for each client connection and for each message segment and acknowledgment file of its queues and streams: one per 8 MiB (`segment_size`) of messages a queue holds. Long queues, many queues and many connections add up, and high churn can cause FD exhaustion.
 
 ```sh
 # Check FD limit and current usage (Linux)
@@ -229,7 +229,7 @@ sudo lsof -p $(pgrep lavinmq) | wc -l
 
 ### Memory Map Areas (Linux)
 
-LavinMQ uses memory-mapped files for message storage (1 mmap per connection + 1 per message segment in use: the segment a queue writes to and the one it reads from, plus its acknowledgment files; non-durable queues keep all their segments mapped). With many connections or queues, you can hit the OS limit (~65k default).
+LavinMQ uses memory-mapped files for message storage (1 mmap per connection + 1 per message segment in use: the segment a queue writes to and the one it reads from, plus its acknowledgment files). With many connections or queues, you can hit the OS limit (~65k default).
 
 ```sh
 # Check current limit
