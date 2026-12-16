@@ -1830,10 +1830,8 @@ describe LavinMQ::AMQP::Queue do
   describe "Idle segments" do
     body = "x" * 1024
 
-    it "unmaps the write segment when a consumer's deliver loop idles out on the empty queue" do
-      config = LavinMQ::Config.new
-      config.deliver_loop_idle_timeout = 500.milliseconds
-      with_amqp_server(config: config) do |s|
+    it "unmaps a queue whose consumer waits on the empty queue, once the stats loop finds it idle" do
+      with_amqp_server do |s|
         with_channel(s) do |ch|
           q = ch.queue("idle-pages")
           wfile = s.vhosts["/"].queue("idle-pages").@msg_store.@wfile
@@ -1842,7 +1840,8 @@ describe LavinMQ::AMQP::Queue do
           100.times { q.publish body }
           100.times { msgs.receive }
           wfile.unmapped?.should be_false
-          should_eventually(be_true) { wfile.unmapped? }
+          4.times { s.update_stats_rates }
+          wfile.unmapped?.should be_true
           # Mapped again by the next publish
           q.publish body
           msgs.receive

@@ -1703,10 +1703,10 @@ module LavinMQ::AMQP
       end
     end
 
-    # Called when nothing is expected to read the queue soon: a consumer's
-    # deliver loop idled out on the empty queue, or the stats loop found the
-    # queue idle (see QueueStats). Not when the last consumer leaves: mapping
-    # the files again for each consumer slows down consumers that come and go.
+    # Called when nothing is expected to use the queue soon: when it's loaded,
+    # and when the stats loop finds it idle (see QueueStats), with or without
+    # consumers. Not when the last consumer leaves: mapping the files again
+    # for each consumer slows down consumers that come and go.
     # Not per message: a caught-up consumer empties the queue on every take.
     def release_idle_memory : Nil
       @msg_store_lock.synchronize do
