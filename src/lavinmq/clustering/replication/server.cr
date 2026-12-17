@@ -382,6 +382,8 @@ module LavinMQ
       ensure
         remove_follower_address(address) if authenticated && address
         follower.try &.close
+        # No follower closed it if it was disconnected before there was one
+        socket.close
       end
 
       private def add_follower(follower : Follower) : Bool

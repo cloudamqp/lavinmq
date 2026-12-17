@@ -412,6 +412,27 @@ describe LavinMQ::Clustering::Replication::Server do
     end
   end
 
+  it "closes a socket that was reset before it's served" do
+    with_datadir do |data_dir|
+      config = LavinMQ::Config.new
+      config.data_dir = data_dir
+      server = LavinMQ::Clustering::Replication::Server.new(config, NullCoordinator.new, 0)
+      listener = TCPServer.new("127.0.0.1", 0)
+      io = TCPSocket.new("127.0.0.1", listener.local_address.port)
+      socket = listener.accept
+      io.linger = 0 # reset on close, the socket has no remote address after it
+      io.close
+      socket.read_timeout = 5.seconds
+      expect_raises(IO::Error) { socket.read_byte }
+      server.accept(socket)
+      wait_for { socket.closed? }
+    ensure
+      socket.try &.close
+      listener.try &.close
+      server.try &.close
+    end
+  end
+
   it "doesn't add a follower that finishes its handshake once fenced" do
     with_datadir do |data_dir|
       config = LavinMQ::Config.new
