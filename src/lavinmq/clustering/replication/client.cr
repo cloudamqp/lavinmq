@@ -845,9 +845,9 @@ module LavinMQ
         raise Error.new("Unsupported replication protocol: #{String.new(header).inspect}") if version >= @protocol_version
         # False in a cluster without older nodes, where an older "leader"
         # would be someone trying to get the password in clear text
+        # It won't change by itself, so not an IO::Error: those are retried every second
         unless downgrade_allowed?
-          Log.error { "Leader only supports replication protocol version #{version}, refusing to send it the password" }
-          raise IO::Error.new("Replication protocol version mismatch")
+          raise Error.new("Leader only supports replication protocol version #{version}, refusing to send it the password")
         end
         Log.warn { "Leader only supports replication protocol version #{version}, reconnecting with it" }
         @protocol_version = version
