@@ -79,8 +79,11 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
       in Raft::Node::Follow
         handle_follow_errors { follow(role, service) }
       in Raft::Node::NoLeader
+        # Often only missed heartbeats: keep replicating from the last leader
+        # and the client connections already forwarded to it, until another
+        # leader is known. New connections wait.
         Log.warn { "No leader available" } if @replication_client.get
-        stop_following(service)
+        service.hold
         SystemD.notify_status("Waiting for a leader")
       end
       next if @node.role != role
@@ -95,12 +98,13 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
 
   private def follow(role : Raft::Node::Follow, service : BrokerService) : Nil
     uri = role.uri
-    if client = @replication_client.get
-      return if client.follows?(uri)
-      stop_following(service)
-    end
     raise Error.new("Another node in the cluster is advertising the same URI") if same_node?(uri, @advertised_uri)
     leader = Replication::Client::Leader.parse(URI.parse(uri))
+    if client = @replication_client.get
+      # The same leader again after a time without one, still replicating
+      return service.forward(leader) if client.follows?(uri)
+      stop_following(service)
+    end
     Log.info { "Leader: #{uri}" }
     # Raft clusters have no older nodes, so forbid downgrade to plaintext password
     spawn_replication_client(service, uri, leader, password, downgrade_allowed: false)
