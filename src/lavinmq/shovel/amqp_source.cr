@@ -283,6 +283,8 @@ module LavinMQ
         ch = @ch || raise "Not started"
         exclusive = !@args["x-stream-offset"]? # consumers for streams can not be exclusive
         return if @delete_after.queue_length? && q[:message_count].zero?
+        cancelled_by_broker = Atomic(Bool).new(false)
+        ch.on_cancel { cancelled_by_broker.set(true) }
         ch.basic_consume(q[:queue_name],
           no_ack: @ack_mode.no_ack?,
           exclusive: exclusive,
@@ -298,6 +300,7 @@ module LavinMQ
           # complete once its last message has been delivered.
           finish(ch) if @ack_mode.no_ack? && @delete_after.queue_length? && msg.delivery_tag == q[:message_count]
         end
+        raise "Consumer cancelled by the source broker" if cancelled_by_broker.get
       rescue e
         Log.warn { "name=#{@name} #{e.message}" }
         stop

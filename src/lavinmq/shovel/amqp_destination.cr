@@ -44,6 +44,8 @@ module LavinMQ
             @ch = ch = conn.channel
             ch.queue_declare(q, passive: false)
           end
+        elsif x = @exchange
+          ch.exchange_declare(x, "", passive: true)
         end
       end
 
