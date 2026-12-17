@@ -658,6 +658,19 @@ describe Raft::Core, "leadership transfer" do
     sim.leader.should_not(be_nil).id.should eq target
   end
 
+  it "holds membership changes back while the target campaigns" do
+    sim = SimCluster.new(3)
+    old = sim.elect(Set{1, 2, 3})
+    target = sim.cores.keys.reverse!.find! { |id| id != old.id }
+    sim.join(4)
+    old.transfer_leadership(target).should be_nil
+    # Appended after TimeoutNow, the target would campaign with a log that's
+    # behind, and a voter that had the entry would refuse it
+    sim.change(old, Raft::MembershipChange::AddLearner, 4).should eq Raft::MembershipError::Pending
+    sim.advance(50.milliseconds)
+    sim.leader.should_not(be_nil).id.should eq target
+  end
+
   it "says why a transfer can't be done, without doing anything" do
     sim = SimCluster.new(3)
     sim.run_until { sim.leader.try &.serving_leader? }
