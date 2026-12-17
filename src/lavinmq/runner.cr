@@ -25,7 +25,7 @@ module LavinMQ
       "Requires the builtin clustering backend"
     end
 
-    def join_cluster(address : String, learner : Bool, timeout : Time::Span) : String?
+    def join_cluster(address : String, timeout : Time::Span) : String?
       "Requires the builtin clustering backend"
     end
 

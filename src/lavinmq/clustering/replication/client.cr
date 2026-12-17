@@ -126,15 +126,6 @@ module LavinMQ
         @checksums.restore
       end
 
-      @connected = Atomic(Bool).new(false)
-
-      # Whether the leader's replication server has let this node in. A
-      # leader accepts followers once its broker has started, so it serves
-      # then.
-      def connected? : Bool
-        @connected.get
-      end
-
       property? downgrade_allowed = true
 
       def inspect(io : IO)
@@ -179,7 +170,6 @@ module LavinMQ
           Log.info { "Streaming changes" }
           stream_changes(socket, lz4)
         rescue ex : IO::Error | Error
-          @connected.set(false)
           lz4.try &.close
           socket.try &.close
           break if @closed
@@ -232,7 +222,6 @@ module LavinMQ
         Log.info { "Connected" }
         authenticate(socket)
         Log.info { "Authenticated" }
-        @connected.set(true)
         set_socket_opts(socket)
         full_sync(socket, lz4)
       end

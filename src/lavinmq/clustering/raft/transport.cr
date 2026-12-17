@@ -33,8 +33,7 @@ module LavinMQ::Clustering::Raft
   # Each peer sends Raft messages over its own outbound connection. Joins use
   # separate connections on the same port.
   # Both peers authenticate their IDs and nonces with the cluster password. The
-  # client also signs its address. An outstanding local nonce identifies a
-  # self-connection.
+  # client also signs its address.
   # Allow one address per ID until all old connections close. Keepalive
   # eventually releases a dead peer's address.
   class TCPTransport
@@ -65,8 +64,6 @@ module LavinMQ::Clustering::Raft
     # Serialize claims and notifications to preserve event order. Holding @lock
     # across the callback could deadlock the event loop when it sends.
     @claim_lock = Mutex.new
-    # Nonces of the inbound handshakes in progress, see #authenticate_client
-    @issued_nonces = Set(Bytes).new
     @server : TCPServer? = nil
     @closed = Atomic(Bool).new(false)
 
@@ -137,8 +134,6 @@ module LavinMQ::Clustering::Raft
       ensure
         socket.close rescue nil
       end
-    rescue SelfConnection
-      @id
     rescue ex : IO::Error | Socket::Error | AuthError | ArgumentError
       Log.warn { "Could not reach #{address}: #{ex.message}" }
       nil
@@ -168,7 +163,6 @@ module LavinMQ::Clustering::Raft
 
     private def outbound_loop(peer : String, ch : Channel(Message)) : Nil
       backoff = 50.milliseconds
-      reported_self = false
       until @closed.get || ch.closed?
         connected = false
         begin
@@ -192,28 +186,18 @@ module LavinMQ::Clustering::Raft
           ensure
             socket.close rescue nil
           end
-        rescue ex : IO::Error | Socket::Error | AuthError | ArgumentError | SelfConnection
+        rescue ex : IO::Error | Socket::Error | AuthError | ArgumentError
           return if @closed.get || ch.closed?
-          reported_self = connection_failed(peer, ex, reported_self)
+          if ex.is_a?(AuthError)
+            Log.warn { "Connection to #{peer} refused: #{ex.message}" }
+          else
+            Log.debug { "Connection to #{peer} failed: #{ex.message}" }
+          end
           drain(ch)
           backoff = connected ? 50.milliseconds : Math.min(backoff * 2, 1.second)
           sleep backoff
         end
       end
-    end
-
-    # Log a loopback connection only once per outbound loop.
-    private def connection_failed(peer : String, ex : Exception, reported_self : Bool) : Bool
-      case ex
-      when SelfConnection
-        Log.info { "#{peer} is this node (#{@address}), not connecting to it" } unless reported_self
-        return true
-      when AuthError
-        Log.warn { "Connection to #{peer} refused: #{ex.message}" }
-      else
-        Log.debug { "Connection to #{peer} failed: #{ex.message}" }
-      end
-      reported_self
     end
 
     # The peer sends nothing after authentication. Read to detect restarts
@@ -343,13 +327,8 @@ module LavinMQ::Clustering::Raft
     private def authenticate_server(socket : IO, magic : Bytes) : Tuple(Int32, String)?
       raise AuthError.new("Bad protocol header") unless magic == MAGIC || magic == JOIN_MAGIC
       nonce = Random::Secure.random_bytes(NONCE_SIZE)
-      @lock.synchronize { @issued_nonces << nonce }
-      begin
-        socket.write nonce
-        verify_client(socket, nonce, magic)
-      ensure
-        @lock.synchronize { @issued_nonces.delete(nonce) }
-      end
+      socket.write nonce
+      verify_client(socket, nonce, magic)
     end
 
     private def verify_client(socket : IO, nonce : Bytes, magic : Bytes) : Tuple(Int32, String)?
@@ -410,9 +389,6 @@ module LavinMQ::Clustering::Raft
       socket.flush
       nonce = Bytes.new(NONCE_SIZE)
       socket.read_fully(nonce)
-      # Our own challenge: this connection reached ourselves. Hang up before
-      # answering it, the server side just sees the connection close.
-      raise SelfConnection.new if @lock.synchronize { @issued_nonces.includes?(nonce) }
       client_nonce = Random::Secure.random_bytes(NONCE_SIZE)
       socket.write_byte action.value if action
       socket.write client_nonce
@@ -497,8 +473,5 @@ module LavinMQ::Clustering::Raft
     end
 
     class AuthError < Exception; end
-
-    # The peer address leads to this node itself
-    class SelfConnection < Exception; end
   end
 end

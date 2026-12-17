@@ -39,16 +39,14 @@ module LavinMQ::Clustering::Raft
       member == id || (match_index[member]? || 0i64) >= last_index
     end
 
-    # Only leaders report peer progress. In local responses, `leader_serving`
-    # distinguishes election from observed service.
-    def to_json(json : JSON::Builder, leader_serving : Bool? = nil) : Nil
+    # Only leaders report peer progress.
+    def to_json(json : JSON::Builder, *, local : Bool = false) : Nil
       leading = role.leader?
       json.object do
         json.field "leader", leader.try { |l| address_of(l) || l.to_s(36) }
         json.field "term", term
-        if !leading || !leader_serving.nil?
+        if !leading || local
           json.field "local", true
-          json.field "leader_serving", leader_serving || false
           json.field "node", address
           json.field "role", role.to_s.downcase
           json.field "leader_heard_ago_ms", leader_heard_ago.try(&.total_milliseconds.to_i64)
@@ -77,54 +75,6 @@ module LavinMQ::Clustering::Raft
     end
   end
 
-  # Prometheus metrics. Leader contact is zero on the leader and nil before
-  # first contact. Save buckets are noncumulative with a final overflow bucket.
-  record Metrics, leader : Int32?, is_leader : Bool, term : Int64, leader_changes : UInt64,
-    leader_contact : Time::Span?, proposals_pending : Int64, peers : Hash(Int32, Bool),
-    isr_size : Int32?, save_buckets : Array(UInt64), save_count : UInt64, save_sum : Float64 do
-    # To a HTTP::PrometheusWriter
-    def write(writer) : Nil
-      writer.write({name: "clustering_has_leader", value: leader ? 1 : 0, type: "gauge",
-                    help: "Whether this node knows of a leader"})
-      writer.write({name: "clustering_is_leader", value: is_leader ? 1 : 0, type: "gauge",
-                    help: "Whether this node is the leader"})
-      writer.write({name: "clustering_leader_changes_seen_total", value: leader_changes, type: "counter",
-                    help: "Number of leader changes this node has seen"})
-      writer.write({name: "clustering_term", value: term, type: "gauge",
-                    help: "Current election term"})
-      if contact = leader_contact
-        writer.write({name: "clustering_leader_last_contact_seconds", value: contact.total_seconds, type: "gauge",
-                      help: "Time since this node last heard from the leader, 0 on the leader"})
-      end
-      writer.write({name: "clustering_proposals_pending", value: proposals_pending, type: "gauge",
-                    help: "ISR and membership changes proposed by this leader and not yet committed"})
-      if size = isr_size
-        writer.write({name: "clustering_isr_size", value: size, type: "gauge",
-                      help: "Number of nodes in the committed in-sync replica set"})
-      end
-      unless peers.empty?
-        writer.write_header("clustering_peer_connected", "gauge", "Whether this node is connected to a cluster member")
-        peers.each do |id, connected|
-          writer.write_value("clustering_peer_connected", connected ? 1 : 0, {"peer" => id.to_s(36)})
-        end
-      end
-      write_save_histogram(writer)
-    end
-
-    private def write_save_histogram(writer) : Nil
-      name = "clustering_storage_save_duration_seconds"
-      writer.write_header(name, "histogram", "Time to persist the election state (term, vote and log) to disk")
-      cumulative = 0_u64
-      Node::SAVE_BUCKETS.each_with_index do |le, i|
-        cumulative += save_buckets[i]
-        writer.write_value("#{name}_bucket", cumulative, {"le" => le.to_s})
-      end
-      writer.write_value("#{name}_bucket", save_count, {"le" => "+Inf"})
-      writer.write({name: "#{name}_sum", value: save_sum})
-      writer.write({name: "#{name}_count", value: save_count})
-    end
-  end
-
   # One event loop owns Core and ticks it on events and deadlines. Persist dirty
   # state before sending the corresponding messages.
   class Node
@@ -146,18 +96,13 @@ module LavinMQ::Clustering::Raft
     getter role_changed = Channel(Nil).new(1)
 
     EVENT_QUEUE_SIZE = 256
-    # Upper bounds, in seconds, of the storage save (fsync) histogram
-    SAVE_BUCKETS = {0.001, 0.002, 0.004, 0.008, 0.016, 0.032, 0.064, 0.128, 0.256, 0.512, 1.024, 2.048, 4.096, 8.192}
 
-    @saves = Channel(HardState).new
-    @saved = Channel(Float64 | Exception).new(1)
-    @durable_term : Int64
     @events = Channel(Event).new(EVENT_QUEUE_SIZE)
     @pending = Array(Pending).new
     # Proposals held back while leadership is being transferred
     @deferred = Array(DeferredProposal).new
     # Closed on step-down so ISR callers and leadership watchers wake immediately,
-    # even when the event queue is full or disk is stuck.
+    # even when the event queue is full.
     @leadership_lost : Channel(Nil)? = nil
     @leadership_term = 0i64
     @role : BrokerRole
@@ -165,7 +110,7 @@ module LavinMQ::Clustering::Raft
     @last_published_leader_uri : String? = nil
     @member_removed : (Int32 -> Nil)? = nil
     # Guards @core (only during non-blocking steps, never across select or disk I/O),
-    # @role, @leadership_lost, @member_removed, and save metrics.
+    # @role, @leadership_lost, and @member_removed.
     @core_lock = Mutex.new
     @stopped = Channel(Nil).new
     @transport : TCPTransport? = nil
@@ -175,12 +120,6 @@ module LavinMQ::Clustering::Raft
     @election_timeout : Time::Span
     @heartbeat_interval : Time::Span
     @id : Int32
-    # Metrics count re-election in a new term as a leader change.
-    @last_leader : Tuple(Int32, Int64)? = nil
-    @leader_changes = 0_u64
-    @save_buckets = Array(UInt64).new(SAVE_BUCKETS.size + 1, 0_u64)
-    @save_count = 0_u64
-    @save_sum = 0.0
 
     # Isolate Raft from busy broker threads so heartbeats meet election
     # deadlines. Execution contexts cannot be stopped, so nodes in the same
@@ -196,7 +135,6 @@ module LavinMQ::Clustering::Raft
     # for replication.
     def initialize(@storage : Storage, *, state : HardState, @address : String, uri : String,
                    @election_timeout : Time::Span, @heartbeat_interval : Time::Span)
-      @durable_term = state.term
       @id = state.node_id
       @core = Core.new(@id, @address, uri, @election_timeout, @heartbeat_interval,
         Time.instant, state)
@@ -242,7 +180,7 @@ module LavinMQ::Clustering::Raft
     end
 
     def term : Int64
-      @core_lock.synchronize { @durable_term }
+      @core_lock.synchronize { @core.term }
     end
 
     def committed_isr : Set(Int32)?
@@ -290,16 +228,16 @@ module LavinMQ::Clustering::Raft
       false
     end
 
-    # Join an existing cluster as a learner, and promote to voter unless *learner*.
-    def join_cluster(peer : String, learner : Bool, timeout : Time::Span) : String?
+    # Join an existing cluster as a learner and promote to voter once synced.
+    def join_cluster(peer : String, timeout : Time::Span) : String?
       return "Raft node unavailable" if @stopped.closed?
+      return "Cannot join through this node's own address" if peer == @address
       transport = @transport || return "Raft transport unavailable"
-      promote = !learner
       latest, committed = @core_lock.synchronize { {@core.latest_membership, @core.committed_membership} }
       action = if latest
                  return "This node was removed from the cluster" unless latest.includes?(@id)
                  if committed && committed.includes?(@id)
-                   return if !promote || committed.voter?(@id)
+                   return if committed.voter?(@id)
                    JoinAction::Promote
                  else
                    JoinAction::Add
@@ -307,11 +245,11 @@ module LavinMQ::Clustering::Raft
                else
                  JoinAction::Add
                end
-      request_membership(transport, peer, action, promote, Time.instant + timeout)
+      request_membership(transport, peer, action, Time.instant + timeout)
     end
 
     private def request_membership(transport : TCPTransport, peer : String, action : JoinAction,
-                                   promote : Bool, deadline : Time::Instant) : String?
+                                   deadline : Time::Instant) : String?
       redirects = 0
       loop do
         remaining = deadline - Time.instant
@@ -319,11 +257,8 @@ module LavinMQ::Clustering::Raft
         response = transport.request_join(peer, action, remaining)
         case response.result
         in .done?
-          if promote && !action.promote?
-            action = JoinAction::Promote
-          else
-            return
-          end
+          return if action.promote?
+          action = JoinAction::Promote
         in .refused?
           return response.detail
         in .redirect?
@@ -337,8 +272,6 @@ module LavinMQ::Clustering::Raft
           end
         end
       end
-    rescue TCPTransport::SelfConnection
-      "Cannot join through this node's own address"
     rescue ex : TCPTransport::AuthError | IO::Error | Socket::Error | ArgumentError
       "Cannot join through #{peer}: #{ex.message}"
     end
@@ -356,9 +289,11 @@ module LavinMQ::Clustering::Raft
       if committed.includes?(id)
         return JoinResponse.new(:refused, "Node id already in use at another address") unless committed.addresses[id] == address
         return JoinResponse.new(:done) unless action.promote? && committed.learner?(id)
-        error = promote(id)
+        error = change(MembershipChange::Promote, id)
       elsif action.add?
-        error = add_learner(address, expected_id: id)
+        probed = @transport.try(&.probe(address)) || return JoinResponse.new(:refused, "Couldn't reach #{address}, check advertised_uri")
+        return JoinResponse.new(:refused, "Another node answered at #{address}") unless probed == id
+        error = change(MembershipChange::AddLearner, id, address)
       else
         return JoinResponse.new(:refused, "This node is not a member of that cluster")
       end
@@ -377,20 +312,6 @@ module LavinMQ::Clustering::Raft
       end
     end
 
-    # Probe the running node for its ID before adding it as a learner.
-    # Membership changes return nil on commit or a MembershipError.
-    def add_learner(address : String, expected_id : Int32? = nil) : MembershipError?
-      return MembershipError::NotLeader unless leader?
-      id = @transport.try(&.probe(address)) || return MembershipError::Unreachable
-      return MembershipError::AddressInUse if expected_id && expected_id != id
-      change MembershipChange::AddLearner, id, address
-    end
-
-    # Make a learner that has caught up a voter.
-    def promote(id : Int32) : MembershipError?
-      change MembershipChange::Promote, id
-    end
-
     def remove_member(id : Int32) : MembershipError?
       change MembershipChange::Remove, id
     end
@@ -406,10 +327,10 @@ module LavinMQ::Clustering::Raft
       await reply, MembershipError::Lost, lost
     end
 
-    # Hand leadership over to a caught up in-sync voter, the chosen one or any,
+    # Hand leadership over to a caught-up in-sync voter, the chosen one or any,
     # so the cluster fails over without waiting for an election timeout.
-    def transfer_leadership(target : Int32? = nil) : Symbol | TransferRefusal
-      reply = Channel(Symbol | TransferRefusal).new(1)
+    def transfer_leadership(target : Int32? = nil) : TransferRefusal?
+      reply = Channel(TransferRefusal?).new(1)
       lost = leader_action { reply.send @core.transfer_leadership(target) } || return TransferRefusal::NotLeader
       await reply, TransferRefusal::NotLeader, lost
     end
@@ -444,22 +365,32 @@ module LavinMQ::Clustering::Raft
       end
     end
 
-    def metrics : Metrics?
+    def write_metrics(writer) : Nil
       return if @stopped.closed?
-      @core_lock.synchronize do
-        peers = Hash(Int32, Bool).new
-        @core.peers.each { |p| peers[p] = @core.connected?(p) }
-        contact = @core.role.leader? ? Time::Span.zero : @core.leader_heard_ago(Time.instant)
-        pending = @core.role.leader? ? @core.last_index - @core.commit_index : 0_i64
-        Metrics.new(@core.leader, @core.role.leader?, @core.term, @leader_changes, contact,
-          pending, peers, @core.committed_isr.try(&.size),
-          @save_buckets.dup, @save_count, @save_sum)
+      is_leader, term, isr_size, peers = @core_lock.synchronize do
+        peer_map = Hash(Int32, Bool).new
+        @core.peers.each { |p| peer_map[p] = @core.connected?(p) }
+        {@core.role.leader?, @core.term, @core.committed_isr.try(&.size), peer_map}
+      end
+      writer.write({name: "clustering_is_leader", value: is_leader ? 1 : 0, type: "gauge",
+                    help: "Whether this node is the leader"})
+      writer.write({name: "clustering_term", value: term, type: "gauge",
+                    help: "Current election term"})
+      if size = isr_size
+        writer.write({name: "clustering_isr_size", value: size, type: "gauge",
+                      help: "Number of nodes in the committed in-sync replica set"})
+      end
+      unless peers.empty?
+        writer.write_header("clustering_peer_connected", "gauge", "Whether this node is connected to a cluster member")
+        peers.each do |id, connected|
+          writer.write_value("clustering_peer_connected", connected ? 1 : 0, {"peer" => id.to_s(36)})
+        end
       end
     end
 
     private def leader_action(&block : ->) : Channel(Nil)?
       return unless @transport
-      term, lost = @core_lock.synchronize { {@durable_term, @leadership_lost} }
+      term, lost = @core_lock.synchronize { {@leadership_term, @leadership_lost} }
       return unless lost
       action = -> do
         block.call if @core.term == term && @core.role.leader?
@@ -494,6 +425,7 @@ module LavinMQ::Clustering::Raft
       if @transport
         @stopped.receive?
       else
+        @storage.close
         @stopped.close
       end
       @transport.try &.close
@@ -502,7 +434,6 @@ module LavinMQ::Clustering::Raft
     # Sleeps until a message or request arrives, or until the Core's next
     # deadline, e.g. a heartbeat or an election timeout.
     private def event_loop : Nil
-      worker = Fiber::ExecutionContext::Isolated.new("Raft storage") { save_loop }
       loop do
         wait = @core_lock.synchronize { @core.next_deadline(Time.instant) } - Time.instant
         if wait > Time::Span.zero
@@ -528,8 +459,7 @@ module LavinMQ::Clustering::Raft
       Log.fatal(exception: ex) { "Raft node failed" }
       exit 1
     ensure
-      @saves.close
-      worker.try &.wait
+      @storage.close
       fail_proposals
       @core_lock.synchronize do
         end_leadership_locked
@@ -589,13 +519,6 @@ module LavinMQ::Clustering::Raft
       deferred.each { |event| propose(event) }
     end
 
-    private def observe_save(seconds : Float64) : Nil
-      bucket = SAVE_BUCKETS.index { |le| seconds <= le } || SAVE_BUCKETS.size
-      @save_buckets[bucket] += 1
-      @save_count += 1
-      @save_sum += seconds
-    end
-
     private def flush : Nil
       save if @core_lock.synchronize { @core.dirty? }
       version, outbox, wanted, publish = @core_lock.synchronize do
@@ -620,80 +543,26 @@ module LavinMQ::Clustering::Raft
       save if @core_lock.synchronize { @core.unsaved_commit? }
     end
 
-    private def save_loop : Nil
-      directory = nil
-      while state = @saves.receive?
-        started = Time.instant
-        directory ||= File.open(@storage.dir)
-        @storage.save(state, directory)
-        @saved.send((Time.instant - started).total_seconds)
-      end
-    rescue ex
-      @saved.send(ex)
-    ensure
-      directory.try &.close
-    end
-
     private def save : Nil
       stepped_down = false
-      state, can_probe, uri, peers = @core_lock.synchronize do
+      state = @core_lock.synchronize do
         if !@core.role.leader? && !@leadership_lost.nil?
-          Log.info { "No leader (term #{@durable_term}), stepping down before saving raft state" }
+          Log.info { "No leader (term #{@leadership_term}), stepping down before saving raft state" }
           end_leadership_locked
-          @role = NoLeader.new(@durable_term)
+          @role = NoLeader.new(@core.term)
           stepped_down = true
         end
-        probe = @core.role.leader? && @core.term == @durable_term
-        addrs = probe ? @core.peers.compact_map { |p| @core.address_of(p) } : Array(String).new
-        {@core.hard_state, probe, @core.uri, addrs}
+        @core.hard_state
       end
       if stepped_down
         @role_changed.try_send?(nil)
         fail_proposals
       end
-      @saves.send state
-      result = can_probe ? wait_for_leader_save(uri, peers) : @saved.receive
-      raise result if result.is_a?(Exception)
-      @core_lock.synchronize do
-        observe_save(result)
-        @durable_term = state.term
-        @core.persisted(Time.instant)
-      end
+      @storage.save(state)
+      @core_lock.synchronize { @core.persisted(Time.instant) }
     rescue ex
       Log.fatal(exception: ex) { "Could not persist raft state to #{@storage.path}" }
       exit 1
-    end
-
-    # Keep sending empty heartbeats while a leader save is in flight. If the
-    # save stalls past the election timeout, step down immediately.
-    private def wait_for_leader_save(uri : String, peers : Array(String)) : Float64 | Exception
-      deadline = Time.instant + @election_timeout
-      probe = AppendEntries.new(@id, @durable_term, uri, 0_i64, 0_i64, Array(Entry).new, 0_i64)
-      next_probe = Time.instant + @heartbeat_interval
-      loop do
-        now = Time.instant
-        if now >= deadline
-          Log.warn { "No leader (term #{@durable_term}), stepping down because saving raft state took at least #{@election_timeout}" }
-          @core_lock.synchronize do
-            @core.step_down(now)
-            end_leadership_locked
-            @role = NoLeader.new(@durable_term)
-          end
-          @role_changed.try_send?(nil)
-          fail_proposals
-          return @saved.receive
-        end
-        if now >= next_probe
-          next_probe = now + @heartbeat_interval
-          @transport.try { |t| peers.each { |addr| t.send(addr, probe) } }
-        end
-        wait = {next_probe, deadline}.min - Time.instant
-        next unless wait.positive?
-        select
-        when result = @saved.receive then return result
-        when timeout(wait)
-        end
-      end
     end
 
     # Called under @core_lock.
@@ -756,10 +625,6 @@ module LavinMQ::Clustering::Raft
     end
 
     private def publish_state_locked
-      if (leader_id = @core.leader) && {leader_id, @core.term} != @last_leader
-        @last_leader = {leader_id, @core.term}
-        @leader_changes += 1
-      end
       uri = @core.leader_uri
       term = @core.term
       leader = @core.role.leader?

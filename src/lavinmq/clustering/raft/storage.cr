@@ -18,6 +18,7 @@ module LavinMQ::Clustering::Raft
 
     getter dir : String
     getter path : String
+    @directory : File?
 
     def initialize(@dir : String)
       @path = File.join(dir, ".raft_state")
@@ -65,11 +66,6 @@ module LavinMQ::Clustering::Raft
     end
 
     def save(state : HardState) : Nil
-      File.open(@dir) { |directory| save(state, directory) }
-    end
-
-    # The node's storage worker keeps the directory open across saves.
-    def save(state : HardState, directory : File) : Nil
       tmp = "#{@path}.tmp"
       File.open(tmp, "w") do |f|
         io = IO::Digest.new(f, Digest::CRC32.new, IO::Digest::DigestMode::Write)
@@ -82,7 +78,12 @@ module LavinMQ::Clustering::Raft
         f.fsync(flush_metadata: false)
       end
       File.rename(tmp, @path)
-      directory.fsync
+      (@directory ||= File.open(@dir)).fsync
+    end
+
+    def close : Nil
+      @directory.try &.close
+      @directory = nil
     end
 
     # Digest#final is big endian

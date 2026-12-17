@@ -167,7 +167,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
       when leadership_lost.receive?
         return
       when transfer = @transfer_requests.receive
-        return transfer unless stale?(transfer)
+        return transfer if transfer.term == @node.term
         @transferring.set(false)
       when @stop_signal.receive?
         return
@@ -178,11 +178,8 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   private def end_leadership(service : BrokerService, transfer : Raft::Transfer?) : Nil
     Log.warn { transfer ? "Stepping down, handing over leadership to #{transfer.address}" : "Lost leadership, continuing as a follower" }
     run_hook(@config.clustering_on_leader_lost, "leader_lost")
-    if transfer
-      stop_serving(service, handover: -> { hand_over_leadership(transfer.target) })
-    else
-      demote(service)
-    end
+    @replicator.get.try &.fence unless transfer
+    stop_serving(service, transfer.try(&.target))
   ensure
     # Discard any request that arrived as leadership was lost. A later
     # term must be free to accept a new target.
@@ -190,13 +187,44 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     @transferring.set(false)
   end
 
-  # Reserve a transfer until handover. Schedule after replying because handover
-  # closes client connections.
-  def request_transfer(target : String? = nil) : Raft::Transfer | String
+  private def stop_serving(service : BrokerService, transfer_target : Int32? = nil) : Nil
+    done = Channel(Nil).new
+    spawn(watchdog(done, "Stopping the broker took longer than #{@demotion_timeout.total_seconds.to_i}s, exiting"),
+      name: "Demotion watchdog")
+    begin
+      service.hold
+      service.stop_broker
+      hand_over_leadership(transfer_target) if transfer_target
+      close_replicator
+    rescue ex
+      Log.fatal(exception: ex) { "Failed to stop serving, exiting" }
+      exit 3
+    ensure
+      done.close
+    end
+  end
+
+  # Validate and claim a transfer. Yields the plan before scheduling handover
+  # so HTTP callers can finish their response before the broker closes.
+  def transfer_leadership(target : String? = nil) : String?
+    transfer_leadership(target) { }
+  end
+
+  def transfer_leadership(target : String? = nil, & : Raft::Transfer ->) : String?
     return "A leadership transfer is already in progress" if @transferring.swap(true)
     plan = check_transfer(target)
-    @transferring.set(false) unless plan.is_a?(Raft::Transfer)
-    plan
+    unless plan.is_a?(Raft::Transfer)
+      @transferring.set(false)
+      return plan
+    end
+    begin
+      yield plan
+    ensure
+      unless @node.term == plan.term && @transfer_requests.try_send?(plan)
+        @transferring.set(false)
+      end
+    end
+    nil
   rescue ex
     @transferring.set(false)
     raise ex
@@ -216,29 +244,12 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     end
   end
 
-  def schedule_transfer(transfer : Raft::Transfer) : Nil
-    unless stale?(transfer)
-      return if @transfer_requests.try_send?(transfer)
-      Log.warn { "A step down is already pending, not handing over to #{transfer.address}" }
-    end
-    @transferring.set(false)
-  end
-
-  # A request can arrive after this node has lost and regained leadership.
-  private def stale?(transfer : Raft::Transfer) : Bool
-    term = @node.term
-    return false if term == transfer.term
-    Log.warn { "Ignoring a leadership transfer to #{transfer.address} requested in term #{transfer.term}, now #{term}" }
-    true
-  end
-
   # Lets an in-sync follower take over right away instead of after an
   # election timeout.
   private def hand_over_leadership(target : Int32? = nil) : Nil
     lost = @node.leadership_lost || return
-    result = @node.transfer_leadership(target)
-    if result.is_a?(Raft::TransferRefusal)
-      Log.warn { "Leadership transfer refused: #{result}" }
+    if refusal = @node.transfer_leadership(target)
+      Log.warn { "Leadership transfer refused: #{refusal}" }
       return
     end
     select
@@ -249,15 +260,13 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
 
   def cluster_status : String?
     status = @node.status || return
-    # A follower knows the leader has started once replication connects.
-    serving = @replication_client.get.try { |c| c.connected? && c.follows?(@node.leader_uri) } || false
-    JSON.build { |json| status.to_json(json, leader_serving: serving) }
+    JSON.build { |json| status.to_json(json, local: true) }
   end
 
   # Raft metrics are available in every role.
   def write_metrics(writer) : Nil
     super
-    @node.metrics.try &.write(writer)
+    @node.write_metrics(writer)
   end
 
   def coordinator : Coordinator
@@ -288,12 +297,12 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     end
   end
 
-  def join_cluster(address : String, learner : Bool, timeout : Time::Span) : String?
+  def join_cluster(address : String, timeout : Time::Span) : String?
     peer = Config.normalize_cluster_address(address)
     if error = Config.cluster_address_error(peer)
       return "Address '#{peer}' #{error}"
     end
-    form_cluster { @node.join_cluster(peer, learner, timeout) }
+    form_cluster { @node.join_cluster(peer, timeout) }
   end
 
   def bootstrap_cluster(use_existing_data : Bool) : String?

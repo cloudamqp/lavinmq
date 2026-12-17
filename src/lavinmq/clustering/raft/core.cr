@@ -16,8 +16,8 @@ module LavinMQ::Clustering::Raft
     NotMember
     NotVoter
     NotInIsr
-    # No reply within the election timeout.
     Unresponsive
+    NotCaughtUp
     NoEligibleVoter
 
     def message(target : String?) : String
@@ -29,7 +29,8 @@ module LavinMQ::Clustering::Raft
       in NotVoter        then "#{target} is not a voter"
       in NotInIsr        then "#{target} is not in the in-sync replica set"
       in Unresponsive    then "#{target} hasn't answered the leader recently"
-      in NoEligibleVoter then "No reachable voter is in the in-sync replica set"
+      in NotCaughtUp     then "#{target} hasn't caught up with the leader's log yet"
+      in NoEligibleVoter then "No caught-up reachable voter is in the in-sync replica set"
       end
     end
   end
@@ -45,8 +46,6 @@ module LavinMQ::Clustering::Raft
     NotInIsr
     NotCaughtUp
     AddressInUse
-    # Couldn't probe the node for its clustering ID.
-    Unreachable
     # The next leader may still commit the change.
     Lost
 
@@ -62,7 +61,6 @@ module LavinMQ::Clustering::Raft
       in NotInIsr      then "Not in the in-sync replica set yet"
       in NotCaughtUp   then "Not caught up with the leader's log yet"
       in AddressInUse  then "Another member has that address"
-      in Unreachable   then "Couldn't reach the node, start it first"
       in Lost          then "Leadership was lost before the change was committed"
       end
     end
@@ -88,7 +86,6 @@ module LavinMQ::Clustering::Raft
   # Removing a member also removes it from the ISR in the same entry.
   class Core
     private record Departing, index : Int64, deadline : Time::Instant, address : String
-    private record PendingTransfer, peer : Int32, deadline : Time::Instant
 
     private class Progress
       property next_index : Int64
@@ -124,7 +121,6 @@ module LavinMQ::Clustering::Raft
     @live = Hash(Int32, String).new
     @peers = Array(Int32).new
     @voters = Set(Int32).new
-    @transfer_target : PendingTransfer? = nil
     # New entries could make the campaigning target's log stale.
     @timeout_now_until : Time::Instant? = nil
     # Keep notifying removed nodes until they acknowledge removal or time out.
@@ -160,15 +156,6 @@ module LavinMQ::Clustering::Raft
 
     def hard_state : HardState
       HardState.new(@term, @voted_for, @snapshot, @entries.dup, @id)
-    end
-
-    # Step down when persistence stalls past the election timeout.
-    def step_down(now : Time::Instant) : Bool
-      @now = now
-      return false unless @role.leader?
-      become_follower(@term, nil)
-      @outbox.clear
-      true
     end
 
     # Start the response window when the durable vote leaves the outbox.
@@ -376,9 +363,6 @@ module LavinMQ::Clustering::Raft
 
     def tick(now : Time::Instant) : Nil
       @now = now
-      if (t = @transfer_target) && now >= t.deadline
-        @transfer_target = nil
-      end
       if (t = @timeout_now_until) && now >= t
         @timeout_now_until = nil
       end
@@ -401,12 +385,7 @@ module LavinMQ::Clustering::Raft
 
     # The caller can sleep until this deadline unless it receives input.
     def next_deadline(now : Time::Instant) : Time::Instant
-      deadline = if @role.leader?
-                   leader_deadline(now)
-                 else
-                   @election_deadline
-                 end
-      @transfer_target.try { |t| deadline = {deadline, t.deadline}.min }
+      deadline = @role.leader? ? leader_deadline(now) : @election_deadline
       @timeout_now_until.try { |t| deadline = {deadline, t}.min }
       @departing.each_value { |d| deadline = {deadline, d.deadline}.min }
       deadline
@@ -422,27 +401,19 @@ module LavinMQ::Clustering::Raft
       deadline
     end
 
-    # Wait up to one election timeout for the selected voter to catch up
-    # before sending TimeoutNow. Returns :sent, :pending, or a TransferRefusal.
-    def transfer_leadership(target : Int32? = nil) : Symbol | TransferRefusal
+    # Send TimeoutNow to a caught-up, responsive ISR voter.
+    def transfer_leadership(target : Int32? = nil) : TransferRefusal?
       case peer = transfer_check(target)
       in TransferRefusal
         peer
       in Int32
-        if match_index(peer) == last_index
-          @transfer_target = nil
-          send_timeout_now(peer)
-          :sent
-        else
-          @transfer_target = PendingTransfer.new(peer, @now + @election_timeout)
-          send_append(peer)
-          :pending
-        end
+        @timeout_now_until = @now + @election_timeout
+        send peer, TimeoutNow.new(@id, @term)
+        nil
       end
     end
 
-    # Check eligibility without starting a transfer. Prefer a caught-up
-    # ISR voter when no target is specified.
+    # Check eligibility without starting a transfer.
     def transfer_check(target : Int32? = nil) : Int32 | TransferRefusal
       return TransferRefusal::NotLeader unless @role.leader?
       return TransferRefusal::NotServing unless serving_leader?
@@ -450,9 +421,7 @@ module LavinMQ::Clustering::Raft
         return TransferRefusal::IsLeader if target == @id
         transfer_refusal(target) || target
       else
-        @peers.find { |p| transfer_refusal(p).nil? && match_index(p) == last_index } ||
-          @peers.find { |p| transfer_refusal(p).nil? } ||
-          TransferRefusal::NoEligibleVoter
+        @peers.find { |p| transfer_refusal(p).nil? } || TransferRefusal::NoEligibleVoter
       end
     end
 
@@ -465,16 +434,12 @@ module LavinMQ::Clustering::Raft
       end
     end
 
-    private def send_timeout_now(peer : Int32) : Nil
-      @timeout_now_until = @now + @election_timeout
-      send peer, TimeoutNow.new(@id, @term)
-    end
-
     private def transfer_refusal(peer : Int32) : TransferRefusal?
       return TransferRefusal::NotMember unless @peers.includes?(peer)
       return TransferRefusal::NotVoter unless @voters.includes?(peer)
       return TransferRefusal::NotInIsr unless latest_isr.try(&.includes?(peer))
-      TransferRefusal::Unresponsive unless responsive?(peer)
+      return TransferRefusal::Unresponsive unless responsive?(peer)
+      TransferRefusal::NotCaughtUp unless caught_up?(peer)
     end
 
     def step(msg : Message, now : Time::Instant) : Nil
@@ -643,10 +608,6 @@ module LavinMQ::Clustering::Raft
           @departing.delete(msg.from)
           refresh_membership
         end
-        if (t = @transfer_target) && t.peer == msg.from && msg.match_index == last_index
-          @transfer_target = nil
-          send_timeout_now(msg.from)
-        end
       else
         progress.next_index = Math.max(1i64, Math.min(progress.next_index - 1, msg.match_index + 1))
         send_append(msg.from)
@@ -733,7 +694,6 @@ module LavinMQ::Clustering::Raft
       end
       @role = Role::Follower
       @pre_voting = false
-      @transfer_target = nil
       @timeout_now_until = nil
       @departing.clear
       @leader = leader
@@ -745,7 +705,6 @@ module LavinMQ::Clustering::Raft
       @role = Role::Leader
       @leader = @id
       @leader_uri = @uri
-      @transfer_target = nil
       @timeout_now_until = nil
       @departing.clear
       @progress.clear

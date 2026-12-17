@@ -76,31 +76,6 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     replicator
   end
 
-  # On involuntary loss, stop confirming writes before draining the broker.
-  private def demote(service : BrokerService) : Nil
-    @replicator.get.try &.fence
-    stop_serving(service)
-  end
-
-  # A planned handover runs after the broker's last writes, while followers
-  # are still connected. The next term can start the broker again.
-  private def stop_serving(service : BrokerService, handover : Proc(Nil)? = nil) : Nil
-    done = Channel(Nil).new
-    spawn(watchdog(done, "Stopping the broker took longer than #{@demotion_timeout.total_seconds.to_i}s, exiting"),
-      name: "Demotion watchdog")
-    begin
-      service.hold
-      service.stop_broker
-      handover.try &.call
-      close_replicator
-    rescue ex
-      Log.fatal(exception: ex) { "Failed to stop serving, exiting" }
-      exit 3
-    ensure
-      done.close
-    end
-  end
-
   private def close_cluster_listener : Nil
     @cluster_listener.swap(nil).try &.close
     @accepting_followers.set(true) # so its accept loop sees it closed
