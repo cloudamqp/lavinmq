@@ -57,7 +57,7 @@ Once the first node serves clients, run this on each joining node, one at a time
 lavinmqctl join_cluster node1.example.com
 ```
 
-Specify any member's address. Include the port if it differs from `5679`. The leader verifies the joining node at its advertised address, adds it as a learner and promotes it to a voter once caught up. If the 60-second timeout expires, rerun the command to resume or extend it with `--timeout=300`.
+Specify any member's address. Include the port if it differs from `5679`. The leader verifies the joining node at its advertised address, adds it as a learner and promotes it to a voter once caught up. If the contacted member knows no leader, for example during an election, the joining node keeps trying. If the 60-second timeout expires, rerun the command to resume or extend it with `--timeout=300`.
 
 **Use three or five voters for high availability.** A majority must be reachable to elect a leader or change the ISR. Two voters require both online. Three can tolerate one failure if an eligible voter remains in sync.
 

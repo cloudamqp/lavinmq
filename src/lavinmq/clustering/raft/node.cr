@@ -251,9 +251,13 @@ module LavinMQ::Clustering::Raft
     private def request_membership(transport : TCPTransport, peer : String, action : JoinAction,
                                    deadline : Time::Instant) : String?
       redirects = 0
+      waiting_for = ""
       loop do
         remaining = deadline - Time.instant
-        return "Timed out joining the cluster, retry join_cluster to resume" unless remaining.positive?
+        unless remaining.positive?
+          return "Timed out joining the cluster, retry join_cluster to resume" if waiting_for.empty?
+          return "Timed out joining the cluster: #{waiting_for}. Retry join_cluster to resume, or try another member"
+        end
         response = transport.request_join(peer, action, remaining)
         case response.result
         in .done?
@@ -266,6 +270,7 @@ module LavinMQ::Clustering::Raft
           return "Leader changed repeatedly, retry join_cluster" if redirects > 3
           peer = response.detail
         in .retry?
+          waiting_for = response.detail
           select
           when @stopped.receive? then return "Raft node stopped"
           when timeout((deadline - Time.instant).clamp(Time::Span.zero, 250.milliseconds))
@@ -282,7 +287,10 @@ module LavinMQ::Clustering::Raft
       view = status || return JoinResponse.new(:retry)
       unless view.role.leader?
         leader = view.leader.try { |l| view.address_of(l) }
-        return leader ? JoinResponse.new(:redirect, leader) : JoinResponse.new(:refused, "No known leader, try another member")
+        return JoinResponse.new(:redirect, leader) if leader
+        # Often only for a moment, during an election: the joining node
+        # retries until its own timeout
+        return JoinResponse.new(:retry, "#{@address} knows no leader")
       end
       committed = @core_lock.synchronize { @core.committed_membership }
       return JoinResponse.new(:retry) unless committed && committed == view.membership

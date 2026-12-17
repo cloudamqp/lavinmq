@@ -226,6 +226,17 @@ describe Raft::Node do
     end
   end
 
+  it "keeps trying to join while the contacted member knows no leader" do
+    with_raft_cluster(1) do |c|
+      # A node that was never bootstrapped has no leader to redirect to
+      pending, _ = c.start_extra(41)
+      _, joining = c.start_extra(40)
+      error = joining.join_cluster(pending, 300.milliseconds).should_not(be_nil)
+      error.should contain "Timed out"
+      error.should contain "knows no leader"
+    end
+  end
+
   it "retries an uncommitted learner admission after the next leader overwrote it" do
     with_raft_cluster do |c|
       leader = c.wait_for_leader
