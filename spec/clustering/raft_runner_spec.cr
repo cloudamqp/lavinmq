@@ -81,7 +81,7 @@ private class LoopRunner < LavinMQ::Clustering::RaftRunner
     running = WaitGroup.new
     running.spawn { run(service) }
     begin
-      yield
+      yield self
     ensure
       shutdown(service)
       running.wait
@@ -93,6 +93,13 @@ private class LoopRunner < LavinMQ::Clustering::RaftRunner
   end
 
   private def prepare_leadership : Nil
+  end
+end
+
+# Loses leadership before its first ISR change is committed
+private class NeverAnnouncedRunner < LoopRunner
+  private def prepare_leadership : Nil
+    raise LavinMQ::Clustering::Coordinator::StaleLeadership.new("spec")
   end
 end
 
@@ -347,6 +354,28 @@ describe LavinMQ::Clustering::RaftRunner do
         runner.node.role = RaftNode::Follow.new("tcp://127.0.0.1:2", 2)
         wait_for { runner.replication_client.try &.follows?("tcp://127.0.0.1:2") }
         runner.replication_client.should_not be client
+      end
+    end
+  end
+
+  it "only runs the leader_lost hook after the leader_elected hook" do
+    with_datadir do |data_dir|
+      lost = File.join(data_dir, "leader_lost")
+      config = loop_runner_config(data_dir)
+      config.clustering_on_leader_lost = "touch #{lost}"
+      log = EventLog.new
+      service = logging_service(log) { }
+      NeverAnnouncedRunner.new(config).while_running(service) do |runner|
+        runner.node.role = RaftNode::Lead.new(1)
+        wait_for { log.to_a.includes?("stop") }
+        sleep 200.milliseconds # the hook runs in a fiber of its own
+        File.exists?(lost).should be_false
+      end
+      LoopRunner.new(config).while_running(service) do |runner|
+        runner.node.role = RaftNode::Lead.new(1)
+        wait_for { log.to_a.includes?("started") }
+        runner.node.role = RaftNode::NoLeader.new(1)
+        wait_for { File.exists?(lost) }
       end
     end
   end
