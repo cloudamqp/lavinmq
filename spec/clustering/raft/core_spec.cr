@@ -923,36 +923,10 @@ describe Raft::Core, "leadership transfer" do
     sim = SimCluster.new(3)
     old = sim.elect(Set{1, 2, 3})
     target = sim.cores.keys.reverse!.find! { |id| id != old.id }
-    old.transfer_leadership(target).should eq :sent
+    old.transfer_leadership(target).should be_nil
     sim.pump
     sim.advance(50.milliseconds)
     sim.leader.should_not(be_nil).id.should eq target
-  end
-
-  it "sends TimeoutNow to a lagging target once it has caught up" do
-    sim = SimCluster.new(3)
-    old = sim.elect(Set{1, 2, 3})
-    target = sim.cores.keys.find! { |id| id != old.id }
-    sim.isolated << target
-    sim.propose(old, Set{1, 2, 3})
-    sim.advance(20.milliseconds)
-    old.transfer_leadership(target).should eq :pending
-    sim.isolated.delete(target)
-    sim.advance(100.milliseconds)
-    sim.leader.should_not(be_nil).id.should eq target
-  end
-
-  it "gives up on a lagging target at the deadline" do
-    sim = SimCluster.new(3)
-    old = sim.elect(Set{1, 2, 3})
-    target = sim.cores.keys.find! { |id| id != old.id }
-    sim.isolated << target
-    sim.propose(old, Set{1, 2, 3})
-    old.transfer_leadership(target).should eq :pending
-    sim.advance(SimCluster::ELECTION * 2)
-    sim.isolated.delete(target)
-    sim.advance(300.milliseconds)
-    sim.leader.should be old
   end
 
   it "refuses a target that has stopped answering" do
@@ -963,7 +937,7 @@ describe Raft::Core, "leadership transfer" do
     sim.advance(SimCluster::ELECTION * 2)
     old.role.leader?.should be_true
     old.transfer_leadership(target).should eq Raft::TransferRefusal::Unresponsive
-    old.transfer_leadership.should eq :sent # to the other one
+    old.transfer_leadership.should be_nil # to the other one
     sim.isolated.delete(target)
   end
 
@@ -987,22 +961,10 @@ describe Raft::Core, "leadership transfer" do
     sim.advance(200.milliseconds)
     old.transfer_check(4).should eq Raft::TransferRefusal::NotVoter
     sim.isolated << in_isr
+    sim.propose(old, Set{old.id, in_isr})
+    old.transfer_check(in_isr).should eq Raft::TransferRefusal::NotCaughtUp
     sim.advance(SimCluster::ELECTION * 2)
     old.transfer_check(in_isr).should eq Raft::TransferRefusal::Unresponsive
     old.transfer_check.should eq Raft::TransferRefusal::NoEligibleVoter
-  end
-
-  it "hands over without a target to an in-sync voter that's behind, once it has caught up" do
-    sim = SimCluster.new(3)
-    old = sim.elect(Set{1, 2, 3})
-    behind, gone = sim.cores.keys.reject(old.id)
-    sim.crash(gone)
-    sim.isolated << behind
-    sim.propose(old, Set{1, 2, 3})
-    sim.advance(20.milliseconds)
-    sim.isolated.delete(behind)
-    old.transfer_leadership.should eq :pending
-    sim.advance(100.milliseconds)
-    sim.leader.should_not(be_nil).id.should eq behind
   end
 end

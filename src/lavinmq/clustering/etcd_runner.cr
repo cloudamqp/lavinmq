@@ -52,7 +52,8 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     lease_watcher = WaitGroup.new
     lease_watcher.spawn(name: "Lease watcher") { watch_lease(lease, leadership_lost) }
     spawn(name: "Follower monitor") { handle_follow_errors { follow_leader_changes(service) } }
-    return lease_watcher.wait unless wait_until_in_sync(lease) && !@stopping.get && win_election
+    return lease_watcher.wait unless wait_until_in_sync(lease)
+    return lease_watcher.wait if @stopping.get || !win_election
 
     stop_following(service)
     ensure_in_isr!

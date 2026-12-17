@@ -587,7 +587,6 @@ module LavinMQ::Clustering::Raft
       end
     end
 
-    # ameba:disable Metrics/CyclomaticComplexity
     private def handle_append_response(msg : AppendResponse, now : Time::Instant) : Nil
       if msg.term > @term
         become_follower(msg.term, nil)

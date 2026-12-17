@@ -57,7 +57,7 @@ Once the first node serves clients, run this on each joining node, one at a time
 lavinmqctl join_cluster node1.example.com
 ```
 
-Specify any member's address. Include the port if it differs from `5679`. The leader verifies the joining node at its advertised address, adds it as a learner and promotes it once caught up. Use `--learner` to skip promotion. If the 60-second timeout expires, rerun the command to resume or extend it with `--timeout=300`.
+Specify any member's address. Include the port if it differs from `5679`. The leader verifies the joining node at its advertised address, adds it as a learner and promotes it to a voter once caught up. If the 60-second timeout expires, rerun the command to resume or extend it with `--timeout=300`.
 
 **Use three or five voters for high availability.** A majority must be reachable to elect a leader or change the ISR. Two voters require both online. Three can tolerate one failure if an eligible voter remains in sync.
 
@@ -103,13 +103,13 @@ Each node controls its own disk synchronization. Setting `sync = false` in `[mai
 
 ## Failover
 
-When a leader steps down, it disconnects followers to stop confirms, disconnects clients and continues as a follower. If stopping the broker fails or takes more than 60 seconds, the node exits with code 3. Clients should reconnect after a leadership change.
+With the builtin backend, a leader that steps down disconnects followers to stop confirms, disconnects clients and continues as a follower. If stopping the broker fails or takes more than 60 seconds, the node exits with code 3. Clients should reconnect after a leadership change.
 
 ### Builtin elections
 
 The leader sends heartbeats every `heartbeat_interval` (default 250 ms, at most half the election timeout). After `election_timeout` (default 1500 ms) without a heartbeat, voters start an election. A leader that loses contact with a majority for that long steps down.
 
-The leader continues sending heartbeats while saving its election state. If a save takes an election timeout, the leader steps down. Candidates start their election timeout after saving their own vote. Voters reset theirs after saving a vote for a candidate.
+Candidates start their election timeout after saving their own vote. Voters reset theirs after saving a vote for a candidate.
 
 A voter only backs an ISR voter whose coordination log is at least as recent as its own. Without a majority or an eligible candidate, the cluster waits. The new leader starts with only itself in the ISR and adds followers as they synchronize. On graceful shutdown the leader attempts to hand over to an in-sync voter.
 
@@ -117,7 +117,7 @@ A voter only backs an ISR voter whose coordination log is at least as recent as 
 
 The leader renews its lease every third of `etcd_lease_ttl` (default TTL 10 seconds). After a crash, the lease typically expires in two thirds to one full TTL. The first ISR member to win the election takes over. A winner that has since left the ISR releases its lease and exits.
 
-Allow more than etcd's election time for each renewal interval. LavinMQ retries transient errors, but a long pause can cost the leader its lease. It also steps down if etcd rejects ISR updates. A follower or candidate that loses its lease exits. Configure multiple endpoints because a node that cannot connect to any endpoint exits immediately.
+Allow more than etcd's election time for each renewal interval. LavinMQ retries transient errors, but a long pause can cost the leader its lease. A node that loses its lease or whose ISR updates etcd rejects exits with code 3 so a supervisor restarts it. Configure multiple endpoints because a node that cannot connect to any endpoint exits immediately.
 
 ### Leader election hooks
 
@@ -131,27 +131,23 @@ on_leader_lost = /usr/local/bin/drain-connections.sh
 
 ## Changing the cluster membership
 
-With the builtin backend, run membership commands on the leader or use the administrator HTTP API under `/api/cluster`. Change one member at a time. A concurrent change returns `409`.
+With the builtin backend, add nodes from the joining machine with `lavinmqctl join_cluster` and remove or hand over leadership on the leader or through `/api/cluster`. Change one member at a time; a concurrent change returns `409`.
 
-A **learner** replicates broker data and the coordination log without voting or affecting quorum. To add a running node manually, use its cluster address. Wait for both `in_isr` and `caught_up` before promoting it to a **voter**.
+To remove a member by its address or node ID:
 
 ```sh
-lavinmqctl add_cluster_member node2.example.com
-lavinmqctl cluster_status
-lavinmqctl promote_cluster_member node2.example.com:5679
+lavinmqctl remove_cluster_member node2.example.com:5679
 ```
 
-Promotion and removal accept either the address or the node ID. Removing a member also removes it from the ISR and disconnects replication. Transfer leadership before removing the leader.
+Removing a member also removes it from the ISR and disconnects replication. Transfer leadership before removing the leader.
 
 ### Transferring leadership
 
 ```sh
-lavinmqctl transfer_leadership --target=node2.example.com:5679 --wait
+lavinmqctl transfer_leadership --target=node2.example.com:5679
 ```
 
-Choose a responsive ISR voter or omit `--target` to let the leader choose. The target must catch up before taking over. If it fails to take over within two election timeouts, the old leader resumes serving.
-
-HTTP `202` means the transfer was accepted. Use `--wait` to check that the new leader serves clients. On a follower's control socket this also checks `leader_serving`, which becomes true when replication connects to the new leader.
+Choose a caught-up, responsive ISR voter or omit `--target` to let the leader choose. If it fails to take over within two election timeouts, the old leader resumes serving. HTTP `202` means the transfer was accepted; poll `GET /api/cluster` to confirm the new leader.
 
 ### Relocating a replica
 

@@ -21,37 +21,23 @@ module LavinMQ
           context
         end
 
-        post "/api/cluster/members" do |context, _params|
-          refuse_unless_administrator(context, user(context))
-          cluster = require_cluster(context)
-          body = parse_body(context)
-          address = body["address"]?.try(&.as_s?).presence || bad_request(context, "Field 'address' is required")
-          address = Config.normalize_cluster_address(address)
-          if error = Config.cluster_address_error(address)
-            bad_request(context, "address '#{address}' #{error}")
-          end
-          if raw = body["node_id"]?
-            id = raw.as_s?.try(&.to_i?(36)) || bad_request(context, "Invalid node_id")
-          end
-          change(context, cluster.node.add_learner(address, id), 201, address)
-          context
-        end
-
-        post "/api/cluster/members/:member/promote" do |context, params|
-          refuse_unless_administrator(context, user(context))
-          cluster = require_cluster(context)
-          member = params["member"]
-          id = require_member(context, cluster, member)
-          change(context, cluster.node.promote(id), 200, member)
-          context
-        end
-
         delete "/api/cluster/members/:member" do |context, params|
           refuse_unless_administrator(context, user(context))
           cluster = require_cluster(context)
           member = params["member"]
           id = require_member(context, cluster, member)
-          change(context, cluster.node.remove_member(id), 204, member)
+          if error = cluster.node.remove_member(id)
+            case error
+            in .unknown_member?
+              not_found(context, "#{member} is not a member of the cluster")
+            in .lost?
+              conflict(context, "#{error.message}, check the cluster status")
+            in .not_leader?, .not_serving?, .pending?, .already_member?, .not_learner?,
+               .is_leader?, .not_in_isr?, .not_caught_up?, .address_in_use?
+              conflict(context, error.message)
+            end
+          end
+          context.response.status_code = 204
           context
         end
 
@@ -59,27 +45,18 @@ module LavinMQ
           refuse_unless_administrator(context, user(context))
           cluster = require_cluster(context)
           body = parse_body(context)
-          # Absent or null is any caught up voter, anything else must name one
+          # Absent or null is any caught-up voter, anything else must name one
           target = nil
           if (t = body["target"]?) && !t.raw.nil?
             target = t.as_s?.presence || bad_request(context, "target must be a cluster address or clustering id")
           end
-          case plan = cluster.request_transfer(target)
-          in Clustering::Raft::Transfer
-            # The leader stops serving, including this connection, so the
-            # response has to be complete before that.
-            begin
-              context.response.status_code = 202
-              {target: plan.address, node_id: plan.target.to_s(36), term: plan.term}.to_json(context.response)
-              context.response.close
-            ensure
-              # The transfer is claimed, so it has to proceed even if the
-              # client went away, or no later transfer could be requested
-              cluster.schedule_transfer(plan)
-            end
-          in String
-            conflict(context, plan)
+          error = cluster.transfer_leadership(target) do |plan|
+            # Complete the response before stopping the broker and this connection.
+            context.response.status_code = 202
+            {target: plan.address, node_id: plan.target.to_s(36), term: plan.term}.to_json(context.response)
+            context.response.close
           end
+          conflict(context, error) if error
           context
         end
       end
@@ -107,23 +84,6 @@ module LavinMQ
       private def require_member(context, cluster : Clustering::RaftRunner, ref : String) : Int32
         status = require_status(context, cluster)
         status.resolve(ref) || not_found(context, "#{ref} is not a member of the cluster")
-      end
-
-      private def change(context, error : Clustering::Raft::MembershipError?, success : Int32, member : String) : Nil
-        if error
-          case error
-          in .unknown_member?
-            not_found(context, "#{member} is not a member of the cluster")
-          in .lost?
-            conflict(context, "#{error.message}, check the cluster status")
-          in .unreachable?
-            conflict(context, "Couldn't reach #{member}, start it first")
-          in .not_leader?, .not_serving?, .pending?, .already_member?, .not_learner?,
-             .is_leader?, .not_in_isr?, .not_caught_up?, .address_in_use?
-            conflict(context, error.message)
-          end
-        end
-        context.response.status_code = success
       end
     end
   end

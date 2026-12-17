@@ -47,7 +47,7 @@ describe LavinMQ::HTTP::ClusterController do
   it "returns 404 without clustering" do
     with_http_server do |http, _|
       http.get("/api/cluster").status_code.should eq 404
-      http.post("/api/cluster/members", body: %({"address":"a:1"})).status_code.should eq 404
+      http.delete("/api/cluster/members/a:1").status_code.should eq 404
       http.post("/api/cluster/transfer-leadership", body: "{}").status_code.should eq 404
     end
   end
@@ -86,48 +86,14 @@ describe LavinMQ::HTTP::ClusterController do
     end
   end
 
-  it "adds and removes a learner, and refuses the impossible with 409" do
+  it "refuses removing the leader with 409 and unknown members with 404" do
     with_cluster_api do |http, addr|
-      # Something answering the raft handshake, as clustering id 77 ("25")
-      server = TCPServer.new("127.0.0.1", 0)
-      learner = "127.0.0.1:#{server.local_address.port}"
-      transport = LavinMQ::Clustering::Raft::TCPTransport.new("cluster-api-spec", 77, learner,
-        ->(_e : LavinMQ::Clustering::Raft::TransportEvent) { })
-      spawn transport.listen(server)
-
-      http.post("/api/cluster/members", body: "{}").status_code.should eq 400
-      http.post("/api/cluster/members", body: %({"address":"127.0.0.1:1"})).status_code.should eq 409 # unreachable
-      http.post("/api/cluster/members", body: %({"address":"#{learner}","node_id":"26"})).status_code.should eq 409
-      http.post("/api/cluster/members", body: %({"address":"#{learner}"})).status_code.should eq 201
-      http.post("/api/cluster/members", body: %({"address":"#{learner}"})).status_code.should eq 409
-      members = JSON.parse(http.get("/api/cluster").body)["members"].as_a
-      member = members.find! { |m| m["address"] == learner }
-      member["role"].as_s.should eq "learner"
-      member["node_id"].as_s.should eq "25"
-      # not in the ISR (never seen)
-      http.post("/api/cluster/members/#{URI.encode_www_form(learner)}/promote").status_code.should eq 409
-      http.post("/api/cluster/members/25/promote").status_code.should eq 409
-      http.post("/api/cluster/members/127.0.0.1:9/promote").status_code.should eq 404
-      http.delete("/api/cluster/members/25").status_code.should eq 204
       http.delete("/api/cluster/members/25").status_code.should eq 404
-      http.delete("/api/cluster/members/#{URI.encode_www_form(addr)}").status_code.should eq 409 # the leader
-    ensure
-      transport.try &.close
+      http.delete("/api/cluster/members/#{URI.encode_www_form(addr)}").status_code.should eq 409
     end
   end
 
-  it "defaults a new member's port to 5679 and refuses a malformed address with 400" do
-    with_cluster_api do |http, _|
-      response = http.post("/api/cluster/members", body: %({"address":"127.0.0.1"}))
-      response.status_code.should eq 409 # nothing answers the raft handshake there
-      JSON.parse(response.body)["reason"].as_s.should contain "127.0.0.1:5679"
-      {"::1", "127.0.0.1:abc", "127.0.0.1:"}.each do |address|
-        http.post("/api/cluster/members", body: %({"address":"#{address}"})).status_code.should eq 400
-      end
-    end
-  end
-
-  it "finds a member by its host name alone when it has the default port, like it was added" do
+  it "finds a member by its host name alone when it has the default port" do
     membership = LavinMQ::Clustering::Raft::Membership.new(Set{1}, {1 => "node1:5679", 4 => "node4:5679", 5 => "[::1]:5679"})
     status = LavinMQ::Clustering::Raft::Status.new(1, "node1:5679", LavinMQ::Clustering::Raft::Role::Leader, 1_i64, 1, membership,
       Hash(Int32, Int64).new, 0_i64, nil)

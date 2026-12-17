@@ -118,7 +118,7 @@ module LavinMQ
           params = request.query_params
           timeout = params["timeout"]?.try(&.to_i?)
           if (peer = params["address"]?) && timeout && timeout > 0
-            error = runner.join_cluster(peer, params["learner"]? == "true", timeout.seconds)
+            error = runner.join_cluster(peer, timeout.seconds)
           else
             error = "Expected an address and positive timeout"
           end

@@ -299,15 +299,7 @@ Table.renderTable('cluster-members', clusterTableOpts, (tr, item, firstRender) =
   Table.renderCell(tr, 6, follower ? humanizeBytes(follower.sent_bytes - follower.acked_bytes) : '', 'right')
   const buttons = document.createElement('div')
   buttons.classList.add('buttons', 'require-administrator')
-  if (item.role === 'learner') {
-    buttons.append(DOM.button.edit({
-      text: 'Promote',
-      click: () => {
-        clusterRequest('POST', HTTP.url`api/cluster/members/${item.node_id}/promote`)
-          .then(() => DOM.toast(`Promoted ${item.address}`)).catch(() => {})
-      }
-    }))
-  } else if (!item.leader && item.in_isr) {
+  if (item.role === 'voter' && !item.leader && item.in_isr && item.caught_up) {
     buttons.append(DOM.button.edit({
       text: 'Make leader',
       click: () => {
@@ -369,16 +361,6 @@ function updateCluster (signal) {
     })
   }).catch(() => {})
 }
-
-document.getElementById('addClusterMember').addEventListener('submit', function (evt) {
-  evt.preventDefault()
-  const address = new window.FormData(this).get('address').trim()
-  clusterRequest('POST', 'api/cluster/members', { address })
-    .then(() => {
-      DOM.toast(`Added ${address} as learner`)
-      this.reset()
-    }).catch(() => {})
-})
 
 Poller.start(updateCluster)
 

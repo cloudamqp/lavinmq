@@ -147,7 +147,7 @@ describe LavinMQ::Clustering::Runner do
         # launcher holds, and never report
         wait_for(10.seconds) do
           body = metrics_of(configs[1])
-          body.includes?("lavinmq_cluster_received_bytes_total") && body.includes?("lavinmq_clustering_has_leader 1")
+          body.includes?("lavinmq_cluster_received_bytes_total") && body.includes?("lavinmq_clustering_peer_connected")
         end
       ensure
         # Before the data dirs are removed, closing writes to them
@@ -183,18 +183,15 @@ describe LavinMQ::Clustering::Runner do
         first = first.should_not(be_nil)
         {first, 1 - first}.each do |from|
           to = 1 - from
-          plan = runners[from].request_transfer.as(LavinMQ::Clustering::Raft::Transfer)
-          plan.target.should eq runners[to].id
-          runners[from].schedule_transfer(plan)
+          wait_for(10.seconds) { runners[from].node.status.try(&.caught_up?(runners[to].id)) }
+          runners[from].transfer_leadership.should be_nil
           # The old leader follows the new one, in the same process
           begin
             wait_for(20.seconds) do
               next true if serving.call(to) && following.call(from) && in_sync.call(from)
               # It serves again if the target hasn't answered it within an
               # election timeout when it hands over, as on a busy CI runner
-              if (again = runners[from].request_transfer).is_a?(LavinMQ::Clustering::Raft::Transfer)
-                runners[from].schedule_transfer(again)
-              end
+              runners[from].transfer_leadership
               false
             end
           rescue ex
@@ -209,10 +206,8 @@ describe LavinMQ::Clustering::Runner do
           # API where it's served and a follower's answer elsewhere
           control_get(configs[to], "/api/whoami").status_code.should eq 200
           control_get(configs[from], "/api/whoami").status_code.should eq 503
-          # Following the new leader, so it has seen it serving
           local = JSON.parse(control_get(configs[from], "/api/cluster").body)
           local["local"].as_bool.should be_true
-          local["leader_serving"].as_bool.should be_true
         end
         select
         when exited.receive

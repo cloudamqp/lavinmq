@@ -404,7 +404,7 @@ describe LavinMQ::Clustering::RaftRunner do
       runner.while_running(service) do
         wait_for { log.to_a.includes?("started") }
         # The scripted node has no peers and stays in the same role.
-        runner.schedule_transfer(LavinMQ::Clustering::Raft::Transfer.new(2, "peer:5679", term))
+        runner.@transfer_requests.send(LavinMQ::Clustering::Raft::Transfer.new(2, "peer:5679", term))
         wait_for { log.to_a.count("started") == 2 }
         log.to_a.reject { |event| event == "hold" }.should eq ["start", "started", "stop", "start", "started"]
       end
@@ -605,16 +605,13 @@ describe LavinMQ::Clustering::RaftRunner do
     end
   end
 
-  # During startup the leader still reports local status. That mustn't satisfy
-  # `transfer_leadership --wait`.
-  it "reports its own view, not serving, also as a leader", tags: "slow" do
+  it "reports its own local view, also as a leader", tags: "slow" do
     with_runners(size: 1) do |cluster|
       cluster.start_all
       leader = cluster.next_leader
       status = JSON.parse(leader.cluster_status.should_not(be_nil))
       status["leader"].as_s.should eq cluster.address(leader)
       status["local"].as_bool.should be_true
-      status["leader_serving"].as_bool.should be_false
     end
   end
 
@@ -661,11 +658,9 @@ describe LavinMQ::Clustering::RaftRunner do
     with_runners(data: [0, 1], pending: true) do |cluster|
       with_metrics_of(cluster.runners[0]) do |scrape|
         cluster.start_all
-        wait_for { scrape.call.includes? "lavinmq_clustering_has_leader 0" }
+        wait_for { scrape.call.includes? "lavinmq_clustering_is_leader 0" }
         body = scrape.call
-        body.should contain "lavinmq_clustering_has_leader 0"
-        body.should contain "lavinmq_clustering_is_leader 0"
-        body.should_not contain "lavinmq_clustering_leader_last_contact_seconds"
+        body.should contain "lavinmq_clustering_term 0"
         body.should_not contain "lavinmq_cluster_received_bytes_total"
       end
     end
@@ -676,15 +671,9 @@ describe LavinMQ::Clustering::RaftRunner do
         # Along with the replication client's
         wait_for { scrape.call.includes? "lavinmq_cluster_received_bytes_total" }
         body = scrape.call
-        body.should contain "lavinmq_clustering_has_leader 1"
         body.should contain "lavinmq_clustering_is_leader 0"
-        body.should contain "lavinmq_clustering_leader_changes_seen_total 1"
-        body.should contain "lavinmq_clustering_leader_last_contact_seconds"
-        body.should contain "# TYPE lavinmq_clustering_storage_save_duration_seconds histogram"
-        body.should match /^lavinmq_clustering_storage_save_duration_seconds_bucket\{le="0.001"\} \d+$/m
-        body.should match /^lavinmq_clustering_storage_save_duration_seconds_bucket\{le="\+Inf"\} [1-9]\d*$/m
-        body.should match /^lavinmq_clustering_storage_save_duration_seconds_count [1-9]\d*$/m
-        body.should match /^lavinmq_clustering_storage_save_duration_seconds_sum \d/m
+        body.should contain "lavinmq_clustering_isr_size"
+        body.should contain "lavinmq_clustering_peer_connected"
       end
     end
   end
@@ -781,7 +770,7 @@ describe LavinMQ::Clustering::RaftRunner do
     end
   end
 
-  it "relocates a replica: learner, promotion, handover and removal", tags: "slow" do
+  it "relocates a replica: join, handover and removal", tags: "slow" do
     # A longer election timeout, so a loaded runner doesn't lose the
     # leadership before it hands it over
     with_runners(election_timeout: 1000) do |cluster|
@@ -798,35 +787,20 @@ describe LavinMQ::Clustering::RaftRunner do
       d.node.leader?.should be_false
       d.node.leader_uri.should be_nil
 
-      a.node.add_learner(d_addr).should be_nil
-      a.node.membership.should_not(be_nil).learners.should eq Set{d.id}
-      # It gets the broker data from the leader and ends up in the ISR
-      wait_for(10.seconds) { a.node.committed_isr.try(&.includes?(d.id)) }
-      a.node.membership.should_not(be_nil).voters.size.should eq 3
-
-      deadline = Time.instant + 10.seconds
-      while error = a.node.promote(d.id)
-        error.should(be_a(LavinMQ::Clustering::Raft::MembershipError))
-        fail "not promoted: #{error.message}" if Time.instant > deadline
-        sleep 50.milliseconds
-      end
+      d.join_cluster(cluster.address(a), 10.seconds).should be_nil
       a.node.membership.should_not(be_nil).voters.should contain(d.id)
+      wait_for(10.seconds) { a.node.status.try(&.caught_up?(d.id)) }
 
-      a.request_transfer("localhost:1").should be_a String # not a member
-      plan = a.request_transfer(d_addr).as(LavinMQ::Clustering::Raft::Transfer)
-      plan.target.should eq d.id
-      plan.address.should eq d_addr
-      # A second request before the step down can't override the accepted one
-      a.request_transfer("localhost:1").as(String).should contain "already in progress"
-      a.request_transfer(d_addr).as(String).should contain "already in progress"
-      a.schedule_transfer(plan)
+      a.transfer_leadership("localhost:1").should be_a String # not a member
+      a.transfer_leadership(d_addr) do
+        # A second request before the step down can't override the accepted one
+        a.transfer_leadership("localhost:1").should_not(be_nil).should contain "already in progress"
+      end.should be_nil
       leader = cluster.next_leader(10.seconds)
       cluster.demotions.receive.should eq({a, false})
-      # The leader serves again if the target hasn't answered it within an
-      # election timeout when it's handed over, as on a busy CI runner
       2.times do
         break if leader == d
-        a.schedule_transfer(a.request_transfer(d_addr).as(LavinMQ::Clustering::Raft::Transfer))
+        wait_for(10.seconds) { a.transfer_leadership(d_addr).nil? }
         leader = cluster.next_leader(10.seconds)
         cluster.demotions.receive.should eq({a, false})
       end
@@ -852,27 +826,19 @@ describe LavinMQ::Clustering::RaftRunner do
   end
 
   it "ignores a transfer requested in an earlier term", tags: "slow" do
-    # A longer election timeout, so a loaded runner doesn't lose the
-    # leadership between the checks
     with_runners(election_timeout: 1000) do |cluster|
       cluster.start_all
       leader = cluster.next_leader
       other = cluster.runners.find! { |c| c != leader }
-      # The ISR the replicator keeps, as it would overwrite one set here while
-      # followers sync
-      wait_for(10.seconds) { leader.node.committed_isr == cluster.runners.map(&.id).to_set }
-      claimed = leader.request_transfer(cluster.address(other)).as(LavinMQ::Clustering::Raft::Transfer)
-      # As when a request raced with losing leadership and this node leads again
-      leader.schedule_transfer(claimed.copy_with(term: claimed.term - 1))
+      wait_for(10.seconds) do
+        leader.node.committed_isr == cluster.runners.map(&.id).to_set &&
+          leader.node.status.try(&.caught_up?(other.id))
+      end
+      leader.@transferring.set(true)
+      leader.@transfer_requests.send(LavinMQ::Clustering::Raft::Transfer.new(other.id, cluster.address(other), leader.node.term - 1))
       receive_within(cluster.demotions, 1.second).should be_nil
       leader.node.leader?.should be_true
-      # and its claim is released, so it doesn't get in the way of one
-      # requested now
-      plan = leader.request_transfer(cluster.address(other))
-      plan.should be_a(LavinMQ::Clustering::Raft::Transfer)
-      plan = plan.as(LavinMQ::Clustering::Raft::Transfer)
-      SpecLog.info { "Handing over leadership to #{plan.address}" }
-      leader.schedule_transfer(plan)
+      leader.transfer_leadership(cluster.address(other)).should be_nil
       receive_within(cluster.demotions, 5.seconds).should eq({leader, false})
       cluster.next_leader.should eq other
     end

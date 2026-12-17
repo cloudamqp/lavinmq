@@ -16,9 +16,12 @@ private class SelfLeaderEtcd < LavinMQ::Etcd
 end
 
 private class SelfLeaderRunner < LavinMQ::Clustering::EtcdRunner
-  # A follower monitor of the term of *elected*
-  def follow_leader_public(elected : BoolChannel, service : LavinMQ::BrokerService = SpecService.new { })
-    handle_follow_errors { follow_leader_changes(service, elected) }
+  def follow_leader_public(service : LavinMQ::BrokerService = SpecService.new { })
+    handle_follow_errors { follow_leader_changes(service) }
+  end
+
+  def elect_for_spec : Nil
+    @election_won.set(true)
   end
 
   def replication_client : LavinMQ::Clustering::Replication::Client?
@@ -59,16 +62,6 @@ private class SecretlessEtcd < ScriptedEtcd
   end
 end
 
-# Revoking a lease hangs, as while etcd is unavailable, until *gate* is closed
-private class HangingRevokeEtcd < LavinMQ::Etcd
-  getter gate = Channel(Nil).new
-
-  def lease_revoke(id) : Nil
-    @gate.receive?
-    super
-  end
-end
-
 # No follower monitor: a replication client set with #following_for_spec is
 # left to #run, as when this node is elected before the monitor sees it
 private class UnmonitoredRunner < LavinMQ::Clustering::EtcdRunner
@@ -80,7 +73,7 @@ private class UnmonitoredRunner < LavinMQ::Clustering::EtcdRunner
     start_serving(service, lost)
   end
 
-  private def follow_leader_changes(service, election_won)
+  private def follow_leader_changes(service)
   end
 end
 
@@ -124,18 +117,6 @@ private class ExitRecordingRunner < LavinMQ::Clustering::EtcdRunner
   # Whether the leader_lost hook from `lease_spec_config` has run
   def leader_lost_hook_ran? : Bool
     File.exists?(File.join(@config.data_dir, "leader_lost"))
-  end
-end
-
-# Block the replication server's password read after the election. The
-# pre-election read still creates the secret for followers.
-private class HangingPasswordCoordinator < LavinMQ::Clustering::EtcdCoordinator
-  getter reading_password = Channel(Nil).new
-
-  def password : String
-    return super unless @election_leader.get
-    @reading_password.close
-    Channel(String).new.receive # never sent
   end
 end
 
@@ -220,17 +201,16 @@ describe LavinMQ::Clustering::EtcdRunner do
       client = LavinMQ::Clustering::Replication::Client.new(config, runner.id, "secret")
       client.@follow_claimed.set(true)
       runner.@replication_client.set(client)
-      elected = BoolChannel.new(false)
       done = Channel(Nil).new
       spawn do
-        runner.follow_leader_public(elected)
+        runner.follow_leader_public
         done.close
       end
       client.@closing.receive?
       begin
         runner.replication_client.should eq client
       ensure
-        elected.set(true) # this node won the election, see the follower monitor
+        runner.elect_for_spec # this node won the election, see the follower monitor
         client.@follower_done.send(nil)
         done.receive?
       end
@@ -396,103 +376,44 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     FileUtils.rm_rf "/tmp/isr-stepdown2"
   end
 
-  it "stops serving when its lease expires, and leads again without exiting" do
+  it "fences replication and exits when its lease expires while leading" do
     with_datadir do |data_dir|
-      config = lease_spec_config(data_dir, 5686, ttl: 3) # keepalive every second
-      runner = LavinMQ::Clustering::EtcdRunner.new(config)
-      demoted = Channel(Nil).new(1)
-      fenced_at_demote = nil
-      open_at_demote = false
-      served = Channel(Nil).new(2)
-      service = SpecService.new { served.send nil }
-      service.on_stop = -> do
-        # Nothing more confirmed while the broker closes
-        fenced_at_demote = runner.@replicator.get.try &.fenced?
-        # Closed once the broker is, which writes files until then, and the
-        # next term's replication client trusts the stored checksums
-        open_at_demote = !runner.@replicator.get.nil?
-        demoted.send nil
-      end
-      done = Channel(Int32?).new(1)
+      runner = ExitRecordingRunner.new(lease_spec_config(data_dir, 5686, ttl: 3))
+      served = Channel(LavinMQ::Clustering::Replication::Server).new(1)
+      service = SpecService.new { |replicator| served.send replicator.as(LavinMQ::Clustering::Replication::Server) }
       runner.bind
-      spawn(name: "lease expiry runner") do
-        runner.run(service)
-        done.send nil
-      rescue ex : SpecExit
-        done.send ex.code
+      spawn(name: "lease expiry runner") { runner.run(service) }
+      begin
+        replicator = await(served, "wasn't elected", 10.seconds).should_not be_nil
+        LavinMQ::Etcd.new("localhost:12379").lease_revoke(runner.id)
+        exit_code(runner, within: 5.seconds).should eq 3
+        replicator.fenced?.should be_true
+        wait_for { runner.leader_lost_hook_ran? }
+      ensure
+        runner.shutdown(service) rescue nil
       end
-      await served, "wasn't elected", 10.seconds
-      LavinMQ::Etcd.new("localhost:12379").lease_revoke(runner.id)
-      select
-      when demoted.receive
-        fenced_at_demote.should be_true
-        open_at_demote.should be_true
-        wait_for { runner.@replicator.get.nil? }
-      when code = done.receive
-        fail "exited with #{code.inspect} instead of stopping to serve"
-      when timeout(10.seconds)
-        fail "didn't stop serving when its lease expired"
-      end
-      select
-      when served.receive
-      when code = done.receive
-        fail "exited with #{code.inspect} instead of leading again"
-      when timeout(10.seconds)
-        fail "wasn't elected again"
-      end
-      runner.shutdown(service)
-      await(done, "run didn't return after stop").should be_nil
     end
   end
 
-  # Nothing can be confirmed while the coordinator rejects its ISR writes,
-  # e.g. after its election key was deleted, so it hands over
-  it "stops serving when its replication is fenced while its lease lives" do
+  it "exits when its replication is fenced while its lease lives" do
     with_datadir do |data_dir|
       config = lease_spec_config(data_dir, 5698)
       etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
       coordinator = StaleOnDemandCoordinator.new(etcd, config.clustering_etcd_prefix)
-      runner = UnmonitoredRunner.new(config, etcd, coordinator)
-      demoted = Channel(Nil).new(1)
+      runner = ExitRecordingRunner.new(config, etcd, coordinator)
       served = Channel(LavinMQ::Clustering::Replication::Server).new(1)
       service = SpecService.new { |replicator| served.send replicator.as(LavinMQ::Clustering::Replication::Server) }
-      service.on_stop = -> { demoted.send nil }
       runner.bind
-      spawn(name: "fenced runner") do
-        runner.run(service)
-      rescue SpecExit
+      spawn(name: "fenced runner") { runner.run(service) }
+      begin
+        replicator = await(served, "wasn't elected", 10.seconds).should_not be_nil
+        coordinator.stale = true
+        expect_raises(LavinMQ::Clustering::Coordinator::StaleLeadership) { replicator.flush_isr }
+        exit_code(runner, within: 5.seconds).should eq 3
+        wait_for { runner.leader_lost_hook_ran? }
+      ensure
+        runner.shutdown(service) rescue nil
       end
-      replicator = await(served, "wasn't elected", 10.seconds).should_not be_nil
-      coordinator.stale = true
-      expect_raises(LavinMQ::Clustering::Coordinator::StaleLeadership) { replicator.flush_isr }
-      await demoted, "kept serving with fenced replication", 10.seconds
-    ensure
-      runner.shutdown(service) if runner && service
-    end
-  end
-
-  # Revoking the lost lease retries while etcd is unavailable, which is when
-  # leases are lost, and a node that isn't the leader must not keep serving
-  it "stops serving when its lease expires, also while the lease can't be revoked" do
-    with_datadir do |data_dir|
-      config = lease_spec_config(data_dir, 5696, ttl: 3) # keepalive every second
-      etcd = HangingRevokeEtcd.new("localhost:12379")
-      runner = UnmonitoredRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(etcd, config.clustering_etcd_prefix))
-      demoted = Channel(Nil).new(1)
-      served = Channel(Nil).new(2)
-      service = SpecService.new { served.send nil }
-      service.on_stop = -> { demoted.send nil }
-      runner.bind
-      spawn(name: "hanging revoke runner") do
-        runner.run(service)
-      rescue SpecExit
-      end
-      await served, "wasn't elected", 10.seconds
-      LavinMQ::Etcd.new("localhost:12379").lease_revoke(runner.id)
-      await demoted, "kept serving while revoking the lost lease", 10.seconds
-    ensure
-      etcd.try &.gate.close
-      (runner.shutdown(service) if runner && service) rescue nil # the lease is gone
     end
   end
 
@@ -661,44 +582,18 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       coordinator = LavinMQ::Clustering::EtcdCoordinator.new(etcd, config.clustering_etcd_prefix)
       runner = SelfLeaderRunner.new(config, etcd, coordinator)
       done = Channel(Exception?).new(1)
-      elected = BoolChannel.new(false)
 
       spawn(name: "self leader follower monitor spec") do
-        runner.follow_leader_public(elected)
+        runner.follow_leader_public
         done.send nil
       rescue ex
         done.send ex
       end
 
       etcd.observed.receive
-      elected.set(true)
+      runner.elect_for_spec
 
       await(done, "follower monitor kept waiting after this node won the election", 500.milliseconds).should be_nil
-    end
-  end
-
-  # A short term can end before its monitor sees this node's own URI, the
-  # next term has a monitor of its own
-  it "doesn't follow from a follower monitor of a term that has ended" do
-    with_datadir do |data_dir|
-      config = lease_spec_config(data_dir, 5688)
-      own_uri = config.clustering_advertised_uri.to_s
-      etcd = ScriptedEtcd.new
-      runner = SelfLeaderRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(etcd, config.clustering_etcd_prefix))
-      elected = BoolChannel.new(false)
-      elected.set(true) # this node was elected in that term
-      [own_uri, "tcp://127.0.0.1:1"].each do |leader|
-        done = Channel(Exception?).new(1)
-        spawn(name: "follower monitor of an ended term") do
-          runner.follow_leader_public(elected)
-          done.send nil
-        rescue ex
-          done.send ex
-        end
-        etcd.leaders.send leader
-        await(done, "follower monitor of an ended term kept following").should be_nil
-        runner.replication_client.should be_nil
-      end
     end
   end
 
@@ -720,8 +615,6 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         # Stepping down releases the lease, which the lease watcher mustn't
         # take for a lost lease
         exit_code(candidate, within: 1.second).should be_nil
-        # The stopped leader lost its leadership, the candidate never led
-        wait_for { leader.leader_lost_hook_ran? }
         candidate.leader_lost_hook_ran?.should be_false
       end
     end
@@ -745,51 +638,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       end
     end
 
-    # It would stop serving and follow again once the startup stops
-    it "exits when its lease expires while its startup hangs" do
-      with_datadir do |data_dir|
-        runner = ExitRecordingRunner.new(lease_spec_config(data_dir, 5690, ttl: 3))
-        runner.demotion_timeout = 1.second
-        started = Channel(Nil).new
-        service = SpecService.new do
-          started.send nil
-          sleep # like a startup stuck in flush_isr
-        end
-        runner.bind
-        spawn(name: "lease startup runner") do
-          runner.run(service)
-        end
-        begin
-          await started, "runner was not elected leader"
-          LavinMQ::Etcd.new("localhost:12379").lease_revoke(runner.id)
-          exit_code(runner, within: 5.seconds).should eq 3
-        ensure
-          runner.shutdown(service) rescue nil
-        end
-      end
-    end
-
-    it "exits when its lease expires while it makes its replication server" do
-      with_datadir do |data_dir|
-        config = lease_spec_config(data_dir, 5691, ttl: 3)
-        etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
-        coordinator = HangingPasswordCoordinator.new(etcd, config.clustering_etcd_prefix)
-        runner = ExitRecordingRunner.new(config, etcd, coordinator)
-        runner.demotion_timeout = 1.second
-        service = SpecService.new { }
-        runner.bind
-        spawn(name: "hanging replicator runner") { runner.run(service) }
-        begin
-          await coordinator.reading_password, "runner was not elected leader"
-          LavinMQ::Etcd.new("localhost:12379").lease_revoke(runner.id)
-          exit_code(runner, within: 5.seconds).should eq 3
-        ensure
-          runner.shutdown(service) rescue nil
-        end
-      end
-    end
-
-    it "fences its replication as soon as its lease expires during its startup" do
+    it "fences replication and exits as soon as its lease expires during startup" do
       with_datadir do |data_dir|
         runner = ExitRecordingRunner.new(lease_spec_config(data_dir, 5692, ttl: 3))
         started = Channel(LavinMQ::Clustering::Replication::Server).new(1)
@@ -805,7 +654,8 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         begin
           replicator = await(started, "runner was not elected leader").should_not be_nil
           LavinMQ::Etcd.new("localhost:12379").lease_revoke(runner.id)
-          wait_for { replicator.fenced? }
+          exit_code(runner, within: 5.seconds).should eq 3
+          replicator.fenced?.should be_true
           expect_raises(LavinMQ::Clustering::Coordinator::StaleLeadership) { replicator.wait_for_followers }
         ensure
           proceed.close
@@ -816,39 +666,35 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
   end
 
   # A replication client takes over checksums.sha1 when it's made
-  it "makes no replication client in a term that ended while it waited for the secret" do
+  it "makes no replication client once elected or stopped while waiting for the secret" do
     with_datadir do |data_dir|
       config = lease_spec_config(data_dir, 5689)
       checksums = File.join(data_dir, "checksums.sha1")
       File.write(checksums, "#{Digest::SHA1.digest("a").hexstring} 1 *a\n")
       etcd = SecretlessEtcd.new
       runner = SelfLeaderRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(etcd, config.clustering_etcd_prefix))
-      elected = BoolChannel.new(false)
       done = Channel(Exception?).new(1)
       spawn(name: "follower monitor waiting for the secret") do
-        runner.follow_leader_public(elected)
+        runner.follow_leader_public
         done.send nil
       rescue ex
         done.send ex
       end
       etcd.leaders.send "tcp://127.0.0.1:1"
       etcd.watching.receive
-      elected.set(true) # this node was elected meanwhile
+      runner.elect_for_spec
       etcd.secret.send "secret"
       await(done, "follower monitor didn't return").should be_nil
       runner.replication_client.should be_nil
       File.read(checksums).should_not be_empty
     end
-  end
-
-  it "makes no replication client once stopped while it waited for the secret" do
     with_datadir do |data_dir|
       config = lease_spec_config(data_dir, 5689)
       etcd = SecretlessEtcd.new
       runner = SelfLeaderRunner.new(config, etcd, LavinMQ::Clustering::EtcdCoordinator.new(etcd, config.clustering_etcd_prefix))
       done = Channel(Exception?).new(1)
       spawn(name: "follower monitor waiting for the secret") do
-        runner.follow_leader_public(BoolChannel.new(false))
+        runner.follow_leader_public
         done.send nil
       rescue ex
         done.send ex

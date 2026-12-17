@@ -289,15 +289,18 @@ module LavinMQ::Clustering::Raft
       if committed.includes?(id)
         return JoinResponse.new(:refused, "Node id already in use at another address") unless committed.addresses[id] == address
         return JoinResponse.new(:done) unless action.promote? && committed.learner?(id)
-        error = change(MembershipChange::Promote, id)
+        join_result(change(MembershipChange::Promote, id))
       elsif action.add?
-        probed = @transport.try(&.probe(address)) || return JoinResponse.new(:refused, "Couldn't reach #{address}, check advertised_uri")
-        return JoinResponse.new(:refused, "Another node answered at #{address}") unless probed == id
-        error = change(MembershipChange::AddLearner, id, address)
+        admit_learner(id, address)
       else
-        return JoinResponse.new(:refused, "This node is not a member of that cluster")
+        JoinResponse.new(:refused, "This node is not a member of that cluster")
       end
-      join_result(error)
+    end
+
+    private def admit_learner(id : Int32, address : String) : JoinResponse
+      probed = @transport.try(&.probe(address)) || return JoinResponse.new(:refused, "Couldn't reach #{address}, check advertised_uri")
+      return JoinResponse.new(:refused, "Another node answered at #{address}") unless probed == id
+      join_result(change(MembershipChange::AddLearner, id, address))
     end
 
     private def join_result(error : MembershipError?) : JoinResponse
