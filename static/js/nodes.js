@@ -292,14 +292,16 @@ Table.renderTable('cluster-members', clusterTableOpts, (tr, item, firstRender) =
   Table.renderCell(tr, 0, item.leader ? item.address + ' (leader)' : item.address)
   Table.renderCell(tr, 1, item.node_id || '')
   Table.renderCell(tr, 2, item.role)
-  Table.renderCell(tr, 3, item.in_isr ? '●' : '○')
-  Table.renderCell(tr, 4, item.match_index == null ? '' : numFormatter.format(item.match_index), 'right')
-  Table.renderCell(tr, 5, item.caught_up ? '●' : '○')
+  // A member that went down on an idle cluster stays in sync and caught up
+  Table.renderCell(tr, 3, item.connected ? '●' : '○')
+  Table.renderCell(tr, 4, item.in_isr ? '●' : '○')
+  Table.renderCell(tr, 5, item.match_index == null ? '' : numFormatter.format(item.match_index), 'right')
+  Table.renderCell(tr, 6, item.caught_up ? '●' : '○')
   const follower = followersById[item.node_id]
-  Table.renderCell(tr, 6, follower ? humanizeBytes(follower.sent_bytes - follower.acked_bytes) : '', 'right')
+  Table.renderCell(tr, 7, follower ? humanizeBytes(follower.sent_bytes - follower.acked_bytes) : '', 'right')
   const buttons = document.createElement('div')
   buttons.classList.add('buttons', 'require-administrator')
-  if (item.role === 'voter' && !item.leader && item.in_isr && item.caught_up) {
+  if (item.role === 'voter' && !item.leader && item.connected && item.in_isr && item.caught_up) {
     buttons.append(DOM.button.edit({
       text: 'Make leader',
       click: () => {
@@ -319,7 +321,7 @@ Table.renderTable('cluster-members', clusterTableOpts, (tr, item, firstRender) =
       }
     }))
   }
-  Table.renderCell(tr, 7, buttons, 'right')
+  Table.renderCell(tr, 8, buttons, 'right')
 })
 
 // The cluster members table already covers the followers with the builtin backend

@@ -33,19 +33,25 @@ test.describe('nodes', _ => {
       term: 3,
       isr: ['aaa', 'bbb'],
       members: [
-        { address: '10.0.0.1:5679', node_id: 'aaa', role: 'voter', in_isr: true, match_index: 7, caught_up: true, leader: true },
-        { address: '10.0.0.2:5679', node_id: 'bbb', role: 'voter', in_isr: true, match_index: 7, caught_up: true, leader: false },
-        { address: '10.0.0.3:5679', node_id: 'ccc', role: 'learner', in_isr: false, match_index: 5, caught_up: false, leader: false }
+        { address: '10.0.0.1:5679', node_id: 'aaa', role: 'voter', in_isr: true, match_index: 7, caught_up: true, connected: true, leader: true },
+        { address: '10.0.0.2:5679', node_id: 'bbb', role: 'voter', in_isr: true, match_index: 7, caught_up: true, connected: true, leader: false },
+        { address: '10.0.0.3:5679', node_id: 'ccc', role: 'learner', in_isr: false, match_index: 5, caught_up: false, connected: true, leader: false },
+        // Went down while the cluster was idle
+        { address: '10.0.0.4:5679', node_id: 'ddd', role: 'voter', in_isr: true, match_index: 7, caught_up: true, connected: false, leader: false }
       ]
     }
     await page.route('**/api/cluster', route => route.fulfill({ json: cluster }))
     await page.goto('/nodes')
     const rows = page.locator('#cluster-members tbody tr')
-    await expect(rows).toHaveCount(3)
+    await expect(rows).toHaveCount(4)
     await expect(rows.nth(0)).toContainText('(leader)')
     await expect(rows.nth(0).getByRole('button')).toHaveCount(0)
     await expect(rows.nth(1).getByRole('button', { name: 'Make leader' })).toBeVisible()
     await expect(rows.nth(2).getByRole('button', { name: 'Make leader' })).toHaveCount(0)
+    await expect(rows.nth(1).locator('td').nth(3)).toHaveText('●')
+    await expect(rows.nth(3).locator('td').nth(3)).toHaveText('○')
+    await expect(rows.nth(3).getByRole('button', { name: 'Make leader' })).toHaveCount(0)
+    await expect(rows.nth(3).getByRole('button', { name: 'Remove' })).toBeVisible()
 
     page.once('dialog', dialog => dialog.accept())
     const transfer = helpers.waitForPathRequest(page, '/api/cluster/transfer-leadership', { method: 'POST', body: { target: 'bbb' } })
