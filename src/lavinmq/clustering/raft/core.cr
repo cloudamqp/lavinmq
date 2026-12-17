@@ -536,6 +536,10 @@ module LavinMQ::Clustering::Raft
         send msg.from, AppendResponse.new(@id, @term, false, last_index)
         return
       end
+      # Sent to our address for another id, e.g. the node this one replaces:
+      # adopting its cluster's membership would make us a removed member.
+      # A node being admitted gets one that lists it once that's committed.
+      return if latest_membership.nil? && !msg.snapshot.membership.try(&.includes?(@id))
       accept_leader(msg.term, msg.from, msg.leader_uri, now)
       install_snapshot(msg.snapshot)
       send msg.from, AppendResponse.new(@id, @term, true, msg.snapshot.index)
