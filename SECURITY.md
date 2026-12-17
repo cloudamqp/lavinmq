@@ -20,6 +20,6 @@ Advisories are published after a release containing the fix is available.
 
 Security fixes are released for the latest version of LavinMQ, and usually for
 the version before it. Depending on the nature of the issue we may also patch
-earlier versions. Otherwise we ask users on older versions to upgrade.
+earlier versions. We always recommend that you use the latest version.
 
 Please note that we do not currently offer a bug bounty program.
