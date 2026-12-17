@@ -14,6 +14,8 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   @transfer_requests = Channel(Raft::Transfer).new(1)
   @transferring = Atomic(Bool).new(false)
   @forming = Atomic(Bool).new(false)
+  # Set when the leader_elected hook runs, so leader_lost only follows it
+  @announced_leader = Atomic(Bool).new(false)
 
   def initialize(config : Config)
     FileSystem.mkdir_p config.data_dir
@@ -146,6 +148,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     begin
       stop_following(service)
       prepare_leadership
+      @announced_leader.set(true)
       start_serving(service, leadership_lost)
       SystemD.notify_status("Leading")
       wait_for_leadership_end(leadership_lost)
@@ -182,8 +185,11 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   end
 
   private def end_leadership(service : BrokerService, transfer : Raft::Transfer?) : Nil
-    Log.warn { transfer ? "Stepping down, handing over leadership to #{transfer.address}" : "Lost leadership, continuing as a follower" }
-    run_hook(@config.clustering_on_leader_lost, "leader_lost")
+    # Not if leadership was lost before this node was announced as leader
+    if @announced_leader.swap(false)
+      Log.warn { transfer ? "Stepping down, handing over leadership to #{transfer.address}" : "Lost leadership, continuing as a follower" }
+      run_hook(@config.clustering_on_leader_lost, "leader_lost")
+    end
     @replicator.get.try &.fence unless transfer
     stop_serving(service, transfer.try(&.target))
   ensure
