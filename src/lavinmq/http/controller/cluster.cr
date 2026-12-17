@@ -1,12 +1,12 @@
 require "../controller"
-require "../../clustering/raft_runner"
+require "../../clustering/cluster_admin"
 
 module LavinMQ
   module HTTP
     # The builtin leader handles membership and transfer requests. Followers
     # forward them to the leader.
     class ClusterController < Controller
-      def initialize(server : LavinMQ::Server, @cluster : Clustering::RaftRunner?)
+      def initialize(server : LavinMQ::Server, @cluster : Clustering::ClusterAdmin?)
         super(server)
       end
 
@@ -54,7 +54,7 @@ module LavinMQ
         end
       end
 
-      private def require_cluster(context) : Clustering::RaftRunner
+      private def require_cluster(context) : Clustering::ClusterAdmin
         if cluster = @cluster
           return cluster
         end
@@ -65,7 +65,7 @@ module LavinMQ
         end
       end
 
-      private def require_status(context, cluster : Clustering::RaftRunner) : Clustering::Raft::Status
+      private def require_status(context, cluster : Clustering::ClusterAdmin) : Clustering::Raft::Status
         status = cluster.node.status ||
                  halt(context, 503, {error: "service_unavailable", reason: "The cluster didn't answer in time, try again"})
         conflict(context, "This node is not the leader") unless status.role.leader?
@@ -74,7 +74,7 @@ module LavinMQ
 
       # The clustering id of the member `ref` (a clustering id or cluster address)
       # refers to.
-      private def require_member(context, cluster : Clustering::RaftRunner, ref : String) : Int32
+      private def require_member(context, cluster : Clustering::ClusterAdmin, ref : String) : Int32
         status = require_status(context, cluster)
         status.resolve(ref) || not_found(context, "#{ref} is not a member of the cluster")
       end

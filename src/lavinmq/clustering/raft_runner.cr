@@ -1,11 +1,13 @@
 require "wait_group"
 require "./runner"
 require "./raft/node"
+require "./cluster_admin"
 require "../../stdlib/channel"
 
 # Raft elects a leader and commits the in-sync replica set (ISR).
 class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   include Coordinator
+  include ClusterAdmin
 
   getter node : Raft::Node
 

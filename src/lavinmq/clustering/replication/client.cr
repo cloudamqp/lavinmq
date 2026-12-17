@@ -800,7 +800,7 @@ module LavinMQ
         if @protocol_version >= 3
           case socket.read_byte
           when 0   then nil
-          when 2   then raise Error.new("This node is not a member of the cluster, shut it down or add it with add_cluster_member")
+          when 2   then raise Error.new("This node is not a member of the cluster, shut it down or run lavinmqctl join_cluster <member address> on it")
           when nil then raise IO::EOFError.new
           else          raise Error.new("Unknown response from membership check")
           end

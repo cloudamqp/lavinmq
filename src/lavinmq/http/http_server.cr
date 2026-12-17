@@ -57,7 +57,7 @@ module LavinMQ
           ParametersController.new(@server),
           ShovelsController.new(@server),
           NodesController.new(@server),
-          ClusterController.new(@server, runner.as?(Clustering::RaftRunner)),
+          ClusterController.new(@server, runner.as?(Clustering::ClusterAdmin)),
           LogsController.new(@server),
         ].select(::HTTP::Handler) # drops nil entries and types the array to Array(::HTTP::Handler)
         @handler = ::HTTP::Server.build_middleware(handlers)
