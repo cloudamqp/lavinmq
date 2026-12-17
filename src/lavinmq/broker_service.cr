@@ -165,7 +165,7 @@ module LavinMQ
     end
 
     private def reload_authenticator
-      @server.try &.authenticator.reload(@config)
+      @lock.synchronize { @server.try &.authenticator.reload(@config) }
     rescue ex
       Log.error(exception: ex) { "Could not apply authentication changes on reload, a restart is required: #{ex.message}" }
     end
