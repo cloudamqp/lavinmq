@@ -1418,7 +1418,8 @@ module ClientSyncSpec
             client.downgrade_allowed = false
             client_socket, leader_io = UNIXSocket.pair
             leader_io.write older
-            expect_raises(IO::Error, /version mismatch/) do
+            # Not an IO::Error, so that the client backs off before it retries
+            expect_raises(LavinMQ::Clustering::Replication::Client::Error, /refusing to send it the password/) do
               client.authenticate_public(client_socket)
             end
             client.protocol_version.should eq 3
