@@ -192,7 +192,7 @@ To roll back to etcd, follow these steps in order.
 
 ## Clustering proxy
 
-Nodes keep client ports bound across leadership changes. Followers forward AMQP, MQTT, management HTTP and WebSocket connections to the leader. During elections and broker startup, connections can wait in the listen backlog. A follower becoming leader closes connections it forwarded to the old leader.
+Nodes keep client ports bound across leadership changes. Followers forward AMQP, MQTT, management HTTP and WebSocket connections to the leader. During elections and broker startup, connections can wait in the listen backlog. A follower closes the connections it forwarded to the old leader when it becomes leader or learns of another leader, so clients reconnect.
 
 ### Ports and TLS
 

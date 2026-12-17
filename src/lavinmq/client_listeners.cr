@@ -42,8 +42,10 @@ module LavinMQ
     @listeners = Array(Listener).new
     # Where connections go: this node's protocol servers, the leader, or nowhere yet
     @route : (ProtocolServers | Clustering::Replication::Client::Leader)? = nil
-    # Forwarded client connections, closed when this node starts to serve or shuts down
+    # Forwarded client connections, closed when this node starts to serve,
+    # forwards to another leader or shuts down
     @forwarded = Set(IO).new
+    @forwarded_to : Clustering::Replication::Client::Leader? = nil
     @lock = Mutex.new
     @closed = false
     # Leave connections in the backlog until a route is available. Wake accept
@@ -138,13 +140,20 @@ module LavinMQ
       @listeners.each { |l| l.server.close rescue nil }
     end
 
-    # No dispatch sees the old route once this returns.
+    # No dispatch sees the old route once this returns. Connections forwarded
+    # to another leader are closed, one that lost power never closes them.
     private def route(to) : Nil
+      stale = nil
       @lock.synchronize do
         return if @closed
         @route = to
         @accepting.set(!to.nil?)
+        next if to.nil? || to == @forwarded_to
+        @forwarded_to = to
+        stale = @forwarded.dup
+        @forwarded.clear
       end
+      stale.try &.each { |io| io.close rescue nil }
     end
 
     private def accept_loop(l : Listener) : Nil

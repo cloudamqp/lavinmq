@@ -225,6 +225,39 @@ describe LavinMQ::ClientListeners do
     end
   end
 
+  it "closes the connections forwarded to a previous leader once it forwards to another" do
+    config = listener_config
+    config.amqps_port = -1
+    old_leader = TCPServer.new("127.0.0.1", 0)
+    new_leader = TCPServer.new("127.0.0.1", 0)
+    listeners = LavinMQ::ClientListeners.new(config)
+    listeners.bind(nil, nil, nil)
+    listeners.forward(leader_at("127.0.0.1", {"amqp" => old_leader.local_address.port}))
+    client = TCPSocket.new("127.0.0.1", config.amqp_port)
+    # Never closed by the leader, as after a power loss or behind a partition
+    upstream = old_leader.accept
+
+    # No leader for a while and then the same again, e.g. after missed heartbeats
+    listeners.hold
+    listeners.forward(leader_at("127.0.0.1", {"amqp" => old_leader.local_address.port}))
+    client.read_timeout = 100.milliseconds
+    expect_raises(IO::TimeoutError) { client.read_byte } # not closed
+
+    listeners.hold
+    listeners.forward(leader_at("127.0.0.1", {"amqp" => new_leader.local_address.port}))
+    client.read_timeout = 5.seconds
+    client.read_byte.should be_nil # closed, so the client reconnects
+    reconnected = TCPSocket.new("127.0.0.1", config.amqp_port)
+    new_leader.accept.close
+  ensure
+    client.try &.close
+    reconnected.try &.close
+    upstream.try &.close
+    listeners.try &.close
+    old_leader.try &.close
+    new_leader.try &.close
+  end
+
   it "lets connections wait while neither serving nor knowing of a leader" do
     with_amqp_server do |s|
       config = listener_config
