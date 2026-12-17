@@ -10,7 +10,7 @@ module MqttSpecs
       with_server do |server|
         reader, writer = IO.pipe
         mqtt_io = MQTT::Protocol::IO.new(reader)
-        conn_info = LavinMQ::ConnectionInfo.local
+        conn_info = LavinMQ::ConnectionInfo.placeholder
 
         # OAuthUser with wildcard vhost "*" should match default vhost "/"
         permissions = {"*" => {config: /.*/, read: /.*/, write: /.*/}}
@@ -42,7 +42,7 @@ module MqttSpecs
       with_server do |server|
         reader, writer = IO.pipe
         mqtt_io = MQTT::Protocol::IO.new(reader)
-        conn_info = LavinMQ::ConnectionInfo.local
+        conn_info = LavinMQ::ConnectionInfo.placeholder
 
         permissions = {"/" => {config: /.*/, read: /.*/, write: /.*/}}
         user = OAuthUserHelper.create_user(RoughTime.utc + 1.hour, permissions)
@@ -72,7 +72,7 @@ module MqttSpecs
       with_server do |server|
         reader, writer = IO.pipe
         mqtt_io = MQTT::Protocol::IO.new(reader)
-        conn_info = LavinMQ::ConnectionInfo.local
+        conn_info = LavinMQ::ConnectionInfo.placeholder
 
         permissions = {"/" => {config: /.*/, read: /.*/, write: /.*/}}
         user = OAuthUserHelper.create_user(RoughTime.utc + 1.hour, permissions)

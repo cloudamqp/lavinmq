@@ -44,7 +44,7 @@ module LavinMQ
         token = context.request.cookies["oauth_token"]?
         return if token.nil?
 
-        if user = authenticate_token(oauth, token.value, context.request.remote_address)
+        if user = authenticate_token(oauth, token.value)
           context.user = user
           return
         end
@@ -57,8 +57,8 @@ module LavinMQ
         expire_cookie(context, "m", cookie_path)
       end
 
-      private def authenticate_token(oauth : Auth::OAuthAuthenticator, token, remote_address) : Auth::BaseUser?
-        auth_context = Auth::Context.new("", token.to_slice, remote_address)
+      private def authenticate_token(oauth : Auth::OAuthAuthenticator, token) : Auth::BaseUser?
+        auth_context = Auth::Context.new("", token.to_slice)
         user = oauth.authenticate(auth_context)
         return if user.nil? || user.tags.empty?
         user
@@ -125,7 +125,7 @@ module LavinMQ
         token_response = OAuth2::TokenExchange.new(token_ep, client_id)
           .exchange(code, build_redirect_uri, code_verifier)
 
-        user = authenticate_token(oauth, token_response.access_token, context.request.remote_address)
+        user = authenticate_token(oauth, token_response.access_token)
         oauth_redirect_error(context, "Token validation failed") if user.nil?
 
         max_age = token_response.expires_in.try { |e| Math.min(e, 8.hours.total_seconds.to_i64).seconds } || 8.hours

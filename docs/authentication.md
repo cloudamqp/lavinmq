@@ -47,7 +47,13 @@ LavinMQ creates a default user on first start with the `administrator` tag.
 | `default_password_hash` | `[main]` | (hash of `guest`) | Hashed password for the default user. Expects a hash value, not plaintext. |
 | `default_user_only_loopback` | `[main]` | `true` | If true, the default user can only connect from loopback (127.0.0.1, ::1) |
 
-The check uses the real socket address. A connection with a PROXY protocol header never counts as loopback, so the default user cannot log in through a proxy or through a cluster follower. See the Proxy Protocol section in [connections](connections.md#proxy-protocol).
+Only a TCP connection that LavinMQ accepts directly from a loopback address counts as loopback. This applies to AMQP, MQTT, the HTTP API, the management UI and WebSocket connections. A connection doesn't count if:
+
+- it has a PROXY protocol header, also when the header is ignored because its source isn't trusted. See the Proxy Protocol section in [connections](connections.md#proxy-protocol).
+- it comes in on a Unix socket. A Unix socket can be served to a reverse proxy, and the clients of the proxy can be on any host.
+- it comes from a cluster follower. Followers forward clients from other hosts to the leader. If the nodes of a cluster connect to each other over loopback, for example a cluster on a single host, the default user can't log in on any node. Disable `default_user_only_loopback` or create another user for such a cluster.
+
+A relay on the broker host that connects to LavinMQ's TCP port from a loopback address can't be told apart from a local client: a reverse proxy, a service mesh sidecar, `kubectl port-forward` or an SSH tunnel. Its clients count as loopback. Change the default user's password, or remove the user, on such a host.
 
 ## OAuth2 / OIDC Authentication
 

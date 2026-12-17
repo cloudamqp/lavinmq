@@ -11,7 +11,7 @@ module MqttSpecs
         # Create a pipe pair to simulate the MQTT socket
         reader, writer = IO.pipe
         mqtt_io = MQTT::Protocol::IO.new(reader)
-        conn_info = LavinMQ::ConnectionInfo.local
+        conn_info = LavinMQ::ConnectionInfo.placeholder
 
         # Create OAuthUser with a very short-lived token
         permissions = {"/" => {config: /.*/, read: /.*/, write: /.*/}}
@@ -44,7 +44,7 @@ module MqttSpecs
       with_server do |server|
         reader, writer = IO.pipe
         mqtt_io = MQTT::Protocol::IO.new(reader)
-        conn_info = LavinMQ::ConnectionInfo.local
+        conn_info = LavinMQ::ConnectionInfo.placeholder
 
         # Create OAuthUser with a long-lived token
         permissions = {"/" => {config: /.*/, read: /.*/, write: /.*/}}

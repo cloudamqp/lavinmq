@@ -96,6 +96,43 @@ describe "Websocket support" do
     end
   end
 
+  # A reverse proxy can serve the HTTP Unix socket to clients on other hosts
+  it "refuses the default user on a WebSocket over the HTTP Unix socket" do
+    with_amqp_server do |s|
+      path = File.tempname("lavinmq-http", ".sock")
+      h = s.http_server
+      h.bind_unix(path)
+      spawn(name: "http listen") { h.listen }
+      Fiber.yield
+
+      socket = UNIXSocket.new(path)
+      socket.read_timeout = 5.seconds
+      headers = ::HTTP::Headers{
+        "Host"                  => "localhost",
+        "Connection"            => "Upgrade",
+        "Upgrade"               => "websocket",
+        "Sec-WebSocket-Version" => ::HTTP::WebSocket::Protocol::VERSION,
+        "Sec-WebSocket-Key"     => Base64.strict_encode("0123456789abcdef"),
+      }
+      ::HTTP::Request.new("GET", "/mqtt", headers).to_io(socket)
+      socket.flush
+      ::HTTP::Client::Response.from_io(socket, ignore_body: true).status.switching_protocols?.should be_true
+
+      ws = ::HTTP::WebSocket::Protocol.new(socket, masked: true)
+      connect = IO::Memory.new
+      MQTT::Protocol::Connect.new(client_id: "ws-unix", clean_session: true, keepalive: 30u16,
+        username: "guest", password: "guest".to_slice, will: nil).to_io(MQTT::Protocol::IO.new(connect))
+      ws.send(connect.to_slice)
+      buffer = Bytes.new(64)
+      info = ws.receive(buffer)
+      connack = MQTT::Protocol::Packet.from_io(MQTT::Protocol::IO.new(IO::Memory.new(buffer[0, info.size])))
+      connack.as(MQTT::Protocol::Connack).return_code.should eq MQTT::Protocol::Connack::ReturnCode::NotAuthorized
+    ensure
+      socket.try &.close
+      path.try { |p| File.delete?(p) }
+    end
+  end
+
   it "sets tcp_send_timeout as write timeout on wss connections" do
     LavinMQ::Config.instance.tcp_send_timeout = 7
     with_amqp_server do |s|

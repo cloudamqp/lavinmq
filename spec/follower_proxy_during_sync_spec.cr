@@ -118,6 +118,8 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
     with_clustering do |cluster|
       with_amqp_server(replicator: cluster.replicator) do |leader_s|
         leader_s.@config.clustering = true
+        # The follower connects from localhost, so this client looks like it
+        leader_s.@config.default_user_only_loopback = false
         with_channel(leader_s) do |ch|
           q = ch.queue("test_queue")
           q.publish_confirm "test message"
@@ -182,6 +184,51 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
           client_socket.close rescue nil
         end
 
+        cluster.stop
+      end
+    end
+  end
+
+  # A follower sends no PROXY header for clients of its Unix sockets, and a
+  # follower on the leader's host connects from a loopback address
+  it "refuses the default user over MQTT from a synced follower that sends no PROXY header" do
+    with_clustering do |cluster|
+      with_amqp_server(replicator: cluster.replicator) do |leader_s|
+        leader_s.@config.clustering = true
+        leader_s.@config.default_user_only_loopback = true
+        mqtt_tcp = TCPServer.new("localhost", 0)
+        leader_s.mqtt_server.bind_tcp(mqtt_tcp)
+        spawn(name: "mqtt listener") { leader_s.mqtt_server.listen }
+        Fiber.yield
+
+        wait_for { cluster.replicator.followers.first?.try &.lag_in_bytes == 0 }
+
+        client_socket = TCPSocket.new("localhost", mqtt_tcp.local_address.port)
+        client_socket.read_timeout = 1.second
+        begin
+          io = MQTT::Protocol::IO.new(client_socket)
+          MQTT::Protocol::Connect.new("c1", false, 30u16, "guest", "guest".to_slice, nil).to_io(io)
+          connack = MQTT::Protocol::Packet.from_io(io).should be_a(MQTT::Protocol::Connack)
+          connack.return_code.should eq MQTT::Protocol::Connack::ReturnCode::NotAuthorized
+        ensure
+          client_socket.close rescue nil
+        end
+
+        cluster.stop
+      end
+    end
+  end
+
+  # A follower forwards HTTP without a PROXY header, the leader only sees the follower's address
+  it "refuses the default user over HTTP from a synced follower" do
+    with_clustering do |cluster|
+      with_http_server(replicator: cluster.replicator) do |http, leader_s|
+        leader_s.@config.clustering = true
+        leader_s.@config.default_user_only_loopback = true
+
+        wait_for { cluster.replicator.followers.first?.try &.lag_in_bytes == 0 }
+
+        http.get("/api/whoami").status_code.should eq 401
         cluster.stop
       end
     end

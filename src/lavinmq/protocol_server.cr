@@ -193,11 +193,8 @@ module LavinMQ
         remote_address = client.remote_address
         set_write_timeout(client)
         set_buffer_size(client)
-        if conn_info = ProxyProtocol.parse(client)
-          # PROXY protocol over unix socket
-        else
-          conn_info = ConnectionInfo.local # TODO: use unix socket address, don't fake local
-        end
+        # PROXY protocol over unix socket, else no addresses to show (TODO: show the socket path)
+        conn_info = ProxyProtocol.parse(client) || ConnectionInfo.placeholder
         handle_connection(client, conn_info)
       rescue ex
         Log.warn(exception: ex) { "Error accepting connection from #{remote_address}" }
@@ -245,22 +242,24 @@ module LavinMQ
 
     private def extract_conn_info(client) : ConnectionInfo
       remote_address = client.remote_address
+      local_address = client.local_address
 
       # Followers send a PROXY header in front of connections they proxy to the
       # leader. It's trusted even if the follower isn't listed in
       # proxy_protocol_trusted_sources, else the client address would be lost
-      from_follower = from_follower?(remote_address)
+      from_follower = @server.follower?(remote_address)
       if from_follower || @config.tcp_proxy_protocol?
-        if (header = ProxyProtocol.read_trusted(client, remote_address, @config, Log, trusted: from_follower)) &&
-           (conn_info = header.to_conn_info)
-          return conn_info
+        if header = ProxyProtocol.read(client)
+          if (trusted = ProxyProtocol.trusted_header(header, remote_address, @config, Log, trusted: from_follower)) &&
+             (conn_info = trusted.to_conn_info)
+            return conn_info
+          end
+          # Something relays this connection, so it doesn't count as loopback,
+          # also when its header is ignored
+          return ConnectionInfo.new(remote_address, local_address)
         end
       end
-      ConnectionInfo.new(remote_address, client.local_address)
-    end
-
-    private def from_follower?(remote_address) : Bool
-      @config.clustering? && @server.all_followers.any? { |f| f.remote_address.address == remote_address.address }
+      ConnectionInfo.accepted(remote_address, local_address, from_follower: from_follower)
     end
 
     private def set_socket_options(socket)

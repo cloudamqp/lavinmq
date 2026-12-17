@@ -84,16 +84,14 @@ module LavinMQ
 
   # Acts as a proxy between websocket clients and the normal TCP servers
   class WebsocketProxy
-    def self.new(amqp_server : LavinMQ::AMQP::Server, mqtt_server : LavinMQ::MQTT::Server)
+    def self.new(amqp_server : LavinMQ::AMQP::Server, mqtt_server : LavinMQ::MQTT::Server,
+                 follower : Socket::IPAddress -> Bool)
       WebSocketHandler.new do |io, ctx, protocol|
         req = ctx.request
         protocol ||= fallback_protocol(req)
 
-        local_address = req.local_address.as?(Socket::IPAddress) ||
-                        Socket::IPAddress.new("127.0.0.1", 0) # Fake when UNIXAddress
-        remote_address = req.remote_address.as?(Socket::IPAddress) ||
-                         Socket::IPAddress.new("127.0.0.1", 0) # Fake when UNIXAddress
-        connection_info = ConnectionInfo.new(remote_address, local_address)
+        connection_info = HTTP.connection_info(req, follower)
+        remote_address = connection_info.remote_address
 
         case protocol
         in .mqtt?

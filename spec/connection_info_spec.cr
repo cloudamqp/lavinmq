@@ -29,25 +29,30 @@ describe LavinMQ::ConnectionInfo do
   remote = Socket::IPAddress.new("10.1.2.3", 5672)
 
   describe "#loopback?" do
-    it "is true when the peer is a loopback address" do
-      LavinMQ::ConnectionInfo.new(loopback, loopback).loopback?.should be_true
+    it "is true for a connection accepted from a loopback address" do
+      LavinMQ::ConnectionInfo.accepted(loopback, loopback, from_follower: false).loopback?.should be_true
     end
 
-    it "is false when the peer is not a loopback address" do
-      LavinMQ::ConnectionInfo.new(remote, loopback).loopback?.should be_false
-    end
-
-    it "is false when a loopback address comes from a PROXY header" do
-      LavinMQ::ConnectionInfo.new(loopback, loopback, proxied: true).loopback?.should be_false
-    end
-
-    it "is true for the local placeholder" do
-      LavinMQ::ConnectionInfo.local.loopback?.should be_true
-    end
-
-    it "recognizes IPv4-mapped IPv6 loopback as loopback" do
+    it "is true for a connection accepted from an IPv4-mapped IPv6 loopback address" do
       mapped = Socket::IPAddress.new("::ffff:127.0.0.1", 0)
-      LavinMQ::ConnectionInfo.new(mapped, mapped).loopback?.should be_true
+      LavinMQ::ConnectionInfo.accepted(mapped, mapped, from_follower: false).loopback?.should be_true
+    end
+
+    it "is false for a connection accepted from another address" do
+      LavinMQ::ConnectionInfo.accepted(remote, loopback, from_follower: false).loopback?.should be_false
+    end
+
+    it "is false for a connection accepted from a follower on a loopback address" do
+      LavinMQ::ConnectionInfo.accepted(loopback, loopback, from_follower: true).loopback?.should be_false
+    end
+
+    # The addresses may come from a PROXY header
+    it "is false for loopback addresses that a listener didn't accept" do
+      LavinMQ::ConnectionInfo.new(loopback, loopback).loopback?.should be_false
+    end
+
+    it "is false for the placeholder" do
+      LavinMQ::ConnectionInfo.placeholder.loopback?.should be_false
     end
   end
 end

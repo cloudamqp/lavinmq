@@ -32,14 +32,15 @@ module LavinMQ
       @internal_unix_socket_path : String = Config.instance.control_unix_path
 
       def initialize(@server : LavinMQ::Server, @amqp_server : LavinMQ::AMQP::Server, @mqtt_server : LavinMQ::MQTT::Server)
+        follower = ->@server.follower?(Socket::IPAddress)
         handlers = [
           (::HTTP::LogHandler.new(log: Log) if Log.level == ::Log::Severity::Debug),
           StrictTransportSecurity.new,
-          WebsocketProxy.new(@amqp_server, @mqtt_server),
+          WebsocketProxy.new(@amqp_server, @mqtt_server, follower),
           ViewsController.new,
           StaticController.new,
           OAuthController.new(@server.authenticator),
-          AuthHandler.new(@server.authenticator, @server.users.direct_user, @internal_unix_socket_path),
+          AuthHandler.new(@server.authenticator, @server.users.direct_user, @internal_unix_socket_path, follower),
           ApiErrorHandler.new,
           RequireUserHandler.new,
           PrometheusController.new(@server, require_authentication: true),

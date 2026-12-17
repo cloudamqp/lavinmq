@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- With `default_user_only_loopback` enabled (the default), the default user can no longer log in on a Unix socket, through a cluster follower, or on a connection whose PROXY header was ignored. Before, a reverse proxy in front of the HTTP Unix socket let the default user log in from any host, and so did HTTP through a follower on the leader's host. In a cluster whose nodes connect to each other over loopback, such as one on a single host, the default user can't log in on any node: disable `default_user_only_loopback` or create another user
 - The Docker image is based on Debian 13-slim instead of Ubuntu 24.04. Its OpenSSL 3.5 negotiates the post-quantum X25519MLKEM768 key exchange with TLS 1.3 clients that offer it [#2903](https://github.com/cloudamqp/lavinmq/pull/2903)
 
 ## [2.12.1] - 2026-12-07

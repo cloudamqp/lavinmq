@@ -45,13 +45,20 @@ module LavinMQ
     end
 
     # Reads a PROXY header, v1 or v2, and returns it if the source may send
-    # one: if *trusted* (e.g. a cluster follower), or if *remote_address* is
-    # one of the proxy_protocol_trusted_sources. An untrusted header is
-    # consumed and logged, and nil returned, as is a LOCAL header: the
-    # connection's own addresses are to be used then.
+    # one, see `.trusted_header`
     def self.read_trusted(io : IO, remote_address : Socket::IPAddress, config : Config,
                           log : ::Log, trusted = false) : (V1 | V2)?
       header = read(io) || return
+      trusted_header(header, remote_address, config, log, trusted)
+    end
+
+    # Returns *header* if the source may send one: if *trusted* (e.g. a cluster
+    # follower), or if *remote_address* is one of the
+    # proxy_protocol_trusted_sources. An untrusted header is logged, and nil
+    # returned, as is a LOCAL header: the connection's own addresses are to be
+    # used then.
+    def self.trusted_header(header : V1 | V2, remote_address : Socket::IPAddress, config : Config,
+                            log : ::Log, trusted = false) : (V1 | V2)?
       unless trusted || config.trusted_proxy_source?(remote_address.address)
         log.warn { "PROXY protocol from untrusted source #{remote_address}, ignoring header" }
         return
@@ -114,7 +121,7 @@ module LavinMQ
       end
 
       def to_conn_info : ConnectionInfo
-        ConnectionInfo.new(@src, @dst, proxied: true)
+        ConnectionInfo.new(@src, @dst)
       end
 
       def local? : Bool
@@ -239,7 +246,7 @@ module LavinMQ
         return if local?
         src, dst = @src, @dst
         raise InvalidFamily.new("UNSPEC") unless src && dst
-        conn_info = ConnectionInfo.new(src, dst, proxied: true)
+        conn_info = ConnectionInfo.new(src, dst)
         # TLVs that aren't understood are skipped, as the spec says
         @tlvs.each do |tlv|
           apply_ssl(conn_info, tlv.value) if tlv.type == TLVType::SSL.value

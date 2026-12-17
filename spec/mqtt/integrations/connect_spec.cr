@@ -17,7 +17,7 @@ module MqttSpecs
             username: "guest", password: "guest".to_slice, will: nil)
           added = Channel(Nil).new
           spawn do
-            broker.add_client(MQTT::Protocol::IO.new(server_end), LavinMQ::ConnectionInfo.local,
+            broker.add_client(MQTT::Protocol::IO.new(server_end), LavinMQ::ConnectionInfo.placeholder,
               server.users["guest"], packet)
             added.close
           end

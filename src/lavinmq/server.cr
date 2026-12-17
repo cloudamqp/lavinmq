@@ -74,6 +74,16 @@ module LavinMQ
       @replicator.try(&.all_followers) || Array(Clustering::Follower).new
     end
 
+    # True if a cluster follower connects from *address*. Followers forward
+    # clients from other hosts to the leader. A listener bound to `::` sees
+    # IPv4 peers as IPv4-mapped IPv6 addresses, so the addresses are compared
+    # unmapped, in case the clustering listener is bound to another family.
+    def follower?(address : Socket::IPAddress) : Bool
+      return false unless @config.clustering?
+      host = ConnectionInfo::IPAddress.new(address).address
+      all_followers.any? { |f| ConnectionInfo::IPAddress.new(f.remote_address).address == host }
+    end
+
     def stop
       return if @closed.swap(true)
       close_log_exchange
