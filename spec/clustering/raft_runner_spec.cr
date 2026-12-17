@@ -326,7 +326,7 @@ private def raft_config(data_dir : String) : LavinMQ::Config
 end
 
 describe LavinMQ::Clustering::RaftRunner do
-  it "follows the leader, and holds connections while there's none" do
+  it "follows the leader, and keeps replicating from it while there's none" do
     with_datadir do |data_dir|
       log = EventLog.new
       runner = LoopRunner.new(loop_runner_config(data_dir))
@@ -335,9 +335,18 @@ describe LavinMQ::Clustering::RaftRunner do
         runner.node.role = RaftNode::Follow.new("tcp://127.0.0.1:1", 1)
         wait_for { runner.replication_client.try &.follows?("tcp://127.0.0.1:1") }
         log.to_a.last.should eq "forward"
-        runner.node.role = RaftNode::NoLeader.new(2)
-        wait_for { runner.replication_client.nil? }
-        log.to_a.last.should eq "hold"
+        client = runner.replication_client
+        runner.node.role = RaftNode::NoLeader.new(1)
+        wait_for { log.to_a.last == "hold" }
+        runner.replication_client.should be client
+        # The same leader is heard from again
+        runner.node.role = RaftNode::Follow.new("tcp://127.0.0.1:1", 1)
+        wait_for { log.to_a.last == "forward" }
+        runner.replication_client.should be client
+        # Another leader: it replicates from that one
+        runner.node.role = RaftNode::Follow.new("tcp://127.0.0.1:2", 2)
+        wait_for { runner.replication_client.try &.follows?("tcp://127.0.0.1:2") }
+        runner.replication_client.should_not be client
       end
     end
   end
