@@ -14,6 +14,12 @@ module LavinMQ
     # connection factory handle like a packet that can't be decoded
     class TopicTooLong < ::MQTT::Protocol::Error::PacketDecode; end
 
+    class UnexpectedPacket < ::MQTT::Protocol::Error
+      def initialize(packet : ::MQTT::Protocol::Packet)
+        super("received unexpected packet: #{packet.class.name}")
+      end
+    end
+
     class Broker
       getter vhost, sessions
       Log = LavinMQ::Log.for "mqtt.broker"
