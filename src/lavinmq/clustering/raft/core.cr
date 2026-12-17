@@ -318,7 +318,8 @@ module LavinMQ::Clustering::Raft
       return MembershipError::NotLeader unless @role.leader?
       @now = now
       return MembershipError::NotServing unless serving_leader?
-      return MembershipError::Pending if membership_pending?
+      # The transfer target's log would be behind it, as with ISR changes
+      return MembershipError::Pending if membership_pending? || transferring?(now)
       current = latest_membership || return MembershipError::NotServing
       voters = current.voters.dup
       addresses = current.addresses.dup
