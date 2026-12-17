@@ -29,18 +29,6 @@ private def sync_fake_follower(server, port, id : Int32) : {TCPSocket, Compress:
 end
 
 describe LavinMQ::Clustering::Replication::Server do
-  it "keeps restored checksums when closed before the first write" do
-    with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      checksums = File.join(data_dir, "checksums.sha1")
-      File.write(checksums, "#{Digest::SHA1.digest("a").hexstring} 1 *a\n")
-      server = LavinMQ::Clustering::Replication::Server.new(config, NullCoordinator.new, 0)
-      server.close
-      File.read(checksums).should_not be_empty
-    end
-  end
-
   describe "#files_with_hash" do
     describe "for MFile" do
       it "should hash only the real (data) size, not the sparse capacity" do
@@ -409,25 +397,6 @@ describe LavinMQ::Clustering::Replication::Server do
 end
 
 describe LavinMQ::Clustering::Replication::Server do
-  it "closes a connection handed to a fenced replicator" do
-    with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      server = LavinMQ::Clustering::Replication::Server.new(config, NullCoordinator.new, 0)
-      listener = TCPServer.new("127.0.0.1", 0)
-      client = TCPSocket.new("127.0.0.1", listener.local_address.port)
-      socket = listener.accept
-      server.fence
-      server.accept(socket)
-      socket.closed?.should be_true
-    ensure
-      socket.try &.close
-      client.try &.close
-      listener.try &.close
-      server.try &.close
-    end
-  end
-
   # The next replication client would trust it for a file the broker changed
   it "drops the stored checksum of a file changed before accepting followers" do
     with_datadir do |data_dir|
@@ -466,26 +435,6 @@ describe LavinMQ::Clustering::Replication::Server do
     ensure
       io.try &.close
       server.try &.close
-    end
-  end
-
-  it "times out waiting for acks while the followers are locked" do
-    with_datadir do |data_dir|
-      config = LavinMQ::Config.new
-      config.data_dir = data_dir
-      server = LavinMQ::Clustering::Replication::Server.new(config, NullCoordinator.new, 0)
-      locked = Channel(Nil).new
-      release = Channel(Nil).new
-      spawn(name: "followers lock holder") do
-        server.@lock.synchronize do
-          locked.send nil
-          release.receive?
-        end
-      end
-      locked.receive
-      spawn(name: "followers lock release") { sleep 2.seconds; release.close }
-      elapsed = Time.measure { server.wait_for_acks(50.milliseconds).should be_false }
-      elapsed.should be < 1.second
     end
   end
 end

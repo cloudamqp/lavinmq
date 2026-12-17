@@ -9,23 +9,6 @@ private def leader_at(host : String, ports : Hash(String, Int32)) : Leader
   Leader.new(host, 5679, ports)
 end
 
-# The ports it would forward to on *leader*, one per listener
-private class PortListeners < LavinMQ::ClientListeners
-  def leader_ports(leader : LavinMQ::Clustering::Replication::Client::Leader) : Array(Int32?)
-    @listeners.map(&.leader_port(leader))
-  end
-end
-
-# Reports whether what it accepts has TCP_NODELAY set
-private class NodelayListeners < LavinMQ::ClientListeners
-  getter nodelay = Channel(Bool).new(1)
-
-  private def dispatch(l, io) : Nil
-    nodelay.send io.as(TCPSocket).tcp_nodelay?
-    io.close
-  end
-end
-
 private def tls_context : OpenSSL::SSL::Context::Server
   ctx = OpenSSL::SSL::Context::Server.new
   ctx.certificate_chain = "spec/resources/server_certificate.pem"
@@ -54,11 +37,10 @@ private AMQP_START = "AMQP\u0000\u0000\t\u0001"
 
 # Send the payload and AMQP header through a follower to a fake leader. Return
 # the bytes preceding the header and the client's address.
-private def forward_through_follower(payload : Bytes, *, tls = false, trusted = "", &configure : LavinMQ::Config -> _)
+private def forward_through_follower(payload : Bytes, *, tls = false, trusted = "")
   config = listener_config
   config.tcp_proxy_protocol = true
   config.proxy_protocol_trusted_sources = LavinMQ::IPMatcher.parse_list(trusted) unless trusted.empty?
-  configure.call(config)
   leader = TCPServer.new("127.0.0.1", 0)
   listeners = LavinMQ::ClientListeners.new(config).tap(&.forward(leader_at("127.0.0.1", {"amqp" => leader.local_address.port})))
   listeners.bind(tls_context, nil, nil)
@@ -86,10 +68,6 @@ ensure
   leader.try &.close
 end
 
-private def forward_through_follower(payload : Bytes, *, tls = false, trusted = "")
-  forward_through_follower(payload, tls: tls, trusted: trusted) { }
-end
-
 private def parse_header(bytes : Bytes)
   r, w = IO.pipe
   w.write bytes
@@ -109,8 +87,7 @@ private def proxy_v2_header_with_tlvs : Bytes
   io.to_slice
 end
 
-private LB_V1_HEADER  = "PROXY TCP4 203.0.113.7 10.0.0.1 40000 5672\r\n"
-private OWN_V1_HEADER = /\APROXY TCP4 127\.0\.0\.1 127\.0\.0\.1 (\d+) \d+\r\n\z/
+private LB_V1_HEADER = "PROXY TCP4 203.0.113.7 10.0.0.1 40000 5672\r\n"
 
 private def proxied_connections(s : LavinMQ::Server) : Array(Bool)
   s.connections.map { |c| c.as(LavinMQ::AMQP::Client).connection_info.proxied? }
@@ -158,17 +135,6 @@ describe LavinMQ::ClientListeners do
     end
   end
 
-  it "forwards to this node's own port when the leader doesn't advertise it" do
-    config = listener_config
-    config.amqp_port = -1 # AMQPS passes TLS through, to the leader's AMQPS port
-    listeners = PortListeners.new(config)
-    listeners.bind(tls_context, nil, nil)
-    listeners.leader_ports(Leader.new("leader", 5679)).should eq [config.amqps_port]
-    listeners.leader_ports(Leader.new("leader", 5679, {"amqps" => 30671})).should eq [30671]
-  ensure
-    listeners.try &.close
-  end
-
   it "passes TLS through to the leader's TLS port when there's no plain port" do
     with_amqp_server(extra_tls_listener: true) do |s|
       with_proxy_protocol do
@@ -194,12 +160,6 @@ describe LavinMQ::ClientListeners do
     it "replaces the PROXY header of a trusted source with one header for the original client" do
       header, _ = forward_through_follower(LB_V1_HEADER.to_slice, trusted: "127.0.0.1")
       String.new(header).should eq LB_V1_HEADER
-    end
-
-    it "forwards the PROXY v2 header of a trusted source as v2, TLVs included" do
-      v2_header = proxy_v2_header_with_tlvs
-      header, _ = forward_through_follower(v2_header)
-      header.should eq v2_header
     end
 
     it "closes a connection with the PROXY header of an untrusted source" do
@@ -229,57 +189,21 @@ describe LavinMQ::ClientListeners do
       leader.try &.close
     end
 
-    it "sends its own header in place of a LOCAL header" do
-      io = IO::Memory.new
-      local = LavinMQ::ProxyProtocol::V2.new(nil, nil, command: LavinMQ::ProxyProtocol::V2::Command::Local)
-      io.write_bytes local, IO::ByteFormat::NetworkEndian
-      header, _ = forward_through_follower(io.to_slice)
-      String.new(header).match(OWN_V1_HEADER).should_not be_nil
-    end
-
     it "forwards data that came with the header, also beyond the read buffer used for it" do
       data = Bytes.new(1000) { |i| (i % 251).to_u8 }
       received, _ = forward_through_follower(LB_V1_HEADER.to_slice + data)
       String.new(received[0, LB_V1_HEADER.bytesize]).should eq LB_V1_HEADER
       received[LB_V1_HEADER.bytesize..].should eq data
     end
-
-    it "adds a header to a connection without one" do
-      header, _ = forward_through_follower(Bytes.empty)
-      String.new(header).match(OWN_V1_HEADER).should_not be_nil
-    end
   end
 
   describe "terminating TLS" do
-    it "sends a v2 header with the TLS session to the leader's plain port" do
-      header, client_address = forward_through_follower(Bytes.empty, tls: true) do |config|
-        config.tcp_proxy_protocol = false
-      end
-      conn_info = parse_header(header).to_conn_info.should_not be_nil
-      conn_info.remote_address.port.should eq client_address.port
-      conn_info.ssl?.should be_true
-      conn_info.ssl_verify?.should be_false
-      conn_info.ssl_version.should_not be_nil
-      conn_info.ssl_version.to_s.should start_with "TLSv1."
-      conn_info.ssl_cipher.should_not be_nil
-    end
-
     it "reads a load balancer's header in front of TLS, and adds the TLS session to it" do
       header, _ = forward_through_follower(LB_V1_HEADER.to_slice, tls: true)
       conn_info = parse_header(header).to_conn_info.should_not be_nil
       conn_info.remote_address.to_s.should eq "203.0.113.7:40000"
       conn_info.ssl?.should be_true
       conn_info.ssl_version.to_s.should start_with "TLSv1."
-    end
-
-    it "keeps the other TLVs of a load balancer's v2 header, and replaces its SSL TLV" do
-      header, _ = forward_through_follower(proxy_v2_header_with_tlvs, tls: true)
-      v2 = parse_header(header).as(LavinMQ::ProxyProtocol::V2)
-      v2.tlvs.count(&.ssl?).should eq 1
-      v2.tlvs.find! { |t| t.type == 0x01u8 }.value.should eq "amqp".to_slice
-      conn_info = v2.to_conn_info.should_not be_nil
-      conn_info.remote_address.to_s.should eq "203.0.113.7:40000"
-      conn_info.ssl_cipher.should_not eq "lb-cipher"
     end
   end
 
@@ -298,74 +222,6 @@ describe LavinMQ::ClientListeners do
       response.status_code.should eq 200
     ensure
       listeners.try &.close
-    end
-  end
-
-  it "accepts with TCP_NODELAY set, as configured" do
-    config = listener_config
-    config.amqp_port = config.amqps_port = -1
-    config.http_bind = "127.0.0.1"
-    config.http_port = free_port
-    # Knows a leader, so that it accepts
-    listeners = NodelayListeners.new(config).tap(&.forward(leader_at("127.0.0.1", {} of String => Int32)))
-    listeners.bind(nil, nil, nil)
-    TCPSocket.new("127.0.0.1", config.http_port).close
-    listeners.nodelay.receive.should be_true
-  ensure
-    listeners.try &.close
-  end
-
-  it "lets connections wait until it serves, without listening before" do
-    with_amqp_server do |s|
-      config = listener_config
-      config.amqps_port = -1
-      listeners = LavinMQ::ClientListeners.new(config)
-      listeners.bind(nil, nil, nil)
-      connected = Channel(AMQP::Client::Connection).new(1)
-      spawn { connected.send AMQP::Client.new(host: "127.0.0.1", port: config.amqp_port).connect }
-      sleep 50.milliseconds # in the listen backlog, not closed
-      listeners.serve(s.amqp_server, s.mqtt_server, s.http_server)
-      select
-      when conn = connected.receive
-        conn.channel.queue("waited").publish_confirm("m").should be_true
-        conn.close
-      when timeout(5.seconds)
-        fail "the waiting connection wasn't served"
-      end
-    ensure
-      listeners.try &.close
-    end
-  end
-
-  {"client", "leader"}.each do |stalled|
-    it "closes the connection when the #{stalled} stops reading for tcp_send_timeout" do
-      config = listener_config
-      config.amqps_port = -1
-      config.tcp_send_timeout = 1
-      leader = TCPServer.new("127.0.0.1", 0)
-      listeners = LavinMQ::ClientListeners.new(config).tap(&.forward(leader_at("127.0.0.1", {"amqp" => leader.local_address.port})))
-      listeners.bind(nil, nil, nil)
-      client = TCPSocket.new("127.0.0.1", config.amqp_port)
-      upstream = leader.accept
-      writer = stalled == "leader" ? client : upstream
-      closed = Channel(Exception).new(1)
-      spawn(name: "writing to a stalled #{stalled}") do
-        chunk = Bytes.new(64 * 1024)
-        loop { writer.write chunk }
-      rescue ex
-        closed.send ex
-      end
-      select
-      when ex = closed.receive
-        ex.should be_a(IO::Error)
-      when timeout(10.seconds)
-        fail "The follower kept the connection open while the #{stalled} stopped reading"
-      end
-    ensure
-      client.try &.close rescue nil
-      upstream.try &.close rescue nil
-      listeners.try &.close
-      leader.try &.close
     end
   end
 

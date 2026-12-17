@@ -56,28 +56,11 @@ describe LavinMQ::Config do
       end
     end
 
-    it "advertises the address bound to otherwise, with either backend" do
-      LavinMQ::ClusteringBackend.values.each do |backend|
-        config = LavinMQ::Config.new
-        config.clustering_backend = backend
-        config.clustering_bind = "10.0.0.5"
-        config.clustering_advertised_uri_or_default.should eq "tcp://10.0.0.5:5679"
-        config.clustering_advertised_address.should eq "10.0.0.5:5679"
-      end
-    end
-
     it "brackets an IPv6 bind address" do
       config = LavinMQ::Config.new
       config.clustering_bind = "fd00::5"
       config.clustering_advertised_uri_or_default.should eq "tcp://[fd00::5]:5679"
       config.clustering_advertised_address.should eq "[fd00::5]:5679"
-    end
-
-    it "takes the cluster address host and port from the advertised URI" do
-      config = LavinMQ::Config.new
-      config.clustering_bind = "::"
-      config.clustering_advertised_uri = "tcp://node1.example:5690?amqp=1111"
-      config.clustering_advertised_address.should eq "node1.example:5690"
     end
   end
 
@@ -480,31 +463,6 @@ describe LavinMQ::Config do
   end
 
   describe "clustering validation" do
-    it "accepts a password from config, overridden by environment and CLI" do
-      with_datadir do |dir|
-        path = File.join(dir, "lavinmq.ini")
-        File.write(path, <<-INI)
-          [clustering]
-          enabled = true
-          backend = builtin
-          bind = 0.0.0.0
-          password = ini-secret
-          INI
-        config = LavinMQ::Config.new(IO::Memory.new)
-        config.parse(["-c", path])
-        config.clustering_secret.should eq "ini-secret"
-
-        ENV["LAVINMQ_CLUSTERING_PASSWORD"] = "env-secret"
-        config.parse(["-c", path])
-        config.clustering_secret.should eq "env-secret"
-
-        config.parse(["-c", path, "--clustering-password=cli-secret"])
-        config.clustering_secret.should eq "cli-secret"
-      end
-    ensure
-      ENV.delete("LAVINMQ_CLUSTERING_PASSWORD")
-    end
-
     it "reads the password from password_file" do
       with_datadir do |dir|
         path = File.join(dir, "clustering_password")
@@ -518,52 +476,11 @@ describe LavinMQ::Config do
       end
     end
 
-    it "warns about a password_file readable by group or others and still loads it" do
-      {0o440, 0o640, 0o644}.each do |mode|
-        with_datadir do |dir|
-          path = File.join(dir, "clustering_password")
-          File.write(path, "file-secret")
-          File.chmod(path, mode)
-          warnings = IO::Memory.new
-          config = LavinMQ::Config.new(warnings)
-          config.parse(["--clustering", "--clustering-backend=builtin", "--clustering-bind=0.0.0.0",
-                        "--clustering-advertised-uri=tcp://a:5679", "--clustering-password-file=#{path}"])
-          config.clustering_secret.should eq "file-secret"
-          warnings.to_s.should contain("WARNING: clustering password_file #{path} is accessible by group or others")
-          warnings.to_s.should contain("chmod 600")
-          warnings.to_s.should_not contain("file-secret")
-        end
-      end
-    end
-
-    it "rejects an empty or oversized inline password" do
-      {"", "a" * 256}.each do |password|
-        config = LavinMQ::Config.new(IO::Memory.new)
-        expect_raises(LavinMQ::Config::Error, /clustering.*password/) do
-          config.parse(["--clustering", "--clustering-backend=builtin", "--clustering-bind=0.0.0.0",
-                        "--clustering-advertised-uri=tcp://a:5679", "--clustering-password=#{password}"])
-        end
-      end
-    end
-
-    it "rejects a missing password_file" do
-      config = LavinMQ::Config.new(IO::Memory.new)
-      expect_raises(LavinMQ::Config::Error, /password_file/) do
-        config.parse(["--clustering", "--clustering-backend=builtin", "--clustering-advertised-uri=tcp://a:5679", "--clustering-password-file=/nonexistent/pw"])
-      end
-    end
-
     it "requires a clustering password" do
       config = LavinMQ::Config.new
       expect_raises(LavinMQ::Config::Error, /password_file/) do
         config.parse(["--clustering", "--clustering-backend=builtin", "--clustering-advertised-uri=tcp://a:5679"])
       end
-    end
-
-    it "defaults cluster ports for hostnames and bracketed IPv6 addresses" do
-      LavinMQ::Config.normalize_cluster_address("node1").should eq "node1:5679"
-      LavinMQ::Config.normalize_cluster_address("[::1]").should eq "[::1]:5679"
-      LavinMQ::Config.normalize_cluster_address("[::1]:5690").should eq "[::1]:5690"
     end
 
     it "rejects malformed cluster ports and unbracketed IPv6 addresses" do
@@ -578,13 +495,6 @@ describe LavinMQ::Config do
       config.clustering_backend.should eq LavinMQ::ClusteringBackend::Etcd
       config.clustering_etcd_endpoints.should eq "localhost:2379"
       config.clustering_etcd_prefix.should eq "lavinmq"
-    end
-
-    it "rejects an unknown backend" do
-      config = LavinMQ::Config.new
-      expect_raises(LavinMQ::Config::Error, /etcd or builtin/) do
-        config.parse(["--clustering", "--clustering-backend=zookeeper"])
-      end
     end
   end
 

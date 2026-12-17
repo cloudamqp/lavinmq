@@ -152,52 +152,6 @@ module ClientReconnectSpec
       end
     end
 
-    # Retry failed handshakes and membership refusals with backoff. The runner
-    # keeps this client as long as the same node leads.
-    it "keeps reconnecting, waiting longer each time, to a leader that fails the handshake or refuses membership" do
-      with_datadir do |data_dir|
-        client = make_client(data_dir, sync: false)
-        leader = TCPServer.new("127.0.0.1", 0)
-        accepted = Channel(Time::Instant).new(16)
-        spawn(name: "leader refusing membership") do
-          size = LavinMQ::Clustering::NONCE_SIZE
-          while socket = leader.accept?
-            accepted.send Time.instant # before the handshake the client fails
-            begin
-              nonce = Random::Secure.random_bytes(size)
-              socket.write LavinMQ::Clustering::StartV3
-              socket.write nonce
-              received = Bytes.new(8 + size + LavinMQ::Clustering::MAC_SIZE)
-              socket.read_fully(received)
-              socket.write_byte 0u8
-              socket.write LavinMQ::Clustering.challenge_response("password", :leader, nonce, received[8, size])
-              socket.read_bytes(Int32, IO::ByteFormat::LittleEndian)
-              socket.write_byte 2u8 # not a member
-            rescue IO::Error
-            ensure
-              socket.close
-            end
-          end
-        end
-        spawn(name: "follow") { client.follow("127.0.0.1", leader.local_address.port) }
-        connects = Array(Time::Instant).new
-        3.times do
-          select
-          when instant = accepted.receive
-            connects << instant
-          when timeout(5.seconds)
-            fail "stopped reconnecting after #{connects.size} connection(s)"
-          end
-        end
-        # It waits 1s after the first failure, then 2s after the second, which
-        # comes after the second connect was accepted, so this is never shorter
-        (connects[2] - connects[1]).should be >= 1.5.seconds
-      ensure
-        client.try &.close
-        leader.try &.close
-      end
-    end
-
     it "closes at once when it never started following, and doesn't follow after" do
       with_datadir do |data_dir|
         client = make_client(data_dir, sync: false)

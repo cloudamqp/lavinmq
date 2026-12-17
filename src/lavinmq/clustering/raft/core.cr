@@ -61,7 +61,7 @@ module LavinMQ::Clustering::Raft
       in NotInIsr      then "Not in the in-sync replica set yet"
       in NotCaughtUp   then "Not caught up with the leader's log yet"
       in AddressInUse  then "Another member has that address"
-      in Lost          then "Leadership was lost before the change was committed"
+      in Lost          then "Leadership was lost before the change was committed, check the cluster status"
       end
     end
   end
@@ -222,11 +222,6 @@ module LavinMQ::Clustering::Raft
 
     def connected?(id : Int32) : Bool
       @live.has_key?(id)
-    end
-
-    # Removed nodes still awaiting notification.
-    def departing : Array(Int32)
-      @departing.keys
     end
 
     def match_index(id : Int32) : Int64

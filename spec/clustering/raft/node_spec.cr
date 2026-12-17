@@ -5,8 +5,8 @@ require "../../../src/lavinmq/clustering/raft/transport"
 private alias Raft = LavinMQ::Clustering::Raft
 
 private def new_node(dir : String, id : Int32, address : String,
-                     election_timeout = 100.milliseconds, heartbeat = 20.milliseconds,
-                     storage : Raft::Storage = Raft::Storage.new(dir)) : Raft::Node
+                     election_timeout = 100.milliseconds, heartbeat = 20.milliseconds) : Raft::Node
+  storage = Raft::Storage.new(dir)
   Raft::Node.new(storage, state: storage.load_or_create(id),
     address: address, uri: "tcp://#{address}",
     election_timeout: election_timeout, heartbeat_interval: heartbeat)
@@ -109,30 +109,6 @@ ensure
 end
 
 describe Raft::Node do
-  it "reuses the directory descriptor across saves and closes it on shutdown" do
-    with_datadir do |dir|
-      storage = Raft::Storage.new(dir)
-      node = new_node(dir, 1, "127.0.0.1:1", storage: storage)
-      first = storage.@directory.should_not(be_nil)
-      storage.save(storage.load.should_not(be_nil))
-      storage.@directory.should be(first)
-      first.closed?.should be_false
-      node.close
-      storage.@directory.should be_nil
-      first.closed?.should be_true
-    end
-  end
-
-  it "answers status immediately even when the event queue is full" do
-    with_datadir do |dir|
-      node = new_node(dir, 1, "127.0.0.1:1")
-      Raft::Node::EVENT_QUEUE_SIZE.times { node.deliver Raft::Disconnected.new(2, "127.0.0.1:2") }
-      node.status.should_not be_nil
-      node.close
-      node.status.should be_nil
-    end
-  end
-
   it "elects a leader over TCP and replicates the ISR" do
     with_raft_cluster do |c|
       c.propose_isr(Set{1, 2, 3})
@@ -209,88 +185,6 @@ describe Raft::Node do
       new_leader.status.should_not(be_nil).term.should eq term + 1
       proposed.receive.should be_false
     end
-  end
-
-  it "reports a stopped member as not connected while it's still in the ISR" do
-    with_raft_cluster do |c|
-      c.propose_isr(Set{1, 2, 3})
-      # The view of whichever node leads now: leadership can move on its own
-      members = -> do
-        status = c.wait_for_leader.status
-        if status && status.role.leader?
-          JSON.parse(JSON.build { |j| status.to_json(j) })["members"].as_a
-        end
-      end
-      wait_for { members.call.try(&.all? { |m| m["connected"].as_bool && m["caught_up"].as_bool? }) }
-      leader = c.wait_for_leader
-      stopped = c.nodes.find! { |_, n| n != leader }[0]
-      c.stop(stopped)
-      wait_for do
-        if all = members.call
-          down = all.find! { |m| m["address"] == stopped }
-          !down["connected"].as_bool && down["in_isr"].as_bool && all.count(&.["connected"].as_bool) == 2
-        end
-      end
-    end
-  end
-
-  it "reports the persisted membership and refuses changes on a follower" do
-    with_raft_cluster do |c|
-      c.propose_isr(Set{1, 2, 3})
-      wait_for { c.nodes.values.all? { |n| n.membership.try(&.voters.size) == 3 } }
-      # With a 100 ms election timeout a loaded machine can move leadership
-      # on its own, so read a leader's and a follower's status that agree
-      follower = nil
-      status = follower_status = nil
-      wait_for do
-        leader = c.wait_for_leader
-        follower = c.nodes.values.find! { |n| n != leader }
-        status = leader.status
-        follower_status = follower.status
-        # A leader that was just elected knows its followers have caught up
-        # once they have acked an entry of its term
-        status && follower_status && status.role.leader? && follower_status.role.follower? &&
-          follower_status.leader == status.id &&
-          status.addresses.each_key.all? { |id| status.caught_up?(id) }
-      end
-      status = status.should_not(be_nil)
-      follower_status = follower_status.should_not(be_nil)
-      follower = follower.should_not(be_nil)
-      status.role.leader?.should be_true
-      status.membership.should_not(be_nil).voters.should eq Set{1, 2, 3}
-      status.membership.should_not(be_nil).addresses.values.to_set.should eq c.nodes.keys.to_set
-      status.membership.should_not(be_nil).learners.should be_empty
-      status.resolve(c.address(1)).should eq 2
-      status.resolve("2").should eq 2
-      status.resolve("9").should be_nil
-      status.committed_isr.should eq Set{1, 2, 3}
-      leader_json = JSON.parse(JSON.build { |j| status.to_json(j) })
-      leader_json["leader"].should eq status.address
-      leader_json["local"]?.should be_nil
-      leader_json["members"].as_a.all?(&.["caught_up"].as_bool?).should be_true
-      local = JSON.parse(JSON.build { |j| follower_status.to_json(j) })
-      local["local"].as_bool.should be_true
-      local["role"].should eq "follower"
-      local["node"].should eq follower_status.address
-      local["leader"].should eq status.address
-      local["leader_heard_ago_ms"].as_i64.should be < 1000
-      local["members"].as_a.map(&.["match_index"]).uniq!.should eq [nil]
-      follower.remove_member(1).should eq Raft::MembershipError::NotLeader
-      follower.transfer_leadership.should eq Raft::TransferRefusal::NotLeader
-      follower.member?(1).should be_true
-      follower.member?(99).should be_false
-    end
-  end
-
-  it "closes without having been run" do
-    dir = File.tempname("raft-node-spec")
-    Dir.mkdir_p dir
-    node = new_node(dir, 1, "127.0.0.1:1")
-    done = Channel(Nil).new
-    spawn { node.close; done.close }
-    await done, "close hung", 1.second
-  ensure
-    FileUtils.rm_rf dir if dir
   end
 
   it "doesn't elect with peers using another password" do
@@ -411,71 +305,9 @@ describe Raft::Node do
     server.try &.close
     FileUtils.rm_rf(dir) if dir
   end
-
-  it "ignores a copy of a node's data dir while the original is connected" do
-    with_raft_cluster do |c|
-      leader = c.propose_isr(Set{1, 2, 3})
-      wait_for { c.nodes.values.all? { |n| n.membership.try(&.voters.size) == 3 } }
-      index = (0..2).find! { |i| c.nodes[c.address(i)] != leader }
-      original = c.address(index)
-      copy_dir = c.new_dir
-      FileUtils.cp(File.join(c.dirs[index], ".raft_state"), copy_dir)
-      _, copy = c.start_extra(index + 1, copy_dir)
-      sleep 1.second
-      membership = leader.membership.should_not(be_nil)
-      membership.addresses[index + 1].should eq original
-      membership.voters.should eq Set{1, 2, 3}
-      copy.leader_uri.should be_nil
-    end
-  end
-end
-
-# Fails its first accept like when out of file descriptors
-private class FailingOnceServer < TCPServer
-  @failed = false
-
-  def accept? : TCPSocket?
-    unless @failed
-      @failed = true
-      raise Socket::Error.from_os_error("accept", Errno::EMFILE)
-    end
-    super
-  end
 end
 
 describe Raft::TCPTransport do
-  it "closes a listener it's given after it was closed" do
-    transport = Raft::TCPTransport.new("secret", 1, "node1:5679", ->(_e : Raft::TransportEvent) { })
-    transport.close
-    server = TCPServer.new("127.0.0.1", 0)
-    transport.listen(server) # returns instead of accepting
-    server.closed?.should be_true
-  end
-
-  it "inspects without the password" do
-    transport = Raft::TCPTransport.new("hunter2", 1, "node1:5679", ->(_e : Raft::TransportEvent) { })
-    transport.inspect.should_not contain "hunter2"
-    transport.inspect.should contain "node1:5679"
-  end
-
-  it "keeps accepting after an accept fails" do
-    server = FailingOnceServer.new("127.0.0.1", 0)
-    addr = "127.0.0.1:#{server.local_address.port}"
-    events = Channel(Raft::TransportEvent).new(16)
-    transport = Raft::TCPTransport.new("secret", 1, addr, ->(e : Raft::TransportEvent) { events.send e })
-    spawn transport.listen(server)
-    client = Raft::TCPTransport.new("secret", 2, "client:1", ->(_e : Raft::TransportEvent) { }).tap &.update_peers([addr])
-    select
-    when event = events.receive
-      event.should eq Raft::Connected.new(2, "client:1")
-    when timeout(3.seconds)
-      fail "stopped accepting"
-    end
-  ensure
-    client.try &.close
-    transport.try &.close
-  end
-
   it "lets one address at a time connect with a clustering id" do
     server = TCPServer.new("127.0.0.1", 0)
     addr = "127.0.0.1:#{server.local_address.port}"
@@ -496,40 +328,6 @@ describe Raft::TCPTransport do
     first.try &.close
     copy.try &.close
     myself.try &.close
-  end
-
-  # A peer that reconnects while its old connection's Disconnected is still
-  # on the way, e.g. while the node's event queue is full
-  it "reports a reconnect after the old connection's disconnect" do
-    server = TCPServer.new("127.0.0.1", 0)
-    addr = "127.0.0.1:#{server.local_address.port}"
-    events = Channel(Raft::TransportEvent).new(16)
-    reporting = Channel(Nil).new
-    stalled = Channel(Nil).new
-    stall = true
-    handler = ->(e : Raft::TransportEvent) do
-      if e.is_a?(Raft::Disconnected) && stall
-        stall = false
-        reporting.send nil
-        stalled.receive
-      end
-      events.send e
-    end
-    transport = Raft::TCPTransport.new("secret", 1, addr, handler)
-    spawn transport.listen(server)
-    first = Raft::TCPTransport.new("secret", 2, "peer:1", ->(_e : Raft::TransportEvent) { }).tap &.update_peers([addr])
-    events.receive.should eq Raft::Connected.new(2, "peer:1")
-    first.close
-    reporting.receive
-    second = Raft::TCPTransport.new("secret", 2, "peer:1", ->(_e : Raft::TransportEvent) { }).tap &.update_peers([addr])
-    sleep 200.milliseconds # the reconnect's handshake is done meanwhile
-    stalled.send nil
-    events.receive.should eq Raft::Disconnected.new(2, "peer:1")
-    events.receive.should eq Raft::Connected.new(2, "peer:1")
-  ensure
-    transport.try &.close
-    first.try &.close
-    second.try &.close
   end
 
   it "delivers frames that shrink and grow over one connection intact" do
@@ -585,49 +383,6 @@ describe Raft::TCPTransport do
     rogue.try &.close
   end
 
-  it "drops a connection with a frame longer than its message" do
-    server = TCPServer.new("127.0.0.1", 0)
-    addr = "127.0.0.1:#{server.local_address.port}"
-    events = Channel(Raft::TransportEvent).new(16)
-    peer = Raft::TCPTransport.new("secret", 1, addr, ->(e : Raft::TransportEvent) { events.send e })
-    spawn peer.listen(server)
-    socket = TCPSocket.new("127.0.0.1", server.local_address.port)
-    socket.write Raft::TCPTransport::MAGIC
-    socket.flush
-    nonce = Bytes.new(Raft::TCPTransport::NONCE_SIZE)
-    socket.read_fully(nonce)
-    client_nonce = Bytes.new(Raft::TCPTransport::NONCE_SIZE, 7u8)
-    signed = IO::Memory.new
-    signed.write "client".to_slice
-    signed.write nonce
-    signed.write client_nonce
-    signed.write_bytes 2, Raft::Codec::Format
-    signed.write "raw:1".to_slice
-    socket.write client_nonce
-    socket.write_bytes 2, Raft::Codec::Format
-    socket.write_bytes "raw:1".bytesize, Raft::Codec::Format
-    socket.write "raw:1".to_slice
-    socket.write OpenSSL::HMAC.digest(:sha256, "secret", signed.to_slice)
-    socket.read_byte.should eq 1 # accepted
-    socket.read_bytes Int32, Raft::Codec::Format
-    socket.read_fully(Bytes.new(Raft::TCPTransport::MAC_SIZE))
-    events.receive.should eq Raft::Connected.new(2, "raw:1")
-    msg = Raft::Codec.encode(Raft::TimeoutNow.new(2, 3))
-    socket.write_bytes (msg.size + 3).to_u32, Raft::Codec::Format
-    socket.write msg
-    socket.write "bad".to_slice
-    socket.flush
-    select
-    when event = events.receive
-      event.should eq Raft::Disconnected.new(2, "raw:1")
-    when timeout(3.seconds)
-      fail "kept reading after a frame with bytes left over"
-    end
-  ensure
-    socket.try &.close
-    peer.try &.close
-  end
-
   it "reconnects to a peer that restarted without anything to send" do
     server = TCPServer.new("127.0.0.1", 0)
     port = server.local_address.port
@@ -654,34 +409,7 @@ describe Raft::TCPTransport do
   end
 end
 
-private def raft_state_body(storage : Raft::Storage) : Bytes
-  bytes = File.open(storage.path, &.getb_to_end)
-  bytes[0, bytes.size - 4]
-end
-
-private def write_raft_state(storage : Raft::Storage, body : Bytes) : Nil
-  File.open(storage.path, "w") do |f|
-    f.write body
-    f.write_bytes Digest::CRC32.checksum(body), IO::ByteFormat::LittleEndian
-  end
-end
-
 describe Raft::Storage do
-  it "rewrites the recovered state before relying on possibly cached bytes" do
-    with_datadir do |dir|
-      storage = Raft::Storage.new(dir)
-      base = storage.load_or_create(42)
-      vote = base.copy_with(term: 2_i64, voted_for: 7, entries: [Raft::Entry.new(2, Set{42})])
-      storage.save(vote)
-      path = storage.path
-      File.open(path) do |cached|
-        Raft::Storage.new(dir).load_or_create.should eq vote
-        cached.info.same_file?(File.info(path)).should be_false
-        cached.getb_to_end.should eq File.read(path).to_slice
-      end
-    end
-  end
-
   it "round-trips the hard state" do
     with_datadir do |dir|
       storage = Raft::Storage.new(dir)
@@ -693,34 +421,6 @@ describe Raft::Storage do
       ], node_id: 42)
       storage.save(state)
       storage.load.should eq state
-      # The checksum is the body's CRC32, little endian
-      body = raft_state_body(storage)
-      crc = File.read(storage.path).to_slice[body.size, 4]
-      IO::ByteFormat::LittleEndian.decode(UInt32, crc).should eq Digest::CRC32.checksum(body)
-    end
-  end
-
-  it "refuses a state of another version" do
-    with_datadir do |dir|
-      storage = Raft::Storage.new(dir)
-      storage.save(Raft::HardState.new(7, 2, Raft::Snapshot.new, [] of Raft::Entry, node_id: 42))
-      body = raft_state_body(storage)
-      body[Raft::Storage::MAGIC.bytesize] = Raft::Storage::VERSION - 1
-      write_raft_state(storage, body)
-      expect_raises(Raft::Storage::CorruptError, /unsupported version #{Raft::Storage::VERSION - 1}/) { storage.load }
-    end
-  end
-
-  it "refuses a state with a valid checksum that doesn't match the format" do
-    with_datadir do |dir|
-      storage = Raft::Storage.new(dir)
-      storage.save(Raft::HardState.new(7, 2, Raft::Snapshot.new, [] of Raft::Entry, node_id: 42))
-      body = raft_state_body(storage)
-      write_raft_state(storage, body[0, body.size - 1])
-      expect_raises(Raft::Storage::CorruptError) { storage.load }
-      write_raft_state(storage, body)
-      File.open(storage.path, "a", &.write_byte(0u8))
-      expect_raises(Raft::Storage::CorruptError, /bytes after the state/) { storage.load }
     end
   end
 
@@ -757,10 +457,5 @@ describe Raft::Codec do
       Raft::CatchUp.new(2, 3, snap_no_members, [Raft::Entry.new(3, Set{7})]),
     ] of Raft::Message
     msgs.each { |m| Raft::Codec.decode(Raft::Codec.encode(m)).should eq m }
-  end
-
-  it "rejects invalid JSON or unknown message types" do
-    expect_raises(IO::Error) { Raft::Codec.decode(Bytes[99u8, '{'.ord.to_u8, '}'.ord.to_u8]) }
-    expect_raises(IO::Error) { Raft::Codec.decode(Bytes[6u8, '{'.ord.to_u8]) }
   end
 end

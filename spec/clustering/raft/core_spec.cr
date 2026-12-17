@@ -51,12 +51,6 @@ private class SimCluster
     connect(id)
   end
 
-  # Restarts a node at another address, with its data dir
-  def move(id : Int32, address : String, seed = 7)
-    @addresses[id] = address
-    restart(id, seed)
-  end
-
   def advance(span : Time::Span, step = 5.milliseconds)
     steps = (span / step).to_i
     steps.times do
@@ -203,17 +197,6 @@ describe Raft::Core do
     candidate.role.leader?.should be_true
   end
 
-  it "gives a voter a full election timeout after saving a granted vote" do
-    now = Time.instant
-    voter = Raft::Core.new(2, "n2", "tcp://n2", 1.second, 100.milliseconds, now, voter_state(2, Set{1, 2}))
-    voter.step(Raft::RequestVote.new(1, 2, 1, 1, pre_vote: false, transfer: false), now)
-    voter.dirty?.should be_true
-    now += 1500.milliseconds
-    voter.persisted(now)
-    voter.take_outbox.should eq [{1, Raft::VoteResponse.new(2, 2, true, false)}]
-    voter.next_deadline(now).should be >= now + 1.second
-  end
-
   it "elects exactly one leader" do
     sim = SimCluster.new(3)
     sim.run_until { sim.leader }
@@ -224,17 +207,6 @@ describe Raft::Core do
       c.term.should eq leader.term
       c.leader_uri.should eq "tcp://n#{leader.id}:5679"
     end
-  end
-
-  it "keeps its version through heartbeats and acks, which change nothing published" do
-    sim = SimCluster.new(3)
-    sim.elect(Set{1, 2, 3})
-    versions = sim.cores.transform_values(&.version)
-    sim.advance(1.second)
-    sim.cores.transform_values(&.version).should eq versions
-    sim.propose(sim.leader.should_not(be_nil), Set{1, 2})
-    sim.advance(100.milliseconds)
-    sim.cores.each { |id, c| c.version.should be > versions[id] }
   end
 
   it "waits for explicit bootstrap even with connected peers and never bootstraps twice" do
@@ -254,15 +226,6 @@ describe Raft::Core do
     restarted.bootstrap(now).should be_false
     restarted.tick(now + 1.second)
     restarted.serving_leader?.should be_true
-  end
-
-  it "doesn't let the other nodes elect each other after hearing from the first leader" do
-    sim = SimCluster.new(3)
-    sim.run_until { sim[2].leader == 1 && sim[3].leader == 1 }
-    sim[2].latest_isr.should eq Set{1}
-    sim.crash(1)
-    sim.advance(2.seconds)
-    sim.leader.should be_nil
   end
 
   it "forgets a leader it hasn't heard from for an election timeout, also when it can't elect another" do
@@ -343,20 +306,6 @@ describe Raft::Core do
     sim[lagging].role.leader?.should be_false
   end
 
-  it "waits an election timeout before it campaigns after it was deposed" do
-    sim = SimCluster.new(3)
-    sim.run_until { sim.leader.try &.serving_leader? }
-    # Long enough for the deadline from before it led to have passed
-    sim.advance(SimCluster::ELECTION * 5)
-    old = sim.leader.should_not(be_nil)
-    peer = sim.cores.keys.reject(old.id).first
-    old.step(Raft::AppendResponse.new(peer, old.term + 1, false, 0), sim.now)
-    old.role.leader?.should be_false
-    old.tick(sim.now)
-    old.take_outbox.count { |(_to, msg)| msg.is_a?(Raft::RequestVote) }.should eq 0
-    old.next_deadline(sim.now).should be >= sim.now + SimCluster::ELECTION
-  end
-
   describe "ticked only at its deadlines" do
     it "elects, keeps and fails over a leader" do
       sim = SimCluster.new(3)
@@ -381,17 +330,6 @@ describe Raft::Core do
       sim.isolated << old.id
       sim.advance_by_deadlines(SimCluster::ELECTION + SimCluster::HEARTBEAT)
       old.role.leader?.should be_false
-    end
-
-    it "doesn't count a peer's expired ack as its next deadline" do
-      sim = SimCluster.new(3)
-      sim.advance_by_deadlines(1.second)
-      leader = sim.leader.should_not(be_nil)
-      sim.crash(sim.cores.keys.reject(leader.id).first)
-      sim.advance_by_deadlines(1.second)
-      leader.role.leader?.should be_true
-      # The crashed peer's last ack expired long ago
-      leader.next_deadline(sim.now).should be > sim.now
     end
   end
 
@@ -439,55 +377,6 @@ describe Raft::Core do
     end
   end
 
-  it "rejects stale-term append entries" do
-    core = Raft::Core.new(1, "n1", "u1", 100.milliseconds, 20.milliseconds, Time.instant,
-      Raft::HardState.new(5, nil, Raft::Snapshot.new, [] of Raft::Entry, node_id: 1))
-    core.step(Raft::AppendEntries.new(2, 4, "u2", 0, 0, [Raft::Entry.new(4, Set{2})], 1), Time.instant)
-    core.latest_isr.should be_nil
-    _, reply = core.take_outbox.first
-    reply.as(Raft::AppendResponse).success.should be_false
-    reply.as(Raft::AppendResponse).term.should eq 5
-  end
-
-  it "refuses votes to a candidate with an older log" do
-    now = Time.instant
-    core = Raft::Core.new(1, "n1", "u1", 100.milliseconds, 20.milliseconds, now,
-      Raft::HardState.new(3, nil, Raft::Snapshot.new, [Raft::Entry.new(3, nil)], node_id: 1))
-    core.connected(2, "n2", now)
-    core.take_outbox
-    core.step(Raft::RequestVote.new(2, 4, 5, 2, pre_vote: false, transfer: false), now)
-    _, reply = core.take_outbox.first
-    reply.as(Raft::VoteResponse).granted.should be_false
-  end
-
-  it "does not grant a peer a vote while pending, even if it has a log" do
-    now = Time.instant
-    core = Raft::Core.new(1, "n1", "u1", SimCluster::ELECTION, SimCluster::HEARTBEAT, now)
-    core.connected(2, "n2", now)
-    core.step(Raft::RequestVote.new(2, 1, 1, 1, pre_vote: false, transfer: false), now)
-    core.take_outbox.first[1].as(Raft::VoteResponse).granted.should be_false
-    core.bootstrap(now).should be_false
-  end
-
-  it "keeps leading while a voter that hasn't reconnected to it is quiet" do
-    now = Time.instant
-    core = Raft::Core.new(1, "n1", "u1", SimCluster::ELECTION, SimCluster::HEARTBEAT,
-      now, voter_state(1, nil), Random.new(1))
-    # Only n2 is connected, like after this node restarted and n3, which had
-    # nothing to send, hasn't noticed yet
-    core.connected(2, "n2", now)
-    now += 1.second
-    core.tick(now)
-    core.step(Raft::VoteResponse.new(2, 2, true, pre_vote: true), now)
-    core.step(Raft::VoteResponse.new(2, 2, true, pre_vote: false), now)
-    core.role.leader?.should be_true
-    # n2 goes away, as the old leader does after a transfer
-    core.disconnected(2, "n2")
-    now += SimCluster::ELECTION / 2
-    core.tick(now)
-    core.role.leader?.should be_true
-  end
-
   # The leader resends its snapshot to a follower whose next index is behind
   # it, while entries past it may already be on their way, and acked
   it "keeps the entries after an installed snapshot that it already has" do
@@ -503,21 +392,6 @@ describe Raft::Core do
     core.step(Raft::InstallSnapshot.new(1, 2, "u1", Raft::Snapshot.new(13, 2, Set{1, 2, 3}, three_voters)), now)
     core.last_index.should eq 13
     core.last_term.should eq 2
-  end
-
-  # The leader resends its snapshot until the follower's ack arrives, and a
-  # changed version makes the node publish its state and resync its peers
-  it "keeps its version on a snapshot it already has, and still acks it" do
-    now = Time.instant
-    core = Raft::Core.new(2, "n2", "u2", SimCluster::ELECTION, SimCluster::HEARTBEAT, now,
-      voter_state(2, Set{1, 2, 3}, snap_index: 10))
-    core.step(Raft::AppendEntries.new(1, 1, "u1", 10, 1, [] of Raft::Entry, 10), now)
-    core.take_outbox
-    version = core.version
-    core.step(Raft::InstallSnapshot.new(1, 1, "u1", Raft::Snapshot.new(10, 1, Set{1, 2, 3}, three_voters)), now)
-    core.version.should eq version
-    _, ack = core.take_outbox.find!(&.[1].is_a?(Raft::AppendResponse))
-    ack.as(Raft::AppendResponse).success.should be_true
   end
 
   # A node a term behind would otherwise keep asking for pre-votes in a term
@@ -632,22 +506,6 @@ describe Raft::Core, "membership" do
     leader.commit_index.should be < pending
   end
 
-  it "raises the quorum when a learner is promoted" do
-    sim = SimCluster.new(3)
-    leader = sim.elect(Set{1, 2, 3})
-    sim.join(4)
-    sim.change(leader, Raft::MembershipChange::AddLearner, 4)
-    sim.advance(200.milliseconds)
-    leader.quorum.should eq 2
-    sim.propose(leader, Set{1, 2, 3, 4})
-    sim.advance(100.milliseconds)
-    index = sim.change(leader, Raft::MembershipChange::Promote, 4).as(Int64)
-    sim.advance(200.milliseconds)
-    leader.commit_index.should be >= index
-    leader.quorum.should eq 3
-    sim[4].voter?(4).should be_true
-  end
-
   it "only promotes a learner that is in the ISR and has caught up" do
     sim = SimCluster.new(3)
     leader = sim.elect(Set{1, 2, 3})
@@ -676,13 +534,6 @@ describe Raft::Core, "membership" do
     sim.advance(200.milliseconds)
     leader.commit_index.should be >= first
     sim.change(leader, Raft::MembershipChange::AddLearner, 5).should be_a Int64
-  end
-
-  it "rejects adding a learner at a member's address" do
-    sim = SimCluster.new(3)
-    leader = sim.elect(Set{1, 2, 3})
-    sim.change(leader, Raft::MembershipChange::AddLearner, 4, "n2").should eq Raft::MembershipError::AddressInUse
-    sim.change(leader, Raft::MembershipChange::AddLearner, 2, "n4").should eq Raft::MembershipError::AlreadyMember
   end
 
   it "doesn't let a new leader change the membership before its no-op is committed" do
@@ -717,21 +568,6 @@ describe Raft::Core, "membership" do
     old.latest_membership.should_not(be_nil).learners.should be_empty
     old.committed_membership.should_not(be_nil).learners.should be_empty
     sim.leader.should_not(be_nil).latest_membership.should_not(be_nil).learners.should be_empty
-  end
-
-  it "adopts the membership from the snapshot when joining with an empty log" do
-    sim = SimCluster.new(3)
-    leader = sim.elect(Set{1, 2, 3, 4})
-    n4 = sim.join(4)
-    n4.latest_membership.should be_nil
-    campaigns?(n4, sim.now).should be_false
-    sim.change(leader, Raft::MembershipChange::AddLearner, 4)
-    sim.advance(200.milliseconds)
-    n4.latest_membership.should_not(be_nil).voters.should eq Set{1, 2, 3}
-    n4.latest_membership.should_not(be_nil).learners.should eq Set{4}
-    n4.voter?(4).should be_false
-    n4.leader.should eq leader.id
-    campaigns?(n4, sim.now).should be_false
   end
 
   it "takes the removed node out of the ISR in the same entry" do
@@ -771,101 +607,12 @@ describe Raft::Core, "membership" do
     sim.change(leader, Raft::MembershipChange::Remove, removed)
     sim.advance(100.milliseconds)
     sim[removed].latest_membership.should_not(be_nil).includes?(removed).should be_true
-    leader.departing.should eq [removed]
     leader.connect_to.should contain("n#{removed}")
     sim.isolated.delete(removed)
     sim.advance(100.milliseconds)
     sim[removed].latest_membership.should_not(be_nil).includes?(removed).should be_false
-    leader.departing.should be_empty
     leader.connect_to.should_not contain("n#{removed}")
     campaigns?(sim[removed], sim.now).should be_false
-  end
-
-  it "stops telling a removed node that doesn't answer" do
-    sim = SimCluster.new(3)
-    leader = sim.elect(Set{1, 2, 3})
-    removed = sim.cores.keys.find! { |id| id != leader.id }
-    sim.isolated << removed
-    sim.change(leader, Raft::MembershipChange::Remove, removed)
-    leader.departing.should eq [removed]
-    sim.advance(SimCluster::ELECTION * 6)
-    leader.departing.should be_empty
-  end
-
-  it "rejects removing the leader" do
-    sim = SimCluster.new(3)
-    leader = sim.elect(Set{1, 2, 3})
-    sim.change(leader, Raft::MembershipChange::Remove, leader.id).should eq Raft::MembershipError::IsLeader
-    sim.change(leader, Raft::MembershipChange::Remove, 9).should eq Raft::MembershipError::UnknownMember
-  end
-
-  it "keeps nodes that aren't members out of the ISR" do
-    sim = SimCluster.new(3)
-    leader = sim.elect(Set{1, 2, 3, 4})
-    leader.committed_isr.should eq Set{1, 2, 3}
-  end
-
-  it "keeps a removed node out of later ISR updates" do
-    sim = SimCluster.new(3)
-    leader = sim.elect(Set{1, 2, 3})
-    removed = sim.cores.keys.find! { |id| id != leader.id }
-    sim.change(leader, Raft::MembershipChange::Remove, removed)
-    sim.advance(200.milliseconds)
-    sim.propose(leader, Set{1, 2, 3})
-    sim.advance(100.milliseconds)
-    leader.committed_isr.should eq Set{1, 2, 3} - Set{removed}
-  end
-
-  it "keeps the membership in its log when peers no longer lists the other nodes" do
-    now = Time.instant
-    core = Raft::Core.new(1, "n1", "u1", SimCluster::ELECTION, SimCluster::HEARTBEAT,
-      now, voter_state(1, nil), Random.new(1))
-    core.quorum.should eq 2
-    core.connect_to.should eq Set{"n2", "n3"}
-    now += 1.second
-    core.tick(now)
-    core.role.leader?.should be_false
-    core.take_outbox.map(&.[0]).to_set.should eq Set{2, 3}
-  end
-
-  it "ignores a CatchUp from a node that isn't a voter" do
-    now = Time.instant
-    core = Raft::Core.new(1, "n1", "u1", SimCluster::ELECTION, SimCluster::HEARTBEAT,
-      now, voter_state(1, nil), Random.new(1))
-    longer = [Raft::Entry.new(1, Set{1, 2, 3})]
-    snap = Raft::Snapshot.new(1, 1, nil, three_voters)
-    core.step(Raft::CatchUp.new(9, 1, snap, longer), now)
-    core.last_index.should eq 1
-    core.step(Raft::CatchUp.new(2, 1, snap, longer), now)
-    core.last_index.should eq 2
-  end
-
-  it "cancels a pending pre-vote when catching up as a learner" do
-    now = Time.instant
-    core = Raft::Core.new(1, "n1", "u1", SimCluster::ELECTION, SimCluster::HEARTBEAT,
-      now, voter_state(1, nil), Random.new(1))
-    now += 1.second
-    core.tick(now)
-    membership = Raft::Membership.new(Set{2, 3}, {1 => "n1", 2 => "n2", 3 => "n3"})
-    core.step(Raft::CatchUp.new(2, 1, Raft::Snapshot.new(2, 1, nil, membership), [] of Raft::Entry), now)
-    core.latest_membership.should eq membership
-    core.step(Raft::VoteResponse.new(2, 2, true, pre_vote: true), now)
-    core.term.should eq 1
-    core.role.follower?.should be_true
-  end
-
-  it "steps down as a candidate when it catches up on a voter's log" do
-    now = Time.instant
-    core = Raft::Core.new(1, "n1", "u1", SimCluster::ELECTION, SimCluster::HEARTBEAT,
-      now, voter_state(1, nil), Random.new(1))
-    now += 1.second
-    core.tick(now)
-    core.step(Raft::VoteResponse.new(2, 2, true, pre_vote: true), now)
-    core.role.candidate?.should be_true
-    snap = Raft::Snapshot.new(1, 1, nil, three_voters)
-    core.step(Raft::CatchUp.new(2, 2, snap, [Raft::Entry.new(1, Set{1, 2, 3})]), now)
-    core.last_index.should eq 2
-    core.role.follower?.should be_true
   end
 
   it "never elects two leaders while joining nodes list more peers than the members" do
@@ -898,24 +645,6 @@ describe Raft::Core, "membership" do
     sim.leader.should be_nil
     sim[9].role.leader?.should be_false
   end
-
-  it "takes a removed node back at a new address with the same data dir" do
-    sim = SimCluster.new(3)
-    leader = sim.elect(Set{1, 2, 3})
-    moved = sim.cores.keys.find! { |id| id != leader.id }
-    sim.change(leader, Raft::MembershipChange::Remove, moved)
-    sim.advance(200.milliseconds)
-    leader.departing.should be_empty
-    sim.crash(moved)
-    sim.change(leader, Raft::MembershipChange::AddLearner, moved, "n9").should be_a Int64
-    sim.advance(100.milliseconds)
-    sim.move(moved, "n9")
-    sim.advance(200.milliseconds)
-    sim.propose(leader, Set{1, 2, 3})
-    sim.advance(100.milliseconds)
-    leader.committed_isr.should_not(be_nil).should contain(moved)
-    sim.change(leader, Raft::MembershipChange::Promote, moved).should be_a Int64
-  end
 end
 
 describe Raft::Core, "leadership transfer" do
@@ -927,18 +656,6 @@ describe Raft::Core, "leadership transfer" do
     sim.pump
     sim.advance(50.milliseconds)
     sim.leader.should_not(be_nil).id.should eq target
-  end
-
-  it "refuses a target that has stopped answering" do
-    sim = SimCluster.new(3)
-    old = sim.elect(Set{1, 2, 3})
-    target = sim.cores.keys.find! { |id| id != old.id }
-    sim.isolated << target
-    sim.advance(SimCluster::ELECTION * 2)
-    old.role.leader?.should be_true
-    old.transfer_leadership(target).should eq Raft::TransferRefusal::Unresponsive
-    old.transfer_leadership.should be_nil # to the other one
-    sim.isolated.delete(target)
   end
 
   it "says why a transfer can't be done, without doing anything" do

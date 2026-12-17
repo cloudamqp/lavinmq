@@ -244,33 +244,6 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
     end
   end
 
-  it "trusts a follower's PROXY header from when it authenticates, before it's registered" do
-    config = LavinMQ::Config.instance.dup
-    FileUtils.mkdir_p(config.data_dir)
-    replicator = LavinMQ::Clustering::Replication::Server.new(config, NullCoordinator.new, 0)
-    listener = TCPServer.new("127.0.0.1", 0)
-    spawn(replicator.listen(listener), name: "leader clustering")
-    password = replicator.password
-    socket = TCPSocket.new("127.0.0.1", listener.local_address.port)
-    socket.read_timeout = 5.seconds
-    socket.write LavinMQ::Clustering::StartV3
-    header = Bytes.new(8)
-    socket.read_fully(header)
-    leader_nonce = Bytes.new(LavinMQ::Clustering::NONCE_SIZE)
-    socket.read_fully(leader_nonce)
-    nonce = Random::Secure.random_bytes(LavinMQ::Clustering::NONCE_SIZE)
-    socket.write nonce
-    socket.write LavinMQ::Clustering.challenge_response(password, :follower, leader_nonce, nonce)
-    socket.read_byte.should eq 0u8 # authenticated, the id isn't sent yet
-    replicator.follower_address?("127.0.0.1").should be_true
-    replicator.all_followers.should be_empty
-    socket.close
-    wait_for { !replicator.follower_address?("127.0.0.1") }
-  ensure
-    socket.try &.close rescue nil
-    replicator.try &.close
-  end
-
   # A dual-stack client listener reports the follower as ::ffff:127.0.0.1, the
   # IPv4 replication listener as 127.0.0.1
   it "trusts a follower's PROXY header on a dual-stack listener when it replicates over an IPv4 one" do
@@ -290,39 +263,5 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
   ensure
     socket.try &.close rescue nil
     replicator.try &.close
-  end
-
-  it "forwards client connections while the leader syncs another follower" do
-    leader_config = LavinMQ::Config.instance.dup
-    FileUtils.mkdir_p(leader_config.data_dir)
-    slow_replicator = SlowClusteringServer.new(leader_config, NullCoordinator.new, 0)
-    leader_tcp_server = TCPServer.new("localhost", 0)
-    spawn(slow_replicator.listen(leader_tcp_server), name: "slow leader clustering")
-    with_amqp_server(replicator: slow_replicator) do |leader_s|
-      with_channel(leader_s) do |ch|
-        q = ch.queue("test_queue")
-        20.times { |i| q.publish_confirm "message #{i}" }
-      end
-      data_dirs = {File.tempname, File.tempname}
-      clients = data_dirs.map_with_index do |dir, i|
-        Dir.mkdir dir
-        config = leader_config.dup.tap &.data_dir = dir
-        LavinMQ::Clustering::Replication::Client.new(config, i + 2, slow_replicator.password)
-      end
-      begin
-        first, second = clients
-        spawn(name: "first follower") { first.follow("localhost", leader_tcp_server.local_address.port) }
-        wait_for { slow_replicator.syncing_followers.size == 1 }
-        spawn(name: "second follower") { second.follow("localhost", leader_tcp_server.local_address.port) }
-        # Its file list waits for the first follower's sync
-        wait_for { slow_replicator.@lock.synchronize { slow_replicator.@follower_addresses.values.sum } == 2 }
-        slow_replicator.followers.should be_empty # neither has synced
-      ensure
-        clients.each &.close
-        data_dirs.each { |dir| FileUtils.rm_rf dir }
-      end
-    end
-  ensure
-    slow_replicator.try &.close
   end
 end

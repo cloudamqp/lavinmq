@@ -536,17 +536,11 @@ class SpecService < LavinMQ::BrokerService
   setter on_start : LavinMQ::Clustering::Replication::Replicator? -> Nil
   property on_finish_startup : Proc(Nil)? = nil
   property on_stop : Proc(Nil)? = nil
-  property on_close : Proc(Nil)? = nil
   property on_forward : Proc(Nil)? = nil
   property on_hold : Proc(Nil)? = nil
-  @held = Atomic(Bool).new(false)
 
   def initialize(&@on_start : LavinMQ::Clustering::Replication::Replicator? -> Nil)
     super(*spec_service_args)
-  end
-
-  def held? : Bool
-    @held.get
   end
 
   def forward(leader : LavinMQ::Clustering::Replication::Client::Leader) : Nil
@@ -554,7 +548,6 @@ class SpecService < LavinMQ::BrokerService
   end
 
   def hold : Nil
-    @held.set(true)
     @on_hold.try &.call
   end
 
@@ -569,7 +562,6 @@ class SpecService < LavinMQ::BrokerService
   end
 
   def close : Nil
-    @on_close.try &.call
   end
 end
 

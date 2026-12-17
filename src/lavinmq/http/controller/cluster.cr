@@ -27,15 +27,8 @@ module LavinMQ
           member = params["member"]
           id = require_member(context, cluster, member)
           if error = cluster.node.remove_member(id)
-            case error
-            in .unknown_member?
-              not_found(context, "#{member} is not a member of the cluster")
-            in .lost?
-              conflict(context, "#{error.message}, check the cluster status")
-            in .not_leader?, .not_serving?, .pending?, .already_member?, .not_learner?,
-               .is_leader?, .not_in_isr?, .not_caught_up?, .address_in_use?
-              conflict(context, error.message)
-            end
+            not_found(context, "#{member} is not a member of the cluster") if error.unknown_member?
+            conflict(context, error.message)
           end
           context.response.status_code = 204
           context

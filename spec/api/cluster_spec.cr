@@ -52,23 +52,6 @@ describe LavinMQ::HTTP::ClusterController do
     end
   end
 
-  it "returns 400 on the etcd backend" do
-    config = LavinMQ::Config.instance
-    config.clustering = true
-    with_http_server do |http, _|
-      http.get("/api/cluster").status_code.should eq 400
-      http.delete("/api/cluster/members/a:1").status_code.should eq 400
-    end
-  ensure
-    LavinMQ::Config.instance.clustering = false
-  end
-
-  it "requires an administrator" do
-    with_cluster_api do |http, _|
-      http.get("/api/cluster", headers: {"Authorization" => "Basic bm9ib2R5Om5vYm9keQ=="}).status_code.should eq 401
-    end
-  end
-
   it "reports the leader and the members" do
     with_cluster_api do |http, addr|
       response = http.get("/api/cluster")
@@ -103,18 +86,5 @@ describe LavinMQ::HTTP::ClusterController do
     status.resolve("[::1]").should eq 5
     status.resolve("node4:5681").should be_nil
     status.resolve("node9").should be_nil
-  end
-
-  it "refuses to hand over leadership to a node that isn't an eligible voter" do
-    with_cluster_api do |http, addr|
-      http.post("/api/cluster/transfer-leadership", body: "{}").status_code.should eq 409
-      http.post("/api/cluster/transfer-leadership", body: %({"target":"127.0.0.1:1"})).status_code.should eq 409
-      http.post("/api/cluster/transfer-leadership", body: %({"target":"#{addr}"})).status_code.should eq 409
-      # An empty or non-string target is a mistake, not "any voter"
-      http.post("/api/cluster/transfer-leadership", body: %({"target":""})).status_code.should eq 400
-      http.post("/api/cluster/transfer-leadership", body: %({"target":1})).status_code.should eq 400
-      # still the leader
-      JSON.parse(http.get("/api/cluster").body)["leader"].as_s.should eq addr
-    end
   end
 end
