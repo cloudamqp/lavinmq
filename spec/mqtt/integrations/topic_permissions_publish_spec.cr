@@ -123,6 +123,8 @@ module MqttSpecs
             ack.should be_a(MQTT::Protocol::PubAck)
             ack.as(MQTT::Protocol::PubAck).packet_id.should eq(packet_id)
 
+            publish(pub_io, topic: "chat/other/secret", qos: 2u8).should be_a(MQTT::Protocol::PubComp)
+
             # A marker delivered first proves the denied message wasn't
             publish(pub_io, topic: "chat/alice/marker", payload: "marker".to_slice, qos: 0u8)
             read_publish(sub_io).topic.should eq("chat/alice/marker")

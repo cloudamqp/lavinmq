@@ -123,7 +123,7 @@ module MqttSpecs
       end
     end
 
-    it "sends the whole payload when the session is closed during the send" do
+    it "interrupts a blocked send before it unmaps the segment on session close" do
       with_server do |server|
         # Larger than the socket buffers, so the send blocks mid-payload
         payload = Bytes.new(32 * 1024 * 1024) { |i| (i % 251).to_u8 }
@@ -142,9 +142,7 @@ module MqttSpecs
           # Shifted, and the send is blocked as the subscriber doesn't read
           wait_for { session.message_count.zero? }
           session.close
-          segment.closed?.should be_false
-          packet = read_packet(sub).as(MQTT::Protocol::Publish)
-          packet.payload.should eq payload
+          sub.should be_closed
           wait_for { segment.closed? }
         end
       end
@@ -172,7 +170,7 @@ module MqttSpecs
           received.should eq payload
           # Still connected, and the message was acked
           pingpong(sub)
-          server.vhosts["/"].session("mqtt.fast").@unacked.should be_empty
+          server.vhosts["/"].session("mqtt.fast").unacked_count.should eq 0
           disconnect(sub)
         end
       end
@@ -196,7 +194,7 @@ module MqttSpecs
           session = s
           packet_id, _ = read_publish_up_to_packet_id(sub.io)
           puback(sub, packet_id)
-          wait_for { s.@unacked.empty? }
+          wait_for { s.unacked_count.zero? }
           # Gone without reading the payload, so the send fails
         end
         s = session.should_not be_nil

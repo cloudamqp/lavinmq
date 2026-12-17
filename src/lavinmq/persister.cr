@@ -33,16 +33,39 @@ module LavinMQ
       abstract def enqueue_confirm_ack(msgid : UInt64) : Nil
     end
 
+    # Reusable by a single consumer waiting for one batch at a time.
+    # Closing the connection can interrupt the wait without a disk drain.
+    class Confirmation
+      include ConfirmTarget
+
+      @confirmed = ::Channel(Bool).new(1)
+
+      def sync(persister : Persister) : Bool
+        return false unless persister.enqueue_ack(self, 0u64)
+        @confirmed.receive? || false
+      end
+
+      def enqueue_confirm_ack(msgid : UInt64) : Nil
+        @confirmed.try_send(true)
+      rescue ::Channel::ClosedError
+      end
+
+      def close : Nil
+        @confirmed.close
+      end
+    end
+
     private class Batch
       # Confirm acks, by target, accumulated since the last drain. The
       # follower set is decided at drain time against the in-sync set as it
       # exists then (see Clustering::Server#wait_for_followers), which is safe
       # because a follower only reaches the in-sync set after a full_sync that
       # includes every prior write.
-      getter acks = Hash(ConfirmTarget, UInt64).new
+      getter acks = Hash(ConfirmTarget, UInt64).new(0u64)
       getter files = Array(MFile).new
       getter paths = Set(String).new
       getter? syncfs = false
+      property? recovered = false
       # Callers of #sync, released by the drain that synced for them
       getter waiters = Array(::Channel(Nil)).new
       # Emptied segments to unlink once this batch is synced, and the callers
@@ -91,8 +114,8 @@ module LavinMQ
     {% end %}
 
     # The files written before this process started, or while sync was
-    # disabled, aren't marked dirty, so the next drain that something is
-    # unlinked after syncs the whole filesystem
+    # disabled, are unmarked. Sync them before confirming recovered work
+    # or unlinking a moved message.
     @unmarked_writes = true
     # The directories with files, or that are themselves, still to be
     # unlinked, with how many, see #flush_unlinks
@@ -126,10 +149,12 @@ module LavinMQ
     # Basic.Ack frames out of delivery-tag order (see #2078). The loop skips the
     # actual sync while sync is disabled (see drain), so no-sync only pays a
     # single hop to the loop, not a disk flush.
-    def enqueue_ack(target : ConfirmTarget, id : UInt64)
-      @pending.lock { |batch| batch.acks[target] = id }
+    def enqueue_ack(target : ConfirmTarget, id : UInt64) : Bool
+      @pending.lock { |batch| batch.acks.update(target) { |last| Math.max(last, id) } }
       @publish_confirm_requested.try_send true
+      true
     rescue ::Channel::ClosedError
+      false # The loop stopped and cannot wake a waiting delivery.
     end
 
     # Register a file whose written data a later confirm depends on. Must be
@@ -145,6 +170,12 @@ module LavinMQ
     # drain, so many new entries in one directory cost one fsync.
     def mark_dirty(path : String) : Nil
       @pending.lock &.add_path(path)
+    end
+
+    # A retry can depend on writes from before a restart without
+    # dirtying any files itself. Cover them in the first confirm.
+    def mark_recovered : Nil
+      @pending.lock &.recovered=(true)
     end
 
     # Makes *mfile* and *path* durable in a drain of their own, without
@@ -322,7 +353,7 @@ module LavinMQ
       dirs = Set(String).new
       batch.files.each { |f| dirs << File.dirname(f.path) if f.take_created! }
       syncfs = batch.syncfs? || !batch.waiters.empty? ||
-               (@unmarked_writes && batch.after_sync?) ||
+               (@unmarked_writes && (batch.recovered? || batch.after_sync?)) ||
                batch.files.size + batch.paths.size + dirs.size > Config.instance.syncfs_threshold
       paths = batch.files.map(&.path).concat(batch.paths).concat(dirs) unless syncfs
       replicator = @replicator

@@ -31,6 +31,7 @@ module LavinMQ
       def initialize(@vhost : VHost)
         @sessions = Sessions.new(@vhost)
         @clients = Hash(String, Client).new
+        @clients_lock = Mutex.new
         @retain_store = RetainStore.new(File.join(@vhost.data_dir, "mqtt_retained_store"), @vhost.replicator, persister: @vhost.persister)
         @exchange = @vhost.mqtt_exchange
       end
@@ -39,27 +40,14 @@ module LavinMQ
         @vhost.mqtt_permission_service
       end
 
-      def session_present?(client_id : String, clean_session) : Bool
-        return false if clean_session
-        session = sessions[client_id]? || return false
-        return false if session.clean_session?
-        true
-      end
-
       # A reconnecting client_id displaces the existing connection in
       # `add_client`, so the connection count doesn't grow
       def connection_limit_reached?(client_id : String) : Bool
-        return false if @clients.has_key?(client_id)
+        return false if @clients_lock.synchronize { @clients.has_key?(client_id) }
         @vhost.connection_limit_reached?
       end
 
-      def add_client(io, connection_info, user, packet) : Client
-        if prev_client = @clients[packet.client_id]?
-          prev_client.close(
-            "New client #{connection_info.remote_address} " \
-            "(username=#{packet.username}) connected as #{packet.client_id}")
-          remove_client(prev_client)
-        end
+      def add_client(io, connection_info, user, packet, & : Bool ->) : Client
         client = MQTT::Client.new(io,
           connection_info,
           user,
@@ -69,22 +57,38 @@ module LavinMQ
           packet.clean_session?,
           packet.keepalive,
           packet.will)
-        if client.clean_session?
-          sessions[client.client_id]?.try &.delete
-        else
-          # If an existing session exists, reuse it. If no session exists
-          # it will be created on first subscribe
-          if session = sessions[client.client_id]?
-            session.client = client
+        # Claim this id before waiting. A concurrent takeover then closes
+        # this client and waits for it to detach, forming a chain per id.
+        if prev_client = @clients_lock.synchronize { @clients.put(packet.client_id, client) { nil } }
+          prev_client.wait_for_connect
+          prev_client.close(
+            "New client #{connection_info.remote_address} " \
+            "(username=#{packet.username}) connected as #{packet.client_id}")
+        end
+        # The old reader can create its session during takeover. Resolve it
+        # after detach, then send CONNACK before any resumed delivery.
+        session, present = @sessions.resume(client)
+        @vhost.add_connection client
+        registered = true
+        yield present
+        client.attach(session) if session
+        client
+      rescue ex
+        if client
+          begin
+            session.try &.detach(client)
+          ensure
+            @vhost.rm_connection(client) if registered
+            unregister(client)
           end
         end
-        @clients[packet.client_id] = client
-        @vhost.add_connection client
-        client
+        raise ex
+      ensure
+        client.try &.finish_connect
       end
 
-      def run_client(io, connection_info, user, packet) : Client
-        client = add_client(io, connection_info, user, packet)
+      def run_client(io, connection_info, user, packet, & : Bool ->) : Client
+        client = add_client(io, connection_info, user, packet) { |present| yield present }
         begin
           client.run
         ensure
@@ -94,15 +98,20 @@ module LavinMQ
       end
 
       def remove_client(client)
-        client_id = client.client_id
-        if session = sessions[client_id]?
-          if session.client.nil? || (session.client == client)
-            session.client = nil
-            session.delete if session.clean_session?
-          end
+        if session = client.session
+          session.detach(client)
+          session.delete if session.clean_session?
         end
-        @clients.delete(client_id) if @clients[client_id]? == client
+      ensure
         @vhost.rm_connection(client)
+        unregister(client)
+      end
+
+      private def unregister(client : Client) : Nil
+        @clients_lock.synchronize do
+          @clients.delete(client.client_id) if @clients[client.client_id]? == client
+        end
+        client.removed
       end
 
       # Returns false, without storing or routing the packet, during a disk alarm
@@ -117,32 +126,26 @@ module LavinMQ
       end
 
       def subscribe(client, topics) : Array(Protocol::SubAck::ReturnCode)
-        session = sessions.declare(client)
+        session = client.session || sessions.declare(client)
         unless session
-          Log.warn { "Rejecting subscribe from client_id=#{client.client_id}, queue limit in vhost '#{@vhost.name}' (#{@vhost.max_queues}) is reached" }
+          Log.warn { "Rejecting subscribe from client_id=#{client.client_id}, session unavailable in vhost '#{@vhost.name}'" }
           return topics.map { Protocol::SubAck::ReturnCode::Failure }
         end
         topics.map { |tf| grant(session, tf) }
       end
 
       def grant(session : Session, tf) : Protocol::SubAck::ReturnCode
-        qos = tf.qos.zero? ? 0u8 : 1u8 # downgrade to 1 if > 1
+        qos = tf.qos
         return Protocol::SubAck::ReturnCode::Failure if tf.topic.bytesize > MAX_TOPIC_BYTESIZE
         return Protocol::SubAck::ReturnCode::Failure unless session.subscribe(tf.topic, qos)
         ts = RoughTime.unix_ms
-        @retain_store.each(tf.topic) do |topic, body_io, body_bytesize|
-          props = AMQP::Properties.new(headers: RETAIN_HEADERS, delivery_mode: qos)
+        @retain_store.each(tf.topic) do |topic, body_io, body_bytesize, published_qos|
+          props = AMQP::Properties.new(headers: RETAIN_HEADERS, delivery_mode: Math.min(published_qos, qos))
           msg = Message.new(ts, EXCHANGE, topic, props, body_bytesize, body_io)
+          msg.needs_sync = props.delivery_mode != 0
           session.publish(msg)
         end
         Protocol::SubAck::ReturnCode.from_int(qos)
-      end
-
-      def unsubscribe(client_id, topics)
-        session = sessions[client_id]? || return
-        topics.each do |tf|
-          session.unsubscribe(tf)
-        end
       end
 
       def close

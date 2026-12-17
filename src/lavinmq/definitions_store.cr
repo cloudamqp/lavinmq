@@ -24,6 +24,7 @@ module LavinMQ
       @exchanges = Hash(String, Exchange).new
       @queues = Hash(String, AMQP::Queue).new
       @sessions = Hash(String, MQTT::Session).new
+      @empty_sessions = Set(String).new
       @mqtt_exchange = MQTT::Exchange.new(@vhost, MQTT::EXCHANGE)
       @exchanges[MQTT::EXCHANGE] = @mqtt_exchange
       @definitions_lock = Mutex.new(:reentrant)
@@ -140,6 +141,33 @@ module LavinMQ
       @queues.clear
     end
 
+    # The existence of a session is state even without subscriptions
+    # [MQTT-3.1.2-4]. A later queue declaration supersedes this record
+    # by name in the same log, without a second file or a queue per client.
+    private EMPTY_SESSION = AMQP::Table.new({"x-queue-type" => "mqtt", "x-mqtt-empty" => true})
+
+    private def empty_session_frame(name : String)
+      AMQP::Frame::Queue::Declare.new(0_u16, 0_u16, name, true, true, false, false, false, EMPTY_SESSION)
+    end
+
+    # Called under the definitions lock after checking the name is free.
+    def connect_empty_session(name : String, clean : Bool) : Bool
+      if clean
+        return false unless @empty_sessions.delete(name)
+        begin
+          store_definition(AMQP::Frame::Queue::Delete.new(0_u16, 0_u16, name, false, false, false), dirty: true)
+        rescue ex
+          @empty_sessions.add(name)
+          raise ex
+        end
+        return false
+      end
+      return true if @empty_sessions.includes?(name)
+      store_definition(empty_session_frame(name))
+      @empty_sessions.add(name)
+      false
+    end
+
     # Session accessors
 
     def session?(name : String) : MQTT::Session?
@@ -224,8 +252,17 @@ module LavinMQ
         return false if queue_or_session?(f.queue_name)
         remove_leftover_queue_dir(f.queue_name) if f.durable
         q = add_queue(f)
-        @vhost.apply_policies([q] of Queue)
-        store_definition(f, fsync: fsync) if f.durable && !f.exclusive
+        begin
+          @vhost.apply_policies([q] of Queue)
+          store_definition(f, fsync: fsync) if f.durable && !f.exclusive
+        rescue ex
+          if q.is_a?(MQTT::Session)
+            @sessions.delete(f.queue_name)
+            q.close
+          end
+          raise ex
+        end
+        @empty_sessions.delete(f.queue_name) if f.durable && !f.exclusive
         @vhost.event_tick(EventType::QueueDeclared)
         true
       end
@@ -233,14 +270,11 @@ module LavinMQ
 
     def delete_queue(f : AMQP::Frame::Queue::Delete) : Bool
       @definitions_lock.synchronize do
-        q = @queues.delete(f.queue_name) || @sessions.delete(f.queue_name) || return false
-        unless @vhost.closed?
-          if q.is_a?(MQTT::Session)
-            # Only the MQTT exchange binds a session, and the session
-            # knows its filters, so a session delete, which every clean
-            # disconnect does, doesn't walk every binding in the vhost
-            @mqtt_exchange.unbind_all(q)
-          else
+        if session = @sessions.delete(f.queue_name)
+          delete_session(f, session)
+        else
+          q = @queues.delete(f.queue_name) || return false
+          unless @vhost.closed?
             @exchanges.each_value do |ex|
               ex.bindings_details.each do |binding|
                 next unless binding.destination == q
@@ -248,12 +282,29 @@ module LavinMQ
               end
             end
           end
+          store_definition(f, dirty: true) if q.durable? && !q.exclusive?
+          @vhost.event_tick(EventType::QueueDeleted)
+          q.delete
         end
-        store_definition(f, dirty: true) if q.durable? && !q.exclusive?
-        @vhost.event_tick(EventType::QueueDeleted)
-        q.delete
         true
       end
+    end
+
+    private def delete_session(frame, session : MQTT::Session) : Nil
+      # Sessions only bind the MQTT exchange. Avoid walking the vhost's
+      # bindings on every clean disconnect.
+      begin
+        @mqtt_exchange.unbind_all(session) unless @vhost.closed?
+        store_definition(frame, dirty: true) if session.durable?
+      rescue ex
+        # The definitions may still refer to the store. Reserve its name
+        # until an operator can retry the delete.
+        @sessions[session.name] = session
+        session.close
+        raise ex
+      end
+      @vhost.event_tick(EventType::QueueDeleted)
+      session.delete_store
     end
 
     def bind_queue(f : AMQP::Frame::Queue::Bind, *, fsync = true) : Bool
@@ -402,7 +453,7 @@ module LavinMQ
       @log.info { "Applying #{exchanges.size} exchanges" }
       exchanges.each_value { |f| restore(f) { add_exchange(f) } }
       @log.info { "Applying #{queues.size} queues" }
-      queues.each_value { |f| restore(f) { add_queue(f) unless queue_or_session?(f.queue_name) } }
+      queues.each_value { |f| restore(f) { restore_queue(f) } }
       @log.info { "Applying #{exchange_bindings.each_value.sum(0, &.size)} exchange bindings" }
       exchange_bindings.each_value &.each { |f| restore(f) { restore_exchange_binding(f) } }
       @log.info { "Applying #{queue_bindings.each_value.sum(0, &.size)} queue bindings" }
@@ -422,6 +473,15 @@ module LavinMQ
       @definitions_lock.synchronize { yield }
     rescue ex : LavinMQ::Error
       @log.error(exception: ex) { "Failed to apply frame #{frame.inspect}" }
+    end
+
+    private def restore_queue(f : AMQP::Frame::Queue::Declare) : Nil
+      return if queue_or_session?(f.queue_name)
+      if f.passive && f.arguments == EMPTY_SESSION
+        @empty_sessions.add(f.queue_name)
+      else
+        add_queue(f)
+      end
     end
 
     private def restore_exchange_binding(f : AMQP::Frame::Exchange::Bind) : Nil
@@ -468,6 +528,7 @@ module LavinMQ
             q.auto_delete?, false, q.arguments)
           io.write_bytes f
         end
+        @empty_sessions.each { |name| io.write_bytes empty_session_frame(name) }
         @sessions.each_value.select(&.durable?).each do |s|
           f = AMQP::Frame::Queue::Declare.new(0_u16, 0_u16, s.name, false, s.durable?, s.exclusive?,
             s.auto_delete?, false, s.arguments)
@@ -514,6 +575,7 @@ module LavinMQ
       # by their paths
       @vhost.persister.flush_unlinks(dir)
       FileUtils.rm_rf dir
+      raise IO::Error.new("Cannot remove stale data for #{name}") if Dir.exists?(dir)
     end
 
     private def store_definition(frame, dirty = false, fsync = true)

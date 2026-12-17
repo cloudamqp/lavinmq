@@ -39,10 +39,10 @@ module MqttHelpers
     socket.try &.close
   end
 
-  def with_server(clean_dir = true, & : LavinMQ::Server -> Nil)
+  def with_server(clean_dir = true, *, config = LavinMQ::Config.instance, replicator = nil, & : LavinMQ::Server -> Nil)
     mqtt_server = TCPServer.new("localhost", 0)
     amqp_server = TCPServer.new("localhost", 0)
-    s = LavinMQ::Server.new(LavinMQ::Config.instance, nil)
+    s = LavinMQ::Server.new(config, replicator)
     amqp = s.amqp_server
     mqtt = s.mqtt_server
     begin
@@ -54,7 +54,7 @@ module MqttHelpers
       yield s
     ensure
       s.close # also closes the protocol servers held by `s`
-      FileUtils.rm_rf(LavinMQ::Config.instance.data_dir) if clean_dir
+      FileUtils.rm_rf(config.data_dir) if clean_dir
     end
   end
 
@@ -119,7 +119,18 @@ module MqttHelpers
   def publish(io, expect_response = true, **args)
     packet = publish_packet(**args)
     packet.to_io(io)
-    MQTT::Protocol::PubAck.from_io(io) if packet.qos.positive? && expect_response
+    return unless expect_response
+    case packet.qos
+    when 1
+      MQTT::Protocol::PubAck.from_io(io)
+    when 2
+      id = packet.packet_id.should_not be_nil
+      read_packet(io).should(be_a(MQTT::Protocol::PubRec)).packet_id.should eq id
+      MQTT::Protocol::PubRel.new(id).to_io(io)
+      reply = read_packet(io).should be_a(MQTT::Protocol::PubComp)
+      reply.packet_id.should eq id
+      reply
+    end
   end
 
   # After a QoS 1 publish to a topic the same client subscribes to: the PUBACK

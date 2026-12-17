@@ -197,6 +197,10 @@ module LavinMQ
 
     # Session accessors
 
+    def connect_empty_session(name : String, clean : Bool) : Bool
+      definitions.connect_empty_session(name, clean)
+    end
+
     def session?(name : String) : MQTT::Session?
       definitions.session?(name)
     end

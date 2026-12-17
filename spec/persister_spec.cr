@@ -18,6 +18,18 @@ private class ConfirmReceiver
 end
 
 describe LavinMQ::Persister do
+  it "keeps the highest cumulative confirmation in each batch" do
+    with_amqp_server do |server|
+      target = ConfirmReceiver.new
+      with_drain_held do |gate|
+        server.persister.enqueue_ack(target, 2u64)
+        server.persister.enqueue_ack(target, 1u64)
+        release_drain(gate)
+        target.confirms.receive.should eq 2
+      end
+    end
+  end
+
   it "syncs the segments of confirmed publishes, not of other publishes" do
     with_amqp_server do |s|
       with_channel(s) do |ch|

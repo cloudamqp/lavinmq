@@ -4,6 +4,33 @@ module MqttSpecs
   extend MqttHelpers
   extend MqttMatchers
   describe "retained messages" do
+    it "uses the lower of publish and subscription QoS on retained replay after restart" do
+      with_server(clean_dir: false) do |server|
+        with_client_io(server) do |io|
+          connect(io)
+          3.times do |qos|
+            publish(io, topic: "r/#{qos}", payload: "value".to_slice, qos: qos.to_u8, retain: true)
+          end
+          disconnect(io)
+        end
+      end
+
+      with_server do |server|
+        3.times do |grant|
+          with_client_io(server) do |io|
+            connect(io, client_id: "sub#{grant}")
+            subscribe(io, topic_filters: mk_topic_filters({"r/#", grant}))
+            3.times do
+              packet = read_publish(io)
+              packet.retain?.should be_true
+              packet.payload.should eq "value".to_slice
+              packet.qos.should eq Math.min(packet.topic[-1].to_i, grant)
+            end
+          end
+        end
+      end
+    end
+
     it "retained messages are received on subscribe" do
       with_server do |server|
         with_client_io(server) do |io|

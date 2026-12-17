@@ -511,6 +511,35 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
     FileUtils.rm_rf(dir) if dir
   end
 
+  it "replicates both directions of an MQTT QoS 2 exchange across journal compaction" do
+    with_clustering do |cluster|
+      leader = LavinMQ::MQTT::PacketIds.new(File.join(cluster.config.data_dir, "qos2"), cluster.replicator, nil)
+      wait_for { cluster.replicator.followers.first?.try &.lag_in_bytes == 0 }
+      leader.reserve_publish(1u16)
+      leader.routed(1u16)
+      leader.record_receipt(1u16)
+      leader.reserve(LavinMQ::SegmentPosition.new(1u32, 4u32, 100u32), 2u8)
+      3_000.times do
+        leader.reserve_publish(2u16)
+        leader.routed(2u16)
+        leader.record_receipt(2u16)
+        leader.release(2u16)
+      end
+      leader.reserve(LavinMQ::SegmentPosition.new(1u32, 8u32, 100u32), 2u8)
+      wait_for { cluster.replicator.followers.first?.try &.lag_in_bytes == 0 }
+      cluster.stop
+
+      follower = LavinMQ::MQTT::PacketIds.new(File.join(cluster.follower_config.data_dir, "qos2"), nil, nil)
+      follower.received?(1u16).should be_true
+      follower.received?(2u16).should be_false
+      follower.outgoing?(1u16).should_not(be_nil).position.position.should eq 4
+      follower.outgoing?(2u16).should_not(be_nil).position.position.should eq 8
+    ensure
+      leader.try &.close
+      follower.try &.close
+    end
+  end
+
   it "replicates and streams retained messages to followers" do
     with_clustering do |cluster|
       replicator = cluster.replicator
@@ -523,7 +552,7 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
       pub1 = MQTT::Protocol::Publish.new(topic: "topic1", payload: "body1".to_slice,
         packet_id: nil, dup: false, qos: 0u8, retain: true)
       pub2 = MQTT::Protocol::Publish.new(topic: "topic2", payload: "body2".to_slice,
-        packet_id: nil, dup: false, qos: 0u8, retain: true)
+        packet_id: 7u16, dup: false, qos: 2u8, retain: true)
       retain_store.retain(pub1)
       retain_store.retain(pub2)
 
@@ -533,7 +562,8 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
       follower_retain_store = LavinMQ::MQTT::RetainStore.new("#{cluster.follower_config.data_dir}/retain_store", nil)
       a = Array(String).new(2)
       b = Array(String).new(2)
-      follower_retain_store.each("#") do |topic, body_io, body_bytesize|
+      follower_retain_store.each("#") do |topic, body_io, body_bytesize, qos|
+        qos.should eq(topic == "topic1" ? 0u8 : 2u8)
         a << topic
         b << body_io.read_string(body_bytesize)
       end

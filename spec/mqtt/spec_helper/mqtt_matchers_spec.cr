@@ -8,6 +8,8 @@ module MqttMatchers
       return true if actual.closed?
       read_packet(actual)
       false
+    rescue IO::TimeoutError
+      false
     rescue IO::Error
       true
     end

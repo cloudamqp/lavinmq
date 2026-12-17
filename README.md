@@ -261,7 +261,7 @@ LavinMQ natively supports the MQTT 3.1.0 and 3.1.1 protocol, facilitating seamle
 
 For retained messages, LavinMQ maintains a dedicated storage system that maps topics to their respective retained messages. These retained messages are also persistently stored, ensuring that new subscribers immediately receive the latest retained message upon subscribing, including those using wildcard topic filters. In a clustered environments, the retained message store is replicated across nodes.
 
-Please note that Quality of Service (QoS) level 2 is not supported in LavinMQ; messages published with QoS 2 will be downgraded to QoS 1.
+LavinMQ supports MQTT [QoS 0, 1 and 2](docs/mqtt.md#qos-levels). Publish and subscribe at QoS 2 for exactly-once delivery on both MQTT connections.
 
 See [MQTT in LavinMQ](https://lavinmq.com/documentation/mqtt-in-lavinmq) for more information on using MQTT.
 

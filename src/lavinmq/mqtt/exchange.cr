@@ -35,7 +35,7 @@ module LavinMQ
         msg.needs_sync = packet.qos > 0
         count = 0u32
         @tree.each_entry(packet.topic) do |subscriber, qos, filter|
-          msg.properties.delivery_mode = qos
+          msg.properties.delivery_mode = Math.min(packet.qos, qos)
           if subscriber.deliver(msg, filter, ctx)
             count += 1
             msg.body_io.rewind

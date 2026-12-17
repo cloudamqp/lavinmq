@@ -33,6 +33,20 @@ module MqttSpecs
         end
       end
 
+      it "requires queue write permission to create a persistent publisher session" do
+        with_server do |server|
+          server.users.create("publisher", "pass")
+          server.users.add_permission("publisher", "/", /.*/, /.*/, /^mqtt\.default$/)
+          with_client_io(server) do |io|
+            connect(io, client_id: "pub", clean_session: false, username: "publisher", password: "pass".to_slice)
+            publish(io, topic: "a/b", qos: 1u8).should be_a(MQTT::Protocol::PubAck)
+            publish(io, false, topic: "a/b", qos: 2u8)
+            io.should be_closed
+          end
+          server.vhosts["/"].session?("mqtt.pub").should be_nil
+        end
+      end
+
       it "should block subscribe when user has no read permissions" do
         with_server do |server|
           server.users.create("no_read", "pass")

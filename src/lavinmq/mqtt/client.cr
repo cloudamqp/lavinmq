@@ -34,22 +34,54 @@ module LavinMQ
       include Stats
       include Persister::ConfirmTarget
 
-      # A QoS 1 publish waiting for its PUBACK, which is sent once the
-      # persister has made the publish durable. `seq` orders the publishes, so
-      # the persister's cumulative confirm releases every PUBACK up to it.
-      record PendingPubAck, seq : UInt64, packet_id : UInt16
+      # A union of the packet structs occupies the size of the largest
+      # protocol packet in Crystal. Queue only the type and id until sync.
+      private enum Ack : UInt8
+        PubAck
+        PubRec
+        PubRel
+        PubComp
+      end
+
+      private record PendingAck, type : Ack, id : UInt16
+
+      # A durable publisher first confirms routed data. Only then can
+      # its journal safely suppress a retry, even after a power failure.
+      private class ReceiptBatch < Persister::Confirmation
+        getter ids = Array(UInt16).new
+
+        def initialize(@session : Session)
+        end
+
+        def commit(client : Client) : Bool
+          return true if @ids.empty?
+          return true unless @session.record_receipts(client, @ids)
+          sync(@session.vhost.persister)
+        ensure
+          @ids.clear
+        end
+      end
+
+      @receipts : ReceiptBatch?
 
       getter log, name, user, client_id, socket, connection_info
       getter? clean_session
       @connected_at = RoughTime.unix_ms
+      @closed = Atomic(Bool).new(false)
+      @connecting = WaitGroup.new(1)
+      @removed = WaitGroup.new(1)
       @channels = Hash(UInt16, Client::Channel).new
-      @session : MQTT::Session?
+      # Only the connection's read fiber attaches and detaches the session.
+      getter session : MQTT::Session?
+      @publisher_session : Session?
+      # Clean publishers need no session queue. Only the read loop uses this set.
+      @clean_received : Set(UInt16)?
       @publish_context = PublishContext.new
       @protocol : String
-      @publish_seq = 0u64
-      @pending_pubacks = Sync::Exclusive(Deque(PendingPubAck)).new(Deque(PendingPubAck).new, :unchecked)
-      # Created with the PUBACK writer fiber on the first QoS 1 publish
-      @puback_mailbox : ::Channel(UInt64)?
+      @ack_seq = 0u64
+      @pending_acks = Sync::Exclusive(Deque(PendingAck)).new(Deque(PendingAck).new, :unchecked)
+      # Created on the first publish that needs a confirmation
+      @ack_mailbox : ::Channel(UInt64)?
       rate_stats({"send_oct", "recv_oct"})
       Log = LavinMQ::Log.for "mqtt.client"
 
@@ -86,10 +118,19 @@ module LavinMQ
         @protocol = protocol_version.name
         @permission_context = PermissionService::Context.new(@user.name, @client_id)
         @lock = Mutex.new
-        @waitgroup = WaitGroup.new(1)
         @name = "#{@connection_info.remote_address} -> #{@connection_info.local_address}"
         metadata = ::Log::Metadata.new(nil, {vhost: @broker.vhost.name, address: @connection_info.remote_address.to_s, client_id: client_id})
         @log = Logger.new(Log, metadata)
+      end
+
+      # A simultaneous third CONNECT waits for the second to finish its
+      # own takeover, without holding the broker's client registry lock.
+      def wait_for_connect : Nil
+        @connecting.wait
+      end
+
+      def finish_connect : Nil
+        @connecting.done
       end
 
       def run : Nil
@@ -135,7 +176,7 @@ module LavinMQ
         @log.warn { "Keepalive timeout (keepalive:#{@keepalive}): #{ex.message}" }
         publish_will
       rescue ex : ::IO::Error
-        @log.error { "Client unexpectedly closed connection: #{ex.message}" } unless @closed
+        @log.error { "Client unexpectedly closed connection: #{ex.message}" } unless @closed.get
         publish_will
       rescue ex
         @log.error(exception: ex) { "Read Loop error" }
@@ -145,8 +186,11 @@ module LavinMQ
         when Auth::OAuthUser
           user.cleanup
         end
-        @puback_mailbox.try &.close
-        @waitgroup.done
+        @pending_acks.lock do
+          @closed.set(true)
+          @ack_mailbox.try &.close
+          @receipts.try &.close
+        end
         close_socket
         @log.info { "Connection disconnected for user=#{@user.name} duration=#{duration}" }
       end
@@ -166,17 +210,20 @@ module LavinMQ
         # Packet id 0 is illegal [MQTT-2.3.1-1]. Handled like a packet that
         # can't be decoded, as there is nothing valid to acknowledge.
         case packet
-        when Protocol::Publish, Protocol::Subscribe, Protocol::Unsubscribe
+        when Protocol::Publish, Protocol::Subscribe, Protocol::Unsubscribe,
+             Protocol::PubAck, Protocol::PubRec, Protocol::PubRel, Protocol::PubComp
           if packet.packet_id == 0
             raise Protocol::Error::PacketDecode.new("#{packet.class.name} with packet id 0")
           end
         end
 
         case packet
-        when Protocol::Publish     then recieve_publish(packet)
-        when Protocol::PubAck      then recieve_puback(packet)
-        when Protocol::Subscribe   then recieve_subscribe(packet)
-        when Protocol::Unsubscribe then recieve_unsubscribe(packet)
+        when Protocol::Publish then receive_publish(packet)
+        when Protocol::PubAck, Protocol::PubRec, Protocol::PubComp
+          receive_ack(packet)
+        when Protocol::PubRel      then receive_pubrel(packet)
+        when Protocol::Subscribe   then receive_subscribe(packet)
+        when Protocol::Unsubscribe then receive_unsubscribe(packet)
         when Protocol::PingReq     then receive_pingreq(packet)
         when Protocol::Disconnect  then return packet
         else                            raise "received unexpected packet: #{packet}"
@@ -200,7 +247,7 @@ module LavinMQ
             vhost.event_tick(EventType::ClientDeliverNoAck) if packet.qos == 0
             vhost.event_tick(EventType::ClientDeliver) if packet.qos > 0
           end
-        when Protocol::PubAck
+        when Protocol::PubAck, Protocol::PubComp
           vhost.event_tick(EventType::ClientPublishConfirm)
         end
       end
@@ -217,52 +264,102 @@ module LavinMQ
         send Protocol::PingResp.new
       end
 
-      def recieve_publish(packet : Protocol::Publish)
+      private def receive_publish(packet : Protocol::Publish)
         if Config.instance.mqtt_permission_check_enabled? && !user.can_write?(@broker.vhost.name, EXCHANGE)
           Log.debug { "Access refused: user '#{user.name}' does not have permissions" }
-          disconnect
-          return
+          return disconnect
         end
-        # A topic denial acks and drops, it never closes the connection.
-        unless @broker.permission_service.can_write?(@permission_context, packet.topic)
-          Log.debug { "Publish refused: no topic permission rule allows user '#{@user.name}' (client '#{@client_id}') to write topic '#{packet.topic}'" }
-          # Queued like the others, as PUBACKs must be sent in publish order
-          if packet.qos > 0 && (packet_id = packet.packet_id)
-            enqueue_puback(packet_id)
-          end
-          return
-        end
-        # MQTT 3.1.1 has no negative PUBACK, so closing is the only way to
-        # tell the client its publish wasn't accepted
-        unless @broker.publish(packet, @publish_context)
-          @log.warn { "Publish refused, server low on disk space" }
-          disconnect
-          return
-        end
-        vhost.event_tick(EventType::ClientPublish)
-        # Ok to not send anything if qos = 0 (fire and forget)
-        if packet.qos > 0 && (packet_id = packet.packet_id)
-          enqueue_puback(packet_id)
+
+        if packet.qos == 2 && (id = packet.packet_id)
+          receive_qos2(packet, id)
+        elsif route_publish(packet) && (id = packet.packet_id)
+          enqueue_ack(Ack::PubAck, id)
         end
       end
 
-      # QoS 1 publishes are acked like publish confirms, once durable. The
-      # PUBACK is sent by the writer fiber, so the read loop never waits for
-      # the disk.
-      private def enqueue_puback(packet_id : UInt16) : Nil
-        unless @puback_mailbox
-          mailbox = @puback_mailbox = ::Channel(UInt64).new(1)
-          spawn puback_writer(mailbox), name: "MQTT client #{@client_id} puback writer"
+      # MQTT 4.3.3, method B: route immediately and remember only the id.
+      private def receive_qos2(packet : Protocol::Publish, id : UInt16)
+        if @clean_session
+          received = @clean_received ||= Set(UInt16).new
+          unless received.includes?(id)
+            PacketIds.check_limit(received.size)
+            return unless route_publish(packet)
+            received.add(id)
+          end
+        else
+          # Even a publisher without subscriptions can resume the exchange.
+          session = @publisher_session ||= publisher_session
+          return disconnect unless session
+          return unless session.receive_publish(id) { route_publish(packet) }
         end
-        seq = @publish_seq &+= 1
-        @pending_pubacks.lock &.push(PendingPubAck.new(seq, packet_id))
-        vhost.enqueue_ack(self, seq)
+        enqueue_ack(Ack::PubRec, id, session)
+      end
+
+      private def publisher_session : Session?
+        if Config.instance.mqtt_permission_check_enabled?
+          return unless user.can_write?(vhost.name, "#{SESSION_PREFIX}#{client_id}")
+        end
+        @session || @broker.sessions.declare(self)
+      end
+
+      private def route_publish(packet : Protocol::Publish) : Bool
+        # A topic denial still completes the handshake.
+        unless @broker.permission_service.can_write?(@permission_context, packet.topic)
+          Log.debug { "Publish refused: no topic permission rule allows user '#{@user.name}' (client '#{@client_id}') to write topic '#{packet.topic}'" }
+          return true
+        end
+        unless @broker.publish(packet, @publish_context)
+          @log.warn { "Publish refused, server low on disk space" }
+          disconnect
+          return false
+        end
+        vhost.event_tick(EventType::ClientPublish)
+        true
+      end
+
+      private def receive_pubrel(packet : Protocol::PubRel)
+        # A lost PUBCOMP can cause a repeat PUBREL, even after reconnect.
+        id = packet.packet_id
+        if @clean_session
+          @clean_received.try &.delete(id)
+        else
+          @session.try &.release_publish(id)
+        end
+        enqueue_ack(Ack::PubComp, id)
+      end
+
+      def attach(session : Session) : Session
+        @session = session
+        session.client = self
+        session
+      end
+
+      # The persister's cumulative confirm releases every response up to seq
+      # in order, without holding up the read loop on disk or replication.
+      private def enqueue_ack(type : Ack, id : UInt16, publisher : Session? = nil) : Nil
+        # PUBREL may also be queued during reconnect, purge or recovery.
+        # Keep the sequence and the order seen by the persister identical.
+        @pending_acks.lock do |acks|
+          return if @closed.get
+          unless @ack_mailbox
+            mailbox = @ack_mailbox = ::Channel(UInt64).new(1)
+            spawn ack_writer(mailbox), name: "MQTT client #{@client_id} ack writer"
+          end
+          @receipts ||= ReceiptBatch.new(publisher) if publisher
+          acks.push(PendingAck.new(type, id))
+          @ack_seq &+= 1
+          vhost.enqueue_ack(self, @ack_seq)
+        end
+      end
+
+      def queue_pubrel(id : UInt16) : Nil
+        enqueue_ack(Ack::PubRel, id)
       end
 
       # Non-blocking; if the 1-slot mailbox is full, the stale seq is dropped
       # (confirms are cumulative).
       def enqueue_confirm_ack(msgid : UInt64) : Nil
-        mailbox = @puback_mailbox || return
+        mailbox = @ack_mailbox || return
         loop do
           return if mailbox.try_send(msgid)
           mailbox.try_receive?
@@ -270,37 +367,60 @@ module LavinMQ
       rescue ::Channel::ClosedError
       end
 
-      private def puback_writer(mailbox : ::Channel(UInt64))
+      # Inspect only the confirmed prefix. PUBREL can be enqueued while
+      # holding the session lock, so release the ack lock before journaling.
+      private def confirm_receipts(count : UInt64) : Bool
+        batch = @pending_acks.lock do |acks|
+          receipts = @receipts || return true
+          count.times do |index|
+            ack = acks[index]
+            receipts.ids << ack.id if ack.type.pub_rec?
+          end
+          receipts
+        end
+        batch.commit(self)
+      end
+
+      private def ack_writer(mailbox : ::Channel(UInt64))
+        # The sequence number counts all queued replies.
+        # One flush per durable batch. WebSocket frames are always flushed.
+        sent = 0u64
         while seq = mailbox.receive?
-          while pending = next_puback(seq)
-            send(Protocol::PubAck.new(pending.packet_id))
+          return close_socket unless @clean_session || confirm_receipts(seq &- sent)
+          until sent == seq
+            ack = @pending_acks.lock &.shift
+            sent &+= 1
+            flush = sent == seq
+            case ack.type
+            in .pub_ack?  then send(Protocol::PubAck.new(ack.id), flush)
+            in .pub_rec?  then send(Protocol::PubRec.new(ack.id), flush)
+            in .pub_rel?  then send(Protocol::PubRel.new(ack.id), flush)
+            in .pub_comp? then send(Protocol::PubComp.new(ack.id), flush)
+            end
           end
         end
       rescue ex : ::IO::TimeoutError
-        @log.info { "Timeout while sending PUBACK (#{ex.inspect})" }
+        @log.info { "Timeout while sending publish acknowledgement (#{ex.inspect})" }
         close_socket
       rescue ::IO::Error | OpenSSL::SSL::Error
         close_socket
+      rescue ex
+        # The reader must not keep accepting publishes without a writer.
+        @log.error(exception: ex) { "Failed to write MQTT acknowledgment" }
+        close_socket
       end
 
-      private def next_puback(seq : UInt64) : PendingPubAck?
-        @pending_pubacks.lock do |pending|
-          pending.shift if pending.first?.try(&.seq.<= seq)
+      private def receive_ack(packet : Protocol::PubAck | Protocol::PubRec | Protocol::PubComp)
+        session = @session || return disconnect
+        if packet.is_a?(Protocol::PubRec)
+          session.pubrec(packet.packet_id)
+        else
+          session.ack(packet)
+          vhost.event_tick(EventType::ClientAck)
         end
       end
 
-      def recieve_puback(packet : Protocol::PubAck)
-        # No session means we never delivered anything to ack
-        unless session = @broker.sessions[@client_id]?
-          @log.warn { "Received PubAck from client without a session" }
-          disconnect
-          return
-        end
-        session.ack(packet)
-        vhost.event_tick(EventType::ClientAck)
-      end
-
-      def recieve_subscribe(packet : Protocol::Subscribe)
+      def receive_subscribe(packet : Protocol::Subscribe)
         if Config.instance.mqtt_permission_check_enabled?
           unless user.can_read?(@broker.vhost.name, EXCHANGE) && user.can_write?(@broker.vhost.name, "mqtt.#{client_id}")
             Log.debug { "Access refused: user '#{user.name}' does not have permissions" }
@@ -315,8 +435,10 @@ module LavinMQ
         send(Protocol::SubAck.new(qos, packet.packet_id))
       end
 
-      def recieve_unsubscribe(packet : Protocol::Unsubscribe)
-        @broker.unsubscribe(client_id, packet.topics)
+      def receive_unsubscribe(packet : Protocol::Unsubscribe)
+        if session = @session
+          packet.topics.each { |tf| session.unsubscribe(tf) }
+        end
         send(Protocol::UnsubAck.new(packet.packet_id))
       end
 
@@ -379,27 +501,31 @@ module LavinMQ
         @log.warn { "Failed to publish will: #{ex.message}" }
       end
 
-      # should only be used when server needs to froce close client
+      # Called outside the read loop. A replacement must wait until the
+      # previous connection has stopped reading *and* detached its session.
       def close(reason = "")
-        return if @closed
-        @log.info { "Closing connection: #{reason}" }
-        @closed = true
-        close_socket
-        @waitgroup.wait
+        unless @closed.swap(true)
+          @log.info { "Closing connection: #{reason}" }
+          close_socket
+        end
+        @removed.wait
+      end
+
+      def removed : Nil
+        @removed.done
       end
 
       def state
-        @closed ? "closed" : (@broker.vhost.flow? ? "running" : "flow")
+        @closed.get ? "closed" : (@broker.vhost.flow? ? "running" : "flow")
       end
 
+      # Can run under the definitions lock. Never wait for the reader here.
       def force_close
-        close_socket
+        disconnect
       end
 
-      # For closing from the read loop, which then doesn't log the close as
-      # unexpected (see #close for closing from elsewhere)
       private def disconnect : Nil
-        @closed = true
+        @closed.set(true)
         close_socket
       end
 

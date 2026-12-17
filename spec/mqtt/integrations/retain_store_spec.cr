@@ -208,6 +208,61 @@ module MqttSpecs
         new_index.@leafs.has_key?("a").should be_true
       end
 
+      it "preserves the legacy payload path and bytes when storing the published QoS" do
+        dir = "tmp/retain_store"
+        Dir.mkdir_p(dir)
+        legacy = File.join(dir, Digest::MD5.hexdigest("topic") + ".msg")
+        File.write(File.join(dir, "index"), "topic\n")
+        File.write(legacy, Bytes[2, 0, 1])
+        store = LavinMQ::MQTT::RetainStore.new(dir, nil)
+        store.each("topic") do |_, body, size, qos|
+          body.read_string(size).to_slice.should eq Bytes[2, 0, 1]
+          qos.should eq 1
+        end
+        store.retain(publish_packet(topic: "topic", qos: 2u8, retain: true))
+        store.close
+        File.read(legacy).should eq "data"
+        store = LavinMQ::MQTT::RetainStore.new(dir, nil)
+        store.each("topic") do |_, body, size, qos|
+          body.read_string(size).should eq "data"
+          qos.should eq 2
+        end
+      ensure
+        store.try &.close
+      end
+
+      it "ignores QoS metadata left by an older broker replacing just the payload" do
+        dir = "tmp/retain_store"
+        store = LavinMQ::MQTT::RetainStore.new(dir, nil)
+        store.retain(publish_packet(topic: "topic", payload: "old".to_slice, qos: 2u8, retain: true))
+        store.close
+        File.write(Dir[File.join(dir, "*.msg")].first, "new")
+        store = LavinMQ::MQTT::RetainStore.new(dir, nil)
+        seen = nil
+        store.each("topic") do |_, body, size, qos|
+          body.read_string(size).should eq "new"
+          seen = qos
+        end
+        seen.should eq 1
+      ensure
+        store.try &.close
+      end
+
+      it "removes stale QoS metadata on replacement and clear" do
+        dir = "tmp/retain_store"
+        store = LavinMQ::MQTT::RetainStore.new(dir, nil)
+        {2u8, 1u8, 0u8}.each do |qos|
+          store.retain(publish_packet(topic: "topic", qos: qos, retain: true))
+          seen = nil
+          store.each("topic") { |_, _, _, level| seen = level }
+          seen.should eq qos
+        end
+        store.retain(publish_packet(topic: "topic", payload: Bytes.empty, retain: true))
+        Dir[File.join(dir, "*.msg*")].should be_empty
+      ensure
+        store.try &.close
+      end
+
       it "drops topics longer than 255 bytes and their msg files on restore" do
         dir = "tmp/retain_store"
         Dir.mkdir_p dir

@@ -8,6 +8,21 @@ module LavinMQ
   # renames and newly created directories fsync the directory they changed.
   # The fsyncs are skipped when `sync` is disabled.
   module FileSystem
+    # A process restart preserves the kernel's page cache. A new boot
+    # does not. Return nil when we cannot distinguish the two.
+    def self.boot_id : String?
+      {% if flag?(:linux) %}
+        File.read("/proc/sys/kernel/random/boot_id").strip.presence
+      {% elsif flag?(:darwin) %}
+        buffer = uninitialized UInt8[64]
+        size = LibC::SizeT.new(buffer.size)
+        return unless LibC.sysctlbyname("kern.bootsessionuuid", buffer.to_unsafe, pointerof(size), nil, 0) == 0
+        String.new(buffer.to_unsafe, size.to_i).rstrip('\0').presence
+      {% end %}
+    rescue IO::Error
+      nil
+    end
+
     # Whether `ex` is a failed syscall for lack of a free file descriptor,
     # either in this process (EMFILE) or system wide (ENFILE)
     def self.out_of_file_descriptors?(ex : Exception) : Bool

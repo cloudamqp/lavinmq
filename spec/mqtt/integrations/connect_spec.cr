@@ -18,7 +18,7 @@ module MqttSpecs
           added = Channel(Nil).new
           spawn do
             broker.add_client(MQTT::Protocol::IO.new(server_end), LavinMQ::ConnectionInfo.local,
-              server.users["guest"], packet)
+              server.users["guest"], packet) { }
             added.close
           end
           select
@@ -43,6 +43,63 @@ module MqttSpecs
             with_client_io(server) do |io2|
               connect(io2)
               io.should be_closed
+            end
+          end
+        end
+      end
+
+      it "reports the session created by the old connection's last QoS 2 publish" do
+        with_server do |server|
+          vhost = server.vhosts["/"]
+          with_client_io(server) do |old|
+            connect(old, client_id: "takeover")
+            pingpong(old)
+            client = vhost.connections.first.as(LavinMQ::MQTT::Client)
+            with_client_io(server) do |replacement|
+              # Stop the first PUBLISH between reading it and creating the
+              # persistent session. The new connection interrupts the socket.
+              vhost.synchronize_definitions do
+                before = client.recv_oct_count
+                publish(old, false, topic: "a/b", qos: 2u8, packet_id: 7u16)
+                wait_for { client.recv_oct_count > before }
+                connect(replacement, false, client_id: "takeover")
+                old.should be_closed
+              end
+              ack = read_packet(replacement).should be_a(MQTT::Protocol::Connack)
+              ack.session_present?.should be_true
+              publish(replacement, topic: "a/b", qos: 2u8, packet_id: 7u16, dup: true)
+            end
+          end
+        end
+      end
+
+      it "serializes competing takeovers while a QoS 2 release is waiting for sync" do
+        with_server do |server|
+          with_client_io(server) do |io|
+            connect(io)
+            subscribe(io, topic_filters: mk_topic_filters({"a/b", 2}))
+            with_client_io(server) do |pub|
+              connect(pub, client_id: "publisher")
+              publish(pub, topic: "a/b", qos: 2u8)
+            end
+            id = read_publish(io).packet_id.should_not be_nil
+            with_drain_held do |gate|
+              MQTT::Protocol::PubRec.new(id).to_io(io)
+              pingpong(io)
+              with_client_io(server) do |first|
+                connect(first)
+                io.should be_closed
+                with_client_io(server) do |last|
+                  connect(last)
+                  first.should be_closed
+                  expect_no_packet(last)
+                  release_drain(gate)
+                  read_packet(last).should(be_a(MQTT::Protocol::PubRel)).packet_id.should eq id
+                  MQTT::Protocol::PubComp.new(id).to_io(last)
+                  pingpong(last)
+                  wait_for { server.connections.size == 1 }
+                end
+              end
             end
           end
         end
@@ -78,12 +135,66 @@ module MqttSpecs
 
     describe "receives connack" do
       describe "with expected flags set" do
+        it "remembers an empty persistent session across a restart without a queue [MQTT-3.1.2-4]" do
+          with_server(clean_dir: false) do |server|
+            with_client_io(server) do |io|
+              ack = connect(io, client_id: "empty").as(MQTT::Protocol::Connack)
+              ack.session_present?.should be_false
+              disconnect(io)
+            end
+            vhost = server.vhosts["/"]
+            vhost.sessions_size.should eq 0
+            # The delete forces compaction of definitions on the next boot.
+            vhost.declare_queue("removed", true, false)
+            vhost.delete_queue("removed")
+          end
+          with_server(clean_dir: false) do |server|
+            with_client_io(server) do |io|
+              ack = connect(io, client_id: "empty").as(MQTT::Protocol::Connack)
+              ack.session_present?.should be_true
+              disconnect(io)
+            end
+            server.vhosts["/"].sessions_size.should eq 0
+          end
+          with_server(clean_dir: false) do |server|
+            with_client_io(server) do |io|
+              connect(io, client_id: "empty").as(MQTT::Protocol::Connack).session_present?.should be_true
+              disconnect(io)
+            end
+            with_client_io(server) do |io|
+              ack = connect(io, client_id: "empty", clean_session: true).as(MQTT::Protocol::Connack)
+              ack.session_present?.should be_false
+              disconnect(io)
+            end
+          end
+          with_server do |server|
+            with_client_io(server) do |io|
+              ack = connect(io, client_id: "empty").as(MQTT::Protocol::Connack)
+              ack.session_present?.should be_false
+            end
+          end
+        end
+
+        it "forgets the empty session when its first queue is deleted" do
+          with_server do |server|
+            with_client_io(server) do |io|
+              connect(io, client_id: "promote")
+              subscribe(io, topic_filters: mk_topic_filters({"a/b", 2}))
+              server.vhosts["/"].delete_queue("mqtt.promote")
+              io.should be_closed
+            end
+            with_client_io(server) do |io|
+              ack = connect(io, client_id: "promote").as(MQTT::Protocol::Connack)
+              ack.session_present?.should be_false
+            end
+          end
+        end
+
         it "no session present when reconnecting a non-clean session with a clean session [MQTT-3.1.2-6]" do
           with_server do |server|
             with_client_io(server) do |io|
               connect(io, clean_session: false)
 
-              # LavinMQ won't save sessions without subscriptions
               subscribe(io,
                 topic_filters: [subtopic("a/topic", 0u8)],
                 packet_id: 1u16
