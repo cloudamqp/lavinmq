@@ -57,7 +57,7 @@ module LavinMQ
           ParametersController.new(@server),
           ShovelsController.new(@server),
           NodesController.new(@server),
-          ClusterController.new(@server, runner.cluster_admin),
+          ClusterController.new(@server, runner.as?(Clustering::ClusterAdmin)),
           LogsController.new(@server),
         ].select(::HTTP::Handler) # drops nil entries and types the array to Array(::HTTP::Handler)
         @handler = ::HTTP::Server.build_middleware(handlers)
@@ -120,21 +120,6 @@ module LavinMQ
         end
         Log.info { "Bound on #{tcp.local_address}" }
         tcp.local_address
-      end
-
-      def bind_unix(path)
-        File.delete?(path)
-        unix = UNIXServer.new(path, backlog: AcceptLoop::BACKLOG)
-        begin
-          @http.bind(unix)
-        rescue ex
-          unix.close
-          raise ex
-        end
-        addr = unix.local_address
-        File.chmod(path, 0o666)
-        Log.info { "Bound to #{addr}" }
-        addr
       end
 
       def listen

@@ -24,43 +24,15 @@ class LavinMQ::BrokerService
   setter runner : LavinMQ::Runner
 end
 
-# Calls *on_write* at the broker's first replicated write, which loading a
-# new data dir makes
-private class FirstWriteServer < LavinMQ::Clustering::Replication::Server
-  def initialize(config : LavinMQ::Config, @on_write : Proc(Nil))
-    super(config, NullCoordinator.new, 1)
-  end
-
-  def replace_file(path : String)
-    @on_write.try &.call
-    @on_write = nil
-    super
-  end
-end
-
-# Starts *service* with *replicator*
-private class ReplicatingService < LavinMQ::BrokerService
-  def initialize(@service : LavinMQ::BrokerService, @replicator : LavinMQ::Clustering::Replication::Server?)
-    super(*spec_service_args)
-  end
-
-  def start(replicator : LavinMQ::Clustering::Replication::Replicator?) : LavinMQ::ClientListeners::ProtocolServers?
-    @service.start(@replicator)
-  end
-
-  def finish_startup : Nil
-    @service.finish_startup
-  end
-end
-
 # Serves with *replicator*, as a clustering runner does
 private class ReplicatingRunner < LavinMQ::StandaloneRunner
   def initialize(@replicator : LavinMQ::Clustering::Replication::Server? = nil)
-    super(LavinMQ::ClientListeners.new(LavinMQ::Config.new))
   end
 
   def run(service : LavinMQ::BrokerService) : Nil
-    super(ReplicatingService.new(service, @replicator))
+    return if @shutdown_done.closed?
+    service.start(@replicator)
+    @shutdown_done.receive?
   end
 
   def shutdown(service : LavinMQ::BrokerService) : Nil
@@ -83,20 +55,22 @@ private class StoppingRunner < ReplicatingRunner
   end
 end
 
-# Trigger shutdown from another fiber during HTTP API startup and check whether
+# Trigger shutdown from another fiber during startup and check whether
 # it closes the broker prematurely.
 private class StoppingMidStartRunner < LavinMQ::StandaloneRunner
   getter closed_under_startup : Bool? = nil
 
   def initialize(@launcher : LavinMQ::Launcher)
-    super(LavinMQ::ClientListeners.new(LavinMQ::Config.new))
   end
 
-  def cluster_admin : LavinMQ::Clustering::ClusterAdmin?
-    spawn(name: "launcher spec stop") { @launcher.shutdown }
-    sleep 100.milliseconds
-    @closed_under_startup = @launcher.@service.server.try &.closed?
-    nil
+  def run(service : LavinMQ::BrokerService) : Nil
+    return if @shutdown_done.closed?
+    service.start(nil) do
+      spawn(name: "launcher spec stop") { @launcher.shutdown }
+      sleep 100.milliseconds
+      @closed_under_startup = @launcher.@service.server.try &.closed?
+    end
+    @shutdown_done.receive?
   end
 end
 
@@ -120,7 +94,6 @@ private class EarlyReturnRunner < LavinMQ::Runner
 
   def run(service : LavinMQ::BrokerService) : Nil
     service.start(nil)
-    service.finish_startup
     @started.close
     @stopping.receive?
   end
@@ -159,27 +132,6 @@ describe LavinMQ::Launcher do
         runner.closed_under_startup.should be_false
         launcher.@service.server.should_not(be_nil).closed?.should be_true
         File.exists?(File.join(data_dir, "control.sock")).should be_false
-      ensure
-        launcher.@service.server.try &.close # before the data dir is removed
-      end
-    end
-  end
-
-  it "closes the broker it was starting when stopped meanwhile" do
-    with_datadir do |data_dir|
-      config = standalone_config(data_dir)
-      launcher = LavinMQ::Launcher.new(config)
-      # A shutdown arrives in a fiber of its own while the broker loads
-      stop_launcher = -> do
-        spawn(name: "launcher spec stop") { launcher.shutdown }
-        Fiber.yield
-      end
-      launcher.runner_for_spec = ReplicatingRunner.new(FirstWriteServer.new(config, stop_launcher))
-      begin
-        run_until_stopped(launcher)
-        # The process exits once #run has returned, what's open then is never closed
-        server = launcher.@service.server.should_not be_nil
-        server.closed?.should be_true
       ensure
         launcher.@service.server.try &.close # before the data dir is removed
       end

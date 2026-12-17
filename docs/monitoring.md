@@ -104,17 +104,10 @@ Every node with `backend = builtin` reports election metrics, even without a lea
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `clustering_has_leader` | gauge | 1 if this node knows the leader. Drops to 0 after one election timeout without contact |
 | `clustering_is_leader` | gauge | 1 if this node is the leader |
-| `clustering_leader_changes_seen_total` | counter | Leader changes this node has seen since it started, including the same node elected again in a later term |
 | `clustering_term` | gauge | Current election term |
-| `clustering_leader_last_contact_seconds` | gauge | Time since this node last heard from the leader, 0 on the leader. Absent until it has heard from one |
-| `clustering_proposals_pending` | gauge | Log entries (ISR and membership changes) the leader has appended but not yet committed, 0 on other nodes |
 | `clustering_isr_size` | gauge | Nodes in the committed in-sync replica set |
 | `clustering_peer_connected` | gauge | 1 if this node is connected to the cluster member `peer` (its clustering id) |
-| `clustering_storage_save_duration_seconds` | histogram | Time to persist the election state (term, vote and log) to disk, with an fsync |
-
-Alert when `clustering_has_leader == 0` or `clustering_leader_changes_seen_total` rises rapidly. Check for slow disk writes (`clustering_storage_save_duration_seconds`) and network delays that push heartbeats past the election timeout.
 
 #### Socket buffer pool
 

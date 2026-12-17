@@ -1,35 +1,26 @@
 require "wait_group"
 require "./runner"
-require "./cluster_admin"
 require "./raft/node"
-require "./etcd_runner"
+require "./cluster_admin"
 require "../../stdlib/channel"
 
 # Raft elects a leader and commits the in-sync replica set (ISR).
 class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
-  include ClusterAdmin
   include Coordinator
+  include ClusterAdmin
 
   getter node : Raft::Node
 
-  @stop_signal = Channel(Nil).new
-  @transfer_requests = Channel(Transfer).new(1)
-  @transfer_target : Int32? = nil
-  @transfer_lock = Mutex.new
+  @transfer_requests = Channel(Raft::Transfer).new(1)
+  @transferring = Atomic(Bool).new(false)
   @forming = Atomic(Bool).new(false)
-  # Whether this node took its broker data over from the etcd backend, so it
-  # retires the etcd backend's ISR once it leads, see #retire_etcd_isr
-  @retire_etcd_isr = Atomic(Bool).new(false)
 
-  def initialize(config : Config, client_listeners : ClientListeners)
+  def initialize(config : Config)
     FileSystem.mkdir_p config.data_dir
     storage = Raft::Storage.new(config.data_dir)
     state = load_state(storage)
     @has_data = Clustering.broker_data?(config.data_dir)
-    super(config, state.node_id, client_listeners)
-    if @has_data && state.snapshot_index.zero? && state.entries.empty? && EtcdRunner.stored_clustering_id(config)
-      @retire_etcd_isr.set(true)
-    end
+    super(config, state.node_id)
     @node = Raft::Node.new(storage,
       state: state,
       address: @config.clustering_advertised_address,
@@ -71,7 +62,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     role_loop(service)
   end
 
-  private def stop_coordination : Nil
+  private def stop_coordination(service : BrokerService) : Nil
     hand_over_leadership
     @stop_signal.close
     @node.close
@@ -80,50 +71,46 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   # Serialize broker and replication changes here. If the role changes
   # during startup or demotion, act on the newest role when we're done.
   private def role_loop(service : BrokerService) : Nil
-    changed = @node.role.subscribe
     until @stopping.get
-      case role = @node.role.get
+      @node.role_changed.try_receive?
+      case role = @node.role
       in Raft::Node::Lead
         lead(role, service)
       in Raft::Node::Follow
-        handle_follow_errors { follow(role) }
+        handle_follow_errors { follow(role, service) }
       in Raft::Node::NoLeader
         Log.warn { "No leader available" } if @replication_client.get
-        stop_following
+        stop_following(service)
         SystemD.notify_status("Waiting for a leader")
       end
+      next if @node.role != role
       select
-      when changed.receive?
+      when @node.role_changed.receive?
       when @stop_signal.receive?
       end
     end
   ensure
-    @node.role.unsubscribe(changed) if changed
-    stop_following
+    stop_following(service)
   end
 
-  private def follow(role : Raft::Node::Follow) : Nil
+  private def follow(role : Raft::Node::Follow, service : BrokerService) : Nil
     uri = role.uri
     if client = @replication_client.get
       return if client.follows?(uri)
-      stop_following
+      stop_following(service)
     end
     raise Error.new("Another node in the cluster is advertising the same URI") if same_node?(uri, @advertised_uri)
     leader = Replication::Client::Leader.parse(URI.parse(uri))
-    @client_listeners.forward(leader)
-    client = Replication::Client.new(@config, @id, password)
-    client.member_check = -> { @node.self_member? }
-    client.downgrade_allowed = false # Raft clusters have no older nodes
-    @replication_client.set(client)
     Log.info { "Leader: #{uri}" }
-    spawn client.follow(leader), name: "Replication client #{uri}"
+    # Raft clusters have no older nodes, so forbid downgrade to plaintext password
+    spawn_replication_client(service, uri, leader, password, downgrade_allowed: false)
     SystemD.notify_status("Following #{uri}")
   end
 
   # Only the role loop changes the replication client. Wait for its last
   # file writes before starting a broker or following a different leader.
-  private def stop_following : Nil
-    @client_listeners.hold
+  private def stop_following(service : BrokerService) : Nil
+    service.hold
     @replication_client.get.try &.close
     @replication_client.set(nil)
   end
@@ -136,18 +123,24 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
 
       # A failed transfer leaves us in the same term. There won't be a
       # role change to wake the loop, so resume serving immediately.
-      return unless transfer && @node.role.get == role
+      return unless transfer && @node.role == role
       Log.warn { "Leadership wasn't handed over to #{transfer.address}, serving again" }
     end
   end
 
-  private def serve_as_leader(role : Raft::Node::Lead, service : BrokerService) : Transfer?
-    leadership_lost = Channel(Nil).new
+  private def serve_as_leader(role : Raft::Node::Lead, service : BrokerService) : Raft::Transfer?
+    leadership_lost = @node.leadership_lost(role.term) || return
     stop_watching = Channel(Nil).new
     watcher = WaitGroup.new
-    watcher.spawn(name: "Leadership watcher") { watch_leadership(role, leadership_lost, stop_watching) }
+    watcher.spawn(name: "Leadership watcher") do
+      select
+      when leadership_lost.receive?
+        @replicator.get.try &.fence
+      when stop_watching.receive?
+      end
+    end
     begin
-      stop_following
+      stop_following(service)
       prepare_leadership
       start_serving(service, leadership_lost)
       SystemD.notify_status("Leading")
@@ -163,161 +156,119 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
 
   # Followers rejoin the ISR as they finish syncing with the new leader.
   private def prepare_leadership : Nil
-    ensure_in_isr!
-    update_isr(Set{@id})
-    retire_etcd_isr
-  end
-
-  # Never serve without confirmed messages, even after state corruption.
-  private def ensure_in_isr! : Nil
-    isr = @node.committed_isr
-    return if isr.nil? || isr.includes?(@id)
-    Log.fatal { "Elected leader but not in the in-sync replica set (ISR: #{isr.to_a}), stepping down" }
-    exit 3
-  end
-
-  # Fence immediately on loss, even if broker startup is blocked. Signal
-  # loss first so #start_serving can fence a replicator it publishes later.
-  private def watch_leadership(role : Raft::Node::Lead, leadership_lost : Channel(Nil), stop_watching : Channel(Nil)) : Nil
-    changed = @node.role.subscribe
-    while @node.role.get == role
-      select
-      when changed.receive?
-      when stop_watching.receive?
-        return
-      end
+    if (isr = @node.committed_isr) && !isr.includes?(@id)
+      Log.fatal { "Elected leader but not in the in-sync replica set (ISR: #{isr.to_a}), stepping down" }
+      exit 3
     end
-    leadership_lost.close
-    @replicator.get.try &.fence
-  ensure
-    @node.role.unsubscribe(changed) if changed
+    update_isr(Set{@id})
   end
 
-  private def wait_for_leadership_end(leadership_lost : Channel(Nil)) : Transfer?
+  private def wait_for_leadership_end(leadership_lost : Channel(Nil)) : Raft::Transfer?
     loop do
       select
       when leadership_lost.receive?
         return
       when transfer = @transfer_requests.receive
-        return transfer unless stale?(transfer)
-        release_claim(transfer)
+        return transfer if transfer.term == @node.term
+        @transferring.set(false)
       when @stop_signal.receive?
         return
       end
     end
   end
 
-  private def end_leadership(service : BrokerService, transfer : Transfer?) : Nil
+  private def end_leadership(service : BrokerService, transfer : Raft::Transfer?) : Nil
     Log.warn { transfer ? "Stepping down, handing over leadership to #{transfer.address}" : "Lost leadership, continuing as a follower" }
     run_hook(@config.clustering_on_leader_lost, "leader_lost")
-    if transfer
-      stop_serving(service, handover: ->hand_over_leadership)
-    else
-      demote(service)
-    end
+    @replicator.get.try &.fence unless transfer
+    stop_serving(service, transfer.try(&.target))
   ensure
     # Discard any request that arrived as leadership was lost. A later
     # term must be free to accept a new target.
     @transfer_requests.try_receive?
-    @transfer_lock.synchronize { @transfer_target = nil }
+    @transferring.set(false)
   end
 
-  # Reserve the target until handover. Schedule after replying because handover
-  # closes client connections.
-  def request_transfer(target : String? = nil) : Transfer | String
-    @transfer_lock.synchronize do
-      return "A leadership transfer is already in progress" if @transfer_target
-      plan = check_transfer(target)
-      @transfer_target = plan.target if plan.is_a?(Transfer)
-      plan
+  private def stop_serving(service : BrokerService, transfer_target : Int32? = nil) : Nil
+    done = Channel(Nil).new
+    spawn(watchdog(done, "Stopping the broker took longer than #{@demotion_timeout.total_seconds.to_i}s, exiting"),
+      name: "Demotion watchdog")
+    begin
+      service.hold
+      service.stop_broker
+      hand_over_leadership(transfer_target) if transfer_target
+      close_replicator
+    rescue ex
+      Log.fatal(exception: ex) { "Failed to stop serving, exiting" }
+      exit 3
+    ensure
+      done.close
     end
   end
 
-  private def check_transfer(target : String?) : Transfer | String
+  # Validate and claim a transfer. Yields the plan before scheduling handover
+  # so HTTP callers can finish their response before the broker closes.
+  def transfer_leadership(target : String? = nil) : String?
+    transfer_leadership(target) { }
+  end
+
+  def transfer_leadership(target : String? = nil, & : Raft::Transfer ->) : String?
+    return "A leadership transfer is already in progress" if @transferring.swap(true)
+    plan = check_transfer(target)
+    unless plan.is_a?(Raft::Transfer)
+      @transferring.set(false)
+      return plan
+    end
+    begin
+      yield plan
+    ensure
+      unless @node.term == plan.term && @transfer_requests.try_send?(plan)
+        @transferring.set(false)
+      end
+    end
+    nil
+  rescue ex
+    @transferring.set(false)
+    raise ex
+  end
+
+  private def check_transfer(target : String?) : Raft::Transfer | String
     return "This node is not the leader" if @stopping.get
     status = @node.status || return "The raft node didn't answer in time, try again"
     if target
-      id = ClusterAdmin.resolve(status, target) || return "#{target} is not a member"
+      id = status.resolve(target) || return "#{target} is not a member"
     end
     case check = @node.transfer_check(id)
-    in Raft::Node::TransferCandidate
-      Transfer.new(check.target, status.address_of(check.target) || check.target.to_s(36), check.term)
+    in Raft::Transfer
+      check
     in Raft::TransferRefusal
       check.message(target)
     end
   end
 
-  def schedule_transfer(transfer : Transfer) : Nil
-    unless stale?(transfer)
-      return if @transfer_requests.try_send?(transfer)
-      Log.warn { "A step down is already pending, not handing over to #{transfer.address}" }
-    end
-    release_claim(transfer)
-  end
-
-  # A transfer that isn't done mustn't block the next request
-  private def release_claim(transfer : Transfer) : Nil
-    @transfer_lock.synchronize { @transfer_target = nil if @transfer_target == transfer.target }
-  end
-
-  # A request can arrive after this node has lost and regained leadership.
-  private def stale?(transfer : Transfer) : Bool
-    term = @node.term
-    return false if term == transfer.term
-    Log.warn { "Ignoring a leadership transfer to #{transfer.address} requested in term #{transfer.term}, now #{term}" }
-    true
-  end
-
   # Lets an in-sync follower take over right away instead of after an
   # election timeout.
-  private def hand_over_leadership : Nil
-    return unless @node.leader?
-    target = @transfer_lock.synchronize { @transfer_target }
-    result = @node.transfer_leadership(target)
-    unless result.sent? || result.pending?
-      Log.warn { "Leadership transfer refused: #{result}" }
+  private def hand_over_leadership(target : Int32? = nil) : Nil
+    lost = @node.leadership_lost || return
+    if refusal = @node.transfer_leadership(target)
+      Log.warn { "Leadership transfer refused: #{refusal}" }
       return
     end
-    deadline = Time.instant + @config.clustering_election_timeout.milliseconds * 2
-    while @node.leader? && Time.instant < deadline
-      select
-      when @node.leader_changed.receive
-      when timeout(deadline - Time.instant)
-      end
+    select
+    when lost.receive?
+    when timeout(@config.clustering_election_timeout.milliseconds * 2)
     end
   end
 
   def cluster_status : String?
     status = @node.status || return
-    # A follower knows the leader has started once replication connects.
-    serving = @replication_client.get.try { |c| c.connected? && c.follows?(@node.leader_uri) } || false
-    JSON.build { |json| status.to_json(json, leader_serving: serving) }
-  end
-
-  def cluster_admin : ClusterAdmin?
-    self
-  end
-
-  def status : Raft::Status?
-    @node.status
-  end
-
-  def add_learner(address : String, expected_id : Int32? = nil) : Raft::MembershipError?
-    @node.add_learner(address, expected_id)
-  end
-
-  def promote(id : Int32) : Raft::MembershipError?
-    @node.promote(id)
-  end
-
-  def remove_member(id : Int32) : Raft::MembershipError?
-    @node.remove_member(id)
+    JSON.build { |json| status.to_json(json, local: true) }
   end
 
   # Raft metrics are available in every role.
   def write_metrics(writer) : Nil
     super
-    @node.metrics.try &.write(writer)
+    @node.write_metrics(writer)
   end
 
   def coordinator : Coordinator
@@ -348,12 +299,12 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     end
   end
 
-  def join_cluster(address : String, learner : Bool, timeout : Time::Span) : String?
+  def join_cluster(address : String, timeout : Time::Span) : String?
     peer = Config.normalize_cluster_address(address)
     if error = Config.cluster_address_error(peer)
       return "Address '#{peer}' #{error}"
     end
-    form_cluster { @node.join_cluster(peer, learner, timeout) }
+    form_cluster { @node.join_cluster(peer, timeout) }
   end
 
   def bootstrap_cluster(use_existing_data : Bool) : String?
@@ -369,36 +320,5 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     end
     return "Cannot bootstrap a stopped node or one with Raft state" unless @node.bootstrap
     nil
-  end
-
-  # Mark the etcd ISR stale after the first Raft ISR commits. Until then an etcd
-  # node could still lead with outdated data.
-  private def retire_etcd_isr : Nil
-    return unless @retire_etcd_isr.swap(false)
-    spawn(name: "Retire the etcd ISR") do
-      key = "#{@config.clustering_etcd_prefix}/isr"
-      etcd = Etcd.new(@config.clustering_etcd_endpoints)
-      warned = false
-      loop do
-        etcd.put_once(key, MIGRATED_ETCD_ISR)
-        Log.info { "Marked the etcd backend's ISR (#{key}) as migrated, the etcd backend won't start with it" }
-        break
-      rescue ex : Etcd::Error
-        unless warned
-          Log.warn do
-            "Can't mark the etcd backend's ISR (#{key}) as migrated: #{ex.message}. Retrying, until then a node " \
-            "started with the etcd backend could trust the ISR from before the migration"
-          end
-          warned = true
-        end
-        select
-        when @stop_signal.receive?
-          break
-        when timeout(5.seconds)
-        end
-      end
-    rescue ex : ArgumentError # invalid etcd_endpoints, won't get better
-      Log.warn { "Can't mark the etcd backend's ISR as migrated: #{ex.message}" }
-    end
   end
 end

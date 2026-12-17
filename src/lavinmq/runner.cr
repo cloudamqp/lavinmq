@@ -1,5 +1,4 @@
 require "./broker_service"
-require "./clustering/cluster_admin"
 
 module LavinMQ
   # Launcher calls #bind once, then #run on the main fiber. A signal
@@ -17,10 +16,6 @@ module LavinMQ
     # the replicator to save checksums.
     abstract def shutdown(service : BrokerService) : Nil
 
-    # Cluster administration is available only with the builtin backend.
-    def cluster_admin : Clustering::ClusterAdmin?
-    end
-
     # The local view for GET /api/cluster over the control socket while
     # the broker is offline. With no local view, use the usual 503 response.
     def cluster_status : String?
@@ -30,7 +25,7 @@ module LavinMQ
       "Requires the builtin clustering backend"
     end
 
-    def join_cluster(address : String, learner : Bool, timeout : Time::Span) : String?
+    def join_cluster(address : String, timeout : Time::Span) : String?
       "Requires the builtin clustering backend"
     end
 

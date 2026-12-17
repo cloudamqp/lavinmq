@@ -4,7 +4,6 @@ require "./replication/client"
 require "./coordinator"
 require "./replication/server"
 require "../runner"
-require "../client_listeners"
 require "../accept_loop"
 
 # Shared broker and replication lifecycle for EtcdRunner and RaftRunner.
@@ -18,13 +17,14 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   abstract def coordinator : Coordinator
 
   @stopping = Atomic(Bool).new(false)
+  @stop_signal = Channel(Nil).new
   @replication_client = Atomic(Replication::Client?).new(nil)
   @replicator = Atomic(Replication::Server?).new(nil)
   @cluster_listener = Atomic(TCPServer?).new(nil)
   @accepting_followers = BoolChannel.new(false)
   @demotion_timeout = 60.seconds
 
-  def initialize(@config : Config, @id : Int32, @client_listeners : ClientListeners)
+  def initialize(@config : Config, @id : Int32)
     @advertised_uri = Runner.advertised_uri(@config)
     Log.info { "ID: #{@id.to_s(36)}" }
   end
@@ -41,14 +41,14 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     begin
       service.close
     ensure
-      stop_coordination
+      stop_coordination(service)
       close_replicator
       close_cluster_listener
     end
   end
 
   # Relinquish this node's role and let #run return.
-  private abstract def stop_coordination : Nil
+  private abstract def stop_coordination(service : BrokerService) : Nil
 
   # The startup watchdog starts counting only if leadership is lost.
   # A slow startup is safe while this node still leads.
@@ -65,51 +65,15 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     # case it ran while the server was being constructed.
     replicator.fence if leadership_lost.closed?
     begin
-      servers = service.start(replicator)
-      # Followers authenticate before the broker can trust the PROXY
-      # headers they forward. Give them a head start on client connections.
-      @accepting_followers.set(true) unless @stopping.get
-      servers.try { |s| @client_listeners.serve(*s) }
-      service.finish_startup
+      service.start(replicator) do
+        # Followers authenticate before the broker can trust the PROXY
+        # headers they forward. Give them a head start on client connections.
+        @accepting_followers.set(true) unless @stopping.get
+      end
     ensure
       started.close
     end
     replicator
-  end
-
-  # On involuntary loss, stop confirming writes before draining the broker.
-  private def demote(service : BrokerService) : Nil
-    @replicator.get.try &.fence
-    stop_serving(service)
-  end
-
-  # A planned handover runs after the broker's last writes, while followers
-  # are still connected. The next term can start the broker again.
-  private def stop_serving(service : BrokerService, handover : Proc(Nil)? = nil) : Nil
-    done = Channel(Nil).new
-    spawn(watchdog(done, "Stopping the broker took longer than #{@demotion_timeout.total_seconds.to_i}s, exiting"),
-      name: "Demotion watchdog")
-    begin
-      @client_listeners.hold
-      service.stop_broker
-      handover.try &.call
-      close_replicator
-    rescue ex
-      Log.fatal(exception: ex) { "Failed to stop serving, exiting" }
-      exit 3
-    ensure
-      done.close
-    end
-  end
-
-  private def accept_followers(server : TCPServer) : Nil
-    AcceptLoop.each(server, "Replication listener", @accepting_followers) do |socket|
-      if replicator = @replicator.get
-        replicator.accept(socket)
-      else
-        socket.close
-      end
-    end
   end
 
   private def close_cluster_listener : Nil
@@ -122,6 +86,16 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   private def close_replicator : Nil
     @accepting_followers.set(false)
     @replicator.swap(nil).try &.close
+  end
+
+  private def spawn_replication_client(service : BrokerService, uri : String, leader : Replication::Client::Leader,
+                                       secret : String, downgrade_allowed = true) : Replication::Client
+    service.forward(leader)
+    client = Replication::Client.new(@config, @id, secret)
+    client.downgrade_allowed = downgrade_allowed
+    @replication_client.set(client)
+    spawn client.follow(leader), name: "Replication client #{uri}"
+    client
   end
 
   # Start the timeout immediately for demotion, or when *armed* closes

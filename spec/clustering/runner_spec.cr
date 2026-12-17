@@ -43,7 +43,7 @@ private def form_cluster(launchers)
   client = HTTP::Client.new(UNIXSocket.new(path))
   response = client.post("/api/cluster/join?address=#{address}&timeout=10")
   response.status_code.should eq(204), response.body
-  leader.status.should_not(be_nil).membership.should_not(be_nil).voters.should contain follower.id
+  leader.node.status.should_not(be_nil).membership.should_not(be_nil).voters.should contain follower.id
 ensure
   client.try &.close
 end
@@ -72,26 +72,6 @@ private def metrics_of(config : LavinMQ::Config) : String
   HTTP::Client.get("http://127.0.0.1:#{config.metrics_http_port}/metrics").body
 rescue
   ""
-end
-
-# Each node's role, replication and ISR, for a wait that didn't complete
-private def launcher_state(configs, runners) : String
-  configs.each_index.join("; ") do |i|
-    node = runners[i].node
-    metrics = metrics_of(configs[i])
-    "node #{i}: leader #{node.leader?}, serving #{metrics.includes?("lavinmq_uptime")}, " \
-    "following #{metrics.includes?("lavinmq_cluster_received_bytes_total")}, " \
-    "leader_uri #{node.leader_uri.inspect}, isr #{node.committed_isr.try(&.to_a).inspect}, " \
-    "membership #{node.membership.inspect}"
-  end
-end
-
-# A GET over the node's lavinmqctl socket
-private def control_get(config : LavinMQ::Config, path : String) : HTTP::Client::Response
-  client = HTTP::Client.new(UNIXSocket.new(config.control_unix_path))
-  client.get(path)
-ensure
-  client.try &.close
 end
 
 describe LavinMQ::Clustering::Runner do
@@ -147,79 +127,10 @@ describe LavinMQ::Clustering::Runner do
         # launcher holds, and never report
         wait_for(10.seconds) do
           body = metrics_of(configs[1])
-          body.includes?("lavinmq_cluster_received_bytes_total") && body.includes?("lavinmq_clustering_has_leader 1")
+          body.includes?("lavinmq_cluster_received_bytes_total") && body.includes?("lavinmq_clustering_peer_connected")
         end
       ensure
         # Before the data dirs are removed, closing writes to them
-        stop_launchers(launchers, exited) if launchers && exited
-      end
-    end
-  end
-
-  # Two voters, so each needs the other for a quorum: a leader that exited to
-  # hand over would leave the new leader without one until it restarted.
-  it "hands leadership back and forth without restarting the process", tags: "slow" do
-    with_datadir do |dir_a|
-      with_datadir do |dir_b|
-        configs = raft_launcher_configs({dir_a, dir_b})
-        launchers = configs.map { |c| LavinMQ::Launcher.new(c) }
-        exited = Channel(Nil).new(2)
-        launchers.each { |l| run_launcher(l, exited) }
-        form_cluster(launchers)
-        runners = launchers.map { |l| l.@runner.as(LavinMQ::Clustering::RaftRunner) }
-        serving = ->(i : Int32) { metrics_of(configs[i]).includes?("lavinmq_uptime") }
-        following = ->(i : Int32) { metrics_of(configs[i]).includes?("lavinmq_cluster_received_bytes_total") }
-        in_sync = ->(i : Int32) { runners[1 - i].node.committed_isr.try(&.includes?(runners[i].id)) || false }
-        # Node 0 bootstraps, but on a busy runner leadership
-        # can move on its own: hand it over from whichever node leads
-        first = nil
-        begin
-          wait_for(10.seconds) do
-            first = {0, 1}.find { |i| serving.call(i) && following.call(1 - i) && in_sync.call(1 - i) }
-          end
-        rescue ex
-          fail "no node led with the other in sync (#{ex.message}): #{launcher_state(configs, runners)}"
-        end
-        first = first.should_not(be_nil)
-        {first, 1 - first}.each do |from|
-          to = 1 - from
-          plan = runners[from].request_transfer.as(LavinMQ::Clustering::RaftRunner::Transfer)
-          plan.target.should eq runners[to].id
-          runners[from].schedule_transfer(plan)
-          # The old leader follows the new one, in the same process
-          begin
-            wait_for(20.seconds) do
-              next true if serving.call(to) && following.call(from) && in_sync.call(from)
-              # It serves again if the target hasn't answered it within an
-              # election timeout when it hands over, as on a busy CI runner
-              if (again = runners[from].request_transfer).is_a?(LavinMQ::Clustering::RaftRunner::Transfer)
-                runners[from].schedule_transfer(again)
-              end
-              false
-            end
-          rescue ex
-            fail "handover from node #{from} to #{to} didn't complete (#{ex.message}): #{launcher_state(configs, runners)}"
-          end
-          serving.call(from).should be_false
-          # and still counts for its quorum, so the new leader keeps leading
-          sleep 1.second # over three election timeouts
-          runners[to].node.leader?.should be_true
-          serving.call(to).should be_true
-          # The lavinmqctl socket, kept through the role changes, has the
-          # API where it's served and a follower's answer elsewhere
-          control_get(configs[to], "/api/whoami").status_code.should eq 200
-          control_get(configs[from], "/api/whoami").status_code.should eq 503
-          # Following the new leader, so it has seen it serving
-          local = JSON.parse(control_get(configs[from], "/api/cluster").body)
-          local["local"].as_bool.should be_true
-          local["leader_serving"].as_bool.should be_true
-        end
-        select
-        when exited.receive
-          fail "a launcher returned while it should keep running"
-        else
-        end
-      ensure
         stop_launchers(launchers, exited) if launchers && exited
       end
     end

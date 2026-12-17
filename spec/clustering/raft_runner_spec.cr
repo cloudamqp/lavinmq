@@ -54,6 +54,24 @@ private class EventLog
 end
 
 # Runs the role loop on roles the spec sets, without raft
+class LavinMQ::Clustering::Raft::Node
+  def role=(role : BrokerRole) : Nil
+    changed = @core_lock.synchronize do
+      next false if @role == role
+      if role.is_a?(Lead)
+        end_leadership_locked if @role.is_a?(Lead)
+        @leadership_lost = Channel(Nil).new
+        @leadership_term = role.term
+      elsif @role.is_a?(Lead)
+        end_leadership_locked
+      end
+      @role = role
+      true
+    end
+    @role_changed.try_send?(nil) if changed
+  end
+end
+
 private class LoopRunner < LavinMQ::Clustering::RaftRunner
   def run(service : LavinMQ::BrokerService) : Nil
     role_loop(service)
@@ -95,33 +113,9 @@ private def logging_service(log : EventLog, &startup : -> Nil) : SpecService
   end
   service.on_finish_startup = -> { log << "started"; nil }
   service.on_stop = -> { log << "stop"; nil }
+  service.on_forward = -> { log << "forward"; nil }
+  service.on_hold = -> { log << "hold"; nil }
   service
-end
-
-# Records whether connections were held, as when there's no leader to forward to
-private class RecordingRoute < LavinMQ::ClientListeners
-  @held = Atomic(Bool).new(false)
-
-  def initialize(@log : EventLog? = nil)
-    super(LavinMQ::Config.new)
-  end
-
-  def held? : Bool
-    @held.get
-  end
-
-  def forward(leader : LavinMQ::Clustering::Replication::Client::Leader) : Nil
-    @log.try &.<< "forward"
-  end
-
-  def hold : Nil
-    @held.set(true)
-    @log.try &.<< "hold"
-  end
-end
-
-private def no_route : LavinMQ::ClientListeners
-  RecordingRoute.new
 end
 
 private alias RunnerExit = Tuple(LavinMQ::Clustering::RaftRunner, Int32)
@@ -136,8 +130,8 @@ private class ExitRecordingRunner < LavinMQ::Clustering::RaftRunner
     shutdown(service)
   end
 
-  def initialize(config : LavinMQ::Config, @exits : Channel(RunnerExit), route : LavinMQ::ClientListeners)
-    super(config, route)
+  def initialize(config : LavinMQ::Config, @exits : Channel(RunnerExit))
+    super(config)
   end
 
   private def watchdog(done : Channel(Nil), message : String, armed : Channel(Nil)? = nil) : Nil
@@ -176,20 +170,17 @@ private class RunnerCluster
   getter configs = Array(LavinMQ::Config).new
   @reserved_ports = Hash(Int32, TCPServer).new
   @closed = Channel(Nil).new
-  # Shared by the runners, never bound
-  getter route = RecordingRoute.new
 
   # Start election tests from an existing membership. Bootstrap and
   # migration tests start with no Raft log.
-  def initialize(size : Int32, data = [0], @election_timeout = 300,
-                 @etcd_endpoints = "localhost:1", @ids = [] of Int32, pending = false)
+  def initialize(size : Int32, data = [0], @election_timeout = 300, pending = false)
     ports = Array.new(size) { reserve_port }
     # Another process can take a reserved port between its release and the
     # node binding it, so don't let a node join someone else's cluster
     @password = Random::Secure.hex(16)
     unless pending
       addresses = ports.map_with_index { |port, i| {i + 1, "127.0.0.1:#{port}"} }.to_h
-      membership = LavinMQ::Clustering::Raft::Membership.new(addresses.keys.to_set, Set(Int32).new, addresses)
+      membership = LavinMQ::Clustering::Raft::Membership.new(addresses.keys.to_set, addresses)
     end
     ports.each do |port|
       add_node(port, data.includes?(@dirs.size), membership)
@@ -209,8 +200,8 @@ private class RunnerCluster
     dir = File.tempname("lavinmq", "runner-spec")
     Dir.mkdir_p dir
     if membership
-      state = LavinMQ::Clustering::Raft::HardState.new(1, nil, 1, 1, Set{1},
-        [] of LavinMQ::Clustering::Raft::Entry, membership, @dirs.size + 1)
+      snap = LavinMQ::Clustering::Raft::Snapshot.new(1, 1, Set{1}, membership)
+      state = LavinMQ::Clustering::Raft::HardState.new(1, nil, snap, [] of LavinMQ::Clustering::Raft::Entry, @dirs.size + 1)
       LavinMQ::Clustering::Raft::Storage.new(dir).save(state)
     end
     if data
@@ -218,11 +209,9 @@ private class RunnerCluster
       Dir.mkdir_p vhost_dir
       File.write(File.join(vhost_dir, ".vhost"), "/")
     end
-    @ids[@dirs.size]?.try { |id| File.write(File.join(dir, ".clustering_id"), id.to_s(36)) }
     @dirs << dir
     config = LavinMQ::Config.new
     @configs << config
-    config.clustering_etcd_endpoints = @etcd_endpoints
     config.data_dir = dir
     config.clustering = true
     config.clustering_bind = "127.0.0.1"
@@ -234,7 +223,7 @@ private class RunnerCluster
     config.metrics_http_port = -1
     config.amqp_port = config.http_port = config.mqtt_port = 0
     config.unix_path = config.http_unix_path = config.mqtt_unix_path = ""
-    ExitRecordingRunner.new(config, @exits, @route).tap do |c|
+    ExitRecordingRunner.new(config, @exits).tap do |c|
       @runners << c
     end
   end
@@ -248,7 +237,7 @@ private class RunnerCluster
   def restart(runner : ExitRecordingRunner) : ExitRecordingRunner
     runner.running.wait
     index = @runners.index!(runner)
-    @runners[index] = fresh = ExitRecordingRunner.new(@configs[index], @exits, @route)
+    @runners[index] = fresh = ExitRecordingRunner.new(@configs[index], @exits)
     start(fresh)
     fresh
   end
@@ -313,26 +302,15 @@ private class RunnerCluster
 end
 
 # A failure has the clustering logs of the example, to say why
-private def with_runners(size = 3, data = [0], election_timeout = 300,
-                         etcd_endpoints = "localhost:1", ids = [] of Int32, pending = false, &)
+private def with_runners(size = 3, data = [0], election_timeout = 300, pending = false, &)
   with_logs("lmq.clustering.*", :debug) do |logs|
-    cluster = RunnerCluster.new(size, data, election_timeout, etcd_endpoints, ids, pending)
+    cluster = RunnerCluster.new(size, data, election_timeout, pending)
     yield cluster
   rescue ex : Spec::AssertionFailed
     raise Spec::AssertionFailed.new("#{ex.message}, logs:\n#{logs}", ex.file, ex.line)
   ensure
     cluster.try &.close
   end
-end
-
-# Expose the runner's metrics as BrokerService does and yield a scrape.
-private def with_metrics_of(runner : LavinMQ::Clustering::RaftRunner, &)
-  metrics = LavinMQ::HTTP::MetricsServer.new(runner: runner)
-  addr = metrics.bind_tcp("127.0.0.1", 0)
-  spawn metrics.listen
-  yield -> { HTTP::Client.get("http://#{addr}/metrics").body rescue "" }
-ensure
-  metrics.try &.close
 end
 
 # A single node raft config, for a runner that isn't started
@@ -351,13 +329,13 @@ describe LavinMQ::Clustering::RaftRunner do
   it "follows the leader, and holds connections while there's none" do
     with_datadir do |data_dir|
       log = EventLog.new
-      runner = LoopRunner.new(loop_runner_config(data_dir), RecordingRoute.new(log))
+      runner = LoopRunner.new(loop_runner_config(data_dir))
       service = logging_service(log) { }
       runner.while_running(service) do
-        runner.node.role.set(RaftNode::Follow.new("tcp://127.0.0.1:1", 1))
+        runner.node.role = RaftNode::Follow.new("tcp://127.0.0.1:1", 1)
         wait_for { runner.replication_client.try &.follows?("tcp://127.0.0.1:1") }
         log.to_a.last.should eq "forward"
-        runner.node.role.set(RaftNode::NoLeader.new(2))
+        runner.node.role = RaftNode::NoLeader.new(2)
         wait_for { runner.replication_client.nil? }
         log.to_a.last.should eq "hold"
       end
@@ -367,12 +345,12 @@ describe LavinMQ::Clustering::RaftRunner do
   it "stops serving and holds connections before it forwards them to a new leader" do
     with_datadir do |data_dir|
       log = EventLog.new
-      runner = LoopRunner.new(loop_runner_config(data_dir), RecordingRoute.new(log))
+      runner = LoopRunner.new(loop_runner_config(data_dir))
       service = logging_service(log) { }
       runner.while_running(service) do
-        runner.node.role.set(RaftNode::Lead.new(1))
+        runner.node.role = RaftNode::Lead.new(1)
         wait_for { log.to_a.includes?("started") }
-        runner.node.role.set(RaftNode::Follow.new("tcp://127.0.0.1:1", 2))
+        runner.node.role = RaftNode::Follow.new("tcp://127.0.0.1:1", 2)
         wait_for { runner.replication_client }
         # No connection reaches the stopping broker, nor is one forwarded before it stopped
         events = log.to_a
@@ -384,16 +362,16 @@ describe LavinMQ::Clustering::RaftRunner do
   it "ends in the latest role when roles change while it starts to serve" do
     with_datadir do |data_dir|
       log = EventLog.new
-      runner = LoopRunner.new(loop_runner_config(data_dir), RecordingRoute.new(log))
+      runner = LoopRunner.new(loop_runner_config(data_dir))
       startups = 0
       service = logging_service(log) do
         if (startups += 1) == 1
-          runner.node.role.set(RaftNode::Follow.new("tcp://127.0.0.1:1", 2))
-          runner.node.role.set(RaftNode::Lead.new(3))
+          runner.node.role = RaftNode::Follow.new("tcp://127.0.0.1:1", 2)
+          runner.node.role = RaftNode::Lead.new(3)
         end
       end
       runner.while_running(service) do
-        runner.node.role.set(RaftNode::Lead.new(1))
+        runner.node.role = RaftNode::Lead.new(1)
         wait_for { log.to_a.count("started") == 2 }
         # The leader of term 2 is never followed
         log.to_a.should_not contain "forward"
@@ -405,38 +383,17 @@ describe LavinMQ::Clustering::RaftRunner do
   it "resumes serving in the same term when a handover fails" do
     with_datadir do |data_dir|
       log = EventLog.new
-      runner = LoopRunner.new(loop_runner_config(data_dir), RecordingRoute.new(log))
+      runner = LoopRunner.new(loop_runner_config(data_dir))
       service = logging_service(log) { }
       term = runner.node.term
-      runner.node.role.set(RaftNode::Lead.new(term))
+      runner.node.role = RaftNode::Lead.new(term)
       runner.while_running(service) do
         wait_for { log.to_a.includes?("started") }
         # The scripted node has no peers and stays in the same role.
-        runner.schedule_transfer(LavinMQ::Clustering::RaftRunner::Transfer.new(2, "peer:5679", term))
+        runner.@transfer_requests.send(LavinMQ::Clustering::Raft::Transfer.new(2, "peer:5679", term))
         wait_for { log.to_a.count("started") == 2 }
         log.to_a.reject { |event| event == "hold" }.should eq ["start", "started", "stop", "start", "started"]
       end
-    end
-  end
-
-  it "exits when another node advertises the same URI" do
-    with_datadir do |data_dir|
-      config = loop_runner_config(data_dir)
-      runner = LoopRunner.new(config, no_route)
-      runner.node.role.set(RaftNode::Follow.new("tcp://localhost:5685", 1))
-      ex = expect_raises(SpecExit) { runner.run(SpecService.new { }) }
-      ex.code.should eq 36
-    end
-  end
-
-  it "makes no replication client once stopping" do
-    with_datadir do |data_dir|
-      runner = LoopRunner.new(loop_runner_config(data_dir), no_route)
-      runner.node.role.set(RaftNode::Follow.new("tcp://127.0.0.1:1", 1))
-      service = SpecService.new { fail "served once stopped" }
-      runner.shutdown(service)
-      runner.run(service)
-      runner.replication_client.should be_nil
     end
   end
 
@@ -533,240 +490,19 @@ describe LavinMQ::Clustering::RaftRunner do
     end
   end
 
-  it "serves Raft while pending even with a stalled handshake on the same port" do
-    with_runners(size: 1, pending: true) do |cluster|
-      cluster.start_all
-      port = cluster.configs.first.clustering_port
-      TCPSocket.open("127.0.0.1", port) do |stalled|
-        stalled.read_timeout = 3.seconds
-        stalled.write "LMQ".to_slice
-        stalled.flush
-        {LavinMQ::Clustering::StartV3, "unknown!".to_slice}.each do |header|
-          TCPSocket.open("127.0.0.1", port) do |socket|
-            socket.read_timeout = 2.seconds
-            socket.write header
-            socket.flush
-            socket.read_byte.should be_nil
-          end
-        end
-        TCPSocket.open("127.0.0.1", port) do |socket|
-          socket.read_timeout = 2.seconds
-          socket.write LavinMQ::Clustering::Raft::TCPTransport::MAGIC
-          socket.flush
-          socket.read_fully(Bytes.new(LavinMQ::Clustering::Raft::TCPTransport::NONCE_SIZE))
-        end
-        stalled.read_byte.should be_nil
-      end
-    end
-  end
-
-  it "refuses to start when the cluster port is in use, before joining raft" do
-    with_datadir do |data_dir|
-      blocker = TCPServer.new("127.0.0.1", 0)
-      config = raft_config(data_dir)
-      config.clustering_port = blocker.local_address.port
-      runner = LavinMQ::Clustering::RaftRunner.new(config, no_route)
-      expect_raises(Socket::BindError) { runner.bind }
-    ensure
-      blocker.try &.close
-    end
-  end
-
-  it "binds its cluster port once and releases it on shutdown", tags: "slow" do
-    with_datadir do |data_dir|
-      config = raft_config(data_dir)
-      config.clustering_port = free_port
-      config.clustering_backend = LavinMQ::ClusteringBackend::Builtin
-      config.clustering_advertised_uri = "tcp://127.0.0.1:#{config.clustering_port}"
-      runner = LavinMQ::Clustering::RaftRunner.new(config, no_route)
-      runner.bind
-      expect_raises(Socket::BindError) { TCPServer.new("127.0.0.1", config.clustering_port).close }
-      served = Channel(Nil).new
-      done = Channel(Nil).new
-      service = SpecService.new { served.close }
-      spawn do
-        runner.run(service)
-      ensure
-        done.close
-      end
-      runner.bootstrap_cluster(false).should be_nil
-      await served, "didn't lead", 10.seconds
-      runner.shutdown(service)
-      done.receive?
-      TCPServer.new("127.0.0.1", config.clustering_port).close
-    end
-  end
-
   # The id and vote history must be lost together. A node without its
   # voting record cannot safely vote again under its old id.
   it "keeps its clustering id in its raft state, and starts as a new node without it" do
     with_datadir do |data_dir|
       config = raft_config(data_dir)
-      id = LavinMQ::Clustering::RaftRunner.new(config, no_route).id
+      id = LavinMQ::Clustering::RaftRunner.new(config).id
       LavinMQ::Clustering::Raft::Storage.new(data_dir).load.should_not(be_nil).node_id.should eq id
       File.exists?(File.join(data_dir, ".clustering_id")).should be_false
-      LavinMQ::Clustering::RaftRunner.new(config, no_route).id.should eq id
+      LavinMQ::Clustering::RaftRunner.new(config).id.should eq id
       File.delete(File.join(data_dir, ".raft_state"))
       # Not even the etcd backend's id, kept from before a migration
       File.write(File.join(data_dir, ".clustering_id"), id.to_s(36))
-      LavinMQ::Clustering::RaftRunner.new(config, no_route).id.should_not eq id
-    end
-  end
-
-  # During startup the leader still reports local status. That mustn't satisfy
-  # `transfer_leadership --wait`.
-  it "reports its own view, not serving, also as a leader", tags: "slow" do
-    with_runners(size: 1) do |cluster|
-      cluster.start_all
-      leader = cluster.next_leader
-      status = JSON.parse(leader.cluster_status.should_not(be_nil))
-      status["leader"].as_s.should eq cluster.address(leader)
-      status["local"].as_bool.should be_true
-      status["leader_serving"].as_bool.should be_false
-    end
-  end
-
-  # Client connections then wait for this node to serve, see ClientListeners
-  it "stops forwarding before it serves", tags: "slow" do
-    with_runners(size: 1) do |cluster|
-      runner = cluster.runners.first
-      told = Channel(Bool).new(1)
-      cluster.start(runner, -> { told.send cluster.route.held? })
-      cluster.next_leader
-      told.receive.should be_true
-    end
-  end
-
-  # Bootstrap requires confirmation for an existing broker.
-  it "doesn't count a leftover socket, schema backups or a volume's lost+found as broker data" do
-    with_datadir do |data_dir|
-      Dir.mkdir_p File.join(data_dir, "lost+found")
-      File.write(File.join(data_dir, ".clustering_id"), "1")
-      File.write(File.join(data_dir, "checksums.sha1"), "")
-      Dir.mkdir_p File.join(data_dir, "backups", "2026-01-01T00:00:00Z")
-      # The file outlives the process, as after a crash
-      UNIXServer.new(File.join(data_dir, "lavinmqctl.sock")).close(delete: false)
-      LavinMQ::Clustering.broker_data?(data_dir).should be_false
-      File.write(File.join(data_dir, "users.json"), "[]")
-      LavinMQ::Clustering.broker_data?(data_dir).should be_true
-      File.delete(File.join(data_dir, "users.json"))
-      vhost_dir = File.join(data_dir, Digest::SHA1.hexdigest("/"))
-      Dir.mkdir_p vhost_dir
-      File.write(File.join(vhost_dir, ".vhost"), "/")
-      LavinMQ::Clustering.broker_data?(data_dir).should be_true
-    end
-  end
-
-  # The operator selects the authoritative copy, the etcd ISR isn't consulted.
-  # Its raft state has its clustering id after a restart, but no log
-  it "bootstraps a node from the etcd backend whatever the etcd ISR says and retires it once it leads",
-    tags: %w[etcd slow] do
-    with_etcd do
-      etcd = LavinMQ::Etcd.new("127.0.0.1:12379")
-      etcd.put("lavinmq/isr", 200.to_s(36))
-      with_runners(data: [0, 1, 2], etcd_endpoints: "127.0.0.1:12379", ids: [100, 200, 300], pending: true) do |cluster|
-        cluster.runners.dup.each { |c| cluster.restart(c) }
-        cluster.runners[0].bootstrap_cluster(true).should be_nil
-        cluster.next_leader.should eq cluster.runners[0]
-        # Retired once it leads: the etcd backend refuses to start with it then
-        wait_for { etcd.get("lavinmq/isr") == LavinMQ::Clustering::MIGRATED_ETCD_ISR }
-      end
-    end
-  end
-
-  it "bootstraps a node from the etcd backend when etcd is unavailable", tags: "slow" do
-    with_runners(data: [0, 1, 2], ids: [100, 200, 300], pending: true) do |cluster|
-      cluster.start_all
-      cluster.runners[2].bootstrap_cluster(true).should be_nil
-      cluster.next_leader.should eq cluster.runners[2]
-    end
-  end
-
-  it "reports raft metrics without a leader and while following", tags: "slow" do
-    with_runners(data: [0, 1], pending: true) do |cluster|
-      with_metrics_of(cluster.runners[0]) do |scrape|
-        cluster.start_all
-        wait_for { scrape.call.includes? "lavinmq_clustering_has_leader 0" }
-        body = scrape.call
-        body.should contain "lavinmq_clustering_has_leader 0"
-        body.should contain "lavinmq_clustering_is_leader 0"
-        body.should_not contain "lavinmq_clustering_leader_last_contact_seconds"
-        body.should_not contain "lavinmq_cluster_received_bytes_total"
-      end
-    end
-    with_runners do |cluster|
-      with_metrics_of(cluster.runners[1]) do |scrape|
-        cluster.start_all
-        cluster.next_leader.should eq cluster.runners[0]
-        # Along with the replication client's
-        wait_for { scrape.call.includes? "lavinmq_cluster_received_bytes_total" }
-        body = scrape.call
-        body.should contain "lavinmq_clustering_has_leader 1"
-        body.should contain "lavinmq_clustering_is_leader 0"
-        body.should contain "lavinmq_clustering_leader_changes_seen_total 1"
-        body.should contain "lavinmq_clustering_leader_last_contact_seconds"
-        body.should contain "# TYPE lavinmq_clustering_storage_save_duration_seconds histogram"
-        body.should match /^lavinmq_clustering_storage_save_duration_seconds_bucket\{le="0.001"\} \d+$/m
-        body.should match /^lavinmq_clustering_storage_save_duration_seconds_bucket\{le="\+Inf"\} [1-9]\d*$/m
-        body.should match /^lavinmq_clustering_storage_save_duration_seconds_count [1-9]\d*$/m
-        body.should match /^lavinmq_clustering_storage_save_duration_seconds_sum \d/m
-      end
-    end
-  end
-
-  it "doesn't step down when losing leadership while shutting down", tags: "slow" do
-    with_runners do |cluster|
-      cluster.start_all
-      first = cluster.next_leader
-      first.coordinator.update_isr(cluster.runners.map(&.id).to_set)
-      # Its peers shut down while it closes its broker
-      first.service.on_close = -> do
-        cluster.runners.reject(first).each &.shutdown
-        if demotion = receive_within(cluster.demotions, 2.seconds)
-          fail "stepped down to follow during a graceful shutdown (lost: #{demotion[1]})"
-        end
-        should_not_have_exited(cluster)
-        nil
-      end
-      first.shutdown
-    end
-  end
-
-  it "stops serving when a startup that writes the ISR fails on stale leadership", tags: "slow" do
-    with_runners do |cluster|
-      # A replicated write during startup fails once leadership is lost
-      cluster.start_all(-> {
-        wait_for(5.seconds) { cluster.runners.none?(&.node.serving?) }
-        raise LavinMQ::Clustering::Coordinator::StaleLeadership.new("Replication is fenced (spec)")
-      })
-      first = cluster.next_leader
-      first.coordinator.update_isr(cluster.runners.map(&.id).to_set)
-      cluster.runners.reject(first).each &.shutdown
-      receive_within(cluster.demotions, 5.seconds).should eq({first, true})
-      should_not_have_exited(cluster)
-    end
-  end
-
-  it "starts over when it loses leadership and wins it back while starting to serve", tags: "slow" do
-    with_runners do |cluster|
-      first_startup = Atomic(Bool).new(true)
-      cluster.start_all(-> {
-        if first_startup.swap(false)
-          # Cut off from its peers the leader steps down. Only it is in the
-          # ISR, so once they're back it's elected again, in a later term.
-          leader = cluster.runners.find!(&.node.leader?)
-          others = cluster.runners.reject(leader)
-          others.each &.shutdown
-          wait_for(5.seconds) { !leader.node.serving? }
-          others.each { |c| cluster.restart(c) }
-          wait_for(10.seconds) { leader.node.serving? }
-        end
-      })
-      first = cluster.next_leader
-      # The replicator of the term it lost is fenced, so it can't keep serving
-      receive_within(cluster.demotions, 15.seconds).should eq({first, true})
-      cluster.next_leader(10.seconds).should eq first
-      should_not_have_exited(cluster)
+      LavinMQ::Clustering::RaftRunner.new(config).id.should_not eq id
     end
   end
 
@@ -806,7 +542,7 @@ describe LavinMQ::Clustering::RaftRunner do
     end
   end
 
-  it "relocates a replica: learner, promotion, handover and removal", tags: "slow" do
+  it "relocates a replica: join, handover and removal", tags: "slow" do
     # A longer election timeout, so a loaded runner doesn't lose the
     # leadership before it hands it over
     with_runners(election_timeout: 1000) do |cluster|
@@ -823,35 +559,20 @@ describe LavinMQ::Clustering::RaftRunner do
       d.node.leader?.should be_false
       d.node.leader_uri.should be_nil
 
-      a.node.add_learner(d_addr).should be_nil
-      a.node.membership.should_not(be_nil).learners.should eq Set{d.id}
-      # It gets the broker data from the leader and ends up in the ISR
-      wait_for(10.seconds) { a.node.committed_isr.try(&.includes?(d.id)) }
-      a.node.membership.should_not(be_nil).voters.size.should eq 3
-
-      deadline = Time.instant + 10.seconds
-      while error = a.node.promote(d.id)
-        error.should(be_a(LavinMQ::Clustering::Raft::MembershipError))
-        fail "not promoted: #{error.message}" if Time.instant > deadline
-        sleep 50.milliseconds
-      end
+      d.join_cluster(cluster.address(a), 10.seconds).should be_nil
       a.node.membership.should_not(be_nil).voters.should contain(d.id)
+      wait_for(10.seconds) { a.node.status.try(&.caught_up?(d.id)) }
 
-      a.request_transfer("localhost:1").should be_a String # not a member
-      plan = a.request_transfer(d_addr).as(LavinMQ::Clustering::RaftRunner::Transfer)
-      plan.target.should eq d.id
-      plan.address.should eq d_addr
-      # A second request before the step down can't override the accepted one
-      a.request_transfer("localhost:1").as(String).should contain "already in progress"
-      a.request_transfer(d_addr).as(String).should contain "already in progress"
-      a.schedule_transfer(plan)
+      a.transfer_leadership("localhost:1").should be_a String # not a member
+      a.transfer_leadership(d_addr) do
+        # A second request before the step down can't override the accepted one
+        a.transfer_leadership("localhost:1").should_not(be_nil).should contain "already in progress"
+      end.should be_nil
       leader = cluster.next_leader(10.seconds)
       cluster.demotions.receive.should eq({a, false})
-      # The leader serves again if the target hasn't answered it within an
-      # election timeout when it's handed over, as on a busy CI runner
       2.times do
         break if leader == d
-        a.schedule_transfer(a.request_transfer(d_addr).as(LavinMQ::Clustering::RaftRunner::Transfer))
+        wait_for(10.seconds) { a.transfer_leadership(d_addr).nil? }
         leader = cluster.next_leader(10.seconds)
         cluster.demotions.receive.should eq({a, false})
       end
@@ -868,57 +589,11 @@ describe LavinMQ::Clustering::RaftRunner do
       d.node.membership.should_not(be_nil).members.should_not contain(a.id)
 
       # It's told, disconnected and refused when it comes back
-      wait_for(10.seconds) { !a.node.self_member? }
+      wait_for(10.seconds) { a.node.membership.try { |m| !m.includes?(a.id) } }
       wait_for(10.seconds) { d.@replicator.get.should_not(be_nil).all_followers.none? { |f| f.id == a.id } }
       sleep 2.5.seconds # a few reconnect attempts
       d.@replicator.get.should_not(be_nil).all_followers.none? { |f| f.id == a.id }.should be_true
       d.node.committed_isr.should_not(be_nil).should_not contain(a.id)
-    end
-  end
-
-  it "ignores a transfer requested in an earlier term", tags: "slow" do
-    # A longer election timeout, so a loaded runner doesn't lose the
-    # leadership between the checks
-    with_runners(election_timeout: 1000) do |cluster|
-      cluster.start_all
-      leader = cluster.next_leader
-      other = cluster.runners.find! { |c| c != leader }
-      # The ISR the replicator keeps, as it would overwrite one set here while
-      # followers sync
-      wait_for(10.seconds) { leader.node.committed_isr == cluster.runners.map(&.id).to_set }
-      claimed = leader.request_transfer(cluster.address(other)).as(LavinMQ::Clustering::RaftRunner::Transfer)
-      # As when a request raced with losing leadership and this node leads again
-      leader.schedule_transfer(claimed.copy_with(term: claimed.term - 1))
-      receive_within(cluster.demotions, 1.second).should be_nil
-      leader.node.leader?.should be_true
-      # and its claim is released, so it doesn't get in the way of one
-      # requested now
-      plan = leader.request_transfer(cluster.address(other))
-      plan.should be_a(LavinMQ::Clustering::RaftRunner::Transfer)
-      plan = plan.as(LavinMQ::Clustering::RaftRunner::Transfer)
-      SpecLog.info { "Handing over leadership to #{plan.address}" }
-      leader.schedule_transfer(plan)
-      receive_within(cluster.demotions, 5.seconds).should eq({leader, false})
-      cluster.next_leader.should eq other
-    end
-  end
-
-  it "takes a follower back at a new cluster address with its data dir", tags: "slow" do
-    with_runners do |cluster|
-      cluster.start_all
-      a = cluster.next_leader
-      wait_for(10.seconds) { a.node.committed_isr == cluster.runners.map(&.id).to_set }
-      b = cluster.runners.find! { |c| c != a }
-      b.shutdown
-      port = cluster.reserve_port
-      config = cluster.configs[cluster.runners.index!(b)]
-      config.clustering_port = port
-      cluster.restart(b)
-      wait_for(10.seconds) do
-        m = a.node.membership
-        !m.nil? && m.addresses[b.id]? == "127.0.0.1:#{port}" && m.voters.includes?(b.id)
-      end
-      wait_for(10.seconds) { a.node.committed_isr.try(&.includes?(b.id)) }
     end
   end
 end

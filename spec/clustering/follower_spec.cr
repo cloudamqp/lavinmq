@@ -24,9 +24,10 @@ private def negotiate(follower, client_socket, header) : Nil
   follower.accept!
   client_socket.read_byte.should eq 0u8
   if header == LavinMQ::Clustering::StartV3
-    leader_proof = Bytes.new(LavinMQ::Clustering::RESPONSE_SIZE)
+    leader_proof = Bytes.new(LavinMQ::Clustering::MAC_SIZE)
     client_socket.read_fully(leader_proof)
     leader_proof.should eq LavinMQ::Clustering.challenge_response(password, :leader, *ANSWERED_NONCES.pop)
+    client_socket.read_byte.should eq 0u8
   end
 end
 
@@ -37,9 +38,9 @@ private def answer_challenge(client_socket, password, id = 1) : Nil
   header = Bytes.new(8)
   client_socket.read_fully(header)
   header.should eq LavinMQ::Clustering::StartV3
-  leader_nonce = Bytes.new(LavinMQ::Clustering::CHALLENGE_SIZE)
+  leader_nonce = Bytes.new(LavinMQ::Clustering::NONCE_SIZE)
   client_socket.read_fully(leader_nonce)
-  nonce = Random::Secure.random_bytes(LavinMQ::Clustering::CHALLENGE_SIZE)
+  nonce = Random::Secure.random_bytes(LavinMQ::Clustering::NONCE_SIZE)
   ANSWERED_NONCES << {leader_nonce, nonce}
   client_socket.write nonce
   client_socket.write LavinMQ::Clustering.challenge_response(password, :follower, leader_nonce, nonce)

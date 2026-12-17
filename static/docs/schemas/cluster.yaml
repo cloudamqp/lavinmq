@@ -52,23 +52,12 @@ member:
         Always true for the answering node itself. A member that goes down while
         the cluster is idle stays `in_isr` and `caught_up` until the next write,
         so also check this before restarting another node.
-AddClusterMemberRequestBody:
-  type: object
-  required:
-  - address
-  properties:
-    address:
-      type: string
-      description: Cluster address of the node to add, host:port (default port 5679).
-    node_id:
-      type: string
-      description: Optional expected clustering ID (base 36). Refuse the change if another node answers at the address.
 TransferLeadershipRequestBody:
   type: object
   properties:
     target:
       type: string
-      description: Clustering ID (base 36) or cluster address of the voter to hand over to. Prefers a caught-up voter in the in-sync replica set.
+      description: Clustering ID (base 36) or cluster address of the caught-up voter to hand over to.
 TransferLeadershipResponse:
   type: object
   properties:

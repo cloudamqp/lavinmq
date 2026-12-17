@@ -9,12 +9,9 @@ private class RecordingService < LavinMQ::BrokerService
     super(*spec_service_args)
   end
 
-  def start(replicator : LavinMQ::Clustering::Replication::Replicator?) : LavinMQ::ClientListeners::ProtocolServers?
+  def start(replicator : LavinMQ::Clustering::Replication::Replicator?, & : ->) : Nil
     @started = true
-    nil
-  end
-
-  def finish_startup : Nil
+    yield
   end
 
   def stop_broker : Nil

@@ -25,7 +25,6 @@ test.describe('nodes', _ => {
     await page.goto('/nodes')
     await response
     await expect(page.locator('#cluster-section')).toBeHidden()
-    await expect(page.locator('#addClusterMember')).toBeHidden()
   })
 
   test('show the cluster members, and let administrators manage them', async ({ page }) => {
@@ -46,21 +45,17 @@ test.describe('nodes', _ => {
     await expect(rows.nth(0)).toContainText('(leader)')
     await expect(rows.nth(0).getByRole('button')).toHaveCount(0)
     await expect(rows.nth(1).getByRole('button', { name: 'Make leader' })).toBeVisible()
-    await expect(rows.nth(2).getByRole('button', { name: 'Promote' })).toBeVisible()
+    await expect(rows.nth(2).getByRole('button', { name: 'Make leader' })).toHaveCount(0)
 
-    const promote = helpers.waitForPathRequest(page, '/api/cluster/members/ccc/promote', { method: 'POST' })
-    await rows.nth(2).getByRole('button', { name: 'Promote' }).click()
-    await expect(promote).toBeRequested()
+    page.once('dialog', dialog => dialog.accept())
+    const transfer = helpers.waitForPathRequest(page, '/api/cluster/transfer-leadership', { method: 'POST', body: { target: 'bbb' } })
+    await rows.nth(1).getByRole('button', { name: 'Make leader' }).click()
+    await expect(transfer).toBeRequested()
 
     page.once('dialog', dialog => dialog.accept())
     const remove = helpers.waitForPathRequest(page, '/api/cluster/members/bbb', { method: 'DELETE' })
     await rows.nth(1).getByRole('button', { name: 'Remove' }).click()
     await expect(remove).toBeRequested()
-
-    const add = helpers.waitForPathRequest(page, '/api/cluster/members', { method: 'POST', body: { address: '10.0.0.4:5679' } })
-    await page.locator('#addClusterMember input[name=address]').fill('10.0.0.4:5679')
-    await page.getByRole('button', { name: 'Add member' }).click()
-    await expect(add).toBeRequested()
   })
   
   test('charts memory and disk usage', async ({ page }) => {

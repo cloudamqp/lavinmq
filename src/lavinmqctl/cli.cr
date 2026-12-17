@@ -730,8 +730,7 @@ class LavinMQCtl
     handle_response(resp, 204)
   end
 
-  @[Cmd("Join a cluster or reconnect to a member at its cluster address", "<address> [--learner] [--timeout=seconds]", section: "Cluster")]
-  @[Opt("--learner", "Leave this node as a non-voting learner", options: "learner", value: "true")]
+  @[Cmd("Join a cluster through a member at its cluster address", "<address> [--timeout=seconds]", section: "Cluster")]
   @[Opt("--timeout=seconds", "How long to wait for synchronization (60)", options: "timeout")]
   private def join_cluster
     address = ARGV.shift?
@@ -739,24 +738,8 @@ class LavinMQCtl
     abort "Join requires a local control socket" if @options["host"]? || @options["uri"]? || @options["hostname"]?
     timeout = (@options["timeout"]? || "60").to_i?
     abort "Expected a positive timeout" unless timeout && timeout > 0
-    params = URI::Params.encode({"address" => address, "learner" => @options.has_key?("learner").to_s, "timeout" => timeout.to_s})
+    params = URI::Params.encode({"address" => address, "timeout" => timeout.to_s})
     handle_response(http.post("/api/cluster/join?#{params}", @headers), 204)
-  end
-
-  @[Cmd("Add a node, by its cluster address, to the cluster as a non-voting learner", "<address>", section: "Cluster")]
-  private def add_cluster_member
-    address = ARGV.shift?
-    abort @banner unless address
-    resp = http.post "/api/cluster/members", @headers, {address: address}.to_json
-    handle_response(resp, 201)
-  end
-
-  @[Cmd("Make a learner that has caught up a voting member", "<address|node_id>", section: "Cluster")]
-  private def promote_cluster_member
-    member = ARGV.shift?
-    abort @banner unless member
-    resp = http.post "/api/cluster/members/#{URI.encode_www_form(member)}/promote", @headers
-    handle_response(resp, 200)
   end
 
   @[Cmd("Remove a node from the cluster", "<address|node_id>", section: "Cluster")]
@@ -767,44 +750,14 @@ class LavinMQCtl
     handle_response(resp, 204)
   end
 
-  @[Cmd("Hand over leadership to a node, the leader continues as a follower", "[--target=address|node_id] [--wait] [--timeout=seconds]", section: "Cluster")]
-  @[Opt("--target=address|node_id", "Cluster address or clustering id of the node to hand over to, default any caught up voter", options: "target")]
-  @[Opt("--wait", "Wait until the target is the leader", options: "wait", value: "true")]
-  @[Opt("--timeout=seconds", "How long to wait with --wait (60)", options: "timeout")]
+  @[Cmd("Hand over leadership to a node, the leader continues as a follower", "[--target=address|node_id]", section: "Cluster")]
+  @[Opt("--target=address|node_id", "Cluster address or clustering id of the node to hand over to, default any caught-up voter", options: "target")]
   private def transfer_leadership
     body = @options["target"]?.try { |t| {target: t}.to_json } || "{}"
     resp = http.post "/api/cluster/transfer-leadership", @headers, body
     handle_response(resp, 202)
     target = JSON.parse(resp.body)["target"].as_s
     @io.puts "Handing over leadership to #{target}" unless quiet?
-    return unless @options.has_key?("wait")
-    wait_for_leader(target, (@options["timeout"]?.try(&.to_f?) || 60.0).seconds)
-  end
-
-  # The management API identifies the new leader once it serves. Local status
-  # can report the election earlier, so also check leader_serving.
-  private def wait_for_leader(target : String, timeout : Time::Span) : Nil
-    deadline = Time.instant + timeout
-    loop do
-      begin
-        resp = http.get "/api/cluster", @headers
-        if resp.status_code == 200 && serving_leader?(JSON.parse(resp.body), target)
-          @io.puts "#{target} is the leader" unless quiet?
-          return
-        end
-      rescue IO::Error | Socket::Error | JSON::ParseException
-        # the old leader is going away
-      end
-      @http.try &.close
-      @http = nil
-      abort "Timed out waiting for #{target} to become the leader" if Time.instant >= deadline
-      sleep 500.milliseconds
-    end
-  end
-
-  private def serving_leader?(cluster : JSON::Any, target : String) : Bool
-    return false unless cluster["leader"]?.try(&.as_s?) == target
-    !cluster["local"]?.try(&.as_bool?) || cluster["leader_serving"]?.try(&.as_bool?) == true
   end
 
   @[Cmd("Stop the AMQP broker", "", section: "Server")]

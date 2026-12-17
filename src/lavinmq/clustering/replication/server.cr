@@ -355,15 +355,18 @@ module LavinMQ
         # follower's full sync can block this one on @sync_lock.
         add_follower_address(address)
         authenticated = true
-        follower.accept!
-        if follower.id == @id
-          Log.error { "Disconnecting follower with the clustering id of the leader" }
-          return
+        admitted = follower.accept! do |id|
+          if id == @id
+            Log.error { "Disconnecting follower with the clustering id of the leader" }
+            false
+          elsif !@coordinator.member?(id)
+            Log.warn { "Refusing follower id=#{id.to_s(36)}, it is not a member of the cluster" }
+            false
+          else
+            true
+          end
         end
-        unless @coordinator.member?(follower.id)
-          Log.warn { "Refusing follower id=#{follower.id.to_s(36)}, it is not a member of the cluster" }
-          return
-        end
+        return unless admitted
         add_follower(follower) || return
         sync_and_serve(follower)
       rescue AuthenticationError

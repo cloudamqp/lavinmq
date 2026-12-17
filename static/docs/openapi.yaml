@@ -83,8 +83,6 @@ components:
       "$ref": "./schemas/main.yaml#/extensions"
     cluster:
       "$ref": "./schemas/cluster.yaml#/cluster"
-    cluster-AddClusterMemberRequestBody:
-      "$ref": "./schemas/cluster.yaml#/AddClusterMemberRequestBody"
     cluster-TransferLeadershipRequestBody:
       "$ref": "./schemas/cluster.yaml#/TransferLeadershipRequestBody"
     cluster-TransferLeadershipResponse:
@@ -264,12 +262,8 @@ paths:
     "$ref": "./paths/mqtt-permissions.yaml#/~1mqtt~1permission-groups~1{vhost}~1{name}~1rules~1{identifier}"
   "/cluster":
     "$ref": "./paths/cluster.yaml#/~1cluster"
-  "/cluster/members":
-    "$ref": "./paths/cluster.yaml#/~1cluster~1members"
   "/cluster/members/{member}":
     "$ref": "./paths/cluster.yaml#/~1cluster~1members~1{member}"
-  "/cluster/members/{member}/promote":
-    "$ref": "./paths/cluster.yaml#/~1cluster~1members~1{member}~1promote"
   "/cluster/transfer-leadership":
     "$ref": "./paths/cluster.yaml#/~1cluster~1transfer-leadership"
   "/nodes":

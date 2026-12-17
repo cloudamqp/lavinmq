@@ -1,6 +1,4 @@
 require "socket"
-require "crypto/subtle"
-require "openssl/hmac"
 require "random/secure"
 require "uri"
 require "../../clustering"
@@ -20,7 +18,6 @@ module LavinMQ::Clustering::Raft
   # Only Add admits members. Retrying Promote cannot undo a removal.
   enum JoinAction : UInt8
     Add
-    Discover
     Promote
   end
 
@@ -29,39 +26,23 @@ module LavinMQ::Clustering::Raft
     Redirect
     Retry
     Refused
-    UnknownMember
   end
 
   record JoinResponse, result : JoinResult, detail : String = ""
 
-  abstract class Transport
-    # Best effort: may drop the message, raft retransmits.
-    abstract def send(to : String, msg : Message) : Nil
-    abstract def close : Nil
-
-    # Connect to exactly these addresses from now on.
-    def update_peers(addrs : Enumerable(String)) : Nil
-    end
-
-    # The clustering id of the node at `address`, nil if it can't be reached.
-    def probe(address : String) : Int32?
-    end
-  end
-
   # Each peer sends Raft messages over its own outbound connection. Joins use
   # separate connections on the same port.
   # Both peers authenticate their IDs and nonces with the cluster password. The
-  # client also signs its address. An outstanding local nonce identifies a
-  # self-connection.
+  # client also signs its address.
   # Allow one address per ID until all old connections close. Keepalive
   # eventually releases a dead peer's address.
-  class TCPTransport < Transport
+  class TCPTransport
     Log = LavinMQ::Log.for "clustering.raft.transport"
 
     MAGIC      = "LMQRAFT3".to_slice
     JOIN_MAGIC = "LMQJOIN1".to_slice
-    NONCE_SIZE =  32
-    MAC_SIZE   =  32 # HMAC-SHA256
+    NONCE_SIZE = Clustering::NONCE_SIZE
+    MAC_SIZE   = Clustering::MAC_SIZE
     QUEUE_SIZE = 256
     # Seconds idle before probing, between probes, and unanswered probes
     # before a connection is dropped.
@@ -83,8 +64,6 @@ module LavinMQ::Clustering::Raft
     # Serialize claims and notifications to preserve event order. Holding @lock
     # across the callback could deadlock the event loop when it sends.
     @claim_lock = Mutex.new
-    # Nonces of the inbound handshakes in progress, see #authenticate_client
-    @issued_nonces = Set(Bytes).new
     @server : TCPServer? = nil
     @closed = Atomic(Bool).new(false)
 
@@ -155,8 +134,6 @@ module LavinMQ::Clustering::Raft
       ensure
         socket.close rescue nil
       end
-    rescue SelfConnection
-      @id
     rescue ex : IO::Error | Socket::Error | AuthError | ArgumentError
       Log.warn { "Could not reach #{address}: #{ex.message}" }
       nil
@@ -186,7 +163,6 @@ module LavinMQ::Clustering::Raft
 
     private def outbound_loop(peer : String, ch : Channel(Message)) : Nil
       backoff = 50.milliseconds
-      reported_self = false
       until @closed.get || ch.closed?
         connected = false
         begin
@@ -210,28 +186,18 @@ module LavinMQ::Clustering::Raft
           ensure
             socket.close rescue nil
           end
-        rescue ex : IO::Error | Socket::Error | AuthError | ArgumentError | SelfConnection
+        rescue ex : IO::Error | Socket::Error | AuthError | ArgumentError
           return if @closed.get || ch.closed?
-          reported_self = connection_failed(peer, ex, reported_self)
+          if ex.is_a?(AuthError)
+            Log.warn { "Connection to #{peer} refused: #{ex.message}" }
+          else
+            Log.debug { "Connection to #{peer} failed: #{ex.message}" }
+          end
           drain(ch)
           backoff = connected ? 50.milliseconds : Math.min(backoff * 2, 1.second)
           sleep backoff
         end
       end
-    end
-
-    # Log a loopback connection only once per outbound loop.
-    private def connection_failed(peer : String, ex : Exception, reported_self : Bool) : Bool
-      case ex
-      when SelfConnection
-        Log.info { "#{peer} is this node (#{@address}), not connecting to it" } unless reported_self
-        return true
-      when AuthError
-        Log.warn { "Connection to #{peer} refused: #{ex.message}" }
-      else
-        Log.debug { "Connection to #{peer} failed: #{ex.message}" }
-      end
-      reported_self
     end
 
     # The peer sends nothing after authentication. Read to detect restarts
@@ -277,15 +243,12 @@ module LavinMQ::Clustering::Raft
         enable_keepalive(socket)
         socket.read_timeout = nil
         socket.read_buffering = true
-        # Decoded straight from the socket's read buffer, a frame at a time
-        frame = IO::Sized.new(socket, 0)
         loop do
           len = socket.read_bytes UInt32, Codec::Format
           raise IO::Error.new("Frame too large (#{len} bytes)") if len > Codec::MAX_FRAME
-          frame.read_remaining = len.to_u64
-          msg = Codec.decode(frame, len.to_i32)
-          raise IO::Error.new("#{frame.read_remaining} bytes left in a #{len} byte frame") unless frame.read_remaining.zero?
-          @handler.call msg
+          buf = Bytes.new(len)
+          socket.read_fully(buf)
+          @handler.call Codec.decode(buf)
         end
       ensure
         release(id, address)
@@ -364,13 +327,8 @@ module LavinMQ::Clustering::Raft
     private def authenticate_server(socket : IO, magic : Bytes) : Tuple(Int32, String)?
       raise AuthError.new("Bad protocol header") unless magic == MAGIC || magic == JOIN_MAGIC
       nonce = Random::Secure.random_bytes(NONCE_SIZE)
-      @lock.synchronize { @issued_nonces << nonce }
-      begin
-        socket.write nonce
-        verify_client(socket, nonce, magic)
-      ensure
-        @lock.synchronize { @issued_nonces.delete(nonce) }
-      end
+      socket.write nonce
+      verify_client(socket, nonce, magic)
     end
 
     private def verify_client(socket : IO, nonce : Bytes, magic : Bytes) : Tuple(Int32, String)?
@@ -380,12 +338,10 @@ module LavinMQ::Clustering::Raft
       client_nonce = Bytes.new(NONCE_SIZE)
       socket.read_fully(client_nonce)
       id = socket.read_bytes Int32, Codec::Format
-      len = socket.read_bytes Int32, Codec::Format
-      raise AuthError.new("Invalid address length #{len}") unless 0 < len <= MAX_ADDRESS
-      address = socket.read_string(len)
+      address = read_str(socket, min: 1) { |len| AuthError.new("Invalid address length #{len}") }
       mac = Bytes.new(MAC_SIZE)
       socket.read_fully(mac)
-      unless Crypto::Subtle.constant_time_compare(mac, client_mac(nonce, client_nonce, id, address, action))
+      unless Clustering.verify_mac(mac, client_mac(nonce, client_nonce, id, address, action))
         socket.write_byte Reply::BadPassword.value
         raise AuthError.new("Bad password")
       end
@@ -395,14 +351,12 @@ module LavinMQ::Clustering::Raft
                             "delete .raft_state on the node with a copied data dir")
       end
       if action
-        # A join does not establish a replication connection. In particular
-        # it must not trigger relocation by claiming a member's identity.
         answer_join(socket, nonce, client_nonce, id, address, action)
         return
       end
       if holder = claim(id, address)
         socket.write_byte Reply::IdConnected.value
-        Codec.write_str socket, holder
+        write_str socket, holder
         raise AuthError.new("#{address} has clustering id #{id.to_s(36)}, which #{holder} is connected with, " \
                             "delete .raft_state on the node with a copied data dir")
       end
@@ -424,7 +378,7 @@ module LavinMQ::Clustering::Raft
       id = socket.read_bytes Int32, Codec::Format
       mac = Bytes.new(MAC_SIZE)
       socket.read_fully(mac)
-      unless Crypto::Subtle.constant_time_compare(mac, server_mac(client_nonce, nonce, id))
+      unless Clustering.verify_mac(mac, server_mac(client_nonce, nonce, id))
         raise AuthError.new("The peer doesn't know the clustering password")
       end
       id
@@ -435,14 +389,11 @@ module LavinMQ::Clustering::Raft
       socket.flush
       nonce = Bytes.new(NONCE_SIZE)
       socket.read_fully(nonce)
-      # Our own challenge: this connection reached ourselves. Hang up before
-      # answering it, the server side just sees the connection close.
-      raise SelfConnection.new if @lock.synchronize { @issued_nonces.includes?(nonce) }
       client_nonce = Random::Secure.random_bytes(NONCE_SIZE)
       socket.write_byte action.value if action
       socket.write client_nonce
       socket.write_bytes @id, Codec::Format
-      Codec.write_str socket, @address
+      write_str socket, @address
       socket.write client_mac(nonce, client_nonce, @id, @address, action)
       socket.flush
       case Reply.from_value?(socket.read_byte || raise IO::EOFError.new)
@@ -451,7 +402,8 @@ module LavinMQ::Clustering::Raft
       when Reply::SameId
         raise AuthError.new("The peer has the same clustering id as this node")
       when Reply::IdConnected
-        raise AuthError.new("The peer is already connected with #{Codec.read_str(socket)} for this node's clustering id")
+        holder = read_str(socket) { |len| IO::Error.new("Invalid holder address length #{len}") }
+        raise AuthError.new("The peer is already connected with #{holder} for this node's clustering id")
       else
         raise AuthError.new("Authentication rejected by peer, check clustering password")
       end
@@ -464,12 +416,11 @@ module LavinMQ::Clustering::Raft
       socket.read_timeout = Math.min(remaining, 5.seconds)
       nonce, client_nonce = send_identity(socket, action)
       result = JoinResult.from_value?(socket.read_byte || raise IO::EOFError.new) || raise IO::Error.new("Unknown join result")
-      len = socket.read_bytes Int32, Codec::Format
-      raise IO::Error.new("Invalid join reply length") unless 0 <= len <= MAX_ADDRESS
-      response = JoinResponse.new(result, socket.read_string(len))
+      detail = read_str(socket) { IO::Error.new("Invalid join reply length") }
+      response = JoinResponse.new(result, detail)
       mac = Bytes.new(MAC_SIZE)
       socket.read_fully(mac)
-      unless Crypto::Subtle.constant_time_compare(mac, join_mac(nonce, client_nonce, @id, action, response))
+      unless Clustering.verify_mac(mac, join_mac(nonce, client_nonce, @id, action, response))
         raise AuthError.new("Invalid join response")
       end
       response
@@ -482,8 +433,19 @@ module LavinMQ::Clustering::Raft
       response = handler.call(id, address, action)
       socket.write_byte Reply::Ok.value
       socket.write_byte response.result.value
-      Codec.write_str socket, response.detail
+      write_str socket, response.detail
       socket.write join_mac(nonce, client_nonce, id, action, response)
+    end
+
+    private def write_str(io : IO, str : String) : Nil
+      io.write_bytes str.bytesize, Codec::Format
+      io.write str.to_slice
+    end
+
+    private def read_str(io : IO, min = 0, & : Int32 -> Exception) : String
+      len = io.read_bytes Int32, Codec::Format
+      raise yield(len) unless min <= len <= MAX_ADDRESS
+      io.read_string(len)
     end
 
     private def join_mac(nonce, client_nonce, id, action, response) : Bytes
@@ -501,18 +463,15 @@ module LavinMQ::Clustering::Raft
     end
 
     private def mac(label : String, server_nonce : Bytes, client_nonce : Bytes, id : Int32, address : String) : Bytes
-      data = IO::Memory.new(label.bytesize + 2 * NONCE_SIZE + 4 + address.bytesize)
-      data.write label.to_slice
-      data.write server_nonce
-      data.write client_nonce
-      data.write_bytes id, Codec::Format
-      data.write address.to_slice
-      OpenSSL::HMAC.digest(:sha256, @password, data.to_slice)
+      Clustering.hmac(@password) do |data|
+        data.write label.to_slice
+        data.write server_nonce
+        data.write client_nonce
+        data.write_bytes id, Codec::Format
+        data.write address.to_slice
+      end
     end
 
     class AuthError < Exception; end
-
-    # The peer address leads to this node itself
-    class SelfConnection < Exception; end
   end
 end

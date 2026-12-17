@@ -126,19 +126,6 @@ module LavinMQ
         @checksums.restore
       end
 
-      @connected = Atomic(Bool).new(false)
-
-      # Whether the leader's replication server has let this node in. A
-      # leader accepts followers once its broker has started, so it serves
-      # then.
-      def connected? : Bool
-        @connected.get
-      end
-
-      # Tells whether this node is part of the cluster, to explain why the
-      # leader keeps refusing the connection. Set by runners that have
-      # a membership.
-      property member_check : Proc(Bool)? = nil
       property? downgrade_allowed = true
 
       def inspect(io : IO)
@@ -183,24 +170,14 @@ module LavinMQ
           Log.info { "Streaming changes" }
           stream_changes(socket, lz4)
         rescue ex : IO::Error | Error
-          @connected.set(false)
           lz4.try &.close
           socket.try &.close
           break if @closed
           if ex.is_a?(Error)
-            # Back off persistent protocol and authentication failures. Both
-            # peers log every attempt.
+            # Back off persistent protocol, authentication and membership failures.
             Log.error { "Handshake with server #{host}:#{port} failed (#{ex.message}), retrying in #{handshake_retry.total_seconds.to_i}s" }
             break if closed_while_waiting?(handshake_retry)
-            handshake_retry = Math.min(handshake_retry * 2, NOT_MEMBER_RETRY_INTERVAL)
-          elsif (check = @member_check) && !check.call
-            # Refused by the leader, keep retrying: we may be added back, and
-            # exiting would only make a supervisor restart us in a loop.
-            Log.warn do
-              "Disconnected from server #{host}:#{port} (#{ex}): this node is not a member of the cluster, " \
-              "shut it down or add it with add_cluster_member"
-            end
-            break if closed_while_not_member?(check)
+            handshake_retry = Math.min(handshake_retry * 2, MAX_HANDSHAKE_RETRY)
           else
             Log.info { "Disconnected from server #{host}:#{port} (#{ex}), retrying..." }
             break if closed_while_waiting?(1.second)
@@ -210,21 +187,7 @@ module LavinMQ
         @follower_done.send(nil)
       end
 
-      # How long a node that isn't a member waits before it's refused again,
-      # and both it and the leader log it again; also the longest a follower
-      # waits between failed handshakes
-      NOT_MEMBER_RETRY_INTERVAL = 1.minute
-
-      # Waits until this node is added back, or NOT_MEMBER_RETRY_INTERVAL in
-      # case it was and doesn't know it yet
-      private def closed_while_not_member?(member_check : Proc(Bool)) : Bool
-        deadline = Time.instant + NOT_MEMBER_RETRY_INTERVAL
-        while Time.instant < deadline
-          return true if closed_while_waiting?(1.second)
-          break if member_check.call
-        end
-        false
-      end
+      MAX_HANDSHAKE_RETRY = 1.minute
 
       private def closed_while_waiting?(span : Time::Span) : Bool
         select
@@ -259,7 +222,6 @@ module LavinMQ
         Log.info { "Connected" }
         authenticate(socket)
         Log.info { "Authenticated" }
-        @connected.set(true)
         set_socket_opts(socket)
         full_sync(socket, lz4)
       end
@@ -835,6 +797,14 @@ module LavinMQ
           raise Error.new("Unknown response from authentication")
         end
         socket.write_bytes @id, IO::ByteFormat::LittleEndian
+        if @protocol_version >= 3
+          case socket.read_byte
+          when 0   then nil
+          when 2   then raise Error.new("This node is not a member of the cluster, shut it down or run lavinmqctl join_cluster <member address> on it")
+          when nil then raise IO::EOFError.new
+          else          raise Error.new("Unknown response from membership check")
+          end
+        end
       end
 
       # A version 3 leader echoes the header followed by its nonce, an older
@@ -844,9 +814,9 @@ module LavinMQ
         header = Bytes.new(StartV3.size)
         socket.read_fully(header)
         older_leader(header) unless header == StartV3
-        leader_nonce = Bytes.new(CHALLENGE_SIZE)
+        leader_nonce = Bytes.new(NONCE_SIZE)
         socket.read_fully(leader_nonce)
-        nonce = Random::Secure.random_bytes(CHALLENGE_SIZE)
+        nonce = Random::Secure.random_bytes(NONCE_SIZE)
         socket.write nonce
         socket.write Clustering.challenge_response(@password, :follower, leader_nonce, nonce)
         {leader_nonce, nonce}
@@ -856,10 +826,10 @@ module LavinMQ
       # address that doesn't know the password, e.g. after the leader went
       # down, isn't followed and can't make us delete our data in a full sync
       private def verify_leader(socket, leader_nonce : Bytes, nonce : Bytes) : Nil
-        response = Bytes.new(RESPONSE_SIZE)
+        response = Bytes.new(MAC_SIZE)
         socket.read_fully(response)
         expected = Clustering.challenge_response(@password, :leader, leader_nonce, nonce)
-        return if Crypto::Subtle.constant_time_compare(response, expected)
+        return if Clustering.verify_mac(response, expected)
         raise AuthenticationError.new("The leader doesn't know the clustering password")
       end
 
