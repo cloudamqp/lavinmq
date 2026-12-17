@@ -224,7 +224,12 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
 
   def transfer_leadership(target : String? = nil, & : Raft::Transfer ->) : String?
     return "A leadership transfer is already in progress" if @transferring.swap(true)
-    plan = check_transfer(target)
+    begin
+      plan = check_transfer(target)
+    rescue ex
+      @transferring.set(false)
+      raise ex
+    end
     unless plan.is_a?(Raft::Transfer)
       @transferring.set(false)
       return plan
@@ -232,14 +237,13 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     begin
       yield plan
     ensure
+      # Also if the block raised, e.g. as the HTTP client had disconnected.
+      # A queued transfer stays claimed until the role loop is done with it.
       unless @node.term == plan.term && @transfer_requests.try_send?(plan)
         @transferring.set(false)
       end
     end
     nil
-  rescue ex
-    @transferring.set(false)
-    raise ex
   end
 
   private def check_transfer(target : String?) : Raft::Transfer | String

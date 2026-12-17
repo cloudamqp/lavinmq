@@ -103,6 +103,13 @@ private class NeverAnnouncedRunner < LoopRunner
   end
 end
 
+# Accepts any transfer, without a cluster to check it against
+private class AcceptingRunner < LoopRunner
+  private def check_transfer(target : String?) : LavinMQ::Clustering::Raft::Transfer | String
+    LavinMQ::Clustering::Raft::Transfer.new(2, "peer:5679", @node.term)
+  end
+end
+
 private def loop_runner_config(data_dir : String) : LavinMQ::Config
   config = LavinMQ::Config.new
   config.data_dir = data_dir
@@ -431,6 +438,22 @@ describe LavinMQ::Clustering::RaftRunner do
         runner.@transfer_requests.send(LavinMQ::Clustering::Raft::Transfer.new(2, "peer:5679", term))
         wait_for { log.to_a.count("started") == 2 }
         log.to_a.reject { |event| event == "hold" }.should eq ["start", "started", "stop", "start", "started"]
+      end
+    end
+  end
+
+  it "keeps an accepted transfer claimed when its caller fails" do
+    with_datadir do |data_dir|
+      runner = AcceptingRunner.new(loop_runner_config(data_dir))
+      begin
+        # Like the HTTP client disconnecting before it's sent the response
+        expect_raises(IO::Error, "client gone") do
+          runner.transfer_leadership { raise IO::Error.new("client gone") }
+        end
+        # It's queued for the role loop, a second request can't override it
+        runner.transfer_leadership.should_not(be_nil).should contain "already in progress"
+      ensure
+        runner.shutdown(SpecService.new { })
       end
     end
   end
