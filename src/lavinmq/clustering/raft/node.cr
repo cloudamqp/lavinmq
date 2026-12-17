@@ -140,6 +140,12 @@ module LavinMQ::Clustering::Raft
         Time.instant, state)
       @role = NoLeader.new(@core.term)
       @committed_membership = @core.committed_membership
+      if (listed = @core.latest_membership.try(&.addresses[@id]?)) && listed != @address
+        Log.warn do
+          "The cluster knows this node as #{listed}, not #{@address}: the other members can't reach it. Restore the " \
+          "address, or remove the node and join it again as a new one, see docs/clustering.md"
+        end
+      end
     end
 
     # Serves raft on *server*, and connects to the peers, with a TCPTransport
@@ -237,7 +243,8 @@ module LavinMQ::Clustering::Raft
       action = if latest
                  return "This node was removed from the cluster" unless latest.includes?(@id)
                  if committed && committed.includes?(@id)
-                   return if committed.voter?(@id)
+                   # Also as a voter: the member says if it knows this node
+                   # at this address
                    JoinAction::Promote
                  else
                    JoinAction::Add

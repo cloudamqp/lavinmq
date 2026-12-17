@@ -226,6 +226,49 @@ describe Raft::Node do
     end
   end
 
+  it "keeps a replacement at a listed address pending until it's admitted" do
+    with_raft_cluster do |c|
+      c.propose_isr(Set{1, 2, 3})
+      leader = c.wait_for_leader
+      lost = c.nodes.key_for(c.nodes.values.find! { |n| n != leader })
+      old_id = c.nodes[lost].status.should_not(be_nil).id
+      c.stop(lost)
+      # Committed without the lost node, so the leader sends it a snapshot
+      c.propose_isr(Set{1, 2, 3} - Set{old_id})
+      replacement = c.start(lost, 0, 40, c.new_dir)
+      sleep 300.milliseconds
+      replacement.membership.should be_nil
+      replacement.join_cluster(c.nodes.key_for(c.wait_for_leader), 2.seconds)
+        .should_not(be_nil).should contain "Another member has that address"
+      # Leadership can move on its own, and a retry finds it already removed
+      wait_for { (e = c.wait_for_leader.remove_member(old_id)).nil? || e.unknown_member? }
+      # Promotion waits for the ISR, so the join itself times out
+      wait_for do
+        replacement.join_cluster(c.nodes.key_for(c.wait_for_leader), 1.second)
+        replacement.membership.try &.learner?(40)
+      end
+    end
+  end
+
+  it "doesn't report a join for a voter the member doesn't know at its address" do
+    with_raft_cluster do |c|
+      c.propose_isr(Set{1, 2, 3})
+      leader = c.wait_for_leader
+      old_addr = c.nodes.key_for(c.nodes.values.find! { |n| n != leader })
+      index = (0..2).find! { |i| c.address(i) == old_addr }
+      c.stop(old_addr)
+      port = TCPServer.open("127.0.0.1", 0, &.local_address.port)
+      moved = c.start("127.0.0.1:#{port}", index, index + 1, c.dirs[index])
+      moved.join_cluster(c.nodes.key_for(c.wait_for_leader), 2.seconds)
+        .should_not(be_nil).should contain "another address"
+      # Bootstrapped on its own: a voter, but of another cluster
+      _, foreign = c.start_extra(41)
+      foreign.bootstrap.should be_true
+      foreign.join_cluster(c.nodes.key_for(c.wait_for_leader), 2.seconds)
+        .should_not(be_nil).should contain "not a member"
+    end
+  end
+
   it "keeps trying to join while the contacted member knows no leader" do
     with_raft_cluster(1) do |c|
       # A node that was never bootstrapped has no leader to redirect to
