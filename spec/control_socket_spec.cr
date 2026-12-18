@@ -11,6 +11,32 @@ private class StatusRunner < LavinMQ::StandaloneRunner
   end
 end
 
+private alias Raft = LavinMQ::Clustering::Raft
+
+# Answers lavinmqctl's cluster commands as the leader does
+private class AnsweringNode < Raft::Node
+  getter asked = Array({Raft::Action, String}).new
+  property answer : Raft::JoinResponse | String = Raft::JoinResponse.new(:done)
+
+  def ask_leader(action : Raft::Action, target : String, timeout : Time::Span) : Raft::JoinResponse | String
+    @asked << {action, target}
+    @answer
+  end
+end
+
+# A follower of a builtin cluster
+private class FollowerRunner < LavinMQ::StandaloneRunner
+  include LavinMQ::Clustering::ClusterAdmin
+  getter node : Raft::Node
+
+  def initialize(@node : Raft::Node)
+  end
+
+  def transfer_leadership(target : String?, & : Raft::Transfer ->) : String?
+    "This node is not the leader"
+  end
+end
+
 private def with_control_api(http_server, path, &)
   socket = LavinMQ::HTTP::ControlSocket.new(path)
   socket.bind!
@@ -184,6 +210,47 @@ describe "control socket" do
       client.try &.close
       socket.try &.close
       File.delete?(socket_path) if socket_path
+    end
+  end
+
+  it "runs cluster commands on the leader while there's no API" do
+    with_datadir do |dir|
+      storage = Raft::Storage.new(dir)
+      node = AnsweringNode.new(storage, state: storage.load_or_create(1), address: "127.0.0.1:5679",
+        uri: "tcp://127.0.0.1:5679", election_timeout: 1.second, heartbeat_interval: 100.milliseconds)
+      socket_path = File.tempname("lavinmqctl-spec", ".sock")
+      socket = LavinMQ::HTTP::ControlSocket.new(socket_path, FollowerRunner.new(node))
+      socket.bind!
+      client = HTTP::Client.new(UNIXSocket.new(socket_path))
+      client.delete("/api/cluster/members/#{URI.encode_www_form("node 2:5679")}").status_code.should eq 204
+
+      node.answer = Raft::JoinResponse.new(:done, "127.0.0.1:2")
+      response = client.post("/api/cluster/transfer-leadership", body: %({"target":"2"}))
+      {response.status_code, response.body}.should eq({202, %({"target":"127.0.0.1:2"})})
+      client.post("/api/cluster/transfer-leadership", body: "{}").status_code.should eq 202
+      client.post("/api/cluster/transfer-leadership", body: %({"target":null})).status_code.should eq 202
+      client.post("/api/cluster/transfer-leadership", body: %({"target":2})).status_code.should eq 400
+
+      node.answer = Raft::JoinResponse.new(:refused, "2 is not a voter")
+      response = client.post("/api/cluster/transfer-leadership", body: %({"target":"2"}))
+      {response.status_code, response.body}.should eq({409, %({"error":"conflict","reason":"2 is not a voter"})})
+      node.answer = "No leader is known, try again"
+      response = client.delete("/api/cluster/members/2")
+      {response.status_code, response.body}.should eq({503, "No leader is known, try again"})
+
+      socket.starting # becomes the leader
+      client.delete("/api/cluster/members/2").body.should start_with "This node is starting"
+      node.asked.should eq [
+        {Raft::Action::Remove, "node 2:5679"},
+        {Raft::Action::Transfer, "2"},
+        {Raft::Action::Transfer, ""},
+        {Raft::Action::Transfer, ""},
+        {Raft::Action::Transfer, "2"},
+        {Raft::Action::Remove, "2"},
+      ]
+    ensure
+      client.try &.close
+      socket.try &.close
     end
   end
 end
