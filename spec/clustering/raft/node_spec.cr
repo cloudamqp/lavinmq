@@ -19,6 +19,33 @@ private def save_voters(dir, id, addrs)
   Raft::Storage.new(dir).save(Raft::HardState.new(1, nil, snap, [] of Raft::Entry, id))
 end
 
+# Forwards connections to *target*, delaying each chunk by *delay* in both
+# directions, like a slow network link
+private def delay_proxy(target : String, delay : Time::Span) : TCPServer
+  proxy = TCPServer.new("127.0.0.1", 0)
+  host, _, port = target.rpartition(':')
+  relay = ->(from : TCPSocket, to : TCPSocket) do
+    spawn(name: "delay proxy relay") do
+      buf = Bytes.new(4096)
+      while (count = from.read(buf)) > 0
+        sleep delay
+        to.write buf[0, count]
+      end
+    rescue IO::Error
+    ensure
+      to.close rescue nil
+    end
+  end
+  spawn(name: "delay proxy") do
+    while client = proxy.accept?
+      upstream = TCPSocket.new(host, port.to_i)
+      relay.call(client, upstream)
+      relay.call(upstream, client)
+    end
+  end
+  proxy
+end
+
 private class TCPRaftCluster
   getter nodes = Hash(String, Raft::Node).new
   getter dirs = Array(String).new
@@ -355,6 +382,25 @@ describe Raft::Node do
     wait_for(5.seconds) { node.serving? }
     node.membership.should eq Raft::Membership.new(Set{1}, {1 => addr})
   ensure
+    node.try &.close
+    server.try &.close
+    FileUtils.rm_rf(dir) if dir
+  end
+
+  it "authenticates peers over a link slower than a second when the election timeout allows it" do
+    server = TCPServer.new("127.0.0.1", 0)
+    addr = "127.0.0.1:#{server.local_address.port}"
+    dir = File.tempname("raft-node-spec")
+    Dir.mkdir_p dir
+    node = new_node(dir, 1, addr, election_timeout: 3.seconds, heartbeat: 500.milliseconds)
+    node.run(server, "secret")
+    proxy = delay_proxy(addr, 700.milliseconds) # a round trip of 1.4 s
+    client = Raft::TCPTransport.new("secret", 2, "client:1", ->(_e : Raft::TransportEvent) { },
+      connect_timeout: 3.seconds)
+    client.probe("127.0.0.1:#{proxy.local_address.port}").should eq 1
+  ensure
+    client.try &.close
+    proxy.try &.close
     node.try &.close
     server.try &.close
     FileUtils.rm_rf(dir) if dir
