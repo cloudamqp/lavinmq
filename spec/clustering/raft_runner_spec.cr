@@ -387,6 +387,21 @@ describe LavinMQ::Clustering::RaftRunner do
     end
   end
 
+  it "runs the leader_lost hook when it stops while leading" do
+    with_datadir do |data_dir|
+      lost = File.join(data_dir, "leader_lost")
+      config = loop_runner_config(data_dir)
+      config.clustering_on_leader_lost = "touch #{lost}"
+      log = EventLog.new
+      service = logging_service(log) { }
+      LoopRunner.new(config).while_running(service) do |runner|
+        runner.node.role = RaftNode::Lead.new(1)
+        wait_for { log.to_a.includes?("started") }
+      end
+      wait_for { File.exists?(lost) }
+    end
+  end
+
   it "stops serving and holds connections before it forwards them to a new leader" do
     with_datadir do |data_dir|
       log = EventLog.new

@@ -110,7 +110,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     return if @stepping_down.get || @releasing_lease.get
     leadership_lost.close
     @replicator.get.try &.fence
-    run_hook(@config.clustering_on_leader_lost, "leader_lost") if @announced_leader.get
+    run_hook(@config.clustering_on_leader_lost, "leader_lost") if @announced_leader.swap(false)
     Log.fatal { "Lease expired: #{ex.cause.try(&.message) || ex.message}" }
     exit 3
   end
@@ -121,6 +121,8 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     stop_following(service)
     @releasing_lease.set(true)
     release_lease
+    # Stopping loses leadership too
+    run_hook(@config.clustering_on_leader_lost, "leader_lost") if @announced_leader.swap(false)
   end
 
   private def release_lease : Nil

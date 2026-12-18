@@ -278,6 +278,24 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     end
   end
 
+  it "runs the leader_lost hook when it stops while leading" do
+    with_datadir do |data_dir|
+      runner = ExitRecordingRunner.new(lease_spec_config(data_dir, 5686))
+      served = Channel(LavinMQ::Clustering::Replication::Server).new(1)
+      service = SpecService.new { |replicator| served.send replicator.as(LavinMQ::Clustering::Replication::Server) }
+      runner.bind
+      spawn(name: "stopping leader runner") { runner.run(service) }
+      begin
+        await(served, "wasn't elected", 10.seconds).should_not be_nil
+        runner.shutdown(service)
+        wait_for { runner.leader_lost_hook_ran? }
+        exit_code(runner, within: 100.milliseconds).should be_nil
+      ensure
+        runner.shutdown(service) rescue nil
+      end
+    end
+  end
+
   it "exits when its replication is fenced while its lease lives" do
     with_datadir do |data_dir|
       config = lease_spec_config(data_dir, 5698)
