@@ -18,9 +18,15 @@ LavinMQ: message queue and streaming server (AMQP 0-9-1, MQTT 3.1.1) in Crystal.
 - Message data is mmap'd segments exposed as raw Pointers; reading after the mmap closes segfaults rather than raising.
 - New code and refactors must be thread safe: avoid unprotected shared mutable state. Do not copy the single-thread assumptions that some existing code still has.
 
+## Code style
+- Lead with the happy path when the condition does the work: `x = fetch || return`, `do_this_thing || return false`, not `return false unless do_this_thing`. Plain state checks (`return unless @closed`) are fine.
+- Keep dependencies one-way. A class must not call back into its owner, and two classes must not depend on each other. Avoid callbacks and procs for this; return a value and let the caller act on it. Existing code has two-way links (Channel ↔ Client, Queue ↔ VHost); don't add new ones.
+- When a hook is unavoidable (C/GC/signal callbacks), register it with a block, like `ctx.on_server_name { |hostname| ... }` (`src/stdlib/openssl_on_server_name.cr`), not a proc setter like `ctx.on_server_name = ->(hostname : String) { ... }`. If only the function pointer is kept, raise when `block.closure?` is true.
+
 ## Specs
-- Add specs for behavior that could plausibly break (protocol semantics, persistence/recovery, concurrency, edge cases); bug fixes get a regression spec that fails before the fix.
-- Skip trivial code (getters, covered refactors, config plumbing); extend existing spec files rather than adding new ones.
+- Bug fixes get a regression spec that fails before the fix. New behavior gets specs only where it could plausibly break (protocol semantics, persistence/recovery, concurrency).
+- Prefer one spec that walks through a scenario and asserts along the way over many specs that each repeat the setup to check one thing; each server start costs time. Extend existing spec files rather than adding new ones.
+- To record calls or inject failures, reopen the class in the spec and wrap the method with `previous_def` (see `spec/mqtt/integrations/subscribe_spec.cr`). The reopened class applies to the whole suite, so put an injected failure behind a class-level flag that the spec sets and resets in an `ensure` (see `fail_next_create` in `spec/api/queues_spec.cr`). Don't add an abstract class, interface or injectable dependency to `src/` only so a spec can swap in a fake: the indirection makes the real code harder to follow and review.
 
 ## Docs
 - Describe user-facing features in docs/.
@@ -31,5 +37,5 @@ LavinMQ: message queue and streaming server (AMQP 0-9-1, MQTT 3.1.1) in Crystal.
 - Write commits, PR descriptions and comments as the person you work for: never change git `user.name`/`user.email` or pass `--author`, and add no AI attribution (Co-Authored-By trailers for the agent, "Generated with" footers).
 
 ## Labels
-- `backport-2.11.x` on a PR or issue: the fix is planned for a patch release from the `v2.11.x` branch. It does not mean the fix is released.
-- `released-in-2.11.2` on a PR: that release contains the PR. Only add it when you make the release, with the version bump commit, to every PR in the release; create the label if it is missing.
+- `backport-X.Y.x` (e.g. `backport-2.12.x`) on a PR or issue: the fix is planned for a patch release from the `vX.Y.x` branch. It does not mean the fix is released.
+- `released-in-X.Y.Z` (e.g. `released-in-2.12.1`) on a PR: that release contains the PR. Only add it when you make the release, with the version bump commit, to every PR in the release; create the label if it is missing.
