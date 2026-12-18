@@ -72,6 +72,8 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
 
   private def stop_coordination(service : BrokerService) : Nil
     hand_over_leadership
+    # Stopping loses leadership too, and #lead leaves it to shutdown
+    run_hook(@config.clustering_on_leader_lost, "leader_lost") if @announced_leader.swap(false)
     @stop_signal.close
     @node.close
   end
