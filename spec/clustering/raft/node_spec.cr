@@ -331,7 +331,7 @@ describe Raft::Node do
       leader = c.wait_for_leader
       address, _ = c.start_extra(40)
       client = Raft::TCPTransport.new("secret", 41, address, ->(_event : Raft::TransportEvent) { })
-      client.request_join(c.address(0), Raft::JoinAction::Add, 5.seconds).result.refused?.should be_true
+      client.request_join(c.address(0), Raft::Action::Add, 5.seconds).result.refused?.should be_true
       leader.membership.should_not(be_nil).learners.should be_empty
     ensure
       client.try &.close
@@ -347,7 +347,21 @@ describe Raft::Node do
       wait_for { joining.membership.try { |m| !m.includes?(40) } }
       joining.join_cluster(c.address(0), 5.seconds).should_not(be_nil).should contain "removed"
       client = Raft::TCPTransport.new("secret", 40, address, ->(_event : Raft::TransportEvent) { })
-      client.request_join(c.address(0), Raft::JoinAction::Promote, 5.seconds).result.refused?.should be_true
+      client.request_join(c.address(0), Raft::Action::Promote, 5.seconds).result.refused?.should be_true
+      leader.membership.should_not(be_nil).includes?(40).should be_false
+    ensure
+      client.try &.close
+    end
+  end
+
+  it "refuses a join action it doesn't know with a signed answer" do
+    with_raft_cluster(1) do |c|
+      leader = c.wait_for_leader
+      client = Raft::TCPTransport.new("secret", 40, "127.0.0.1:1", ->(_event : Raft::TransportEvent) { })
+      # As a newer member would send it
+      response = client.request_join(c.address(0), Raft::Action.new(255u8), 5.seconds, "argument")
+      response.result.refused?.should be_true
+      response.detail.should eq "#{c.address(0)} doesn't support this request, upgrade it first"
       leader.membership.should_not(be_nil).includes?(40).should be_false
     ensure
       client.try &.close
@@ -504,8 +518,9 @@ describe Raft::TCPTransport do
     spawn do
       while socket = rogue.accept?
         socket.write Bytes.new(Raft::TCPTransport::NONCE_SIZE)
-        # MAGIC, nonce, id, address, MAC
+        # MAGIC, nonce, id, address, action, argument, MAC
         socket.read_fully(Bytes.new(Raft::TCPTransport::MAGIC.size + Raft::TCPTransport::NONCE_SIZE + 4))
+        socket.read_fully(Bytes.new(socket.read_bytes(Int32, Raft::Codec::Format) + 1))
         socket.read_fully(Bytes.new(socket.read_bytes(Int32, Raft::Codec::Format) + Raft::TCPTransport::MAC_SIZE))
         socket.write_byte 1u8 # Ok
         socket.write_bytes 99, Raft::Codec::Format

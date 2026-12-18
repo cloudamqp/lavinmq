@@ -152,7 +152,7 @@ module LavinMQ::Clustering::Raft
     def run(server : TCPServer, password : String, on_replication : Proc(TCPSocket, Nil)? = nil) : Nil
       transport = TCPTransport.new(password, @id, @address, ->deliver(TransportEvent),
         connect_timeout: {@election_timeout, 1.second}.max,
-        on_replication: on_replication, on_join: ->handle_join(Int32, String, JoinAction))
+        on_replication: on_replication, on_join: ->handle_join(Int32, String, Action, String))
       execution_context.spawn(name: "Cluster listener") { transport.listen(server) }
       @transport = transport
       execution_context.spawn(name: "raft node #{@id.to_s(36)}") { event_loop }
@@ -246,17 +246,17 @@ module LavinMQ::Clustering::Raft
                  if committed && committed.includes?(@id)
                    # Also as a voter: the member says if it knows this node
                    # at this address
-                   JoinAction::Promote
+                   Action::Promote
                  else
-                   JoinAction::Add
+                   Action::Add
                  end
                else
-                 JoinAction::Add
+                 Action::Add
                end
       request_membership(transport, peer, action, Time.instant + timeout)
     end
 
-    private def request_membership(transport : TCPTransport, peer : String, action : JoinAction,
+    private def request_membership(transport : TCPTransport, peer : String, action : Action,
                                    deadline : Time::Instant) : String?
       redirects = 0
       waiting_for = ""
@@ -276,7 +276,7 @@ module LavinMQ::Clustering::Raft
         case response.result
         in .done?
           return if action.promote?
-          action = JoinAction::Promote
+          action = Action::Promote
         in .refused?
           return response.detail
         in .redirect?
@@ -296,8 +296,9 @@ module LavinMQ::Clustering::Raft
     end
 
     # Runs on a separate authenticated connection, never on the event loop.
-    # Only the requesting node's own identity can be admitted or promoted.
-    private def handle_join(id : Int32, address : String, action : JoinAction) : JoinResponse
+    # Only the requesting node's own identity can be admitted or promoted, joins
+    # take no argument.
+    private def handle_join(id : Int32, address : String, action : Action, _argument : String) : JoinResponse
       view = status || return JoinResponse.new(:retry)
       unless view.role.leader?
         leader = view.leader.try { |l| view.address_of(l) }
