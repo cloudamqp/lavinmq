@@ -110,6 +110,7 @@ module LavinMQ
       @durable_seq = 0u64
       # The delivery loop reuses this buffer across batches.
       @batch = Array(Delivery).new
+      @delivery_log_required = false
       # A stopped persister cannot confirm any more deliveries.
       @persister_stopped = false
       @deliver_loop_started = false
@@ -263,6 +264,7 @@ module LavinMQ
       private def restore_outbound_deliveries : Nil
         log = @packet_id_log || return
         @msg_store_lock.synchronize do
+          @msg_store.try &.restore_qos1(@packet_ids)
           log.publish_sent.reject! do |id, sent|
             live = @msg_store.try &.includes?(sent.sp)
             qos1 = sent.state.publish_sent_qos1?
@@ -662,18 +664,26 @@ module LavinMQ
 
       MAX_DELIVERY_BATCH = 128
 
-      private record Delivery, envelope : Envelope, packet_id : UInt16? = nil,
-        reusing_packet_id : Bool = false
+      # Keep only MQTT fields while waiting for the batch sync. The payload
+      # still points into the leased segment.
+      private record Delivery, sp : SegmentPosition, segment : MFile, topic : String, payload : Bytes,
+        qos : UInt8, retained : Bool, redelivered : Bool, packet_id : UInt16?, reused : Bool do
+        def packet : Protocol::Publish
+          # After a restart the envelope has lost its redelivery flag, but
+          # reusing the packet id still requires DUP. [MQTT-3.3.1-1]
+          Protocol::Publish.new(topic, payload, packet_id, !qos.zero? && (reused || redelivered), qos, retained)
+        end
+      end
 
       # Reserve the whole batch under the store lock so a reconnect sees
       # either all of it or none of it. Keep each segment leased through the
       # send because closing the session can unmap it while the socket blocks.
       private def deliver_batch(client : Client, & : Protocol::Publish, UInt32 -> Nil) : Nil
         raise ClosedError.new if closed?
-        batch = @batch
         processed = 0
         begin
-          requires_sync = @msg_store_lock.synchronize { prepare_batch(batch) }
+          requires_sync = @msg_store_lock.synchronize { prepare_batch }
+          batch = @batch
           return if batch.empty?
 
           # One confirmation covers all the packet ids in a durable batch.
@@ -685,9 +695,8 @@ module LavinMQ
           end
 
           batch.each do |delivery|
-            env = delivery.envelope
             id = delivery.packet_id
-            sp = env.segment_position
+            sp = delivery.sp
             # A reconnect may have requeued this delivery while we waited
             # for persistence or sent an earlier message in the batch.
             if requires_sync && id
@@ -701,56 +710,87 @@ module LavinMQ
                 next
               end
             end
-            yield build_packet(env, id, delivery.reusing_packet_id), sp.bytesize
+            yield delivery.packet, sp.bytesize
             processed += 1
-            count_delivery(env, id)
+            count_delivery(delivery)
             delete_message(sp) unless id
           end
         rescue ex
-          rollback(batch, processed)
+          rollback(@batch, processed)
           raise ex
         ensure
-          release_batch(batch)
+          release_batch(@batch)
         end
       end
 
       # Reserve before shifting so running out of ids never marks an
       # unsent message as a retry. Only durable QoS 1 and 2 share a sync.
-      private def prepare_batch(batch : Array(Delivery)) : Bool
+      private def prepare_batch : Bool
         store = msg_store
-        while batch.size < MAX_DELIVERY_BATCH
-          env = store.first? || break
-          qos = delivery_qos(env)
-          if qos.zero?
-            batch << Delivery.new(store.shift_leased(env)) if batch.empty?
-            break
-          end
-          id, reused = reserve(env.segment_position, qos) || begin
-            pause_without_packet_id if batch.empty?
-            break
-          end
-          batch << Delivery.new(store.shift_leased(env), id, reused)
-          break unless @packet_id_log
-        end
+        batch = reserve_batch(store)
         return false if batch.empty? || !batch.first.packet_id
         refresh_capacity
         return false unless @packet_id_log
+        persist_deliveries(store, batch)
+        true
+      rescue ex
+        # Some newly reserved ids may not have reached disk. The log writes
+        # even reused ids, so a resume cannot skip an interrupted reservation.
+        @delivery_log_required = true
+        raise ex
+      end
+
+      private def reserve_batch(store) : Array(Delivery)
+        batch = @batch
+        while batch.size < MAX_DELIVERY_BATCH
+          env = store.first? || break
+          qos = delivery_qos(env)
+          break if qos.zero? && !batch.empty?
+          msg = env.message
+          retained = msg.properties.headers.try(&.["mqtt.retain"]?) == true
+          id, reused = nil, false
+          unless qos.zero?
+            batch = prepare_window(store) if batch.remaining_capacity.zero?
+            id, reused = reserve(env.segment_position, qos) || begin
+              pause_without_packet_id if batch.empty?
+              break
+            end
+          end
+          batch << Delivery.new(env.segment_position, store.shift_leased(env), msg.routing_key,
+            msg.body, qos, retained, env.redelivered, id, reused)
+          break if qos.zero? || !@packet_id_log
+        end
+        batch
+      end
+
+      private def prepare_window(store) : Array(Delivery)
+        return @batch unless durable?
+        size = Math.min(MAX_DELIVERY_BATCH, Math.min(store.size, Config.instance.max_inflight_messages))
+        @packet_ids.prepare_window(size)
+        @batch = Array(Delivery).new(size)
+      end
+
+      private def persist_deliveries(store, batch) : Nil
         log_packet_id do |log|
           store.track_durable_acks
+          # Once there is a separate log it is authoritative for subsequent
+          # sends, including sessions upgraded from an earlier release.
+          if !@delivery_log_required && !log.created? && batch.all? { |delivery| delivery.qos == 1 }
+            store.record_qos1(batch)
+            next
+          end
           log.publish_sent(batch.size) do |i|
             delivery = batch[i]
-            env = delivery.envelope
             id = delivery.packet_id || raise "Missing outbound id"
-            {id, env.segment_position, delivery_qos(env)}
+            {id, delivery.sp, delivery.qos}
           end
         end
-        true
       end
 
       private def release_batch(batch : Array(Delivery)) : Nil
-        batch.each(&.envelope.release)
+        batch.each(&.segment.release_lease)
         # Release a large buffer when the session becomes idle.
-        if batch.size > 16 && @msg_store.try(&.empty?) != false
+        if batch.remaining_capacity > 16 && @msg_store.try(&.empty?) != false
           @batch = Array(Delivery).new
         else
           batch.clear
@@ -779,7 +819,7 @@ module LavinMQ
         return if closed?
         @msg_store_lock.synchronize do
           batch.each(start: from, count: batch.size - from) do |delivery|
-            sp = delivery.envelope.segment_position
+            sp = delivery.sp
             if id = delivery.packet_id
               next unless @packet_ids.rollback_delivery(id, sp)
               @unacked_count.sub(1, :relaxed)
@@ -791,10 +831,10 @@ module LavinMQ
         end
       end
 
-      private def count_delivery(env : Envelope, id : UInt16?) : Nil
-        if env.redelivered
+      private def count_delivery(delivery : Delivery) : Nil
+        if delivery.redelivered
           @redeliver_count.add(1, :relaxed)
-        elsif id
+        elsif delivery.packet_id
           @deliver_count.add(1, :relaxed)
         else
           @deliver_no_ack_count.add(1, :relaxed)
@@ -830,23 +870,6 @@ module LavinMQ
       # Called from the persister's thread
       def enqueue_confirm_ack(msgid : UInt64) : Nil
         Persister::ConfirmTarget.offer(@durable_mailbox, msgid)
-      end
-
-      # A restart loses the envelope's redelivery flag. Set DUP when reusing
-      # the original packet id even in that case. [MQTT-3.3.1-1]
-      def build_packet(env, packet_id, dup = false) : Protocol::Publish
-        msg = env.message
-        retained = msg.properties.try &.headers.try &.["mqtt.retain"]? == true
-        qos = delivery_qos(env)
-        dup = qos.zero? ? false : (dup || env.redelivered)
-        Protocol::Publish.new(
-          packet_id: packet_id,
-          payload: msg.body,
-          dup: dup,
-          qos: qos,
-          retain: retained,
-          topic: msg.routing_key
-        )
       end
 
       private def apply_policy_argument(key : String, value : JSON::Any) : Bool
@@ -886,6 +909,8 @@ module LavinMQ
           refresh_capacity
           begin
             msg_store.delete(sp)
+            # A later reuse of this id can be in a different segment.
+            msg_store.mark_delete_dirty(sp) if durable?
           rescue ex : MessageStore::Error
             # The client isn't disconnected for it. The message stays in its
             # segment, so it can come back after a restart of the broker.
@@ -1075,8 +1100,8 @@ module LavinMQ
         return if @packet_ids.resend_size.zero?
         result = @packet_ids.dropped(sp) || return
         id, qos2 = result
+        msg_store.mark_delete_dirty(sp)
         if qos2
-          msg_store.mark_delete_dirty(sp)
           send_pubrel(id)
         else
           @packet_id_log.try &.forget_qos1(id)

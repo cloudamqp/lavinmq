@@ -900,7 +900,99 @@ module MqttSpecs
       with_client_io(server) do |io|
         connect(io, client_id: "sub", clean_session: false)
         pingpong(io) # no stray PUBREL for a settled QoS 1 id
-        server.vhosts["/"].session("mqtt.sub").@packet_id_log.should_not(be_nil).publish_sent.should be_empty
+        log = server.vhosts["/"].session("mqtt.sub").@packet_id_log.should_not be_nil
+        log.publish_sent.should be_empty
+        # A persistent QoS 1 subscriber needs no separate packet id file.
+        File.exists?(log.@path).should be_false
+      end
+    end
+  end
+
+  it "keeps the QoS 1 delivery record bounded across repeated reconnects" do
+    with_server do |server|
+      offline_subscriber(server)
+      with_client_io(server) do |io|
+        connect(io, client_id: "pub")
+        publish(io, topic: "a/b", qos: 1u8, packet_id: 1u16)
+      end
+      session = server.vhosts["/"].session("mqtt.sub")
+      3.times do |i|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          msg = read_publish(io)
+          msg.packet_id.should eq 1u16
+          msg.dup?.should eq(i > 0)
+          session.@msg_store.should_not(be_nil).@acks[1u32].size.should eq 8
+          disconnect(io)
+        end
+      end
+    end
+  end
+
+  it "discards a torn final QoS 1 reservation before appending the next one" do
+    path = ""
+    with_server(clean_dir: false) do |server|
+      offline_subscriber(server)
+      with_client_io(server) do |pub|
+        connect(pub, client_id: "pub")
+        2.times { |i| publish(pub, topic: "a/b", payload: i.to_s.to_slice, qos: 1u8) }
+      end
+      with_client_io(server) do |sub|
+        connect(sub, client_id: "sub")
+        2.times { read_publish(sub) }
+        path = File.join(client_session(server, "sub").@data_dir, "acks.0000000001")
+      end
+    end
+    # Crash between the two words of the second reservation. It could
+    # not have been confirmed, so only the first one is a retry.
+    File.open(path, "r+", &.truncate(12))
+    with_server(clean_dir: false) do |server|
+      with_client_io(server) do |sub|
+        connect(sub, client_id: "sub")
+        read_publish(sub).dup?.should be_true
+        read_publish(sub).dup?.should be_false
+      end
+    end
+    with_server do |server|
+      with_client_io(server) do |sub|
+        connect(sub, client_id: "sub")
+        2.times do |i|
+          msg = read_publish(sub)
+          msg.dup?.should be_true
+          msg.packet_id.should eq i + 1
+        end
+      end
+    end
+  end
+
+  it "does not attach an orphaned delivery id to a new message at the same position" do
+    dir = ""
+    with_server(clean_dir: false) do |server|
+      offline_subscriber(server)
+      with_client_io(server) do |pub|
+        connect(pub, client_id: "pub")
+        publish(pub, topic: "a/b", qos: 1u8)
+      end
+      with_client_io(server) do |sub|
+        connect(sub, client_id: "sub")
+        read_publish(sub)
+        dir = client_session(server, "sub").@data_dir
+      end
+    end
+    # The ack file reached disk but the original message did not.
+    File.open(File.join(dir, "msgs.0000000001"), "r+", &.truncate(4))
+    with_server(clean_dir: false) do |server|
+      with_client_io(server) do |pub|
+        connect(pub, client_id: "pub")
+        publish(pub, topic: "a/b", qos: 1u8, payload: "fresh".to_slice)
+      end
+    end
+    with_server do |server|
+      with_client_io(server) do |sub|
+        connect(sub, client_id: "sub")
+        msg = read_publish(sub)
+        msg.payload.should eq "fresh".to_slice
+        msg.dup?.should be_false
       end
     end
   end

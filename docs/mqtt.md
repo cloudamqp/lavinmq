@@ -40,7 +40,9 @@ When a client publishes at QoS 2, LavinMQ reserves its packet ID, routes the mes
 
 When LavinMQ delivers at QoS 2, the packet ID stays outstanding across both round trips. The message itself is released at PUBREC, since the subscriber owns it from that point and it must never be sent again; the ID alone is held until PUBCOMP. `max_inflight_messages` therefore bounds outstanding *packet IDs* rather than outstanding messages, and a QoS 2 subscriber reaches that bound at a lower message rate than a QoS 1 one.
 
-For a durable session (`clean_session=false`), LavinMQ records incoming QoS 2 IDs and outgoing QoS 1 and 2 IDs in a replicated per-session `packet_ids.log`. It creates the file on the first write. Each mapped log counts once towards `vm.max_map_count`. After startup or disconnect, the broker retains outstanding IDs in memory and releases the mapping until the next write. Clean sessions hold this state in memory only.
+A new durable session (`clean_session=false`) records outgoing QoS 1 packet IDs in each message segment's existing acknowledgement file. A reconnect reuses the recorded ID. The broker can delete the record with its segment once all messages in the segment have been acknowledged.
+
+QoS 2 can outlive a message segment. The first incoming or outgoing QoS 2 exchange that needs persistence creates a separate `packet_ids.log` for the session. Once the file exists, it also records subsequent outgoing QoS 1 IDs. The broker can use this log when resuming after a storage error. Both kinds of file are replicated. Each mapped log counts once towards `vm.max_map_count`. After startup or disconnect, the broker retains outstanding IDs in memory and releases the separate log mapping until the next write. Clean sessions hold packet IDs in memory only.
 
 For a persistent publisher, LavinMQ first syncs the routed data. It then writes the packet ID to the log and syncs the log before sending PUBREC. Several publishes can share both syncs. If PUBREC is lost, the recorded ID survives a reboot and prevents a second delivery when the publisher retries. PUBCOMP waits for the release record. This second sync applies only to inbound QoS 2 from persistent clients.
 
@@ -120,7 +122,7 @@ LavinMQ removes empty segments from persistent sessions in the background. If cl
 
 ### Downgrading
 
-**Do not carry active persistent sessions through a downgrade to a broker without QoS 2.** An older broker ignores `packet_ids.log` and disconnects a client sending PUBREL. If the broker later upgrades with a held ID intact, it can acknowledge the client's next publish under that ID as a retry without routing it.
+**Do not carry active persistent sessions through a downgrade to a broker without QoS 2.** Older brokers cannot restore the QoS 1 IDs in segment acknowledgement files. A broker without QoS 2 ignores `packet_ids.log` and disconnects a client sending PUBREL. If the broker later upgrades with a held ID intact, it can acknowledge the client's next publish under that ID as a retry without routing it.
 
 1. Stop new publishes, drain pending deliveries and finish the handshakes. Back up the data directory and record subscriptions and retained values.
 2. Before downgrading, reset affected clients and their sessions with a clean CONNECT or delete the session queues. This discards any remaining messages and subscriptions.

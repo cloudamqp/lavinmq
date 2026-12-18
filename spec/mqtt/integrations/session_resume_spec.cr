@@ -463,12 +463,38 @@ module MqttSpecs
       LavinMQ::MQTT::SessionMessageStore.fail_next_delete = false
     end
 
+    it "pauses before delivering QoS 1 if it cannot record the id, and retries on resume" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "resumer", clean_session: false)
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
+          session = client_session(server, "resumer")
+          acks = File.join(session.@data_dir, "acks.0000000001")
+          Dir.mkdir(acks)
+          publish_from(server, "a/b", ["1"])
+          wait_for { session.state.paused? }
+          session.paused_reason.should eq "store_error"
+          expect_no_packet(io)
+          Dir.delete(acks)
+          session.resume!
+          first = read_publish(io)
+          first.payload.should eq "1".to_slice
+          File.exists?(File.join(session.@data_dir, "packet_ids.log")).should be_true
+          puback(io, first.packet_id)
+          pingpong(io)
+          disconnect(io)
+        end
+      end
+    end
+
+    # A clean session first opens the ack file at PUBACK. Durable sessions
+    # already opened it to record the outgoing id before sending the message.
     it "pauses on an ack whose ack file can't be opened, without disconnecting the client" do
       with_server do |server|
         with_client_io(server) do |io|
-          connect(io, client_id: "resumer")
+          connect(io, client_id: "resumer", clean_session: true)
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
-          session = server.vhosts["/"].session("mqtt.resumer")
+          session = client_session(server, "resumer")
           publish_from(server, "a/b", ["1"])
           first = read_publish(io)
           # As when the broker is out of file descriptors
@@ -490,9 +516,9 @@ module MqttSpecs
     it "logs one error, not one per ack, also while paused by an operator" do
       with_server do |server|
         with_client_io(server) do |io|
-          connect(io, client_id: "resumer")
+          connect(io, client_id: "resumer", clean_session: true)
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
-          session = server.vhosts["/"].session("mqtt.resumer")
+          session = client_session(server, "resumer")
           publish_from(server, "a/b", ["1", "2", "3"])
           pubs = Array.new(3) { read_publish(io) }
           session.pause!

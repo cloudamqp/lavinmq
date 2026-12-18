@@ -52,6 +52,13 @@ module LavinMQ
         @entries[id]?
       end
 
+      # A backlog on the first delivery gives us a bound for the first
+      # window. Avoid growing the hash several times per subscriber.
+      def prepare_window(size : Int) : Nil
+        return unless @last_id.zero? && @entries.empty? && size > 8
+        @entries = Hash(UInt16, Entry).new(initial_capacity: size)
+      end
+
       # Reuse the original packet id for redeliveries. Otherwise allocate a new one.
       # Returns {packet_id, reusing_packet_id}, or nil if the window is full
       # or all ids are in use.

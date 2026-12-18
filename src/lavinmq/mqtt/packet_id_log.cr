@@ -77,6 +77,10 @@ module LavinMQ
         end
       end
 
+      def created? : Bool
+        !@mfile.nil?
+      end
+
       def publish_received(id : UInt16) : Nil
         append(State::PublishReceived, id) { @awaiting_pubrel << id }
       end
