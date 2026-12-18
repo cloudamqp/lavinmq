@@ -20,6 +20,7 @@ for ((i=1; i<=NODES; i++)); do
   [[ -e /tmp/amqp$i ]] && fresh=false
   cmd="bin/lavinmq --data-dir=/tmp/amqp$i --control-unix-path=/tmp/lavinmqctl$i.sock --bind=127.$i --metrics-http-bind=127.$i --clustering --clustering-bind=127.$i --clustering-password=s3cr3t --clustering-backend=builtin; read"
   if [[ -z $TMUX ]]; then
+    # ghostty +new-tab is available from Ghostty 1.4.0
     ghostty +new-tab --title="lavinmq $i" -e bash -c "$cmd"
   elif ((i == 1)); then
     tmux new-window -n lavinmq-cluster "$cmd"
