@@ -99,7 +99,7 @@ module LavinMQ
       @ack_loops = WaitGroup.new
       # Replication protocol version to connect with. Leaders that only speak
       # version 1 don't send fsync requests, so we sync before every ack then.
-      @protocol_version = 2
+      @protocol_version = 3
       # Files this client created whose directory entry isn't fsynced yet,
       # fsynced along with the file when the leader requests it
       @created_files = Set(String).new
@@ -263,23 +263,24 @@ module LavinMQ
       private def full_sync(socket, lz4)
         reset_file_state
         full_sync_time = Time.measure do
-          bulk_time = Time.measure { sync_files(socket, lz4) }
+          marker = File.join(@data_dir, ".replica-boot")
+          bulk_time = Time.measure do
+            sync_files(socket, lz4, marker)
+            if @protocol_version >= 3
+              sync_to_disk
+              socket.write_byte(0u8)
+              socket.flush
+            end
+          end
           Log.info { "Bulk synchronised in #{bulk_time.total_seconds} seconds" }
-          rest_time = Time.measure { sync_files(socket, lz4) }
+          changed = false
+          rest_time = Time.measure { changed = sync_files(socket, lz4) }
           Log.info { "Changes since bulk synchronized in #{rest_time.total_seconds} seconds" }
           # Fsync requests only cover what's streamed after this, so make
           # everything received so far durable before acking anything
-          sync_to_disk
+          sync_to_disk if @protocol_version < 3 || changed
           @created_dirs.clear
-          # After full sync the page cache holds an ordered replica. A
-          # subsequent promotion may rely on that fact until a host reboot.
-          {% if flag?(:linux) %}
-            begin
-              File.write(File.join(@data_dir, ".replica-boot"), File.read("/proc/sys/kernel/random/boot_id"))
-            rescue ex : File::Error
-              Log.warn(exception: ex) { "Cannot record replica boot identity" }
-            end
-          {% end %}
+          FileSystem.replace(marker) { |file| file << BOOT_ID }
         end
         Log.info { "Fully synchronised in #{full_sync_time.total_seconds} seconds" }
       end
@@ -316,7 +317,7 @@ module LavinMQ
         @config.apply_tcp_keepalive(socket)
       end
 
-      private def sync_files(socket, lz4)
+      private def sync_files(socket, lz4, marker = nil)
         Log.info { "Waiting for list of files" }
         hash_size = Digest::SHA1.new.digest_size
 
@@ -336,6 +337,10 @@ module LavinMQ
         end
         Log.info { "Received list of #{remote_files.size} files" }
 
+        # Invalidate the previous join before changing files. A legacy
+        # leader may still list us in the ISR during this pass.
+        FileSystem.replace(marker) { |file| file << SYNCING } if marker
+
         # Now compare against local files, with the socket already drained.
         files_to_delete, dirs_to_delete = ls_r(@data_dir)
         requested_files = compare_files(remote_files, files_to_delete, dirs_to_delete)
@@ -346,12 +351,10 @@ module LavinMQ
         Log.info { "Deleting #{files_to_delete.size} files not on leader" } unless files_to_delete.empty?
         files_to_delete.each do |path|
           Log.debug { "File not on leader: #{path}" }
-          File.delete path
-          # It got a checksum from #hash_local_files; drop it or the checksum map
-          # accumulates dead paths.
+          # A stale file (for example a QoS 2 receipt) can change recovery.
+          # Only absence is safe. Other failures must abort this join.
+          File.delete?(path)
           @checksums.delete(relative_path(path))
-        rescue ex : File::Error
-          Log.warn(exception: ex) { "Failed to delete #{path}" }
         end
         # Clean up any local empty directory
         # Sort and reverse to cleanup longer paths first
@@ -374,6 +377,7 @@ module LavinMQ
           log_limiter.do { Log.info { "Received #{received_count}/#{requested_files.size} files" } }
         end
         Log.info { "Received all #{requested_files.size} files" } unless requested_files.empty?
+        !requested_files.empty? || !files_to_delete.empty? || !dirs_to_delete.empty?
       end
 
       # Compares the leader's files with the local ones, deleting local files
@@ -771,6 +775,7 @@ module LavinMQ
       rescue ex
         # Can't ack data that isn't durable; die fast so the leader drops us
         # from the in-sync set and stops confirming publishes on our acks.
+        Clustering.invalidate_receipts(@data_dir)
         Log.fatal(exception: ex) { "Failed to sync: #{ex.message}" }
         exit 1
       end
@@ -791,6 +796,7 @@ module LavinMQ
           sync_data_dir
         end
       rescue ex
+        Clustering.invalidate_receipts(@data_dir)
         Log.fatal(exception: ex) { "Failed to fsync: #{ex.message}" }
         exit 1
       end
@@ -817,7 +823,12 @@ module LavinMQ
       end
 
       private def authenticate(socket)
-        socket.write(@protocol_version < 2 ? Start : StartV2)
+        header = case @protocol_version
+                 when 1 then Start
+                 when 2 then StartV2
+                 else        StartV3
+                 end
+        socket.write(header)
         socket.write_bytes @password.bytesize.to_u8, IO::ByteFormat::LittleEndian
         socket.write @password.to_slice
         case byte = socket.read_byte
@@ -829,9 +840,13 @@ module LavinMQ
           header = Bytes.new(Start.size)
           header[0] = byte
           socket.read_fully(header[1..])
-          if header == Start && @protocol_version > 1
-            Log.warn { "Leader only supports replication protocol version 1, reconnecting with it" }
-            @protocol_version = 1
+          version = case header
+                    when Start   then 1
+                    when StartV2 then 2
+                    end
+          if version && version < @protocol_version
+            Log.warn { "Leader supports replication protocol version #{version}, reconnecting with it" }
+            @protocol_version = version
             raise IO::Error.new("Replication protocol version mismatch")
           end
           raise Error.new("Unsupported replication protocol: #{String.new(header).inspect}")

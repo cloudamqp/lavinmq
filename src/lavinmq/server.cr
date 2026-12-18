@@ -47,6 +47,7 @@ module LavinMQ
 
       @data_dir = @config.data_dir
       FileSystem.mkdir_p @data_dir
+      Clustering.replica_boot(@data_dir) # Refuse an interrupted full sync before modifying any files.
       Schema.verify(@data_dir, @replicator)
       @persister = Persister.new(@data_dir, @replicator)
       @users = Auth::UserStore.new(@data_dir, @replicator)

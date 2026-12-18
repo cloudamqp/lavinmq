@@ -44,8 +44,12 @@ end
 # Drives the clustering handshake + two full-sync passes (requesting no files)
 # so the follower reaches the Synced state on the leader.
 private def sync_follower(server, port, id : Int32) : TCPSocket
+  sync_follower_stream(server, port, id, LavinMQ::Clustering::Start).first
+end
+
+private def sync_follower_stream(server, port, id : Int32, header)
   io = TCPSocket.new("localhost", port)
-  io.write LavinMQ::Clustering::Start
+  io.write header
   io.write_bytes server.password.bytesize.to_u8, IO::ByteFormat::LittleEndian
   io.write server.password.to_slice
   io.read_byte # password-accepted byte
@@ -53,7 +57,7 @@ private def sync_follower(server, port, id : Int32) : TCPSocket
   io.flush
   lz4 = Compress::LZ4::Reader.new(io)
   sha1_size = Digest::SHA1.new.digest_size
-  2.times do
+  2.times do |pass|
     loop do
       len = lz4.read_bytes Int32, IO::ByteFormat::LittleEndian
       break if len.zero?
@@ -61,12 +65,166 @@ private def sync_follower(server, port, id : Int32) : TCPSocket
       lz4.skip sha1_size
     end
     io.write_bytes 0i32 # request no files
+    io.write_byte(0u8) if pass.zero? && header == LavinMQ::Clustering::StartV3
     io.flush
   end
-  io
+  {io, lz4}
+rescue ex
+  io.try &.close
+  raise ex
+end
+
+private def append_during_sync(server, path, data)
+  appended = Channel(Nil).new
+  spawn do
+    offset = File.size(path)
+    File.open(path, "a", &.print(data))
+    server.append_bytes(path, data.to_slice, offset)
+    server.wait_for_followers
+    appended.close
+  end
+  select
+  when appended.receive?
+  when timeout(2.seconds)
+    fail "Follower disk flush blocked a publish"
+  end
+end
+
+# Hold the follower's disk flushes independently of network timing.
+private class JoiningClient < ClusteringSpecHelper::TestClient
+  getter syncing = Channel(Nil).new(2)
+  getter proceed = Channel(Nil).new
+
+  private def sync_data_dir : Nil
+    @syncing.send(nil)
+    @proceed.receive?
+    super
+  end
 end
 
 describe LavinMQ::Clustering::Server do
+  it "aborts the join if a segment registered by path cannot be read" do
+    config = LavinMQ::Config.instance
+    coordinator = SpyCoordinator.new
+    coordinator.update_isr(Set{0, 7})
+    server = LavinMQ::Clustering::Server.new(config, coordinator, 0)
+    # EISDIR fails the read even as root.
+    path = File.join(config.data_dir, "msgs.0000000001")
+    Dir.mkdir_p(path)
+    server.register_file(path)
+    listener = TCPServer.new("localhost", 0)
+    spawn server.listen(listener)
+    expect_raises(IO::EOFError) do
+      sync_follower_stream(server, listener.local_address.port, 7, LavinMQ::Clustering::StartV3)
+    end
+    coordinator.last_isr.should eq Set{0}
+    server.all_followers.should be_empty
+  ensure
+    server.try &.close
+    listener.try &.close
+    Dir.delete?(path) if path
+  end
+
+  it "drops a joiner that stalls after the final transfer within the streaming ack timeout" do
+    coordinator = SpyCoordinator.new
+    server = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, coordinator, 0, ack_timeout: 100.milliseconds)
+    listener = TCPServer.new("localhost", 0)
+    spawn server.listen(listener)
+    io, stream = sync_follower_stream(server, listener.local_address.port, 7, LavinMQ::Clustering::StartV3)
+    io.read_timeout = 2.seconds
+    length = stream.read_bytes(Int32, IO::ByteFormat::LittleEndian)
+    stream.read_string(length).should eq "$."
+    stream.read_bytes(Int64, IO::ByteFormat::LittleEndian).should eq 0
+    io.read_byte.should be_nil
+    coordinator.last_isr.should eq Set{0}
+    server.all_followers.should be_empty
+  ensure
+    io.try &.close
+    server.try &.close
+    listener.try &.close
+  end
+
+  {2, 3}.each do |version|
+    it "streams writes during a v#{version} follower's disk flushes and fences them before admission" do
+      with_datadir do |dir|
+        coordinator = SpyCoordinator.new
+        config = LavinMQ::Config.instance
+        server = LavinMQ::Clustering::Server.new(config, coordinator, 0)
+        path = File.join(config.data_dir, "queued")
+        File.write(path, "a")
+        server.register_file(path)
+        listener = TCPServer.new("localhost", 0)
+        port = listener.local_address.port
+        spawn server.listen(listener)
+        follower = config.dup
+        follower.data_dir = dir
+        follower.metrics_http_port = -1
+        client = JoiningClient.new(follower, 7, server.password, proxy: false)
+        client.protocol_version = version
+        done = Channel(Nil).new
+        spawn do
+          client.follow("localhost", port)
+        ensure
+          done.close
+        end
+        copy = File.join(dir, "queued")
+        marker = File.join(dir, ".replica-boot")
+        if version == 3
+          client.syncing.receive
+          coordinator.last_isr.should eq Set{0}
+          File.read(marker).should eq LavinMQ::Clustering::SYNCING
+          append_during_sync(server, path, "b")
+          client.proceed.send(nil)
+        end
+        client.syncing.receive
+        File.read(copy).should eq(version == 3 ? "ab" : "a")
+        File.read(marker).should eq LavinMQ::Clustering::SYNCING
+        coordinator.last_isr.should eq Set{0}
+        append_during_sync(server, path, "c")
+        client.proceed.send(nil)
+
+        # The snapshot is complete. Intervening writes still need a sync.
+        client.syncing.receive
+        File.read(copy).should eq(version == 3 ? "abc" : "ac")
+        File.read(marker).should eq LavinMQ::Clustering::BOOT_ID
+        coordinator.last_isr.should eq Set{0}
+        client.proceed.send(nil)
+        wait_for { coordinator.last_isr == Set{0, 7} }
+        append_during_sync(server, path, "d")
+        File.read(copy).should eq(version == 3 ? "abcd" : "acd")
+      ensure
+        client.try &.proceed.close
+        client.try &.close
+        done.try &.receive?
+        server.try &.close
+        listener.try &.close
+      end
+    end
+  end
+
+  it "waits for the follower to finish full sync before admitting it to the ISR" do
+    coordinator = SpyCoordinator.new
+    coordinator.update_isr(Set{0, 7}) # a caught-up disconnect can leave the old id listed
+    server = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, coordinator, 0)
+    listener = TCPServer.new("localhost", 0)
+    spawn server.listen(listener)
+    io, stream = sync_follower_stream(server, listener.local_address.port, 7, LavinMQ::Clustering::StartV2)
+    io.read_timeout = 2.seconds
+    # The first stream record can only be acknowledged after the follower
+    # has completed both passes, synced its data and stamped its local marker.
+    length = stream.read_bytes(Int32, IO::ByteFormat::LittleEndian)
+    stream.read_string(length).should eq "$."
+    stream.read_bytes(Int64, IO::ByteFormat::LittleEndian).should eq 0
+    coordinator.last_isr.try(&.includes?(7)).should_not be_true
+    io.write_bytes (length + 12).to_i64, IO::ByteFormat::LittleEndian
+    io.flush
+    wait_for { coordinator.last_isr.try &.includes?(7) }
+  ensure
+    io.try &.close
+    server.try &.close
+    listener.try &.close
+  end
+
   describe "ISR maintenance on follower disconnect" do
     it "removes a follower that was behind from the ISR immediately, before the next write" do
       data_dir = LavinMQ::Config.instance.data_dir

@@ -14,16 +14,10 @@ require "sync/shared"
 
 module LavinMQ
   module Clustering
-    # When a follower connects:
-    # It sends a static header (wrong header disconnects the client)
-    # It sends its password (servers closes the connection if the password is wrong)
-    # Server sends a list of files in its data directory and the sha1 hash of those files
-    # Client requests files that is missing or has mismatching checksums of
-    # In the meantime the server queues up changes (all publishes/consumes are paused)
-    # When client doesn't request more files starts to stream changes
-    # Server sends "appends", which include the file path and the bytes to be appended
-    # It also sends which files should be deleted or has been rewritten (such as json files)
-    # The follower sends back/acknowledges how many bytes it has received
+    # After negotiation and authentication the follower requests missing
+    # or changed files by checksum. The bulk pass runs alongside writes.
+    # At the final cut the follower starts receiving changes. Only after
+    # persisting both the snapshot and those changes can it join the ISR.
     class Server
       include FileIndex
       include Replicator
@@ -52,7 +46,11 @@ module LavinMQ
         @config = config
         @data_dir = @config.data_dir
         @password = password
-        @file_index = Sync::Shared.new({Hash(String, MFile?).new, Checksums.new(@data_dir)}, :unchecked)
+        # Recovery can replace files before listen. Restore the cache before
+        # those writes so their invalidations survive into the first sync.
+        checksums = Checksums.new(@data_dir)
+        checksums.restore
+        @file_index = Sync::Shared.new({Hash(String, MFile?).new, checksums}, :unchecked)
       end
 
       def inspect(io : IO)
@@ -69,8 +67,8 @@ module LavinMQ
       def register_file(path : String)
         path = strip_datadir path
         @file_index.lock do |files, checksums|
+          checksums.delete(path) if files.has_key?(path)
           files[path] = nil
-          checksums.delete(path)
         end
       end
 
@@ -81,8 +79,8 @@ module LavinMQ
       def register_file(mfile : MFile)
         path = strip_datadir mfile.path
         @file_index.lock do |files, checksums|
+          checksums.delete(path) if files.has_key?(path)
           files[path] = mfile
-          checksums.delete(path)
         end
       end
 
@@ -317,7 +315,7 @@ module LavinMQ
 
       def syncing_followers : Array(Follower)
         @lock.synchronize do
-          @followers.select(&.syncing?) # select returns new array => thread safe
+          @followers.reject(&.synced?)
         end
       end
 
@@ -335,8 +333,6 @@ module LavinMQ
 
       def listen(server : TCPServer)
         server.listen
-        # called before accepting followers, no lock needed
-        @file_index.lock { |_files, checksums| checksums.restore }
         Log.info { "Listening on #{server.local_address}" }
         @listeners << server
 
@@ -382,6 +378,9 @@ module LavinMQ
         # better with one fully synced than 2 partially synced followers
         # @sync_lock is always acquired before @lock to avoid deadlock
         @sync_lock.synchronize do
+          # A previously caught-up disconnect can leave this id in the
+          # ISR. Remove it before the first file list authorizes changes.
+          @lock.synchronize { update_isr } if follower.protocol_version >= 2
           follower.full_sync # sync the bulk
           @lock.synchronize do
             # Capture the per-file cut BEFORE the last sync and cap the sync to
@@ -391,10 +390,23 @@ module LavinMQ
             # stream instead of being duplicated — wholly, or just the record's
             # tail if the cut landed mid-record (Follower#already_synced).
             cut = snapshot_sizes
-            follower.full_sync(cut) # sync the last, capped at the cut
+            follower.full_sync(cut, @ack_timeout)
             follower.capture_synced_baseline(cut)
-            follower.mark_synced! # Change state to Synced
-            update_isr
+            if follower.protocol_version == 1
+              follower.mark_synced!
+              update_isr
+            end
+          end
+          if follower.protocol_version >= 2
+            follower.await_snapshot(@ack_timeout)
+            @lock.synchronize do
+              # A failed dispatch or a replacement connection may have
+              # removed this follower while its disk flush was pending.
+              raise IO::EOFError.new unless @followers.includes?(follower)
+              follower.finish_catch_up(@ack_timeout)
+              follower.mark_synced!
+              update_isr
+            end
           end
         end
         # Wait for follower to disconnect or be closed

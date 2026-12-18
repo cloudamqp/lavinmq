@@ -101,7 +101,8 @@ module ClusteringSpecHelper
   def simulate_leader(io : IO, leader_files : Hash(String, String), rounds = 1)
     lz4 = Compress::LZ4::Writer.new(io, Compress::LZ4::CompressOptions.new(auto_flush: true, block_mode_linked: true))
     all_requested = Array(String).new
-    rounds.times do
+    rounds.times do |round|
+      io.read_byte.should eq 0u8 if round > 0
       leader_files.each do |filename, content|
         hash = Digest::SHA1.digest(content)
         lz4.write_bytes filename.bytesize, IO::ByteFormat::LittleEndian

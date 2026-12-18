@@ -690,6 +690,19 @@ describe LavinMQ::Clustering::Client, tags: %w[etcd slow] do
       end
     end
 
+    it "releases leadership if a legacy leader left an incomplete replica in the ISR" do
+      with_leader_and_candidate("lease-incomplete") do |leader, candidate, etcd|
+        etcd.put("lavinmq/isr", "#{leader.id.to_s(36)},#{candidate.id.to_s(36)}")
+        marker = File.join(candidate.@config.data_dir, ".replica-boot")
+        File.write(marker, LavinMQ::Clustering::SYNCING)
+        leader.stop
+        exit_code(candidate, within: 3.seconds).should eq 3
+        etcd.get("lavinmq/leader/#{candidate.id.to_s(16)}").should be_nil
+        File.read(marker).should eq LavinMQ::Clustering::SYNCING
+        candidate.leader_lost_hook_ran?.should be_false
+      end
+    end
+
     it "exits once when it steps down for not being in the ISR" do
       with_leader_and_candidate("lease-isr") do |leader, candidate, etcd|
         etcd.put("lavinmq/isr", leader.id.to_s(36))

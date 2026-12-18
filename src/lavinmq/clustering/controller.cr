@@ -74,6 +74,7 @@ class LavinMQ::Clustering::Controller
       lease_released.wait
       return
     end
+    ensure_replica_complete!
     @announced_leader.set(true)
     execute_shell_command(@config.clustering_on_leader_elected, "leader_elected")
     yield
@@ -107,7 +108,7 @@ class LavinMQ::Clustering::Controller
   enum Stopping
     None
     Stop         # #stop
-    SteppingDown # #ensure_in_isr!
+    SteppingDown # #step_down!
   end
 
   @stopping = Atomic(Stopping).new(Stopping::None)
@@ -207,6 +208,20 @@ class LavinMQ::Clustering::Controller
     return if isr.nil? # no ISR recorded yet (fresh cluster)
     return if isr.includes?(@id)
     Log.fatal { "Won the leader election but is not in the in-sync replica set (ISR: #{isr.to_a}), stepping down" }
+    step_down!
+  end
+
+  # A legacy leader can leave a stale ISR entry during full sync. Check
+  # the marker after the follower has stopped changing files, before
+  # announcing leadership or publishing a new ISR.
+  private def ensure_replica_complete! : Nil
+    LavinMQ::Clustering.replica_boot(@config.data_dir)
+  rescue ex : IO::Error
+    Log.fatal(exception: ex) { "Cannot verify a complete replica, stepping down" }
+    step_down!
+  end
+
+  private def step_down! : NoReturn
     # Release the lease explicitly: the election key is bound to it, so this
     # revokes the just-won leadership at once instead of leaving the cluster
     # leaderless until the lease TTL expires.

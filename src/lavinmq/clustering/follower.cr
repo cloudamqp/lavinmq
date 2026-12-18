@@ -9,6 +9,7 @@ module LavinMQ
     class Follower
       enum State
         Syncing
+        CatchingUp # receiving changes, still excluded from confirms and elections
         Synced
       end
       Log = LavinMQ::Log.for "clustering.follower"
@@ -19,13 +20,9 @@ module LavinMQ
       # still-connected follower can't stall publish confirms indefinitely.
       ACK_TIMEOUT = 3.seconds
 
-      # Write timeout used during full_sync. A syncing follower isn't in the ISR
-      # yet, so its slowness can't stall publish confirms, and the bulk transfer
-      # legitimately blocks the leader's writes while the follower persists the
-      # files it receives. The aggressive ACK_TIMEOUT is for the steady-state
-      # streaming phase; using it during full_sync wrongly drops a merely-slow
-      # follower. Still bounded so a genuinely wedged follower can't hold the
-      # sync lock forever.
+      # Full transfers can legitimately block on disk for much longer
+      # than streaming acks. Wait for the snapshot flush outside the
+      # replication lock, including the combined flush on version 2.
       SYNC_WRITE_TIMEOUT = 60.seconds
 
       @acked_bytes = Atomic(Int64).new(0)
@@ -73,12 +70,62 @@ module LavinMQ
       # `caps` (last sync of a joining follower) limits each file to the byte
       # count recorded as that follower's synced baseline, so the snapshot and
       # the baseline agree and in-flight writes aren't duplicated.
-      def full_sync(caps : Hash(String, Int64)? = nil) : Nil
+      def full_sync(caps : Hash(String, Int64)? = nil, ack_timeout : Time::Span = ACK_TIMEOUT) : Nil
         # Relax the write timeout for the bulk transfer; ack_loop restores the
         # tight ACK_TIMEOUT when the follower enters the streaming phase.
         @socket.write_timeout = SYNC_WRITE_TIMEOUT
         send_file_list(caps: caps)
         send_requested_files(caps: caps)
+        if caps && @protocol_version >= 2
+          # Flush the last file and the fence together to avoid a delayed
+          # TCP ACK. Stream changes from this cut while the follower syncs.
+          send_fence(".")
+          @socket.write_timeout = ack_timeout
+          @state = State::CatchingUp
+        else
+          @lz4.flush
+          if @protocol_version >= 3
+            @socket.read_timeout = SYNC_WRITE_TIMEOUT
+            raise IO::Error.new("Missing bulk sync acknowledgement") unless @socket.read_byte == 0
+          end
+        end
+      end
+
+      # The first stream record can only be acknowledged after the
+      # snapshot and boot marker are durable. A v2 follower still has to
+      # flush the bulk transfer here. No replication lock while waiting.
+      def await_snapshot(ack_timeout : Time::Span) : Nil
+        await_bytes(fsync_record_size("."), @protocol_version >= 3 ? ack_timeout : SYNC_WRITE_TIMEOUT)
+      end
+
+      # Under the replication lock. Any intervening changes missed the
+      # normal fsync requests, which only go to admitted followers. Cover
+      # them even if the first ack also included some streamed bytes.
+      def finish_catch_up(ack_timeout : Time::Span) : Nil
+        return if sent_bytes == fsync_record_size(".")
+        send_fence("")
+        await_bytes(sent_bytes, ack_timeout)
+      end
+
+      private def send_fence(path : String) : Nil
+        request_fsync({path})
+        @write_lock.synchronize do
+          write_pending_fsyncs
+          @lz4.flush
+        end
+      end
+
+      private def await_bytes(target : Int64, timeout : Time::Span) : Nil
+        deadline = Time.instant + timeout
+        while acked_bytes < target
+          # A series of partial acks must not keep the lock indefinitely.
+          remaining = deadline - Time.instant
+          raise IO::TimeoutError.new("Full sync acknowledgement timed out") unless remaining.positive?
+          @socket.read_timeout = remaining
+          acked = @socket.read_bytes(Int64, IO::ByteFormat::LittleEndian)
+          raise IO::Error.new("Invalid full sync acknowledgement") unless 0 < acked <= lag_in_bytes
+          @acked_bytes.add(acked)
+        end
       end
 
       def ack_loop(ack_timeout : Time::Span = ACK_TIMEOUT, fallback_flush_interval : Time::Span = 100.milliseconds)
@@ -197,10 +244,11 @@ module LavinMQ
         slice = buf.to_slice
         @socket.read_fully(slice)
         case slice
+        when StartV3 then @protocol_version = 3
         when StartV2 then @protocol_version = 2
         when Start   then @protocol_version = 1
         else
-          @socket.write(StartV2)
+          @socket.write(StartV3)
           raise InvalidStartHeaderError.new(slice)
         end
       end
@@ -264,7 +312,6 @@ module LavinMQ
           Fiber.yield
         end
         Log.info { "Uploaded all #{requested_files.size} files" } unless requested_files.empty?
-        @lz4.flush
       end
 
       # When `caps` is set, a file missing from it is capped at 0 (sent empty,

@@ -1125,6 +1125,40 @@ module ClientSyncSpec
         end
       end
 
+      it "refuses to serve a partial second sync even with a prior same-boot marker" do
+        with_datadir do |data_dir|
+          client = make_client(data_dir)
+          # An earlier complete sync in this boot.
+          initial, first_peer = UNIXSocket.pair
+          spawn { simulate_leader(initial, {"sub/msgs" => "payload"}, rounds: 2) }
+          client.full_sync_public(first_peer, Compress::LZ4::Reader.new(first_peer))
+          initial.close
+          first_peer.close
+          io, peer = UNIXSocket.pair
+          spawn do
+            # The receipt is already here but the remaining sync is cut.
+            simulate_leader(io, {"pub/qos2" => "receipt"})
+          ensure
+            io.close
+          end
+          expect_raises(IO::Error) do
+            client.full_sync_public(peer, Compress::LZ4::Reader.new(peer))
+          end
+          LavinMQ::Clustering.invalidate_receipts(data_dir)
+          File.read(File.join(data_dir, "pub/qos2")).should eq "receipt"
+          File.exists?(File.join(data_dir, "sub/msgs")).should be_false
+          config = LavinMQ::Config.instance.dup
+          config.data_dir = data_dir
+          expect_raises(IO::Error, /incomplete replica/) do
+            LavinMQ::Server.new(config).close
+          end
+        ensure
+          peer.try &.close
+          io.try &.close
+          client.try &.close
+        end
+      end
+
       it "doesn't fsync the directories a full sync created" do
         with_datadir do |data_dir|
           client = make_client(data_dir)
@@ -1277,21 +1311,26 @@ module ClientSyncSpec
         end
       end
 
-      it "falls back to protocol version 1 when the leader rejects version 2" do
-        with_datadir do |data_dir|
-          client = make_client(data_dir)
-          client_socket, leader_io = UNIXSocket.pair
-          spawn(name: "version 1 leader") do
-            header = Bytes.new(8)
-            leader_io.read_fully(header)
-            header.should eq LavinMQ::Clustering::StartV2
-            leader_io.write LavinMQ::Clustering::Start
+      { {3, 2}, {3, 1}, {2, 1} }.each do |current, supported|
+        it "falls back to protocol version #{supported} when the leader rejects version #{current}" do
+          with_datadir do |data_dir|
+            client = make_client(data_dir)
+            client.protocol_version = current
+            client_socket, leader_io = UNIXSocket.pair
+            headers = {LavinMQ::Clustering::Start, LavinMQ::Clustering::StartV2, LavinMQ::Clustering::StartV3}
+            spawn do
+              header = Bytes.new(8)
+              leader_io.read_fully(header)
+              header.should eq headers[current - 1]
+              leader_io.write headers[supported - 1]
+            end
+            expect_raises(IO::Error, /version mismatch/) { client.authenticate_public(client_socket) }
+            client.protocol_version.should eq supported
+          ensure
+            client_socket.try &.close
+            leader_io.try &.close
+            client.try &.close
           end
-          expect_raises(IO::Error, /version mismatch/) do
-            client.authenticate_public(client_socket)
-          end
-          client.protocol_version.should eq 1
-          client_socket.close
         end
       end
 

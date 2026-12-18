@@ -28,11 +28,15 @@ See [Configuration](configuration.md) for all clustering options.
 
 ### Bulk Sync
 
-When a follower first connects (or has fallen too far behind), it performs a bulk sync:
+When a follower connects, it compares local files with the leader's checksums and requests missing or changed files. The leader continues accepting writes. With replication protocol version 3 the follower flushes this bulk transfer to disk before the leader starts the final comparison.
 
-1. The leader sends a file index with checksums of all data files
-2. The follower requests files that are missing or have mismatching checksums
-3. While syncing, the leader queues changes
+The leader holds the replication lock for a final comparison and transfer of files changed during the bulk pass. It then streams new writes while the follower flushes the snapshot. The joining follower stays outside the in-sync replica set (ISR) during this wait. Version 3 allows three seconds for the snapshot acknowledgment. Version 2 flushes both passes together and allows 60 seconds.
+
+If writes arrived during the snapshot flush, the leader requires the follower to synchronize those changes before admission. This last step holds the replication lock and allows three seconds for the acknowledgment. A timeout aborts the join. The follower can retry automatically. The comparison, transfer, socket backpressure and coordinator update can also delay unrelated publishes and confirms.
+
+An updated leader using protocol version 2 or later removes any previous ISR entry before the follower changes its files. An updated follower marks the local copy incomplete until it has applied the snapshot, removed obsolete files and synchronized the data. A failed file removal aborts the join. Protocol version 1 lacks the admission check.
+
+During a rolling upgrade, an older leader can still list an incomplete replica in the ISR. An updated follower elected with an incomplete copy releases leadership before serving clients. Another complete ISR member can take over. If none is available, restore the previous leader or another complete replica so the interrupted sync can finish. Keep the incomplete marker intact.
 
 ### Incremental Replication
 
@@ -46,9 +50,9 @@ Data is compressed with LZ4 during replication.
 
 ### Replication Durability
 
-For AMQP publisher confirms and MQTT QoS 1 PUBACKs, the leader requests synchronization of the affected files before waiting for acknowledgments from every in-sync follower. A follower synchronizes the requested files before acknowledging past that point in the replication stream. If a follower leaves the ISR during the wait, the leader commits that membership change before confirming to the publisher, so a node that missed the confirmed data cannot be promoted.
+For AMQP publisher confirms, MQTT QoS 1 PUBACKs and [MQTT QoS 2 persistence](mqtt-qos2.md), the leader requests synchronization of the affected files before waiting for acknowledgments from every in-sync follower. A follower synchronizes the requested files before acknowledging past that point in the replication stream. If a follower leaves the ISR during the wait, the leader commits that membership change before confirming to the publisher, so a node that missed the confirmed data cannot be promoted.
 
-Replication protocol version 2 carries these synchronization requests, allowing followers to sync only the requested files instead of flushing the whole filesystem before every acknowledgment. A whole-filesystem sync is requested for transaction commits, and a follower also falls back to it when the number of requested files exceeds its own `syncfs_threshold` setting in `[main]` (default `64`).
+Replication protocol versions 2 and 3 carry these synchronization requests, allowing followers to sync only the requested files instead of flushing the whole filesystem before every acknowledgment. A whole-filesystem sync is requested for transaction commits, and a follower also falls back to it when the number of requested files exceeds its own `syncfs_threshold` setting in `[main]` (default `64`).
 
 Version 1 peers remain compatible. Version 1 connections use the previous behavior: the follower syncs the whole filesystem before each acknowledgment. The protocol version is negotiated automatically.
 

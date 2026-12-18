@@ -30,6 +30,26 @@ end
 
 describe LavinMQ::Clustering::Server do
   describe "#files_with_hash" do
+    it "does not resurrect a stale hash after a same-size journal rewrite before listen" do
+      dir = LavinMQ::Config.instance.data_dir
+      Dir.mkdir_p(dir)
+      path = File.join(dir, "qos2")
+      cache = File.join(dir, "checksums.sha1")
+      File.write(cache, "#{Digest::SHA1.hexdigest("old")} 3 *qos2\n")
+      server = LavinMQ::Clustering::Server.new(LavinMQ::Config.instance, NullCoordinator.new, 0)
+      File.write(path, "new")
+      server.replace_file(path)
+      listener = TCPServer.new("localhost", 0)
+      spawn server.listen(listener)
+      wait_for { File.size(cache).zero? }
+      hashes = [] of Bytes
+      server.files_with_hash { |_path, hash| hashes << hash }
+      hashes.should eq [Digest::SHA1.digest("new")]
+    ensure
+      server.try &.close
+      listener.try &.close
+    end
+
     describe "for MFile" do
       it "should hash only the real (data) size, not the sparse capacity" do
         data_dir = LavinMQ::Config.instance.data_dir
@@ -139,7 +159,7 @@ describe LavinMQ::Clustering::Server do
         server.register_file(path)
         tcp_server = TCPServer.new("localhost", 0)
         spawn { server.listen(tcp_server) }
-        # restore (run by listen) truncates the file once it's loaded
+        # restore truncates the file once it's loaded
         wait_for { File.size(checksums_path) == 0 }
 
         # The sizeless entry is a miss: recomputed, not served stale.
