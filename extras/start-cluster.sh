@@ -3,13 +3,14 @@ set -e
 
 if [[ "$1" == "-h" || "$1" == "--help" ]]; then
   echo "Usage: $0 [NODES]"
-  echo "Start a LavinMQ cluster of NODES nodes (default: 3), in tmux panes or Ghostty tabs"
+  echo "Start a LavinMQ cluster of NODES nodes (default: 3), in tmux panes or Ghostty tabs (Ghostty 1.4.0+ on Linux)"
   echo "Control sockets: /tmp/lavinmqctl1.sock, /tmp/lavinmqctl2.sock, ..."
   exit 0
 fi
 
-if [[ -z $TMUX && $TERM_PROGRAM != ghostty ]]; then
-  echo "Run this inside tmux or Ghostty" >&2
+# ghostty +new-tab is only in the Linux/FreeBSD app, from Ghostty 1.4.0
+if [[ -z $TMUX && ($TERM_PROGRAM != ghostty || $OSTYPE == darwin*) ]]; then
+  echo "Run this inside tmux, or Ghostty 1.4.0+ on Linux" >&2
   exit 1
 fi
 
@@ -20,7 +21,6 @@ for ((i=1; i<=NODES; i++)); do
   [[ -e /tmp/amqp$i ]] && fresh=false
   cmd="bin/lavinmq --data-dir=/tmp/amqp$i --control-unix-path=/tmp/lavinmqctl$i.sock --bind=127.$i --metrics-http-bind=127.$i --clustering --clustering-bind=127.$i --clustering-password=s3cr3t --clustering-backend=builtin; read"
   if [[ -z $TMUX ]]; then
-    # ghostty +new-tab is available from Ghostty 1.4.0
     ghostty +new-tab --title="lavinmq $i" -e bash -c "$cmd"
   elif ((i == 1)); then
     tmux new-window -n lavinmq-cluster "$cmd"
