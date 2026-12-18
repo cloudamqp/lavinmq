@@ -215,6 +215,10 @@ module LavinMQ
         rescue ex : IO::Error | OpenSSL::SSL::Error
           @log.debug(exception: ex) { "Lost connection, while reading (#{ex.inspect})" } unless closed?
           break
+        rescue ex : Clustering::Coordinator::StaleLeadership
+          @log.debug { ex.message }
+          send_connection_close(nil, ConnectionReplyCode::CONNECTION_FORCED, "Not the leader anymore")
+          break
         rescue ex : Exception
           @log.error(exception: ex) { "Unexpected error, while reading: #{ex.message}" }
           send_internal_error(ex.message)
