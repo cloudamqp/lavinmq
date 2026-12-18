@@ -399,6 +399,21 @@ describe Raft::Node do
     end
   end
 
+  it "refuses a follower's command while another membership change is pending, as the API does" do
+    # Long enough for the leader to keep its lease while a voter is down
+    with_raft_cluster(election_timeout: 1.second) do |c|
+      leader = c.wait_for_leader
+      asking, down = c.nodes.keys.reject { |a| c.nodes[a] == leader }
+      asking_id = c.nodes[asking].status.should_not(be_nil).id
+      c.stop(down)
+      # Needs the stopped voter to commit, so it stays pending
+      spawn leader.remove_member(asking_id)
+      wait_for { leader.membership.try { |m| !m.includes?(asking_id) } }
+      answer = c.nodes[asking].ask_leader(Raft::Action::Remove, down, 5.seconds)
+      answer.should eq Raft::JoinResponse.new(:refused, "Another membership change is pending")
+    end
+  end
+
   it "asks the leader to hand over leadership for a follower, to the target it names or any" do
     with_raft_cluster do |c|
       requested = Channel(String?).new(4)

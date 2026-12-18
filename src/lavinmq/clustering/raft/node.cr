@@ -345,9 +345,10 @@ module LavinMQ::Clustering::Raft
         # retries until its own timeout
         return JoinResponse.new(:retry, "#{@address} knows no leader")
       end
-      committed = @core_lock.synchronize { @core.committed_membership }
-      return JoinResponse.new(:retry) unless committed && committed == view.membership
+      committed = @core_lock.synchronize { @core.committed_membership } || return JoinResponse.new(:retry)
+      # As in the API, a command doesn't wait for a pending change to commit
       return handle_command(view, committed, id, address, action, target) unless action.joins?
+      return JoinResponse.new(:retry) unless committed == view.membership
       if committed.includes?(id)
         return JoinResponse.new(:refused, "Node id already in use at another address") unless committed.addresses[id] == address
         return JoinResponse.new(:done) unless action.promote? && committed.learner?(id)
@@ -371,7 +372,9 @@ module LavinMQ::Clustering::Raft
         case error = remove_member(member)
         in nil
           JoinResponse.new(:done)
-        in MembershipError::NotLeader, MembershipError::NotServing, MembershipError::Pending
+        in MembershipError::NotLeader, MembershipError::NotServing
+          # Leadership is changing, ask the next leader. The API refuses a
+          # pending change instead of waiting for it, and so does this.
           JoinResponse.new(:retry, error.message)
         in MembershipError
           JoinResponse.new(:refused, error.message)
