@@ -248,7 +248,12 @@ module LavinMQ::Clustering::Raft
           raise IO::Error.new("Frame too large (#{len} bytes)") if len > Codec::MAX_FRAME
           buf = Bytes.new(len)
           socket.read_fully(buf)
-          @handler.call Codec.decode(buf)
+          msg = Codec.decode(buf)
+          # A member can't speak for another: votes and acks count per id
+          unless msg.from == id
+            raise AuthError.new("#{address} (#{id.to_s(36)}) sent a message from #{msg.from.to_s(36)}")
+          end
+          @handler.call msg
         end
       ensure
         release(id, address)

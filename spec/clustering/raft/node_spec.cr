@@ -459,6 +459,26 @@ describe Raft::TCPTransport do
     peer.try &.close
   end
 
+  it "disconnects a peer that sends messages from another clustering id than it authenticated with" do
+    server = TCPServer.new("127.0.0.1", 0)
+    addr = "127.0.0.1:#{server.local_address.port}"
+    events = Channel(Raft::TransportEvent).new(16)
+    peer = Raft::TCPTransport.new("secret", 1, addr, ->(e : Raft::TransportEvent) { events.send e })
+    spawn peer.listen(server)
+    client = Raft::TCPTransport.new("secret", 2, "client:1", ->(_e : Raft::TransportEvent) { }).tap &.update_peers([addr])
+    events.receive.should eq Raft::Connected.new(2, "client:1")
+    client.send(addr, Raft::AppendResponse.new(3, 7, true, 9)) # as if from node 3
+    select
+    when event = events.receive
+      event.should eq Raft::Disconnected.new(2, "client:1")
+    when timeout(3.seconds)
+      fail "the peer kept the connection"
+    end
+  ensure
+    client.try &.close
+    peer.try &.close
+  end
+
   # Something at a peer's address that doesn't know the password, e.g. after
   # the peer went down, mustn't be taken for it
   it "refuses a peer that accepts it without knowing the password" do
