@@ -2,6 +2,7 @@ require "./config"
 require "./logger"
 require "./mfile"
 require "./filesystem"
+require "./file_sync"
 require "./clustering/replication/replicator"
 require "./clustering/replication/follower"
 require "./clustering/coordinator"
@@ -12,12 +13,12 @@ module LavinMQ
   # Makes confirmed publishes durable before they are confirmed. A single
   # Persister is created per Server and shared between all VHosts.
   #
-  # Only the files a confirm depends on are synced (msync of the segments
-  # written by confirmed publishes, plus the directories of newly created
-  # files), not the whole filesystem: a syncfs would also flush every ack
-  # file that consumers append to, writing the same pages again and again.
+  # Only the files a confirm depends on are synced (the segments written by
+  # confirmed publishes, plus the directories of newly created files), not
+  # the whole filesystem: a syncfs would also flush every ack file that
+  # consumers append to, writing the same pages again and again.
   # When many files are dirty, or a transaction is committed (which must also
-  # persist its acks), one syncfs is cheaper and simpler than many msyncs.
+  # persist its acks), one syncfs is used instead.
   #
   # It also unlinks the segments that the message stores have emptied, after
   # a drain (see #unlink_after_sync): the broker moves messages between
@@ -33,6 +34,9 @@ module LavinMQ
     module ConfirmTarget
       abstract def enqueue_confirm_ack(msgid : UInt64) : Nil
     end
+
+    # Paths a batch collects at most, see Batch#add_path
+    MAX_PENDING_PATHS = 4096
 
     private class Batch
       # Confirm acks, by target, accumulated since the last drain. The
@@ -59,13 +63,13 @@ module LavinMQ
         !unlinks.empty? || !unlink_waiters.empty?
       end
 
-      # Past the syncfs threshold a drain syncs the whole filesystem and
-      # doesn't look at the paths, so they stop being collected there, which
-      # bounds them on a server that rarely confirms
+      # Bounds the paths on a server that rarely confirms. The drain applies
+      # the syncfs threshold.
       def add_path(path : String) : Nil
-        if paths.size < Config.instance.syncfs_threshold || paths.includes?(path)
+        return if @syncfs
+        if paths.size < MAX_PENDING_PATHS
           paths.add(path)
-        else
+        elsif !paths.includes?(path)
           @syncfs = true
         end
       end
@@ -108,7 +112,11 @@ module LavinMQ
     # every file marked before the acks it confirms
     @pending = Sync::Exclusive(Batch).new(Batch.new, :unchecked)
 
+    # Whether the data dir's disk reports write through, read once
+    @write_through = false
+
     def initialize(@data_dir : String, @replicator : Clustering::Replication::Replicator? = nil)
+      @write_through = FileSync.write_through?(data_dir)
       @data_dir_fd = LibC.open(data_dir.check_no_null_byte, LibC::O_RDONLY)
       raise IO::Error.from_errno("Failed to open #{data_dir}") if @data_dir_fd < 0
       # Run on a dedicated thread so the blocking syscalls only stall this
@@ -320,6 +328,10 @@ module LavinMQ
       LibC.close(@data_dir_fd) if @data_dir_fd >= 0
     end
 
+    private def syncfs_threshold : Int32
+      FileSync.syncfs_threshold(Config.instance, @write_through)
+    end
+
     private def drain : Nil
       batch = nil
       @pending.replace do |current|
@@ -343,7 +355,7 @@ module LavinMQ
       batch.files.each { |f| dirs << File.dirname(f.path) if f.take_created! }
       syncfs = batch.syncfs? || !batch.waiters.empty? ||
                (@unmarked_writes && batch.after_sync?) ||
-               batch.files.size + batch.paths.size + dirs.size > Config.instance.syncfs_threshold
+               batch.files.size + batch.paths.size + dirs.size > syncfs_threshold
       paths = batch.files.map(&.path).concat(batch.paths).concat(dirs) unless syncfs
       if replicator
         # Requested before our own sync so the followers persist and ack
@@ -361,7 +373,9 @@ module LavinMQ
       begin
         if Config.instance.sync?
           if paths
-            syncfs = fsync_paths(batch.files, batch.paths, dirs)
+            # Own thread, so it may block. Out of descriptors, the data dir fd
+            # syncs instead.
+            syncfs = FileSync.sync(paths) { syncfs_data_dir }
           else
             syncfs_data_dir
           end
@@ -422,29 +436,6 @@ module LavinMQ
         unlinked(File.dirname(unlink.segment.path))
       end
       batch.unlink_waiters.each &.close
-    end
-
-    # Returns whether it fell back to syncing the whole filesystem
-    private def fsync_paths(files, paths, dirs) : Bool
-      files.each &.fsync
-      paths.each do |path|
-        File.open(path, &.fsync)
-      rescue File::NotFoundError
-      end
-      dirs.each do |dir|
-        File.open(dir, &.fsync)
-      rescue File::NotFoundError
-      end
-      false
-    rescue ex : IO::Error | RuntimeError
-      raise ex unless FileSystem.out_of_file_descriptors?(ex)
-      # Opening a path to fsync it needs a free descriptor, and so does the
-      # event loop the first open on this thread creates. The data dir fd is
-      # already open, so sync everything through it rather than exit: out of
-      # descriptors is a condition the broker is supposed to ride out.
-      Log.warn { "Out of file descriptors, syncing the whole data dir instead: #{ex.message}" }
-      syncfs_data_dir
-      true
     end
 
     private def syncfs_data_dir : Nil

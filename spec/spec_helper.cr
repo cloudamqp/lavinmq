@@ -36,6 +36,8 @@ def init_config(config = LavinMQ::Config.instance)
   config.data_dir = LavinMQ::Config.instance.data_dir
   config.segment_size = 512 * 1024
   config.consumer_timeout_loop_interval = 1
+  # Unset, it depends on the disk the specs run on
+  config.syncfs_threshold = 64
   config
 end
 

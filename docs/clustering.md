@@ -97,7 +97,7 @@ A follower joins the in-sync replica set (ISR) once it catches up. A caught-up f
 
 Before sending an AMQP publisher confirm or MQTT QoS 1 PUBACK, the leader waits for every in-sync follower to synchronize the affected files and acknowledge the write. If a follower drops out, the leader must commit its removal from the ISR before confirming.
 
-Transaction commits require a whole-filesystem sync. Followers also use one when the file count exceeds their `[main]` setting `syncfs_threshold` (default `64`).
+Transaction commits require a whole-filesystem sync. Followers also use one when the file count exceeds their `[main]` setting `syncfs_threshold`, which by default depends on the data directory's disk (see [Publisher confirms](publisher-confirms.md)). A follower that syncs each file acknowledges a backlog of requests in batches of about 256 paths, so after a stall it catches up in steps instead of one long sync.
 
 Each node controls its own disk synchronization. Setting `sync = false` in `[main]` or passing `--no-sync` means that node's acknowledgments no longer guarantee disk durability. See [Publisher confirms](publisher-confirms.md#durability-and-synchronization).
 
