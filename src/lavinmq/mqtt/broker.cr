@@ -191,28 +191,20 @@ module LavinMQ
           raise TopicTooLong.new("topic is #{packet.topic.bytesize} bytes, max #{MAX_TOPIC_BYTESIZE}")
         end
         return false unless @vhost.flow?
+        # Take the snapshot under the same lock as retained replay so a new
+        # subscriber gets the update either live or on replay. Deliver unlocked.
         if packet.retain?
-          publish_retained(packet, ctx)
-        else
-          @exchange.publish(packet, ctx)
-        end
-        true
-      end
-
-      # A new subscriber gets the update either live or during replay.
-      # Take the snapshot under the same lock as binding and replay, then
-      # release it before delivering to potentially slow subscribers.
-      private def publish_retained(packet, ctx) : Nil
-        matches = ctx.retained_matches
-        begin
           @retain_store.lock do |store|
             store.retain(packet)
-            @exchange.snapshot(packet.topic, matches)
+            @exchange.snapshot(packet.topic, ctx)
           end
-          @exchange.publish(packet, ctx, matches)
-        ensure
-          matches.clear
+        else
+          @exchange.snapshot(packet.topic, ctx)
         end
+        @exchange.deliver_to_matches(packet, ctx)
+        true
+      ensure
+        ctx.reset
       end
 
       def subscribe(client, topics) : Array(Protocol::SubAck::ReturnCode)

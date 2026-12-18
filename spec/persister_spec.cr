@@ -717,6 +717,29 @@ describe LavinMQ::Persister, "segments the stores have emptied" do
     end
   end
 
+  it "retires an MQTT segment without syncing unrelated files or skipping the next AMQP sync" do
+    with_datadir do |dir|
+      persister = LavinMQ::Persister.new(dir)
+      store = LavinMQ::MQTT::SessionMessageStore.new(dir, nil, persister: persister)
+      begin
+        store.push(LavinMQ::Message.new("mqtt", "a", "first"))
+        store.push(LavinMQ::Message.new("mqtt", "a", "x" * LavinMQ::Config.instance.segment_size))
+        store.delete(store.shift?.should_not(be_nil).segment_position)
+        wait_for { !File.exists?(File.join(dir, "msgs.0000000001")) }
+        persister.syncs.any?(&.syncfs).should be_false
+
+        # A moved AMQP message can still depend on a previous process's writes.
+        segment = MFile.new(File.join(dir, "source"), 4096)
+        persister.unlink_after_sync(segment, File.join(dir, "source.meta"), nil)
+        wait_for { !File.exists?(segment.path) }
+        persister.last_sync.should_not(be_nil).syncfs.should be_true
+      ensure
+        store.close
+        persister.close
+      end
+    end
+  end
+
   it "keeps the QoS 2 ack until replicas have synced the segment deletion triggered by QoS 1" do
     with_datadir do |dir|
       replica = SegmentReplica.new(dir)
@@ -752,7 +775,7 @@ describe LavinMQ::Persister, "segments the stores have emptied" do
       Dir.mkdir(metadata)
       segment.lease
       begin
-        persister.unlink_after_sync(segment, metadata, acks, durable_acks: true)
+        persister.unlink_after_sync(segment, metadata, acks, dependency: :acknowledgements)
         persister.sync_marked
         File.exists?(segment.path).should be_false
         File.exists?(acks.path).should be_true

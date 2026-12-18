@@ -20,21 +20,26 @@ module LavinMQ
         super(vhost, name, false, false, true)
       end
 
-      def publish(packet : Protocol::Publish, ctx : PublishContext, matches = nil) : UInt32
-        ctx.reset
+      # Never walk the live tree while delivering. A subscriber can yield
+      # and another connection can add or remove a binding in the meantime.
+      def snapshot(topic : String, ctx : PublishContext) : Nil
+        @vhost.synchronize_definitions do
+          @tree.each_entry(topic, &->ctx.add_match(Subscriber, UInt8, String))
+        end
+      end
+
+      def deliver_to_matches(packet : Protocol::Publish, ctx : PublishContext) : UInt32
         @publish_in_count.add(1, :relaxed)
         @vhost.count_mqtt_published(packet.qos)
-        properties = AMQP::Properties.new(headers: AMQP::Table.new)
-        properties.delivery_mode = packet.qos
 
         timestamp = RoughTime.unix_ms
         bodysize = packet.payload.bytesize.to_u64
         body = ::IO::Memory.new(packet.payload, writable: false)
 
-        msg = Message.new(timestamp, EXCHANGE, packet.topic, properties, bodysize, body)
+        msg = Message.new(timestamp, EXCHANGE, packet.topic, AMQP::Properties.new, bodysize, body)
         msg.needs_sync = packet.qos > 0
         count = 0u32
-        each_match(packet.topic, matches) do |subscriber, qos, filter|
+        ctx.matches.each do |subscriber, qos, filter|
           # The lower of the publish and the subscription QoS [MQTT-3.8.4-6].
           msg.properties.delivery_mode = Math.min(packet.qos, qos)
           if subscriber.deliver(msg, filter, ctx)
@@ -45,20 +50,6 @@ module LavinMQ
         @unroutable_count.add(1, :relaxed) if count.zero?
         @publish_out_count.add(count, :relaxed)
         count
-      end
-
-      def snapshot(topic : String, matches) : Nil
-        @vhost.synchronize_definitions do
-          @tree.each_entry(topic) { |subscriber, qos, filter| matches << {subscriber, qos, filter} }
-        end
-      end
-
-      private def each_match(topic, matches, &block : Subscriber, UInt8, String -> _) : Nil
-        if matches
-          matches.each { |subscriber, qos, filter| yield subscriber, qos, filter }
-        else
-          @tree.each_entry(topic, &block)
-        end
       end
 
       # The tree is shared with x-mqtt-topic exchanges, so only MQTT::Session

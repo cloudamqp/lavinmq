@@ -22,11 +22,45 @@ private class WriteFailingIO < IO
   end
 end
 
+private class FlushCountingIO < IO::Stapled
+  getter flushes = Atomic(Int32).new(0)
+
+  def flush : self
+    @flushes.add(1)
+    super
+  end
+end
+
 module MqttSpecs
   extend MqttHelpers
   extend MqttMatchers
 
   describe "ack writer" do
+    it "flushes ready replies together before waiting for a durable PUBREC" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "mixed", clean_session: false)
+          client = wait_for { client_session(server, "mixed").client }
+          with_drain_held do |gate|
+            {1u8, 1u8, 2u8, 2u8}.each_with_index do |qos, i|
+              publish(io, topic: "a/b", qos: qos, packet_id: (i + 1).to_u16, expect_response: false)
+            end
+            pingpong(io) # All four publishes are waiting on the same drain.
+            socket = client.@io.io
+            counter = FlushCountingIO.new(socket, socket, sync_close: true)
+            pointerof(client.@io).value = MQTT::Protocol::IO.new(counter)
+            step_drain(gate)
+            2.times { |i| read_packet(io).as(MQTT::Protocol::PubAck).packet_id.should eq i + 1 }
+            counter.flushes.get.should eq 1
+            expect_no_packet(io)
+            release_drain(gate)
+            2.times { |i| read_packet(io).as(MQTT::Protocol::PubRec).packet_id.should eq i + 3 }
+            counter.flushes.get.should eq 2
+          end
+        end
+      end
+    end
+
     it "orders concurrent producers by sequence and rejects new work after disconnect" do
       with_server do |server|
         with_client_io(server) do |io|

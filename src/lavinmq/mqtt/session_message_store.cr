@@ -4,6 +4,16 @@ module LavinMQ
   module MQTT
     # A session's message store
     class SessionMessageStore < LavinMQ::MessageStore
+      def initialize(*args, @durable_acks = false, **opts)
+        super(*args, **opts)
+      end
+
+      # Sessions never move messages to other queues. Only the segment's
+      # own acknowledgements can depend on its deletion order.
+      private def unlink_dependency : Persister::UnlinkDependency
+        @durable_acks ? Persister::UnlinkDependency::Acknowledgements : Persister::UnlinkDependency::None
+      end
+
       # Consume exactly the head returned by first? without parsing it twice.
       # The caller holds the lock from first? through this call and must
       # release the lease even if persisting or sending the batch fails.

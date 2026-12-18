@@ -44,6 +44,10 @@ module LavinMQ
           PubRel
           PubComp
         end
+
+        def needs_receipt? : Bool
+          !generation.zero?
+        end
       end
 
       # A separate target keeps the second sync from releasing a later
@@ -352,7 +356,7 @@ module LavinMQ
         @pending_acks.lock do |pending|
           pending.each do |ack|
             break if ack.seq > synced
-            batch.receipts << ack unless ack.generation.zero?
+            batch.receipts << ack if ack.needs_receipt?
           end
         end
         @session.confirm_receipts(batch.receipts)
@@ -364,14 +368,19 @@ module LavinMQ
       private def ack_writer(mailbox : ::Channel(UInt64))
         batch = nil
         while seq = mailbox.receive?
-          checked = false
-          while pending = next_ack(seq)
-            unless checked || pending.generation.zero?
+          receipts_ready = false
+          pending = next_ack(seq)
+          while pending
+            if pending.needs_receipt? && !receipts_ready
               batch ||= ReceiptBatch.new
               return close_socket unless confirm_receipts(batch, pending, seq)
-              checked = true
+              receipts_ready = true
             end
-            send_ack(pending) unless @read_loop_done.get(:acquire)
+            # Flush at the end of the drain or before waiting for receipts.
+            following = next_ack(seq)
+            flush = !following || (following.needs_receipt? && !receipts_ready)
+            send_ack(pending, flush) unless @read_loop_done.get(:acquire)
+            pending = following
           end
         end
       rescue ex
@@ -382,8 +391,8 @@ module LavinMQ
 
       # Close the socket on any send failure. A partially written packet
       # would corrupt the next packet on this connection.
-      private def send_ack(pending : PendingAck) : Nil
-        send(ack_packet(pending))
+      private def send_ack(pending : PendingAck, flush : Bool) : Nil
+        send(ack_packet(pending), flush: flush)
       rescue ex : ::IO::TimeoutError
         @log.info { "Timeout while sending #{pending.type} (#{ex.inspect})" }
         close_socket
@@ -399,7 +408,7 @@ module LavinMQ
       private def stop_ack_writer : Nil
         @pending_acks.lock do |pending|
           @read_loop_done.set(true, :release)
-          @ack_mailbox.try &.close if pending.all?(&.generation.zero?)
+          @ack_mailbox.try &.close if pending.none?(&.needs_receipt?)
         end
       end
 

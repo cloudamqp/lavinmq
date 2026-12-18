@@ -83,6 +83,12 @@ module LavinMQ
         !unlinks.empty? || !unlink_waiters.empty?
       end
 
+      # A recovered receipt or a moved message can depend on files the
+      # previous process wrote. An MQTT segment only depends on its own acks.
+      def depends_on_unmarked? : Bool
+        recovered? || !unlink_waiters.empty? || unlinks.any?(&.dependency.moved_messages?)
+      end
+
       # Past the syncfs threshold a drain syncs the whole filesystem and
       # doesn't look at the paths, so they stop being collected there, which
       # bounds them on a server that rarely confirms
@@ -95,8 +101,15 @@ module LavinMQ
       end
     end
 
+    # What must be durable before a store can retire a segment.
+    enum UnlinkDependency
+      MovedMessages
+      Acknowledgements
+      None
+    end
+
     # An emptied segment, with its ack file, see #unlink_after_sync
-    private record Unlink, segment : MFile, meta_path : String, acks : MFile?, durable_acks : Bool
+    private record Unlink, segment : MFile, meta_path : String, acks : MFile?, dependency : UnlinkDependency
     # What a synced batch leaves for the unlink loop
     private record Synced, unlinks : Array(Unlink), waiters : Array(::Channel(Nil))
 
@@ -228,10 +241,11 @@ module LavinMQ
     # dirty so far is durable, here and on the in-sync followers, without
     # blocking the caller. The caller must have dropped its references to
     # the files, a delivery can still hold a lease on the mapping.
-    def unlink_after_sync(segment : MFile, meta_path : String, acks : MFile?, *, durable_acks = false) : Nil
+    def unlink_after_sync(segment : MFile, meta_path : String, acks : MFile?, *,
+                          dependency : UnlinkDependency = :moved_messages) : Nil
       # An MQTT PUBREL can depend on the very last ack in this file.
-      mark_dirty(acks) if durable_acks && acks
-      unlink = Unlink.new(segment, meta_path, acks, durable_acks)
+      mark_dirty(acks) if dependency.acknowledgements? && acks
+      unlink = Unlink.new(segment, meta_path, acks, dependency)
       # Counted under the lock, so a #flush_unlinks that sees it queues its
       # waiter behind the unlink
       @pending.lock do |batch|
@@ -312,7 +326,7 @@ module LavinMQ
       unlinks.select! do |unlink|
         begin
           delete_file(unlink.segment, unlink.meta_path)
-          if unlink.durable_acks && unlink.acks
+          if unlink.dependency.acknowledgements? && unlink.acks
             (dirs ||= Set(String).new) << File.dirname(unlink.segment.path)
             next true
           end
@@ -399,8 +413,8 @@ module LavinMQ
       dirs = Set(String).new
       batch.files.each { |f| dirs << File.dirname(f.path) if f.take_created! }
       syncfs = batch.syncfs? || !batch.waiters.empty? ||
-               (@unmarked_writes && (batch.recovered? || batch.after_sync?)) ||
-               (@skipped_sync && batch.receipt?) ||
+               (@unmarked_writes && batch.depends_on_unmarked?) ||
+               (@skipped_sync && (batch.receipt? || batch.after_sync?)) ||
                batch.files.size + batch.paths.size + dirs.size > Config.instance.syncfs_threshold
       paths = batch.files.map(&.path).concat(batch.paths).concat(dirs) unless syncfs
       replicator = @replicator

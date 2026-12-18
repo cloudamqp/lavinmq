@@ -50,6 +50,28 @@ module MqttSpecs
       end
     end
 
+    it "does not deliver an earlier live publish to a wildcard added during fan-out" do
+      with_server do |server|
+        with_client_io(server) do |pub|
+          connect(pub, client_id: "pub")
+          gate = RetainedDeliveryGate.new
+          server.vhosts["/"].mqtt_subscription_tree.subscribe("a/b", gate, 0u8)
+          with_client_io(server) do |sub|
+            connect(sub, client_id: "sub")
+            publish(pub, topic: "a/b", qos: 0u8, payload: "early".to_slice)
+            begin
+              wait_for { gate.waiting.closed? }
+              subscribe(sub, topic_filters: mk_topic_filters({"a/#", 0u8}))
+            ensure
+              gate.resume.close
+            end
+            publish(pub, topic: "a/c", qos: 0u8, payload: "later".to_slice)
+            read_publish(sub).payload.should eq "later".to_slice
+          end
+        end
+      end
+    end
+
     it "replays a replacement only once to a subscription added during live delivery" do
       with_server do |server|
         with_client_io(server) do |pub|
