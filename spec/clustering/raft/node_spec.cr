@@ -524,6 +524,28 @@ describe Raft::TCPTransport do
     myself.try &.close
   end
 
+  it "keeps accepting peers after a connection is reset before it's accepted" do
+    server = TCPServer.new("127.0.0.1", 0)
+    addr = "127.0.0.1:#{server.local_address.port}"
+    # Reset while still in the listen backlog, like a TCP health check
+    probe = TCPSocket.new("127.0.0.1", server.local_address.port)
+    probe.linger = 0
+    probe.close
+    events = Channel(Raft::TransportEvent).new(16)
+    transport = Raft::TCPTransport.new("secret", 1, addr, ->(e : Raft::TransportEvent) { events.send e })
+    spawn transport.listen(server)
+    client = Raft::TCPTransport.new("secret", 2, "client:1", ->(_e : Raft::TransportEvent) { }).tap &.update_peers([addr])
+    select
+    when event = events.receive
+      event.should eq Raft::Connected.new(2, "client:1")
+    when timeout(3.seconds)
+      fail "stopped accepting connections"
+    end
+  ensure
+    client.try &.close
+    transport.try &.close
+  end
+
   it "delivers frames that shrink and grow over one connection intact" do
     server = TCPServer.new("127.0.0.1", 0)
     addr = "127.0.0.1:#{server.local_address.port}"
