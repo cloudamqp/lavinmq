@@ -35,10 +35,6 @@ module LavinMQ
       def requires_sync_baseline? : Bool
         false
       end
-
-      def enqueue_confirm_ack(msgid : UInt64, synced : Bool) : Nil
-        enqueue_confirm_ack(msgid)
-      end
     end
 
     private class Batch
@@ -49,7 +45,7 @@ module LavinMQ
       # includes every prior write.
       getter acks = Hash(ConfirmTarget, UInt64).new
       getter files = Array(MFile).new
-      getter paths = Set(String).new
+      getter paths = Hash(String, File?).new
       getter? syncfs = false
       # Callers of #sync, released by the drain that synced for them
       getter waiters = Array(::Channel(Nil)).new
@@ -69,9 +65,9 @@ module LavinMQ
       # Past the syncfs threshold a drain syncs the whole filesystem and
       # doesn't look at the paths, so they stop being collected there, which
       # bounds them on a server that rarely confirms
-      def add_path(path : String) : Nil
-        if paths.size < Config.instance.syncfs_threshold || paths.includes?(path)
-          paths.add(path)
+      def add_path(path : String, file : File? = nil) : Nil
+        if paths.size < Config.instance.syncfs_threshold || paths.has_key?(path)
+          paths[path] = file
         else
           @syncfs = true
         end
@@ -115,6 +111,7 @@ module LavinMQ
     # Acks, dirty files and sync waiters share one lock, so a drain swaps out
     # every file marked before the acks it confirms
     @pending = Sync::Exclusive(Batch).new(Batch.new, :unchecked)
+    @batch_id = Atomic(UInt64).new(1u64)
 
     def initialize(@data_dir : String, @replicator : Clustering::Replicator? = nil)
       @data_dir_fd = LibC.open(data_dir.check_no_null_byte, LibC::O_RDONLY)
@@ -139,10 +136,26 @@ module LavinMQ
       end
     end
 
+    # Two brokers can share a kernel boot. A local nonce distinguishes
+    # their journals without creating any files for non-MQTT installations.
+    @mqtt_writer : UInt64?
+
+    def mqtt_writer : UInt64
+      return 0u64 if Clustering::BOOT_ID.empty?
+      @recovery_lock.synchronize do
+        @mqtt_writer ||= begin
+          path = File.join(@data_dir, ".mqtt-node")
+          unless File.exists?(path)
+            FileSystem.replace(path) { |file| file << Random::Secure.hex(16) }
+          end
+          identity = File.read(path) + Clustering::BOOT_ID
+          IO::ByteFormat::LittleEndian.decode(UInt64, Digest::SHA1.digest(identity))
+        end
+      end
+    end
+
     def current_replica? : Bool
-      File.read(File.join(@data_dir, ".replica-boot")) == File.read("/proc/sys/kernel/random/boot_id")
-    rescue File::Error
-      false
+      !Clustering::BOOT_ID.empty? && Clustering.replica_boot(@data_dir) == Clustering::BOOT_ID
     end
 
     # Every confirm — sync, no-sync, and clustered alike — is routed through the
@@ -174,6 +187,24 @@ module LavinMQ
     # drain, so many new entries in one directory cost one fsync.
     def mark_dirty(path : String) : Nil
       @pending.lock &.add_path(path)
+    end
+
+    # Advances under the pending lock before the next batch can accept
+    # a write or a confirmation request.
+    def batch_id : UInt64
+      @batch_id.get(:acquire)
+    end
+
+    # A single writer can cache the batch in which it marked this path.
+    # Read the id before marking. A concurrent swap can only cause an
+    # extra mark, never a skipped one in the next batch.
+    def mark_dirty(file : File, last_batch : UInt64) : UInt64
+      batch = batch_id
+      unless last_batch == batch
+        raise ArgumentError.new("Expected an unbuffered writer") unless file.sync?
+        @pending.lock &.add_path(file.path, file)
+      end
+      batch
     end
 
     # Makes *mfile* and *path* durable in a drain of their own, without
@@ -233,7 +264,7 @@ module LavinMQ
       # unless it's still pending.
       if unlink && @pending.lock &.unlinks.delete(unlink)
         syncfs_closed
-        perform(unlink)
+        perform([unlink])
       end
     end
 
@@ -288,31 +319,57 @@ module LavinMQ
       while open
         open = !@synced_added.receive?.nil?
         while synced = @synced.lock &.shift?
-          synced.unlinks.each { |unlink| perform(unlink) }
+          perform(synced.unlinks)
           synced.waiters.each &.close
         end
       end
     end
 
-    private def perform(unlink : Unlink) : Nil
-      # The segment first: a crash in between leaves an ack file without
-      # its segment, which the next start removes, not a segment without
-      # its acks, whose messages would come back
-      delete_file(unlink.segment, unlink.meta_path)
-      if acks = unlink.acks
-        # An MQTT PUBREL promises that the PUBLISH cannot come back.
-        # A reboot may reorder directory changes even on a follower.
-        # Keep the ack file until the segment unlink has reached disk.
-        if unlink.durable_acks
-          dir = File.dirname(unlink.segment.path)
-          @replicator.try &.request_fsync({dir})
-          FileSystem.fsync_dir(dir)
-          @replicator.try &.wait_for_followers
+    # Keep MQTT acknowledgements until the whole group's segment unlinks
+    # are durable locally and on the ISR. A failed unlink keeps its own
+    # acknowledgement file. An uncertain barrier keeps the whole group's.
+    private def perform(unlinks : Array(Unlink)) : Nil
+      dirs = nil
+      unlinks.select! do |unlink|
+        begin
+          delete_file(unlink.segment, unlink.meta_path)
+          if acks = unlink.acks
+            if unlink.durable_acks
+              (dirs ||= Set(String).new) << File.dirname(unlink.segment.path)
+              next true
+            end
+            delete_file(acks)
+          end
+        rescue ex
+          Log.error(exception: ex) { "Failed to unlink #{unlink.segment.path}" }
         end
-        delete_file(acks)
+        finish_unlink(unlink)
+        false
       end
+      return unless dirs
+      begin
+        @replicator.try &.request_fsync(dirs)
+        dirs.each { |dir| FileSystem.fsync_dir(dir) }
+        @replicator.try &.wait_for_followers
+        unlinks.each do |unlink|
+          unlink.acks.try { |acks| delete_file(acks) }
+        rescue ex
+          Log.error(exception: ex) { "Failed to unlink acks for #{unlink.segment.path}" }
+        end
+      rescue ex
+        Log.error(exception: ex) { "Failed to sync MQTT segment retirement" }
+      ensure
+        unlinks.each { |unlink| finish_unlink(unlink) }
+      end
+    end
+
+    # A failed delete can leave either mapping open. Leave its file intact
+    # for recovery and release the path only after the close request.
+    private def finish_unlink(unlink : Unlink) : Nil
+      unlink.segment.close(false) unless unlink.segment.closed?
+      unlink.acks.try { |file| file.close(false) unless file.closed? }
     rescue ex
-      Log.error(exception: ex) { "Failed to unlink #{unlink.segment.path}" }
+      Log.error(exception: ex) { "Failed to close #{unlink.segment.path}" }
     ensure
       unlinked(File.dirname(unlink.segment.path))
     end
@@ -348,6 +405,7 @@ module LavinMQ
       batch = nil
       @pending.replace do |current|
         if current.drainable?
+          @batch_id.add(1u64, :release)
           batch = current
           Batch.new
         else
@@ -368,7 +426,7 @@ module LavinMQ
       syncfs = recover || batch.syncfs? || !batch.waiters.empty? ||
                (@unmarked_writes && batch.after_sync?) ||
                batch.files.size + batch.paths.size + dirs.size > Config.instance.syncfs_threshold
-      paths = batch.files.map(&.path).concat(batch.paths).concat(dirs) unless syncfs
+      paths = batch.files.map(&.path).concat(batch.paths.each_key).concat(dirs) unless syncfs
       replicator = @replicator
       if replicator
         # Requested before our own sync so the followers persist and ack
@@ -399,6 +457,7 @@ module LavinMQ
           @unmarked_writes = true # the marks this batch took are gone
         end
       rescue ex
+        Clustering.invalidate_receipts(@data_dir)
         Log.fatal(exception: ex) { "Failed to sync: #{ex.message}" }
         exit 1
       end
@@ -427,7 +486,7 @@ module LavinMQ
         end
       end
       batch.acks.each do |target, id|
-        target.enqueue_confirm_ack(id, synced)
+        target.enqueue_confirm_ack(id)
       end
       batch.waiters.each &.close
     end
@@ -435,7 +494,17 @@ module LavinMQ
     # Returns whether it fell back to syncing the whole filesystem
     private def fsync_paths(files, paths, dirs) : Bool
       files.each &.fsync
-      paths.each do |path|
+      paths.each do |path, file|
+        if file && !file.closed?
+          # File#fsync holds a descriptor reference across the syscall.
+          # If detach closed it first, sync the path as for a closed MFile.
+          begin
+            file.fsync(flush_metadata: false)
+            next
+          rescue ex : IO::Error
+            raise ex if ex.os_error || !file.closed?
+          end
+        end
         File.open(path, &.fsync)
       rescue File::NotFoundError
       end

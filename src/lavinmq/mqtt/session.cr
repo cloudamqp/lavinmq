@@ -48,7 +48,7 @@ module LavinMQ
       @client : MQTT::Client? = nil
       @journal : QoS2Journal?
       @journal_path : String
-      @journal_error = false
+      @recovery_error : Symbol?
       @permission_service : PermissionService
       # Derived from the queue name, so a restored session with no client
       # attached still knows its client id.
@@ -135,23 +135,58 @@ module LavinMQ
       end
 
       private def recover : Nil
-        message_store if Dir.children(@data_dir).any?(&.starts_with?("msgs."))
-        journal if File.exists?(@journal_path)
+        segments = Dir.children(@data_dir).any?(&.starts_with?("msgs."))
+        recover_journal(segments) if File.exists?(@journal_path)
+        # Even a quarantined queue must register all its segments and acks
+        # for full sync. Assume mixed-segment retirement if replay failed.
+        if segments && !@msg_store && @recovery_error != :store
+          recover_store(!!@recovery_error || !!@journal.try(&.outbound?))
+        end
+        return unless @recovery_error == :store
+        # The store closed any partial mappings. Advertise the immutable
+        # files by path, including those it never reached. A read error
+        # during full sync must abort the join.
+        if replica = @replicator
+          Dir.each_child(@data_dir) do |name|
+            next unless name.starts_with?("msgs.") || name.starts_with?("acks.") || name.starts_with?("meta.")
+            replica.register_file(File.join(@data_dir, name))
+          end
+        end
+      end
+
+      private def recover_store(durable_acks)
+        message_store(durable_acks: durable_acks)
       rescue ex
-        @log.error(exception: ex) { "Cannot recover MQTT session" }
-        @journal_error = true
+        @recovery_error = :store
+        @paused.set(true)
+        @log.error(exception: ex) { "Cannot open message store for #{@name}. #{recovery_advice}" }
+        nil
+      end
+
+      private def recover_journal(segments) : Nil
+        log = QoS2Journal.new(@journal_path, @vhost.persister, @replicator)
+        log.open do |id, sp|
+          raise IO::Error.new("Missing MQTT message store") unless segments
+          store = @msg_store || recover_store(true) || raise IO::Error.new("Cannot open MQTT message store")
+          restore_delivery(store, id, sp)
+        end
+        @journal = log
+      rescue ex
         @replicator.try &.register_file(@journal_path) if File.file?(@journal_path)
+        return if @recovery_error == :store
+        @recovery_error = :journal
+        @log.error(exception: ex) { "Cannot recover journal for #{@name}. #{recovery_advice}" }
         @paused.set(true)
       end
 
       # A publish-only session does not need a segment or delivery fiber.
       # Created on recovery or first binding, under the store lock.
-      private def message_store : SessionMessageStore
+      private def message_store(durable_acks = !!@journal.try(&.outbound?)) : SessionMessageStore
         if store = @msg_store
           return store
         end
         store = SessionMessageStore.new(@data_dir, @replicator, durable?, metadata: @metadata,
-          persister: @vhost.persister, durable_acks: File.exists?(@journal_path))
+          persister: @vhost.persister, durable_acks: durable_acks)
         @msg_store = store
         if store.failed?
           @log.error { "Failed, message data can't be loaded. #{unreadable_advice}" }
@@ -170,9 +205,9 @@ module LavinMQ
       end
 
       private def journal : QoS2Journal
-        raise IO::Error.new("Session unavailable") if closed? || @journal_error || @journal.try(&.failed?)
+        raise IO::Error.new("Session unavailable") if closed? || recovery_failed?
         @journal ||= QoS2Journal.new(@journal_path, @vhost.persister, @replicator).tap do |log|
-          log.open { |id, sp| restore_delivery(id, sp) }
+          log.open { raise IO::Error.new("Unexpected live MQTT delivery") }
         end
       end
 
@@ -180,39 +215,50 @@ module LavinMQ
         @msg_store_lock.synchronize { !!@journal.try(&.held?(id)) }
       end
 
+      # check_publish skips unpaused sessions. If the reader leaves a journal
+      # failed, pause before releasing the store lock. A retryable open
+      # error leaves the journal healthy.
+      private def with_journal_write(&)
+        @msg_store_lock.synchronize do
+          yield
+        rescue ex
+          if @journal.try(&.failed?)
+            @state_lock.synchronize { @paused.set(true) unless closed? }
+          end
+          raise ex
+        end
+      end
+
       # One reader per session, including during takeover. Don't nest locks
       # between sessions when routing to another subscriber (or ourselves).
-      def receive(client, id, & : ->) : UInt64
-        @msg_store_lock.synchronize do
+      def receive(client, id, & : ->) : Nil
+        with_journal_write do
           raise ClosedError.new unless @client.same?(client)
           log = journal
-          return log.receive(id) if log.held?(id)
-          raise IO::Error.new("Too many outstanding publishes") if log.size >= Config.instance.max_awaiting_pubrel
+          return if log.held?(id)
+          raise PublishRefused.new("Too many outstanding publishes") if log.size >= Config.instance.max_awaiting_pubrel
+          log.prepare
         end
         yield
-        @msg_store_lock.synchronize { journal.receive(id) }
+        with_journal_write { journal.receive(id) }
       end
 
-      def release(client, id) : Nil
-        @msg_store_lock.synchronize do
-          raise ClosedError.new if closed? || @journal_error || !@client.same?(client)
-          @journal.try &.release(id)
+      def release(client, ids) : Nil
+        with_journal_write do
+          raise ClosedError.new if closed? || recovery_failed? || !@client.same?(client)
+          @journal.try &.release(ids)
         end
       end
 
-      def confirmed(client, seq) : Nil
-        @msg_store_lock.synchronize do
-          raise ClosedError.new unless @client.same?(client)
-          journal.confirm(seq)
-        end
-      end
-
-      private def restore_delivery(id, sp)
-        store = @msg_store || raise IO::Error.new("Missing MQTT message store")
-        if store.released?(sp)
-          @packet_ids.release(id)
-        else
+      private def restore_delivery(store, id, sp)
+        case store.binding(sp)
+        in .live?
+          raise IO::Error.new("Duplicate MQTT delivery position") if @packet_ids.resend(sp)
           @packet_ids.restore(id, sp)
+        in .released?
+          @packet_ids.release(id)
+        in .corrupt?
+          raise IO::Error.new("Cannot recover MQTT packet #{id} at #{sp}")
         end
       end
 
@@ -262,33 +308,36 @@ module LavinMQ
 
       def delete : Bool
         close if clean_session?
-        # The definitions store removes the name and persists the deletion
-        # before calling back here to dispose of the files.
-        @vhost.synchronize_definitions do
-          if @vhost.session?(@name).same?(self)
-            @vhost.delete_queue(@name)
-            return true
-          end
-          return false if @deleted.swap(true)
+        @vhost.delete_queue(@name, expected: self)
+      end
+
+      # Called once, after the definition has been removed. The definitions
+      # store reserves the name until this method returns.
+      def dispose : Nil
+        @deleted.set(true)
+        if recovery_failed?
+          @log.warn { "Deleting failed session #{@name} discards #{message_count} queued messages and pending packet IDs" }
         end
         close
         @vhost.persister.flush_unlinks(@data_dir) if durable?
         @msg_store_lock.synchronize do
           @msg_store.try &.delete
+          @replicator.try &.delete_dir(@data_dir) if @recovery_error == :store
           FileUtils.rm_rf(@data_dir) unless @msg_store
         end
         @replicator.try do |r|
-          r.delete_file(@journal_path) if @journal || @journal_error
+          # A failed first append can register the path before assigning
+          # @journal. Deletion on the replica is idempotent.
+          r.delete_file(@journal_path)
           r.delete_file(@metadata_file)
           # Under the lock, so a concurrent #pause! can't replicate the file
           # after this delete. Removed locally with the store's directory.
           @state_lock.synchronize { r.delete_file(@paused_file) }
         end
-        true
       end
 
       def unavailable? : Bool
-        @msg_store_lock.synchronize { closed? || @journal_error || !!@journal.try(&.failed?) }
+        @msg_store_lock.synchronize { closed? || recovery_failed? }
       end
 
       def clean_session?
@@ -297,9 +346,8 @@ module LavinMQ
 
       # Nothing more is delivered when the message store fails. Publishes are
       # still stored, unless the store has data it can't read, see #publish.
-      # #resume! tries again, unless the store has data it can't read: then the
-      # session has to be deleted. Like a queue's, this pause isn't kept over a
-      # restart of the broker.
+      # Resume retries temporary errors. Ambiguous writes require recovery
+      # on restart. Only an operator pause is persisted.
       private def pause_on_store_error(ex : MessageStore::Error) : Nil
         @store_errors.add(1, :release)
         failed = store_failed?
@@ -317,7 +365,9 @@ module LavinMQ
         end
         if log_error
           @log.error(exception: ex) do
-            if failed
+            if recovery_failed?
+              "Journal failure in #{@name}. #{recovery_advice}"
+            elsif failed
               "Failed, message data can't be read. #{unreadable_advice}"
             else
               "Paused due to a temporary message store error, resume the session to try again"
@@ -328,8 +378,12 @@ module LavinMQ
         end
       end
 
+      private def recovery_failed? : Bool
+        !!@recovery_error || !!@journal.try(&.failed?)
+      end
+
       private def store_failed? : Bool
-        @journal_error || !!@journal.try(&.failed?) || !!@msg_store.try(&.failed?)
+        recovery_failed? || !!@msg_store.try(&.failed?)
       end
 
       def client : MQTT::Client?
@@ -343,7 +397,9 @@ module LavinMQ
       # Detaches *client*, unless another connection has replaced it
       def detach(client : MQTT::Client) : Nil
         @msg_store_lock.synchronize do
-          attach(nil) if @client.same?(client)
+          return unless @client.same?(client)
+          @journal.try &.close
+          attach(nil)
         end
       end
 
@@ -358,16 +414,18 @@ module LavinMQ
         @unacked_count.set(0, :release)
         @unacked_bytesize.set(0, :release)
         @client = client
+        @delivery_batch = nil unless client
         @replaying = 0
         if client
           client.session = self
-          client.take_unknown_ids { |id| @packet_ids.reserve_unknown(id) }
           unless store_failed?
             @packet_ids.each_release do |id|
               @replaying += 1
               client.enqueue_reply(Client::Reply::Replay, id)
             end
           end
+          # This connection already received its replies before subscribing.
+          client.take_unknown_ids { |id| @packet_ids.reserve_unknown(id) }
         end
         refresh_capacity
         @has_client.set(!client.nil?)
@@ -445,7 +503,7 @@ module LavinMQ
       # Called by the MQTT exchange for every binding, whether from a
       # SUBSCRIBE, the HTTP API, a definitions import or a restore at startup
       protected def subscription_bound(filter : String, qos : UInt8) : Nil
-        @msg_store_lock.synchronize { message_store unless closed? || @journal_error }
+        @msg_store_lock.synchronize { message_store unless closed? || @recovery_error }
         @subscriptions[filter] = qos
       end
 
@@ -455,6 +513,19 @@ module LavinMQ
 
       protected def clear_subscriptions : Nil
         @subscriptions.clear
+      end
+
+      def check_publish(msg : Message, qos : UInt8, filter : String, ctx : PublishContext) : Nil
+        # Recovery failures always pause delivery. Only inspect a paused
+        # session under its lock, and never hold it across another enqueue.
+        return unless @paused.value
+        @msg_store_lock.synchronize do
+          return unless store_failed?
+          return if closed? || @deleted.get || (!@client && (qos.zero? || msg.properties.delivery_mode == 0))
+          return unless @permission_service.can_read?(@permission_context, msg.routing_key)
+          # A skip or safe QoS 1 buffer is fine. Only a refusal raises.
+          can_buffer_after_failure?(msg, ctx.qos2?, ctx)
+        end
       end
 
       def deliver(msg : Message, filter : String, ctx : PublishContext) : Bool
@@ -468,16 +539,35 @@ module LavinMQ
           return false if closed? || @deleted.get
           return false unless @permission_service.can_read?(@permission_context, msg.routing_key)
           return true if msg.properties.delivery_mode == 0 && @client.nil?
-          if store_failed?
-            raise IO::Error.new("Cannot enqueue in failed MQTT session #{@name}") if qos2 || msg.properties.delivery_mode == 2
-            return false
-          end
+          return false if store_failed? && !can_buffer_after_failure?(msg, qos2)
           message_store.push(msg)
           drop_overflow
           start_delivery unless @deliver_loop_started
         end
         @publish_count.add(1, :relaxed)
         true
+      end
+
+      # After an ambiguous runtime append, a healthy queue can still
+      # accept QoS 1 for delivery after recovery. Never append over a
+      # missing binding on disk or evict an unknown reservation.
+      private def can_buffer_after_failure?(msg, qos2, ctx = nil) : Bool
+        if qos2 || msg.properties.delivery_mode == 2 || @recovery_error == :store
+          raise IO::Error.new("Cannot enqueue in failed MQTT session #{@name}")
+        end
+        # No QoS 2 receipt depends on this copy. Skip a quarantined
+        # journal just like an unreadable queue, without touching its IDs.
+        return false if @recovery_error == :journal || @msg_store.try(&.failed?)
+        check_buffer_limits(msg, ctx) if @max_length || @max_length_bytes
+        true
+      end
+
+      private def check_buffer_limits(msg, ctx) : Nil
+        count, bytes = ctx.try(&.count_copy(self, msg.bytesize)) || {0u32, 0u64}
+        if message_store.size.to_u64 + count >= (@max_length || Int64::MAX) ||
+           message_store.bytesize + bytes + msg.bytesize > (@max_length_bytes || Int64::MAX)
+          raise IO::Error.new("Cannot enforce queue limits with failed MQTT journal #{@name}")
+        end
       end
 
       def bindings
@@ -548,6 +638,9 @@ module LavinMQ
       # only be deleted, though an operator's pause of it is removed.
       def resume! : Nil
         resume = @state_lock.synchronize do
+          if recovery_failed?
+            raise LavinMQ::Error::PreconditionFailed.new("Cannot recover #{@name}. #{recovery_advice}")
+          end
           next false unless @paused.value
           if File.delete?(@paused_file)
             @replicator.try &.delete_file(@paused_file)
@@ -577,7 +670,7 @@ module LavinMQ
 
       def state : QueueState
         return QueueState::Closed if closed?
-        return QueueState::Failed if store_failed? # until it's deleted
+        return QueueState::Failed if store_failed?
         @paused.value ? QueueState::Paused : QueueState::Running
       end
 
@@ -593,8 +686,7 @@ module LavinMQ
 
       def purge(max_count : Int = UInt32::MAX) : UInt32
         count = @msg_store_lock.synchronize do
-          # What can be read can't be told from what can't, so the session has
-          # to be deleted
+          # An ambiguous binding may still reserve a queued position.
           raise_unreadable if store_failed?
           store = @msg_store || return 0u32
           purged = 0u32
@@ -614,13 +706,21 @@ module LavinMQ
         raise ex
       end
 
-      # Pauses the session, if the purge was the first to reach the data
+      private def recovery_advice
+        source = @recovery_error == :store ? "message store" : "journal"
+        "Check storage and restart to recover the #{source}. Deleting the session discards queued messages."
+      end
+
       private def unreadable_advice : String
         MessageStore::UnreadableError.advice("session")
       end
 
+      # A purge can be the first operation to encounter unreadable data.
       private def raise_unreadable : NoReturn
         @state_lock.synchronize { @paused.set(true) unless closed? }
+        if recovery_failed?
+          raise LavinMQ::Error::PreconditionFailed.new("Cannot recover #{@name}. #{recovery_advice}")
+        end
         raise LavinMQ::Error::PreconditionFailed.new("Message data in session '#{@name}' can't be read. #{unreadable_advice}")
       end
 

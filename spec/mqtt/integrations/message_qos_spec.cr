@@ -528,6 +528,86 @@ module MqttSpecs
   end
 
   describe "qos2 as receiver" do
+    {
+      "PUBREL flags 0"     => Bytes[0x60, 2, 0, 7],
+      "PUBREC flags 2"     => Bytes[0x52, 2, 0, 7],
+      "PUBCOMP flags 2"    => Bytes[0x72, 2, 0, 7],
+      "PUBREC length 3"    => Bytes[0x50, 3, 0, 7, 0],
+      "PUBCOMP length 3"   => Bytes[0x70, 3, 0, 7, 0],
+      "PUBREL length 3"    => Bytes[0x62, 3, 0, 7, 0],
+      "PUBREL packet id 0" => Bytes[0x62, 2, 0, 0],
+      "PUBREC packet id 0" => Bytes[0x50, 2, 0, 0],
+    }.each do |name, frame|
+      it "closes the connection on #{name}" do
+        with_server do |server|
+          with_client_io(server) do |io|
+            connect(io, client_id: "c", clean_session: false)
+            publish(io, topic: "a/b", qos: 2u8, packet_id: 7u16)
+            io.write frame
+            io.flush
+            io.should be_closed
+          end
+        end
+      end
+    end
+
+    it "keeps clean publisher receipts in memory" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "c", clean_session: true)
+          subscribe(io, topic_filters: mk_topic_filters({"other", 1u8}))
+          publish(io, topic: "a/b", qos: 2u8, packet_id: 7u16)
+          session = client_session(server, "c")
+          File.exists?(session.@journal_path).should be_false
+          pubrel(io, 7u16)
+          read_packet(io).should be_a(MQTT::Protocol::PubComp)
+          File.exists?(session.@journal_path).should be_false
+        end
+      end
+    end
+
+    {0u8, 1u8, 2u8}.each do |qos|
+      it "reports Session Present #{qos == 2} after a publish-only session at QoS #{qos}" do
+        with_server do |server|
+          with_client_io(server) do |io|
+            connect(io, client_id: "c", clean_session: false)
+            case qos
+            when 0 then publish(io, topic: "a/b", qos: 0u8)
+            when 1 then publish(io, topic: "a/b", qos: 1u8, packet_id: 7u16)
+            when 2 then publish_qos2(io, 7u16, topic: "a/b")
+            end
+            pingpong(io)
+            disconnect(io)
+          end
+          with_client_io(server) do |io|
+            ack = connect(io, client_id: "c", clean_session: false).as(MQTT::Protocol::Connack)
+            ack.session_present?.should eq(qos == 2)
+          end
+        end
+      end
+    end
+
+    {"PUBLISH", "SUBSCRIBE", "UNSUBSCRIBE"}.each do |kind|
+      it "closes on a #{kind} reusing a held inbound id and still accepts a QoS 2 retransmission" do
+        with_server do |server|
+          with_client_io(server) do |io|
+            connect(io, client_id: "c")
+            publish(io, topic: "a/b", qos: 2u8, packet_id: 7u16)
+            case kind
+            when "PUBLISH"     then publish(io, topic: "a/b", qos: 1u8, packet_id: 7u16, expect_response: false)
+            when "SUBSCRIBE"   then subscribe(io, topic_filters: mk_topic_filters({"a", 1u8}), packet_id: 7u16, expect_response: false)
+            when "UNSUBSCRIBE" then unsubscribe(io, ["a"], packet_id: 7u16, expect_response: false)
+            end
+            io.should be_closed
+          end
+          with_client_io(server) do |io|
+            connect(io, client_id: "c")
+            publish_qos2(io, 7u16, topic: "a/b", dup: true)
+          end
+        end
+      end
+    end
+
     it "delivers a re-sent QoS 2 publish only once [MQTT-4.3.3-2]" do
       with_server do |server|
         with_client_io(server) do |sub_io|
@@ -782,15 +862,14 @@ module MqttSpecs
             lock = closing.@msg_store_lock
             with_client_io(server) do |pub|
               connect(pub, client_id: "pub", clean_session: false)
-              lock.lock
-              publish(pub, topic: "a/b", qos: 2u8, packet_id: 1u16, expect_response: false)
-              sleep 100.milliseconds # the publisher is parked on the store lock
-              # As a clean disconnect does: detach under the lock, release it,
-              # then close without yielding
-              closing.client = nil
-              lock.unlock
+              id = lock.synchronize do
+                publish(pub, topic: "a/b", qos: 2u8, packet_id: 1u16, expect_response: false)
+                # The first delivery proves fan-out started while the second store was locked.
+                first = read_publish(early)
+                closing.client = nil
+                first.packet_id.should_not be_nil
+              end
               closing.close
-              id = read_publish(early).packet_id.should_not be_nil
               pubrec(early, id)
               read_packet(early).should be_a(MQTT::Protocol::PubRel)
               pubcomp(early, id)
@@ -810,6 +889,40 @@ end
 
 module MqttSpecs
   describe "qos2 as sender" do
+    it "counts each settled delivery once despite repeated and unknown PUBREC and PUBCOMP" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "s")
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2u8}))
+          with_client_io(server) do |pub|
+            connect(pub, client_id: "pub")
+            publish_qos2(pub, 1u16, topic: "a/b")
+            publish(pub, topic: "a/b", qos: 1u8, packet_id: 2u16)
+          end
+          id = read_publish(io).packet_id.should_not be_nil
+          other = read_publish(io).packet_id.should_not be_nil
+          {id, id, 42u16}.each do |packet_id|
+            pubrec(io, packet_id)
+            read_packet(io).as(MQTT::Protocol::PubRel).packet_id.should eq packet_id
+          end
+          {id, id, 42u16, 43u16}.each { |packet_id| pubcomp(io, packet_id) }
+          pingpong(io)
+          session = client_session(server, "s")
+          session.ack_count.should eq 1
+          server.vhosts["/"].ack_count.should eq 1
+          puback(io, other)
+          pingpong(io)
+          session.ack_count.should eq 2
+          server.vhosts["/"].ack_count.should eq 2
+          serve_metrics(server) do |http|
+            metric = http.get("/metrics").body.lines.find!(&.starts_with?("lavinmq_global_messages_acknowledged_total "))
+            metric.split.last.to_f.should eq 2
+          end
+          expect_no_packet(io)
+        end
+      end
+    end
+
     it "holds the packet id against the inflight limit until PUBCOMP" do
       LavinMQ::Config.instance.max_inflight_messages = 1u16
       with_server do |server|
@@ -977,6 +1090,7 @@ module MqttSpecs
             read_packet(io).as(MQTT::Protocol::PubRel).packet_id.should eq packet_id
           end
           session.ack_count.should eq 1
+          server.vhosts["/"].ack_count.should eq 1
           session.unacked_count.should eq 0
           session.message_count.should eq 1
           pubcomp(io, packet_id)
@@ -1162,6 +1276,33 @@ module MqttSpecs
       end
     end
 
+    it "replays an unanswered PUBREL for an unknown PUBREC on persistent reconnect" do
+      with_server do |server|
+        with_client_io(server) do |sub|
+          connect(sub, client_id: "sub")
+          subscribe(sub, topic_filters: mk_topic_filters({"a/b", 2u8}))
+          pubrec(sub, 1u16)
+          read_packet(sub).as(MQTT::Protocol::PubRel).packet_id.should eq 1u16
+          disconnect(sub)
+        end
+        session = client_session(server, "sub")
+        wait_for { session.client.nil? }
+        with_client_io(server) do |pub|
+          connect(pub, client_id: "pub")
+          publish_qos2(pub, 7u16, topic: "a/b")
+        end
+        with_client_io(server) do |sub|
+          connect(sub, client_id: "sub")
+          replay = read_packet(sub).should be_a(MQTT::Protocol::PubRel)
+          replay.packet_id.should eq 1u16
+          pubcomp(sub, 1u16)
+          read_publish(sub).packet_id.should_not eq 1u16
+          pingpong(sub)
+          session.@msg_store_lock.synchronize { session.@packet_ids[1u16].should be_nil }
+        end
+      end
+    end
+
     it "does not reuse an unknown PUBREC's id before the client's PUBCOMP" do
       # A new session starts its ids at 1, the ones a client from before a
       # restart still holds. Our PUBREL waits for a drain, and arriving after
@@ -1334,6 +1475,8 @@ module MqttSpecs
           connect(io, client_id: "resumer", clean_session: false)
           packets = {read_packet(io), read_packet(io)} # either order
           packets.find(&.is_a?(MQTT::Protocol::PubRel)).as(MQTT::Protocol::PubRel).packet_id.should eq owed
+          session.ack_count.should eq 0
+          server.vhosts["/"].ack_count.should eq 0
           String.new(packets.find(&.is_a?(MQTT::Protocol::Publish)).as(MQTT::Protocol::Publish).payload).should eq "1"
           disconnect(io)
         end
@@ -1408,6 +1551,68 @@ module MqttSpecs
           pubcomp(next_io, id)
           read_publish(next_io).payload.should eq "0".to_slice
           read_publish(next_io).payload.should eq "1".to_slice
+        end
+      end
+    end
+  end
+end
+
+module MqttSpecs
+  describe "QoS 2 acknowledgement ordering" do
+    # PUBRELs go out in PUBREC order [MQTT-4.6.0-3], also when an
+    # earlier PUBREC's delete is waiting for a retry.
+    it "keeps PUBREL order when a later PUBREC arrives while a delete waits for retry" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub")
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2u8}))
+          with_client_io(server) do |pub|
+            connect(pub, client_id: "pub")
+            publish_qos2(pub, 1u16, topic: "a/b", payload: "a".to_slice)
+            publish_qos2(pub, 2u16, topic: "a/b", payload: "b".to_slice)
+            disconnect(pub)
+          end
+          a = read_publish(io).packet_id.should_not be_nil
+          b = read_publish(io).packet_id.should_not be_nil
+          session = client_session(server, "sub")
+          store = session.@msg_store.should_not be_nil
+          store.raise_store_error_on_delete = true
+          pubrec(io, a)
+          pingpong(io)
+          expect_no_packet(io)
+          store.raise_store_error_on_delete = false
+          pubrec(io, b)
+          expect_no_packet(io)
+          session.resume!
+          read_packet(io).as(MQTT::Protocol::PubRel).packet_id.should eq a
+          read_packet(io).as(MQTT::Protocol::PubRel).packet_id.should eq b
+        end
+      end
+    end
+
+    # A lost Complete must not let an id be reused by a later delivery,
+    # so the next delivery after PUBCOMP waits for a drain, even at QoS 1.
+    it "drains a completion before the next delivery" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub")
+          id = deliver_qos2(server, io).packet_id.should_not be_nil
+          pubrec(io, id)
+          read_packet(io).as(MQTT::Protocol::PubRel).packet_id.should eq id
+          session = client_session(server, "sub")
+          with_drain_held do |gate|
+            pubcomp(io, id)
+            wait_for { session.@msg_store_lock.synchronize { session.@packet_ids[id].nil? } }
+            with_client_io(server) do |pub|
+              connect(pub, client_id: "pub", expect_response: false)
+              read_packet(pub).should be_a(MQTT::Protocol::Connack)
+              publish(pub, topic: "a/b", payload: "q1".to_slice, qos: 1u8, expect_response: false)
+              wait_for { session.message_count > 0 || session.unacked_count > 0 }
+              expect_no_packet(io)
+              release_drain(gate)
+              read_publish(io).payload.should eq "q1".to_slice
+            end
+          end
         end
       end
     end

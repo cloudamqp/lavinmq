@@ -58,7 +58,7 @@ end
 class LavinMQ::MessageStore
   class_property? fail_next_delete = false
 
-  def delete(sp) : Nil
+  def delete(sp, sync_ack = @durable_acks) : Nil
     if LavinMQ::MessageStore.fail_next_delete?
       LavinMQ::MessageStore.fail_next_delete = false
       raise Error.new(@wfile)

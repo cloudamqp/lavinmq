@@ -13,6 +13,8 @@ module LavinMQ
       MESSAGE_FILE_SUFFIX = ".msg"
       INDEX_FILE_NAME     = "index"
 
+      private QOS_RECORD_SIZE = 1 + 16 # QoS byte followed by the payload's MD5
+
       alias IndexTree = TopicTree(String)
 
       def initialize(@dir : String, @replicator : Clustering::Replicator?, @index = IndexTree.new, @persister : Persister? = nil)
@@ -45,11 +47,10 @@ module LavinMQ
         dir = @dir
         msg_count = 0u64
         lines = 0
-        msg_file_segments = Set(String).new(
-          Dir[Path[dir, "*#{MESSAGE_FILE_SUFFIX}"]].compact_map do |fname|
-            File.basename(fname)
-          end
-        )
+        unreferenced = Set(String).new
+        Dir.each_child(dir) do |name|
+          unreferenced << name if name.ends_with?(MESSAGE_FILE_SUFFIX) || name.ends_with?(".msg.qos")
+        end
 
         torn = false
         while line = @index_file.gets(chomp: false)
@@ -61,64 +62,96 @@ module LavinMQ
             next
           end
           msg_file_name = make_file_name(topic)
-          unless msg_file_segments.delete(msg_file_name)
+          unless unreferenced.delete(msg_file_name)
             Log.warn { "msg file for topic #{topic} missing, dropping from index" }
             next
           end
           @index.insert(topic, msg_file_name)
           @replicator.try &.register_file(File.join(dir, msg_file_name))
+          metadata = "#{msg_file_name}.qos"
+          if unreferenced.delete(metadata)
+            @replicator.try &.register_file(File.join(dir, metadata))
+          end
           Log.debug { "restored #{topic}" }
           msg_count += 1
         end
 
-        unless msg_file_segments.empty?
-          Log.warn { "unreferenced messages will be deleted: #{msg_file_segments.join(",")}" }
-          msg_file_segments.each do |file_name|
-            File.delete? File.join(dir, file_name)
-          end
+        unless unreferenced.empty?
+          Log.warn { "unreferenced retained files will be deleted: #{unreferenced.join(",")}" }
+          unreferenced.each { |name| File.delete?(File.join(dir, name)) }
         end
         Log.debug { "restoring index done, msg_count = #{msg_count}" }
         @dirty = torn || lines != @index.size
       end
 
       def retain(packet : Protocol::Publish) : Nil
+        retain(packet) { }
+      end
+
+      # Match and check before changing anything. A concurrent subscription
+      # either binds before the match or replays the new value. Never hold
+      # the retain lock across live delivery.
+      def retain(packet : Protocol::Publish, &) : Nil
         @lock.synchronize do
+          yield
           topic = packet.topic
           payload = packet.payload
-          Log.debug { "retain topic=#{topic} body.bytesize=#{payload.bytesize}" }
-          # An empty message with retain flag means clear the topic from retained messages
-          # QoS 1 publishes are acked when durable, so like publish confirms
-          # they sync what they changed before the persister acks them
-          needs_sync = packet.qos > 0
+          previous = @index[topic]?
           if payload.empty?
-            delete_from_index(topic)
-            @persister.try &.mark_dirty(@dir) if needs_sync
-            return
+            if previous
+              path = File.join(@dir, previous)
+              File.delete?(path)
+              @index.delete(topic)
+              @dirty = true
+              @replicator.try &.delete_file(path)
+              delete_metadata("#{path}.qos")
+            end
+          else
+            name = previous || make_file_name(topic)
+            path = File.join(@dir, name)
+            replace(path, payload, packet.qos)
+            unless previous
+              add_to_index(topic, name)
+              # A later durable overwrite can depend on a QoS 0 addition.
+              @persister.try &.mark_dirty(@index_file_name)
+            end
           end
-
-          unless msg_file_name = @index[topic]?
-            msg_file_name = make_file_name(topic)
-            add_to_index(topic, msg_file_name)
-            @persister.try &.mark_dirty(@index_file_name) if needs_sync
-          end
-
-          file = File.new(File.join(@dir, "#{msg_file_name}.tmp"), "w+")
-          file.sync = true
-          file.read_buffering = false
-          # sync = true, so this writes the payload straight to the fd, no
-          # intermediate buffer and no copy
-          file.write payload
-          final_file_path = File.join(@dir, msg_file_name)
-          file.rename(final_file_path)
-          @replicator.try &.replace_file(final_file_path)
-          # Synced by the persister before the PUBACK, not inline on the read
-          # loop while holding @lock
-          if needs_sync
-            @persister.try &.mark_dirty(final_file_path)
-            @persister.try &.mark_dirty(@dir)
-          end
-          file.close
+          @persister.try &.mark_dirty(@dir) if packet.qos > 0
         end
+      end
+
+      # Keep the original raw payload and topic index readable on downgrade.
+      # QoS 1 is the legacy ceiling. Stage both files before replacing either.
+      private def replace(path, payload, qos)
+        metadata = "#{path}.qos"
+        temp = "#{path}.tmp"
+        File.open(temp, "w") do |file|
+          file.sync = true
+          file.write(payload)
+          unless qos == 1
+            record = uninitialized UInt8[QOS_RECORD_SIZE]
+            record[0] = qos
+            checksum(payload, record.to_slice[1..])
+            File.write("#{metadata}.tmp", record.to_slice)
+          end
+          file.rename(path)
+        rescue ex
+          File.delete?(temp)
+          raise ex
+        end
+        @replicator.try &.replace_file(path)
+        if qos == 1
+          delete_metadata(metadata)
+        else
+          File.rename("#{metadata}.tmp", metadata)
+          @replicator.try &.replace_file(metadata)
+          @persister.try &.mark_dirty(metadata) if qos > 0
+        end
+        @persister.try &.mark_dirty(path) if qos > 0
+      end
+
+      private def delete_metadata(path)
+        @replicator.try &.delete_file(path) if File.delete?(path)
       end
 
       # Closes current index file, writes the inmemory index to a tmp file
@@ -137,33 +170,59 @@ module LavinMQ
       end
 
       private def add_to_index(topic : String, file_name : String) : Nil
-        @index.insert topic, file_name
         line = "#{topic}\n".to_slice
         offset = @index_file.size.to_i64
         @index_file.write line
         @index_file.flush
+        @index.insert topic, file_name
         @replicator.try &.append_bytes(@index_file_name, line, offset)
       end
 
-      private def delete_from_index(topic : String) : Nil
-        if file_name = @index.delete topic
-          @dirty = true
-          Log.trace { "deleted '#{topic}' from index, deleting file #{file_name}" }
-          file_path = File.join(@dir, file_name)
-          File.delete? file_path
-          @replicator.try &.delete_file(file_path)
+      def subscribe(session, tf, &block : String, ::IO, UInt64, UInt8 -> Nil) : Bool
+        @lock.synchronize do
+          return false unless session.subscribe(tf.topic, tf.qos)
+          each_match(tf.topic, &block)
+          true
         end
       end
 
-      def each(subscription : String, &block : String, ::IO, UInt64 -> Nil) : Nil
-        @lock.synchronize do
-          @index.each(subscription) do |topic, file_name|
-            File.open(File.join(@dir, file_name)) do |f|
-              f.read_buffering = false
-              block.call(topic, f, f.size.to_u64)
-            end
+      def each(subscription : String, &block : String, ::IO, UInt64, UInt8 -> Nil) : Nil
+        @lock.synchronize { each_match(subscription, &block) }
+      end
+
+      private def each_match(subscription, &block : String, ::IO, UInt64, UInt8 -> Nil) : Nil
+        @index.each(subscription) do |topic, file_name|
+          path = File.join(@dir, file_name)
+          File.open(path) do |file|
+            file.read_buffering = false
+            block.call(topic, file, file.size.to_u64, retained_qos(path, file))
           end
         end
+      end
+
+      # A crash, incomplete replica or older broker can leave metadata for
+      # different bytes. Only trust it if it matches the current payload.
+      private def retained_qos(path, payload) : UInt8
+        metadata = "#{path}.qos"
+        return 1u8 unless File.exists?(metadata)
+        File.open(metadata) do |file|
+          record = uninitialized UInt8[QOS_RECORD_SIZE]
+          return 1u8 unless file.size == record.size
+          file.read_buffering = false
+          file.read_fully(record.to_slice)
+          qos = record[0]
+          return 1u8 unless qos == 0 || qos == 2
+          digest = uninitialized UInt8[16]
+          checksum(payload, digest.to_slice)
+          payload.rewind
+          digest.to_slice == record.to_slice[1..] ? qos : 1u8
+        end
+      end
+
+      private def checksum(payload, buffer)
+        @hasher.update(payload).final(buffer)
+      ensure
+        @hasher.reset
       end
 
       @hasher = Digest::MD5.new

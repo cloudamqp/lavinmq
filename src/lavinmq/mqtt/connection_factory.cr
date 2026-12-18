@@ -48,6 +48,9 @@ module LavinMQ
           socket.close
         rescue ::IO::EOFError
           socket.close
+        rescue ex : ::IO::Error | OpenSSL::SSL::Error
+          logger.warn { "MQTT connection I/O failed: #{ex.message}" }
+          socket.close
         rescue ex
           logger.warn { "Received invalid Connect packet: #{ex.inspect}" }
           socket.close

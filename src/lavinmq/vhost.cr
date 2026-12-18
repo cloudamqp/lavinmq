@@ -197,6 +197,10 @@ module LavinMQ
 
     # Session accessors
 
+    def session_for_connect(name : String) : MQTT::Session?
+      definitions.session_for_connect(name)
+    end
+
     def session?(name : String) : MQTT::Session?
       definitions.session?(name)
     end
@@ -443,9 +447,11 @@ module LavinMQ
       definitions.declare_queue(frame, fsync: fsync)
     end
 
-    def delete_queue(name : String)
-      delete_queue AMQP::Frame::Queue::Delete.new(0_u16, 0_u16, name, false, false, false)
-      @log.debug { "Deleted queue: #{name}" }
+    def delete_queue(name : String, expected : MQTT::Session? = nil) : Bool
+      frame = AMQP::Frame::Queue::Delete.new(0_u16, 0_u16, name, false, false, false)
+      deleted = definitions.delete_queue(frame, expected)
+      @log.debug { "Deleted queue: #{name}" } if deleted
+      deleted
     end
 
     def delete_queue(frame : AMQP::Frame::Queue::Delete) : Bool

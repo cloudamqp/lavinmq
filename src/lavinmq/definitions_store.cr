@@ -24,6 +24,7 @@ module LavinMQ
       @exchanges = Hash(String, Exchange).new
       @queues = Hash(String, AMQP::Queue).new
       @sessions = Hash(String, MQTT::Session).new
+      @disposing = Hash(String, ::Channel(Nil)).new
       @mqtt_exchange = MQTT::Exchange.new(@vhost, MQTT::EXCHANGE)
       @exchanges[MQTT::EXCHANGE] = @mqtt_exchange
       @definitions_lock = Mutex.new(:reentrant)
@@ -142,6 +143,17 @@ module LavinMQ
 
     # Session accessors
 
+    # An MQTT reconnect must not observe a deleted session or open its
+    # directory while the old files are being removed. Only this name waits.
+    def session_for_connect(name : String) : MQTT::Session?
+      loop do
+        done = @definitions_lock.synchronize do
+          @disposing[name]? || return @sessions[name]?
+        end
+        done.receive?
+      end
+    end
+
     def session?(name : String) : MQTT::Session?
       @sessions[name]?
     end
@@ -221,6 +233,9 @@ module LavinMQ
 
     def declare_queue(f : AMQP::Frame::Queue::Declare, *, fsync = true) : Bool
       @definitions_lock.synchronize do
+        if @disposing.has_key?(f.queue_name)
+          raise Error::PreconditionFailed.new("Session '#{f.queue_name}' is being deleted")
+        end
         return false if queue_or_session?(f.queue_name)
         remove_leftover_queue_dir(f.queue_name) if f.durable
         q = add_queue(f)
@@ -240,8 +255,9 @@ module LavinMQ
       end
     end
 
-    def delete_queue(f : AMQP::Frame::Queue::Delete) : Bool
-      @definitions_lock.synchronize do
+    def delete_queue(f : AMQP::Frame::Queue::Delete, expected : MQTT::Session? = nil) : Bool
+      session = @definitions_lock.synchronize do
+        return false if expected && !@sessions[f.queue_name]?.same?(expected)
         q = @queues.delete(f.queue_name) || @sessions.delete(f.queue_name) || return false
         unless @vhost.closed?
           if q.is_a?(MQTT::Session)
@@ -260,9 +276,19 @@ module LavinMQ
         end
         store_definition(f, dirty: true) if q.durable? && !q.exclusive?
         @vhost.event_tick(EventType::QueueDeleted)
-        q.delete
-        true
+        unless q.is_a?(MQTT::Session)
+          q.delete
+          return true
+        end
+        @disposing[f.queue_name] = ::Channel(Nil).new
+        q
       end
+      begin
+        session.dispose
+      ensure
+        @definitions_lock.synchronize { @disposing.delete(f.queue_name).try &.close }
+      end
+      true
     end
 
     def bind_queue(f : AMQP::Frame::Queue::Bind, *, fsync = true) : Bool

@@ -1,8 +1,214 @@
+require "log/spec"
 require "../spec_helper"
 
 module MqttSpecs
   extend MqttHelpers
   extend MqttMatchers
+
+  def self.persistent_connect(id)
+    MQTT::Protocol::Connect.new(client_id: id, clean_session: false, keepalive: 60u16,
+      username: "guest", password: nil, will: nil)
+  end
+
+  describe "CONNACK ownership" do
+    it "lets a persistent takeover finish during a stalled CONNACK [MQTT-3.1.4-2]" do
+      with_server do |server|
+        vhost = server.vhosts["/"]
+        broker = server.mqtt_server.broker("/")
+        with_client_io(server) do |io|
+          connect(io, client_id: "a", clean_session: false)
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2u8}))
+          disconnect(io)
+        end
+        wait_for { vhost.connections_size.zero? }
+        session = broker.sessions["a"]
+        reader, writer = IO.pipe
+        entered = Channel(Nil).new
+        resume = Channel(Nil).new
+        done = Channel(Nil).new
+        spawn do
+          broker.run_client(MQTT::Protocol::IO.new(reader), LavinMQ::ConnectionInfo.local,
+            server.users["guest"], persistent_connect("a")) do
+            entered.close
+            resume.receive?
+          end
+          done.close
+        end
+        entered.receive?
+        with_client_io(server) do |io|
+          ready = Channel(Nil).new
+          spawn do
+            connect(io, client_id: "a", clean_session: false)
+            pingpong(io)
+            ready.close
+          rescue IO::Error
+          end
+          select
+          when ready.receive?
+          when timeout(2.seconds)
+            fail "takeover blocked by the earlier CONNACK"
+          end
+          owner = session.client.should_not be_nil
+          resume.close
+          select
+          when done.receive?
+          when timeout(2.seconds)
+            fail "the displaced client started its reader"
+          end
+          reader.closed?.should be_true
+          session.client.should be owner
+          broker.@clients.lock(&.["a"]).should be owner
+          vhost.connections.should eq [owner]
+          pingpong(io)
+          disconnect(io)
+        end
+      ensure
+        resume.try &.close
+        reader.try &.close
+        writer.try &.close
+      end
+    end
+
+    it "accounts for failed writes once and allows another id to connect meanwhile" do
+      with_server do |server|
+        vhost = server.vhosts["/"]
+        broker = server.mqtt_server.broker("/")
+        created = vhost.connection_created_count
+        closed = vhost.connection_closed_count
+        expect_raises(IO::Error, "CONNACK failed") do
+          broker.run_client(MQTT::Protocol::IO.new(IO::Memory.new), LavinMQ::ConnectionInfo.local,
+            server.users["guest"], persistent_connect("a")) do
+            with_client_io(server) do |io|
+              connect(io, client_id: "b")
+              pingpong(io)
+              disconnect(io)
+            end
+            raise IO::Error.new("CONNACK failed")
+          end
+        end
+        wait_for { vhost.connections_size.zero? }
+        server.update_stats_rates
+        vhost.connection_created_count.should eq created + 2
+        vhost.connection_closed_count.should eq closed + 2
+        broker.@clients.lock(&.empty?).should be_true
+      end
+    end
+
+    it "waits for the old reader to finish declaring the session before takeover" do
+      with_server do |server|
+        vhost = server.vhosts["/"]
+        broker = server.mqtt_server.broker("/")
+        with_client_io(server) do |io|
+          connect(io, client_id: "a")
+          pingpong(io)
+          old = broker.@clients.lock(&.["a"])
+          with_client_io(server) do |other|
+            vhost.synchronize_definitions do
+              before = old.@recv_oct_count.get
+              subscribe(io, expect_response: false, topic_filters: mk_topic_filters({"a/b", 2u8}))
+              wait_for { old.@recv_oct_count.get > before }
+              connect(other, client_id: "a", expect_response: false)
+              wait_for { old.state == "closed" }
+            end
+            read_packet(other).as(MQTT::Protocol::Connack).session_present?.should be_true
+            pingpong(other)
+            broker.sessions["a"].@subscriptions.keys.should eq ["a/b"]
+            broker.sessions["a"].client.should be broker.@clients.lock(&.["a"])
+            disconnect(other)
+          end
+        end
+        wait_for { vhost.connections_size.zero? }
+        server.update_stats_rates
+        vhost.connection_closed_count.should eq 2
+      end
+    end
+
+    it "deletes a session whose reader is blocked on definitions and allows clean replacement" do
+      with_server do |server|
+        vhost = server.vhosts["/"]
+        broker = server.mqtt_server.broker("/")
+        with_client_io(server) do |io|
+          connect(io, client_id: "a")
+          subscribe(io, topic_filters: mk_topic_filters({"x", 1u8}))
+          old = broker.sessions["a"]
+          client = old.client.should_not be_nil
+          vhost.synchronize_definitions do
+            before = client.@recv_oct_count.get
+            subscribe(io, expect_response: false, topic_filters: mk_topic_filters({"y", 1u8}))
+            wait_for { client.@recv_oct_count.get > before }
+            vhost.delete_queue("mqtt.a")
+          end
+          with_client_io(server) do |other|
+            connect(other, client_id: "a", clean_session: true)
+            subscribe(other, topic_filters: mk_topic_filters({"z", 1u8}))
+            broker.sessions["a"].should_not be old
+            broker.sessions["a"].@subscriptions.keys.should eq ["z"]
+            pingpong(other)
+          end
+        end
+      end
+    end
+
+    it "waits for clean session deletion before registering its replacement" do
+      with_server do |server|
+        vhost = server.vhosts["/"]
+        with_client_io(server) do |io|
+          connect(io, client_id: "a", clean_session: true)
+          subscribe(io, topic_filters: mk_topic_filters({"old", 2u8}))
+          old = vhost.session("mqtt.a")
+          with_client_io(server) do |replacement|
+            vhost.synchronize_definitions do
+              connect(replacement, client_id: "a", clean_session: true, expect_response: false)
+              wait_for { old.closed? }
+            end
+            read_packet(replacement).as(MQTT::Protocol::Connack).session_present?.should be_false
+            subscribe(replacement, topic_filters: mk_topic_filters({"new", 1u8}))
+            vhost.session("mqtt.a").should_not be old
+            vhost.session("mqtt.a").@subscriptions.keys.should eq ["new"]
+            pingpong(replacement)
+          end
+        end
+      end
+    end
+
+    {false, true}.each do |replace|
+      it "closes a client if its session was #{replace ? "replaced" : "deleted"} during CONNACK" do
+        with_server do |server|
+          vhost = server.vhosts["/"]
+          broker = server.mqtt_server.broker("/")
+          with_client_io(server) do |io|
+            connect(io, client_id: "a", clean_session: false)
+            subscribe(io, topic_filters: mk_topic_filters({"a/b", 0u8}))
+            disconnect(io)
+          end
+          wait_for { broker.@clients.lock(&.empty?) }
+          reader, writer = IO.pipe
+          done = Channel(Nil).new
+          spawn do
+            broker.run_client(MQTT::Protocol::IO.new(reader), LavinMQ::ConnectionInfo.local,
+              server.users["guest"], persistent_connect("a")) do
+              vhost.delete_queue("mqtt.a")
+              vhost.declare_queue("mqtt.a", true, false, LavinMQ::MQTT::Session::ARGUMENTS) if replace
+            end
+            done.close
+          end
+          select
+          when done.receive?
+          when timeout(2.seconds)
+            fail "client entered the read loop after deletion"
+          end
+          reader.closed?.should be_true
+          vhost.session("mqtt.a").client.should be_nil if replace
+          broker.@clients.lock(&.empty?).should be_true
+          vhost.connections_size.should eq 0
+        ensure
+          reader.try &.close
+          writer.try &.close
+        end
+      end
+    end
+  end
+
   describe "connect [MQTT-3.1.4-1]" do
     # As when the vhost closes while the client connects, e.g. on shutdown:
     # the client is added once it's closed, before its read loop has started

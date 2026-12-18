@@ -36,14 +36,7 @@ module LavinMQ::MQTT
     end
 
     def resend(sp)
-      id = @resends[sp]? || return
-      entry = @entries[id]?
-      return id if entry.is_a?(Delivery) && entry.queued && entry.position == sp
-      # A stale reverse index must never overwrite a live reservation.
-      @entries.each do |candidate, delivery|
-        return candidate if delivery.is_a?(Delivery) && delivery.queued && delivery.position == sp
-      end
-      nil
+      @resends[sp]?
     end
 
     def book(id, sp, qos)
@@ -58,9 +51,15 @@ module LavinMQ::MQTT
 
     def requeue(store)
       @entries.each do |id, entry|
-        next if !entry.is_a?(Delivery) || entry.queued
-        store.requeue(entry.position)
-        restore(id, entry.position, entry.qos)
+        next unless entry.is_a?(Delivery)
+        # Rebuild from the authoritative reservations on attach, including
+        # resends already queued at disconnect or during recovery.
+        if entry.queued
+          @resends[entry.position] = id
+        else
+          store.requeue(entry.position)
+          restore(id, entry.position, entry.qos)
+        end
       end
     end
 
@@ -90,7 +89,7 @@ module LavinMQ::MQTT
     end
 
     def each_release(& : UInt16 ->)
-      @entries.each { |id, entry| yield id if entry == Release::Owed }
+      @entries.each { |id, entry| yield id if entry.is_a?(Release) }
     end
   end
 end

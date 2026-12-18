@@ -1174,18 +1174,24 @@ module LavinMQ::AMQP
       pushed ? PublishResult::Ok : PublishResult::Closed
     end
 
-    private def reject_on_overflow?(msg) : Bool
+    # Advisory only. The actual enqueue rechecks under the same lock.
+    # Include other matching bindings of the same MQTT publication.
+    def would_overflow?(msg : Message, pending_count : UInt32, pending_bytes : UInt64) : Bool
+      @msg_store_lock.synchronize { reject_on_overflow?(msg, pending_count, pending_bytes) }
+    end
+
+    private def reject_on_overflow?(msg, pending_count = 0u32, pending_bytes = 0u64) : Bool
       settings = self.settings
       return false unless settings.reject_on_overflow?
       if ml = settings.max_length
-        if @msg_store.size >= ml
+        if @msg_store.size.to_u64 + pending_count >= ml
           @log.debug { "Overflow reject message #{msg}" }
           return true
         end
       end
 
       if mlb = settings.max_length_bytes
-        if @msg_store.bytesize + msg.bytesize >= mlb
+        if @msg_store.bytesize + pending_bytes + msg.bytesize >= mlb
           @log.debug { "Overflow reject message #{msg}" }
           return true
         end

@@ -4,6 +4,82 @@ module MqttSpecs
   extend MqttHelpers
   extend MqttMatchers
 
+  # Stop a drain after the persister has detached the current batch.
+  class SlowConfirmReplica < NoOpReplicator
+    getter waiting = Channel(Nil).new
+    getter resume = Channel(Nil).new
+    getter hold = Atomic(Bool).new(false)
+
+    def wait_for_followers : Nil
+      return unless @hold.swap(false)
+      @waiting.close
+      @resume.receive?
+    end
+  end
+
+  describe "MQTT reply writer" do
+    it "orders concurrent producers and stops accepting work at disconnect" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "both")
+          pingpong(io)
+          client = server.mqtt_server.broker("/").@clients.lock(&.["both"])
+          with_drain_held do |gate|
+            ready = Channel(Nil).new(2)
+            WaitGroup.wait do |group|
+              client.@pending_replies.lock do
+                {1u16, 2u16}.each do |id|
+                  group.spawn do
+                    ready.send(nil)
+                    client.enqueue_reply(LavinMQ::MQTT::Client::Reply::PubRel, id)
+                  end
+                end
+                2.times { ready.receive }
+              end
+            end
+            expected = client.@pending_replies.lock(&.map(&.id).to_a)
+            expected.sort.should eq [1u16, 2u16]
+            expect_no_packet(io)
+            release_drain(gate)
+            Array.new(2) { read_packet(io).as(MQTT::Protocol::PubRel).packet_id }.should eq expected
+          end
+          disconnect(io)
+          client.@waitgroup.wait
+          client.enqueue_reply(LavinMQ::MQTT::Client::Reply::PubRel, 3u16)
+          client.@pending_replies.lock(&.empty?).should be_true
+          client.@reply_mailbox.should_not(be_nil).closed?.should be_true
+        end
+      end
+    end
+
+    it "queues the next drain without acknowledging beyond the batch being synced" do
+      replica = SlowConfirmReplica.new
+      with_server(replicator: replica) do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub")
+          publish_qos2(io, 9u16, topic: "a")
+          client = client_session(server, "pub").client.should_not be_nil
+          replica.hold.set(true)
+          publish(io, topic: "a", qos: 2u8, packet_id: 1u16, expect_response: false)
+          replica.waiting.receive?
+          with_drain_held do |gate|
+            publish(io, topic: "a", qos: 2u8, packet_id: 2u16, expect_response: false)
+            pingpong(io)
+            server.persister.@pending.lock(&.acks.has_key?(client)).should be_true
+            expect_no_packet(io)
+            replica.resume.close
+            read_packet(io).as(MQTT::Protocol::PubRec).packet_id.should eq 1
+            expect_no_packet(io)
+            step_drain(gate)
+            read_packet(io).as(MQTT::Protocol::PubRec).packet_id.should eq 2
+          end
+        ensure
+          replica.resume.close
+        end
+      end
+    end
+  end
+
   describe "QoS 1 PUBACK durability" do
     it "sends the PUBACK once the publish is durable, without blocking the read loop" do
       with_server do |server|

@@ -7,7 +7,7 @@ module LavinMQ
       def initialize(@vhost : VHost)
       end
 
-      # A delete holds the definitions lock until the files are gone.
+      # Lookup follows the live definitions. CONNECT also waits for pending disposal.
       def []?(client_id : String) : Session?
         name = "#{SESSION_PREFIX}#{client_id}"
         @vhost.synchronize_definitions { @vhost.session?(name) }

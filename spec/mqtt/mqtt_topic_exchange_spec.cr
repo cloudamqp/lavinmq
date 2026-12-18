@@ -27,8 +27,46 @@ end
 
 module MqttSpecs
   extend MqttHelpers
+  extend MqttMatchers
+
+  def self.check_retained_after_refusal(server, expected : String?)
+    with_client_io(server) do |sub|
+      connect(sub, client_id: "reader", clean_session: true)
+      subscribe(sub, topic_filters: mk_topic_filters({"a/b", 0u8}))
+      if expected
+        socket = sub.io.as(TCPSocket)
+        socket.read_timeout = 500.milliseconds
+        packet = read_publish(sub)
+        packet.retain?.should be_true
+        packet.payload.should eq expected.to_slice
+      else
+        expect_no_packet(sub)
+      end
+      disconnect(sub)
+    end
+  end
 
   describe "x-mqtt-topic exchange" do
+    it "refuses non-confirm AMQP publishes with delivery mode 2 to either internal MQTT exchange" do
+      with_server do |server|
+        vhost = server.vhosts["/"]
+        vhost.declare_exchange("xmqtt", "x-mqtt-topic", true, false)
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub")
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2u8}))
+          {LavinMQ::MQTT::EXCHANGE, "xmqtt"}.each do |name|
+            with_channel(server) do |ch|
+              expect_raises(AMQP::Client::Channel::ClosedException, /ACCESS_REFUSED.*internal/) do
+                ch.basic_publish("body", name, "a/b", props: AMQP::Client::Properties.new(delivery_mode: 2u8))
+                ch.basic_qos(1)
+              end
+            end
+          end
+          expect_no_packet(io)
+        end
+      end
+    end
+
     it "routes an MQTT publish to a queue bound with an MQTT topic filter" do
       with_server do |server|
         vhost = server.vhosts["/"]
@@ -260,6 +298,124 @@ module MqttSpecs
         exchange.publish_in_count.should eq 5
         exchange.publish_out_count.should eq 15
         exchange.unroutable_count.should eq 0
+      end
+    end
+
+    {"create", "replace", "clear"}.each do |operation|
+      it "protects retained state on a refused QoS 2 #{operation}" do
+        original = operation == "create" ? nil : "old"
+        replacement = operation == "clear" ? "" : "new"
+        with_server(clean_dir: false) do |server|
+          if original
+            with_client_io(server) do |pub|
+              connect(pub, client_id: "seed")
+              publish_qos2(pub, 1u16, topic: "a/b", payload: original.to_slice, retain: true)
+            end
+          end
+          vhost = server.vhosts["/"]
+          vhost.declare_exchange("bridge", "x-mqtt-topic", true, false)
+          args = LavinMQ::AMQP::Table.new({"x-max-length" => 0, "x-overflow" => "reject-publish"})
+          vhost.declare_queue("full", true, false, args)
+          vhost.bind_queue("full", "bridge", "a/#")
+          with_client_io(server) do |pub|
+            connect(pub, client_id: "pub")
+            publish(pub, topic: "a/b", qos: 2u8, retain: true, payload: replacement.to_slice,
+              packet_id: 7u16, expect_response: false)
+            pub.should be_closed
+          end
+          client_session(server, "pub").held?(7u16).should be_false
+          vhost.queue("full").message_count.should eq 0
+          vhost.delete_queue("full")
+          check_retained_after_refusal(server, original)
+        end
+        with_server do |server|
+          check_retained_after_refusal(server, original)
+          with_client_io(server) do |pub|
+            connect(pub, client_id: "pub")
+            publish_qos2(pub, 7u16, topic: "a/b", payload: replacement.to_slice, retain: true, dup: true)
+          end
+          check_retained_after_refusal(server, replacement.empty? ? nil : replacement)
+        end
+      end
+    end
+
+    it "protects retained state from a write error without sending live copies" do
+      with_server do |server|
+        vhost = server.vhosts["/"]
+        with_client_io(server) do |pub|
+          connect(pub, client_id: "pub")
+          publish_qos2(pub, 1u16, topic: "a/b", payload: "old".to_slice, retain: true)
+          vhost.declare_exchange("bridge", "x-mqtt-topic", true, false)
+          vhost.declare_queue("healthy", true, false)
+          vhost.bind_queue("healthy", "bridge", "a/b")
+          # Simulate a failure opening the temporary file for replacement.
+          file = Dir.glob(File.join(vhost.data_dir, "mqtt_retained_store", "*.msg")).first
+          Dir.mkdir("#{file}.tmp")
+          publish(pub, topic: "a/b", qos: 2u8, packet_id: 7u16, retain: true,
+            payload: "new".to_slice, expect_response: false)
+          pub.should be_closed
+          Dir.delete("#{file}.tmp")
+        end
+        client_session(server, "pub").held?(7u16).should be_false
+        check_retained_after_refusal(server, "old")
+        vhost.queue("healthy").message_count.should eq 0
+      end
+    end
+
+    it "counts overlapping filters before routing to a reject-publish queue" do
+      with_server do |server|
+        vhost = server.vhosts["/"]
+        vhost.declare_exchange("bridge", "x-mqtt-topic", true, false)
+        args = LavinMQ::AMQP::Table.new({"x-max-length" => 1, "x-overflow" => "reject-publish"})
+        vhost.declare_queue("one", true, false, args)
+        vhost.bind_queue("one", "bridge", "a/b")
+        vhost.bind_queue("one", "bridge", "a/#")
+        with_client_io(server) do |pub|
+          connect(pub, client_id: "pub")
+          publish(pub, topic: "a/b", qos: 2u8, packet_id: 7u16, expect_response: false)
+          pub.should be_closed
+        end
+        vhost.queue("one").message_count.should eq 0
+      end
+    end
+
+    {false, true}.each do |nested|
+      it "checks bridge overflow before QoS 2 fan-out (nested: #{nested})" do
+        with_server do |server|
+          vhost = server.vhosts["/"]
+          with_client_io(server) do |io|
+            connect(io, client_id: "sub")
+            subscribe(io, topic_filters: mk_topic_filters({"a/b", 2u8}))
+            disconnect(io)
+          end
+          vhost.declare_exchange("bridge", "x-mqtt-topic", true, false)
+          vhost.declare_queue("healthy", true, false)
+          vhost.bind_queue("healthy", "bridge", "a/#")
+          args = LavinMQ::AMQP::Table.new({"x-max-length" => 0, "x-overflow" => "reject-publish"})
+          vhost.declare_queue("full", true, false, args)
+          if nested
+            vhost.declare_exchange("nested", "fanout", true, false)
+            vhost.bind_exchange("nested", "bridge", "a/#")
+            vhost.bind_queue("full", "nested", "")
+          else
+            vhost.bind_queue("full", "bridge", "a/#")
+          end
+          with_client_io(server) do |pub|
+            connect(pub, client_id: "pub")
+            publish(pub, topic: "a/b", qos: 2u8, packet_id: 7u16, expect_response: false)
+            pub.should be_closed
+          end
+          client_session(server, "pub").held?(7u16).should be_false
+          client_session(server, "sub").message_count.should eq 0
+          vhost.queue("healthy").message_count.should eq 0
+          vhost.delete_queue("full")
+          with_client_io(server) do |pub|
+            connect(pub, client_id: "pub")
+            publish_qos2(pub, 7u16, topic: "a/b", dup: true)
+          end
+          client_session(server, "sub").message_count.should eq 1
+          vhost.queue("healthy").message_count.should eq 1
+        end
       end
     end
 

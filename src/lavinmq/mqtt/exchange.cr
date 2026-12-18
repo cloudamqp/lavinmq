@@ -20,13 +20,12 @@ module LavinMQ
         super(vhost, name, false, false, true)
       end
 
-      def publish(packet : Protocol::Publish, ctx : PublishContext) : UInt32
+      def publish(packet : Protocol::Publish, ctx : PublishContext, store : RetainStore) : UInt32
         ctx.reset
         ctx.qos2 = packet.qos == 2
         @publish_in_count.add(1, :relaxed)
         @vhost.count_mqtt_published(packet.qos)
-        properties = AMQP::Properties.new(headers: AMQP::Table.new)
-        properties.delivery_mode = packet.qos
+        properties = AMQP::Properties.new(delivery_mode: packet.qos)
 
         timestamp = RoughTime.unix_ms
         bodysize = packet.payload.bytesize.to_u64
@@ -35,7 +34,11 @@ module LavinMQ
         msg = Message.new(timestamp, EXCHANGE, packet.topic, properties, bodysize, body)
         msg.needs_sync = packet.qos > 0
         count = 0u32
-        @tree.matches(packet.topic, ctx.matches)
+        if packet.retain?
+          store.retain(packet) { match_and_check(packet, msg, ctx) }
+        else
+          match_and_check(packet, msg, ctx)
+        end
         ctx.matches.each do |subscriber, qos, filter|
           msg.properties.delivery_mode = Math.min(packet.qos, qos)
           if subscriber.deliver(msg, filter, ctx)
@@ -49,6 +52,15 @@ module LavinMQ
       ensure
         ctx.matches.clear
         ctx.destinations.clear
+        ctx.pending.try &.clear
+      end
+
+      private def match_and_check(packet, msg, ctx) : Nil
+        @tree.matches(packet.topic, ctx.matches)
+        # Even a single destination can refuse a retained update. A live
+        # QoS 1 publish only needs the extra pass for multiple matches.
+        return unless ctx.qos2? || packet.retain? || (packet.qos == 1 && ctx.matches.size > 1)
+        ctx.matches.each { |subscriber, qos, filter| subscriber.check_publish(msg, qos, filter, ctx) }
       end
 
       # The tree is shared with x-mqtt-topic exchanges, so only MQTT::Session

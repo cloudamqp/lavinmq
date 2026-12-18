@@ -204,8 +204,14 @@ module LavinMQ
     # store closed meanwhile. Prefer the stores' *_with_lease? helpers, which
     # release when their block returns.
     protected def lease : self
-      @segment.lease
+      lease_segment
       self
+    end
+
+    # For deliveries retaining only the wire fields, without the envelope.
+    # The caller must release the lease on the returned segment.
+    protected def lease_segment : MFile
+      @segment.lease
     end
 
     protected def release : Nil

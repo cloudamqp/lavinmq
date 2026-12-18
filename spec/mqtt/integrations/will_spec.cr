@@ -216,34 +216,36 @@ module MqttSpecs
 end
 
 module MqttSpecs
-  it "delivers a retained QoS 2 Will live and on a later subscription" do
-    with_server do |server|
-      with_client_io(server) do |io|
-        connect(io, client_id: "observer")
-        subscribe(io, topic_filters: mk_topic_filters({"will/test", 2}))
-        with_client_io(server) do |dying|
-          will = MQTT::Protocol::Will.new(topic: "will/test", payload: "gone".to_slice, qos: 2u8, retain: true)
-          connect(dying, client_id: "dying", will: will)
+  describe "retained Will" do
+    it "delivers a retained QoS 2 Will live and on a later subscription" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "observer")
+          subscribe(io, topic_filters: mk_topic_filters({"will/test", 2}))
+          with_client_io(server) do |dying|
+            will = MQTT::Protocol::Will.new(topic: "will/test", payload: "gone".to_slice, qos: 2u8, retain: true)
+            connect(dying, client_id: "dying", will: will)
+          end
+          packet = read_publish(io)
+          packet.qos.should eq 2
+          packet.payload.should eq "gone".to_slice
+          packet.retain?.should be_false
+          pubrec(io, packet.packet_id.should_not(be_nil))
+          read_packet(io).as(MQTT::Protocol::PubRel).packet_id.should eq packet.packet_id
+          pubcomp(io, packet.packet_id.should_not(be_nil))
+          disconnect(io)
         end
-        packet = read_publish(io)
-        packet.qos.should eq 2
-        packet.payload.should eq "gone".to_slice
-        packet.retain?.should be_false
-        pubrec(io, packet.packet_id.should_not(be_nil))
-        read_packet(io).as(MQTT::Protocol::PubRel).packet_id.should eq packet.packet_id
-        pubcomp(io, packet.packet_id.should_not(be_nil))
-        disconnect(io)
-      end
-      with_client_io(server) do |io|
-        connect(io, client_id: "later")
-        subscribe(io, topic_filters: mk_topic_filters({"will/#", 2}))
-        packet = read_publish(io)
-        packet.qos.should eq 2
-        packet.payload.should eq "gone".to_slice
-        packet.retain?.should be_true
-        pubrec(io, packet.packet_id.should_not(be_nil))
-        read_packet(io).as(MQTT::Protocol::PubRel).packet_id.should eq packet.packet_id
-        pubcomp(io, packet.packet_id.should_not(be_nil))
+        with_client_io(server) do |io|
+          connect(io, client_id: "later")
+          subscribe(io, topic_filters: mk_topic_filters({"will/#", 2}))
+          packet = read_publish(io)
+          packet.qos.should eq 2
+          packet.payload.should eq "gone".to_slice
+          packet.retain?.should be_true
+          pubrec(io, packet.packet_id.should_not(be_nil))
+          read_packet(io).as(MQTT::Protocol::PubRel).packet_id.should eq packet.packet_id
+          pubcomp(io, packet.packet_id.should_not(be_nil))
+        end
       end
     end
   end

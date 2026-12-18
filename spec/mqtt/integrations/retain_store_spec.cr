@@ -230,6 +230,51 @@ module MqttSpecs
       end
     end
 
+    it "uses the legacy ceiling for missing, torn or stale QoS metadata" do
+      dir = "tmp/retain_store"
+      Dir.mkdir_p(dir)
+      path = File.join(dir, Digest::MD5.hexdigest("topic") + ".msg")
+      File.write(File.join(dir, "index"), "topic\n")
+      File.write(path, "legacy")
+      orphan = File.join(dir, Digest::MD5.hexdigest("deleted") + ".msg.qos")
+      File.write(orphan, Bytes[2])
+      store = LavinMQ::MQTT::RetainStore.new(dir, nil)
+      observed = [] of Tuple(String, UInt8)
+      store.each("#") { |_, io, size, qos| observed << {io.read_string(size), qos} }
+      File.exists?(orphan).should be_false
+      store.retain(publish_packet(topic: "topic", payload: "new".to_slice, qos: 2u8, retain: true))
+      store.close
+      File.read(path).should eq "new"
+      # An older writer replaces just the raw payload.
+      File.write(path, "old")
+      store = LavinMQ::MQTT::RetainStore.new(dir, nil)
+      store.each("#") { |_, io, size, qos| observed << {io.read_string(size), qos} }
+      File.write("#{path}.qos", Bytes[2])
+      store.each("#") { |_, io, size, qos| observed << {io.read_string(size), qos} }
+      observed.should eq [{"legacy", 1u8}, {"old", 1u8}, {"old", 1u8}]
+    ensure
+      store.try &.close
+    end
+
+    it "keeps the previous payload and QoS if staging metadata fails" do
+      dir = "tmp/retain_store"
+      store = LavinMQ::MQTT::RetainStore.new(dir, nil)
+      store.retain(publish_packet(topic: "topic", payload: "old".to_slice, qos: 2u8, retain: true))
+      path = File.join(dir, store.@index["topic"]?.should_not(be_nil))
+      Dir.mkdir("#{path}.qos.tmp")
+      expect_raises(IO::Error) do
+        store.retain(publish_packet(topic: "topic", payload: "new".to_slice, qos: 0u8, retain: true))
+      end
+      File.exists?("#{path}.tmp").should be_false
+      store.close
+      store = LavinMQ::MQTT::RetainStore.new(dir, nil)
+      observed = [] of Tuple(String, UInt8)
+      store.each("#") { |_, io, size, qos| observed << {io.read_string(size), qos} }
+      observed.should eq [{"old", 2u8}]
+    ensure
+      store.try &.close
+    end
+
     it "survives a restart" do
       index = IndexTree.new
       store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil, index)

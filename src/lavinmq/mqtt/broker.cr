@@ -65,40 +65,51 @@ module LavinMQ
         end
       end
 
-      def add_client(io, connection_info, user, packet) : Client
-        add_client(io, connection_info, user, packet) { }
+      # Stop the previous reader outside both locks. If a third connection
+      # got here first, it too must finish any publish or declaration before
+      # we look up the session. A pending CONNACK has no reader to wait for.
+      private def register(io, connection_info, user, packet) : Tuple(Client, Session?)
+        id = packet.client_id
+        client = MQTT::Client.new(io, connection_info, user, self, id,
+          ProtocolVersion.from_value(packet.version), packet.clean_session?, packet.keepalive, packet.will)
+        loop do
+          previous = @clients.lock(&.[id]?)
+          previous.try &.stop_reader
+          change_client(id) do
+            current = @clients.lock(&.[id]?)
+            next if current && !current.same?(previous)
+            remove_client(current) if current
+            session = @vhost.session_for_connect("#{SESSION_PREFIX}#{id}")
+            if session && (client.clean_session? || session.clean_session?)
+              session.delete
+              session = nil
+            end
+            if session.try(&.unavailable?)
+              raise Protocol::Error::ServerUnavailable.new("Session for client #{id} cannot be resumed")
+            end
+            if @vhost.synchronize_definitions { @vhost.queue?("#{SESSION_PREFIX}#{id}") }
+              raise Protocol::Error::IdentifierRejected.new("Session name already in use")
+            end
+            @clients.lock { |clients| clients[id] = client }
+            @vhost.add_connection client
+            return {client, session}
+          end
+        end
       end
 
-      private def add_client(io, connection_info, user, packet, & : Bool ->) : Client
-        id = packet.client_id
+      def add_client(io, connection_info, user, packet) : Client
+        register(io, connection_info, user, packet).first
+      end
+
+      private def activate(client, session) : Bool
+        id = client.client_id
         change_client(id) do
-          if previous = @clients.lock(&.[id]?)
-            previous.stop_reader
-            remove_client(previous)
+          next false unless @clients.lock(&.[id]?).same?(client)
+          @vhost.synchronize_definitions do
+            next false unless @vhost.session?("#{SESSION_PREFIX}#{id}").same?(session)
+            next false if session.try(&.unavailable?)
+            client.start_reader { session.try &.client = client }
           end
-          client = MQTT::Client.new(io, connection_info, user, self, id,
-            ProtocolVersion.from_value(packet.version), packet.clean_session?, packet.keepalive, packet.will)
-          session = sessions[id]?
-          if session && (client.clean_session? || session.clean_session?)
-            session.delete
-            session = nil
-          end
-          if session.try(&.unavailable?)
-            raise Protocol::Error::ServerUnavailable.new("Session cannot be resumed")
-          end
-          if @vhost.synchronize_definitions { @vhost.queue?("#{SESSION_PREFIX}#{id}") }
-            raise Protocol::Error::IdentifierRejected.new("Session name already in use")
-          end
-          @clients.lock { |clients| clients[id] = client }
-          @vhost.add_connection client
-          begin
-            yield !session.nil? # CONNACK precedes every resumed delivery
-            session.try &.client = client
-          rescue ex
-            remove_client(client)
-            raise ex
-          end
-          client
         end
       end
 
@@ -107,10 +118,13 @@ module LavinMQ
       end
 
       def run_client(io, connection_info, user, packet, & : Bool ->) : Client
-        client = add_client(io, connection_info, user, packet) { |present| yield present }
+        client, session = register(io, connection_info, user, packet)
         begin
-          client.run
+          client.write_connack { yield !session.nil? }
+          active = activate(client, session)
+          client.run if active
         ensure
+          client.force_close unless active
           change_client(client.client_id) { remove_client(client) }
         end
         client
@@ -134,8 +148,7 @@ module LavinMQ
           raise TopicTooLong.new("topic is #{packet.topic.bytesize} bytes, max #{MAX_TOPIC_BYTESIZE}")
         end
         return false unless @vhost.flow?
-        @retain_store.retain(packet) if packet.retain?
-        @exchange.publish(packet, ctx)
+        @exchange.publish(packet, ctx, @retain_store)
         true
       end
 
@@ -151,15 +164,15 @@ module LavinMQ
       def grant(session : Session, tf) : Protocol::SubAck::ReturnCode
         qos = tf.qos
         return Protocol::SubAck::ReturnCode::Failure if tf.topic.bytesize > MAX_TOPIC_BYTESIZE
-        return Protocol::SubAck::ReturnCode::Failure unless session.subscribe(tf.topic, qos)
         ts = RoughTime.unix_ms
-        @retain_store.each(tf.topic) do |topic, body_io, body_bytesize|
-          props = AMQP::Properties.new(headers: RETAIN_HEADERS, delivery_mode: qos)
+        granted = @retain_store.subscribe(session, tf) do |topic, body_io, body_bytesize, published|
+          delivery_qos = Math.min(qos, published)
+          props = AMQP::Properties.new(headers: RETAIN_HEADERS, delivery_mode: delivery_qos)
           msg = Message.new(ts, EXCHANGE, topic, props, body_bytesize, body_io)
-          msg.needs_sync = qos == 2
+          msg.needs_sync = delivery_qos == 2
           session.publish(msg)
         end
-        Protocol::SubAck::ReturnCode.from_int(qos)
+        granted ? Protocol::SubAck::ReturnCode.from_int(qos) : Protocol::SubAck::ReturnCode::Failure
       end
 
       def unsubscribe(client_id, topics)

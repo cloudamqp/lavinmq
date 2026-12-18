@@ -1,4 +1,5 @@
 require "./exchange"
+require "sync/rw_lock"
 require "../../mqtt/subscriber"
 require "../../mqtt/topic_filter"
 
@@ -13,6 +14,7 @@ module LavinMQ
     class MqttTopicExchange < Exchange
       include MQTT::Subscriber
 
+      @bindings_lock = Sync::RWLock.new
       @bindings = Hash(String, Set({AMQP::Destination, BindingKey})).new do |h, k|
         h[k] = Set({AMQP::Destination, BindingKey}).new
       end
@@ -40,15 +42,17 @@ module LavinMQ
       end
 
       def bindings_details : Array(BindingDetails)
-        @bindings.flat_map do |_filter, destinations|
-          destinations.map do |destination, binding_key|
-            BindingDetails.new(name, vhost.name, binding_key, destination)
+        @bindings_lock.read do
+          @bindings.flat_map do |_filter, destinations|
+            destinations.map do |destination, binding_key|
+              BindingDetails.new(name, vhost.name, binding_key, destination)
+            end
           end
         end
       end
 
       def binding_count : Int32
-        @bindings.each_value.sum(&.size)
+        @bindings_lock.read { @bindings.each_value.sum(&.size) }
       end
 
       def bind(destination : AMQP::Destination, routing_key, arguments = nil) : Bool
@@ -56,9 +60,11 @@ module LavinMQ
           raise LavinMQ::Error::PreconditionFailed.new("'#{routing_key}' is not a valid MQTT topic filter")
         end
         binding_key = BindingKey.new(routing_key, arguments)
-        destinations = @bindings[routing_key]
-        first_for_filter = destinations.empty?
-        return false unless destinations.add?({destination, binding_key})
+        first_for_filter = @bindings_lock.write do
+          destinations = @bindings[routing_key]
+          return false unless destinations.add?({destination, binding_key})
+          destinations.size == 1
+        end
         @vhost.mqtt_subscription_tree.subscribe(routing_key, self, 1u8) if first_for_filter
         data = BindingDetails.new(name, vhost.name, binding_key, destination)
         upstreams_bound(data)
@@ -66,25 +72,68 @@ module LavinMQ
       end
 
       def unbind(destination : AMQP::Destination, routing_key, arguments = nil) : Bool
-        destinations = @bindings[routing_key]? || return false
         binding_key = BindingKey.new(routing_key, arguments)
-        return false unless destinations.delete({destination, binding_key})
-        if destinations.empty?
-          @bindings.delete(routing_key)
-          @vhost.mqtt_subscription_tree.unsubscribe(routing_key, self)
+        last_for_filter = @bindings_lock.write do
+          destinations = @bindings[routing_key]? || return false
+          return false unless destinations.delete({destination, binding_key})
+          @bindings.delete(routing_key) if destinations.empty?
         end
+        @vhost.mqtt_subscription_tree.unsubscribe(routing_key, self) if last_for_filter
 
         data = BindingDetails.new(name, vhost.name, binding_key, destination)
         upstreams_unbound(data)
 
-        delete if @auto_delete && @bindings.empty?
+        delete if @auto_delete && @bindings_lock.read { @bindings.empty? }
         true
       end
 
-      # A fresh Message struct: the one the tree walk hands out is shared and
-      # its delivery_mode is rewritten per entry. delivery_mode 2 is metadata
-      # only; persistence is derived from queue durability.
-      #
+      private def bridge_message(msg)
+        properties = AMQP::Properties.new
+        properties.delivery_mode = 2u8
+        message = Message.new(msg.timestamp, name, msg.routing_key, properties, msg.bodysize, msg.body_io)
+        message.needs_sync = msg.needs_sync?
+        message
+      end
+
+      private def snapshot(filter, ctx)
+        @bindings_lock.read do
+          @bindings[filter]?.try &.each { |destination, _| ctx.destinations << destination }
+        end
+      end
+
+      def check_publish(msg : Message, qos : UInt8, filter : String, ctx : MQTT::PublishContext) : Nil
+        return unless ctx.qos2?
+        start = ctx.destinations.size
+        snapshot(filter, ctx)
+        message = bridge_message(msg)
+        (start...ctx.destinations.size).each do |i|
+          case destination = ctx.destinations[i]
+          when Queue
+            check_queue(destination, message, ctx)
+          when Exchange
+            begin
+              destination.find_queues(msg.routing_key, nil, ctx.queues, ctx.exchanges)
+              ctx.queues.each { |queue| check_queue(queue, message, ctx) }
+            ensure
+              ctx.queues.clear
+              ctx.exchanges.clear
+            end
+          end
+        end
+        ctx.destinations << nil
+      end
+
+      private def check_queue(queue, message, ctx) : Nil
+        if queue.closed? || queue.state.failed?
+          raise IO::Error.new("MQTT destination #{queue.name} unavailable")
+        end
+        return unless queue.settings.reject_on_overflow?
+        count, bytes = ctx.count_copy(queue, message.bytesize)
+        if queue.would_overflow?(message, count, bytes)
+          raise IO::Error.new("MQTT publish rejected by #{queue.name}")
+        end
+      end
+
       # The tree calls this once per matching filter, so a publish matched by
       # several filters arrives several times with the same context. It is
       # counted in publish_in once, and in unroutable at most once. The
@@ -92,21 +141,18 @@ module LavinMQ
       # publish parked in a queue's store lock is not disturbed by another
       # client's publish into this exchange.
       def deliver(msg : Message, filter : String, ctx : MQTT::PublishContext) : Bool
-        destinations = ctx.destinations.clear
-        @vhost.synchronize_definitions do
-          bindings = @bindings[filter]? || return false
-          bindings.each { |destination, _| destinations << destination }
+        snapshot(filter, ctx) unless ctx.qos2?
+        if ctx.destinations.first?.nil?
+          ctx.destinations.shift?
+          return false
         end
         outcome = ctx.outcomes[self]?
         @publish_in_count.add(1, :relaxed) unless outcome
         outcome ||= MQTT::PublishContext::Outcome.new(handled: false, counted_unroutable: false)
-        properties = AMQP::Properties.new
-        properties.delivery_mode = 2u8
-        message = Message.new(msg.timestamp, name, msg.routing_key, properties, msg.bodysize, msg.body_io)
-        message.needs_sync = msg.needs_sync?
+        message = bridge_message(msg)
         count = 0u32
         rejected = false
-        destinations.each do |destination|
+        while destination = ctx.destinations.shift?
           case destination
           in AMQP::Queue
             case destination.publish(message)
@@ -149,8 +195,10 @@ module LavinMQ
 
       protected def delete
         return if @deleted
-        @bindings.each_key do |filter|
-          @vhost.mqtt_subscription_tree.unsubscribe(filter, self)
+        @bindings_lock.read do
+          @bindings.each_key do |filter|
+            @vhost.mqtt_subscription_tree.unsubscribe(filter, self)
+          end
         end
         super
       end

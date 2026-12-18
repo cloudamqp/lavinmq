@@ -231,22 +231,6 @@ private def shift_body(store) : String
   String.new(env.message.body)
 end
 
-# Spec instrumentation: fails the unlink of *path*, like a crash between the
-# unlink of a segment and that of its ack file
-class File
-  class_property fail_delete_of : String? = nil
-
-  def self.delete(path : Path | String) : Nil
-    raise File::Error.new("Spec unlink failure", file: path.to_s) if @@fail_delete_of == path.to_s
-    previous_def
-  end
-
-  def self.delete?(path : Path | String) : Bool
-    raise File::Error.new("Spec unlink failure", file: path.to_s) if @@fail_delete_of == path.to_s
-    previous_def
-  end
-end
-
 describe LavinMQ::MessageStore do
   # Regression: avg_bytesize is read without the queue's lock (HTTP API,
   # stats), so the store can become empty between its zero check and the
@@ -309,10 +293,10 @@ describe LavinMQ::MessageStore do
       begin
         3.times { store.push(msg) }
         env = store.shift?.should_not be_nil
-        File.fail_delete_of = File.join(dir, "msgs.0000000001")
+        File.fail_delete_of.set(File.join(dir, "msgs.0000000001"))
         expect_raises(LavinMQ::MessageStore::Error) { store.delete(env.segment_position) }
       ensure
-        File.fail_delete_of = nil
+        File.fail_delete_of.set(nil)
         store.close
       end
       File.exists?(File.join(dir, "acks.0000000001")).should be_true
@@ -339,10 +323,10 @@ describe LavinMQ::MessageStore do
       store = LavinMQ::MessageStore.new(dir, nil, durable: true)
       begin
         # The rollover deletes the unused segment
-        File.fail_delete_of = File.join(dir, "msgs.0000000001")
+        File.fail_delete_of.set(File.join(dir, "msgs.0000000001"))
         expect_raises(File::Error) { store.push(msg) }
       ensure
-        File.fail_delete_of = nil
+        File.fail_delete_of.set(nil)
         store.close
       end
       File.exists?(File.join(dir, "acks.0000000001")).should be_true
@@ -1830,6 +1814,10 @@ describe LavinMQ::MQTT::SessionMessageStore do
         persister.sync_marked
         replica.retirement.should eq ["segment", "sync directory", "wait for followers", "acks"]
         store.close
+        # Interrupted after the segment unlink, before acknowledgement
+        # cleanup. The orphan must not resurrect the payload or be reused.
+        File.write(ack, replica.orphan)
+        File.size(ack).should be > 0
         recovered = LavinMQ::MQTT::SessionMessageStore.new(dir, nil)
         recovered.size.should eq 1
         recovered.shift?.should_not(be_nil).segment_position.should eq last
@@ -1852,12 +1840,14 @@ end
 
 private class RetirementSpy < SpyReplicator
   getter retirement = [] of String
+  getter orphan = Bytes.empty
 
   def initialize(@dir : String)
   end
 
   def delete_file(path : String)
     @retirement << "segment" if path.ends_with?("msgs.0000000001")
+    @orphan = File.read(File.join(@dir, "acks.0000000001")).to_slice if path.ends_with?("msgs.0000000001")
     @retirement << "acks" if path.ends_with?("acks.0000000001")
     super
   end

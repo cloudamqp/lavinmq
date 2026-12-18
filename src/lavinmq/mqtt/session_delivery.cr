@@ -2,8 +2,43 @@ module LavinMQ::MQTT
   class Session
     include Persister::ConfirmTarget
 
-    private record Send, env : Envelope, id : UInt16?, dup : Bool, drain : Bool = false
+    # Keep only the MQTT fields while waiting for the drain. The lease
+    # covers the payload until the socket has consumed it.
+    private struct Send
+      getter position : SegmentPosition, id : UInt16?
+      getter? dup : Bool, drain : Bool
+      @topic : String
+      @payload : Bytes
+      @qos : UInt8
+      @retain : Bool
+      @segment : MFile
 
+      def initialize(env : Envelope, @id, @dup, @drain = false)
+        @position = env.segment_position
+        msg = env.message
+        @topic = msg.routing_key
+        @payload = msg.body
+        @qos = msg.properties.delivery_mode || 0u8
+        @retain = msg.properties.headers.try(&.[RETAIN_HEADER]?) == true
+        @segment = env.lease_segment
+      end
+
+      def new_qos2?
+        !@dup && @qos == 2
+      end
+
+      def packet
+        Protocol::Publish.new(topic: @topic, payload: @payload, packet_id: @id, dup: @dup, qos: @qos, retain: @retain)
+      end
+
+      def release : Nil
+        @segment.release_lease
+      end
+    end
+
+    # Only the delivery fiber uses the array. Detach drops the cache under
+    # the store lock, even when delivery is asleep on an empty queue.
+    @delivery_batch : Array(Send)?
     @outbound : ::Channel(Nil)?
     @retry_deletes : Deque(UInt16)?
     @completion_pending = false
@@ -46,14 +81,14 @@ module LavinMQ::MQTT
         elsif store.empty?
           {client, store.empty.when_false}
         else
-          {client, book(store)}
+          first = book(store)
+          {client, first && first.drain? ? book_batch(store, first) : first}
         end
       end
     end
 
     private def deliver_loop(store)
       delivered_bytes = 0u32
-      batch = nil
       loop do
         break if closed?
         client, first = next_delivery(store)
@@ -63,14 +98,13 @@ module LavinMQ::MQTT
           next
         end
         next unless first && client
-        if first.drain
-          batch ||= Array(Send).new(128)
-          delivered_bytes &+= transmit_batch(client, store, first, batch)
+        if first.is_a?(Array)
+          delivered_bytes &+= transmit_batch(client, store, first)
         else
           begin
             delivered_bytes &+= transmit(client, store, first)
           ensure
-            first.env.release
+            first.release
           end
         end
         if delivered_bytes > Config.instance.yield_each_delivered_bytes
@@ -90,27 +124,70 @@ module LavinMQ::MQTT
       end
     end
 
-    private def transmit_batch(client, store, first, batch) : UInt32
+    # Reserve the whole batch under the session lock. A detach must not
+    # turn an unrecorded booking into a resend. Only the single delivery
+    # fiber may keep these leases across the drain and socket writes.
+    private def book_batch(store, first)
+      batch = @delivery_batch ||= Array(Send).new(4)
       batch << first
-      ready = @msg_store_lock.synchronize do
-        return 0u32 if closed? || !@client.same?(client)
-        while batch.size < 128 && @has_capacity.value && store.first?.try(&.message.properties.delivery_mode) == 2
+      begin
+        while batch.size < QoS2Journal::BATCH_SIZE && @has_capacity.value && store.first?.try(&.message.properties.delivery_mode) == 2
           item = book(store) || break
           batch << item
         end
+        if batch.any?(&.new_qos2?)
+          store.track_acks
+          journal.sent(batch)
+        end
         @completion_pending = false
         @outbound ||= ::Channel(Nil).new(1)
+        batch
+      rescue ex
+        rollback_batch(store, batch)
+        raise ex if ex.is_a?(MessageStore::Error)
+        raise store.delivery_error(ex)
       end
+    end
+
+    private def transmit_batch(client, store, batch) : UInt32
+      ready = @outbound || raise "Missing MQTT batch waiter"
       unless @vhost.persister.enqueue_ack(self, 0u64)
-        raise MessageStore::Error.new(store.@wfile, IO::Error.new("Persister stopped"))
+        raise store.delivery_error(IO::Error.new("Persister stopped"))
       end
       ready.receive?
+      # A pause can arrive while the batch is waiting for durability.
+      # Keep the bookings and leases until resumed, then recheck ownership.
+      while @paused.value && !closed?
+        @paused.when_false.receive?
+      end
       return 0u32 if closed? || !self.client.same?(client)
       bytes = 0u32
       batch.each { |item| bytes &+= transmit(client, store, item) }
       bytes
     ensure
-      batch.each &.env.release
+      batch.each &.release
+      batch.clear
+    end
+
+    # None of this batch reached the socket. Keep the recorded ids
+    # reserved for retry, without charging them to the live window.
+    private def rollback_batch(store, batch)
+      batch.each do |item|
+        id = item.id || next
+        entry = @packet_ids[id]
+        next unless entry.is_a?(PacketIds::Delivery) && entry.position == item.position
+        store.requeue(entry.position)
+        if item.dup?
+          @packet_ids.restore(id, entry.position, entry.qos)
+        else
+          @packet_ids.free(id)
+        end
+        @unacked_count.sub(1, :relaxed)
+        @unacked_bytesize.sub(entry.position.bytesize, :relaxed)
+      end
+      refresh_capacity
+    ensure
+      batch.each &.release
       batch.clear
     end
 
@@ -120,49 +197,35 @@ module LavinMQ::MQTT
       env = store.shift? || return
       sp = env.segment_position
       qos = env.message.properties.delivery_mode || 0u8
-      return Send.new(env.lease, nil, false) if qos.zero?
+      return Send.new(env, nil, false) if qos.zero?
       resend = @packet_ids.resend(sp)
       unless id = resend || @packet_ids.next_id
         store.requeue(sp)
         @has_capacity.swap(false)
         return
       end
-      if qos == 2 && durable? && !resend
-        begin
-          store.track_acks
-          journal.sent(id, sp)
-        rescue ex
-          store.requeue(sp)
-          raise MessageStore::Error.new(store.@wfile, ex)
-        end
-      end
       @packet_ids.book(id, sp, qos)
       @unacked_count.add(1, :relaxed)
       @unacked_bytesize.add(sp.bytesize, :relaxed)
       refresh_capacity
-      Send.new(env.lease, id, !resend.nil?, durable? && (qos == 2 || @completion_pending))
+      Send.new(env, id, !resend.nil?, durable? && (qos == 2 || @completion_pending))
     end
 
     private def transmit(client, store, item) : UInt32
-      env = item.env
-      msg = env.message
-      sp = env.segment_position
-      packet = Protocol::Publish.new(packet_id: item.id, payload: msg.body, dup: item.dup,
-        qos: msg.properties.delivery_mode || 0u8, retain: msg.properties.headers.try(&.[RETAIN_HEADER]?) == true,
-        topic: msg.routing_key)
+      sp = item.position
       begin
-        client.send(packet, flush: false)
+        client.send(item.packet, flush: false)
       rescue ex
         @msg_store_lock.synchronize { store.requeue(sp) unless closed? } unless item.id
         raise ex
       end
-      if item.dup
+      if item.dup?
         @redeliver_count.add(1, :relaxed)
       elsif item.id
         @deliver_count.add(1, :relaxed)
       else
         @deliver_no_ack_count.add(1, :relaxed)
-        @msg_store_lock.synchronize { store.delete(sp) unless closed? }
+        @msg_store_lock.synchronize { store.delete(sp, sync_ack: false) unless closed? }
       end
       sp.bytesize
     end
@@ -172,7 +235,7 @@ module LavinMQ::MQTT
         return if closed? || !@client.same?(client)
         entry = @packet_ids[id]
         if !entry.is_a?(PacketIds::Delivery) || entry.qos != 1 || entry.queued
-          raise IO::Error.new("Unexpected PUBACK for id #{id}")
+          raise Protocol::Error::PacketDecode.new("Unexpected PUBACK for id #{id}")
         end
         settle(id, entry)
       end
@@ -184,7 +247,7 @@ module LavinMQ::MQTT
         entry = @packet_ids[id]
         if entry.is_a?(PacketIds::Delivery)
           return if entry.queued
-          raise IO::Error.new("Unexpected PUBREC for id #{id}") unless entry.qos == 2
+          raise Protocol::Error::PacketDecode.new("Unexpected PUBREC for id #{id}") unless entry.qos == 2
           if retries = @retry_deletes
             unless retries.empty?
               retries << id unless retries.includes?(id)
@@ -202,12 +265,13 @@ module LavinMQ::MQTT
     private def settle(id, entry) : Bool
       sp = entry.position
       begin
-        message_store.delete(sp)
+        message_store.delete(sp, sync_ack: entry.qos == 2 && durable?)
       rescue ex : MessageStore::Error
         pause_on_store_error(ex)
         return false if entry.qos == 2
       end
       @ack_count.add(1, :relaxed)
+      @vhost.event_tick(EventType::ClientAck)
       @unacked_count.sub(1, :relaxed)
       @unacked_bytesize.sub(sp.bytesize, :relaxed)
       if entry.qos == 2
@@ -234,20 +298,19 @@ module LavinMQ::MQTT
       end
     end
 
-    def pubcomp(client, id) : Nil
-      @msg_store_lock.synchronize do
+    def pubcomp(client, ids) : Nil
+      with_journal_write do
         return if closed? || !@client.same?(client)
-        case entry = @packet_ids[id]
-        when PacketIds::Delivery
-          raise IO::Error.new("Premature PUBCOMP for id #{id}")
-        when PacketIds::Release
-          if durable? && entry.owed?
-            journal.complete(id)
-            @completion_pending = true
+        ids.each do |id|
+          if @packet_ids[id].is_a?(PacketIds::Delivery)
+            raise Protocol::Error::PacketDecode.new("Premature PUBCOMP for id #{id}")
           end
-          @packet_ids.free(id)
-          refresh_capacity
         end
+        if log = @journal
+          @completion_pending = true if log.complete(ids) { |id| @packet_ids[id] == PacketIds::Release::Owed }
+        end
+        ids.each { |id| @packet_ids.free(id) }
+        refresh_capacity
       end
     end
 

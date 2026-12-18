@@ -17,7 +17,109 @@ private class ConfirmReceiver
   end
 end
 
+private class RetirementFollower < NoOpReplicator
+  getter requests = [] of Array(String)
+  getter waiting = Channel(Nil).new
+  getter resume = Channel(Nil).new
+  @pending = Atomic(Bool).new(false)
+
+  def delete_file(path : String)
+    raise IO::Error.new("failed to replicate retirement") if path.ends_with?("/bad")
+  end
+
+  def request_fsync(paths : Enumerable(String)) : Nil
+    return unless paths.any?(&.ends_with?("/first"))
+    @requests << paths.to_a.sort
+    @pending.set(true)
+  end
+
+  def wait_for_followers : Nil
+    return unless @pending.swap(false)
+    @waiting.close
+    @resume.receive?
+  end
+end
+
+# Run the failed drain synchronously, intercepting its fatal exit.
+module LavinMQ
+  class SyncFailurePersister < Persister
+    def fail_sync
+      mark_dirty(@data_dir)
+      drain
+    end
+
+    private def fsync_paths(files, paths, dirs) : Bool
+      raise IO::Error.new("simulated writeback error")
+    end
+
+    private def exit(status) : NoReturn
+      raise IO::Error.new("fatal exit #{status}")
+    end
+  end
+end
+
 describe LavinMQ::Persister do
+  it "invalidates both sources of MQTT receipt trust on a fatal sync error" do
+    with_datadir do |dir|
+      persister = LavinMQ::SyncFailurePersister.new(dir)
+      begin
+        File.write(File.join(dir, ".replica-boot"), LavinMQ::Clustering::BOOT_ID)
+        writer = persister.mqtt_writer
+        expect_raises(IO::Error, /fatal exit 1/) { persister.fail_sync }
+        after = LavinMQ::Persister.new(dir)
+        after.current_replica?.should be_false
+        after.mqtt_writer.should_not eq writer unless writer.zero?
+      ensure
+        persister.close
+        after.try &.close
+      end
+    end
+  end
+
+  it "groups durable retirements and fences path reuse until the follower confirms" do
+    with_datadir do |dir|
+      replica = RetirementFollower.new
+      persister = LavinMQ::Persister.new(dir, replica)
+      begin
+        first = File.join(dir, "first")
+        second = File.join(dir, "second")
+        Dir.mkdir(first)
+        Dir.mkdir(second)
+        paths = ["#{first}/a", "#{first}/b", "#{second}/c", "#{second}/bad"]
+        with_drain_held do
+          paths.each do |path|
+            persister.unlink_after_sync(MFile.new(path, 1024), "#{path}.meta", MFile.new("#{path}.ack", 1024), true)
+          end
+        end
+        replica.waiting.receive?
+        replica.requests.should eq [[first, second]]
+        paths.each do |path|
+          File.exists?(path).should be_false
+          File.exists?("#{path}.ack").should be_true
+        end
+        finished = Channel(Nil).new
+        spawn do
+          persister.flush_unlinks(dir)
+          finished.close
+        end
+        Fiber.yield
+        finished.closed?.should be_false
+        replica.resume.close
+        finished.receive?
+        paths.each do |path|
+          File.exists?("#{path}.ack").should eq path.ends_with?("/bad")
+          File.write(path, "new")
+        end
+        persister.sync_marked
+        paths.each { |path| File.read(path).should eq "new" }
+        replica.requests.size.should eq 1
+      ensure
+        replica.resume.close
+        persister.close
+      end
+    end
+  end
+
   it "syncs the segments of confirmed publishes, not of other publishes" do
     with_amqp_server do |s|
       with_channel(s) do |ch|

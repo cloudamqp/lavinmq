@@ -275,7 +275,7 @@ module LavinMQ
       end
     end
 
-    def delete(sp) : Nil
+    def delete(sp, sync_ack = @durable_acks) : Nil
       raise ClosedError.new if @closed
       # A message routed outside the lock can have its segment purged meanwhile,
       # and @acks would otherwise create an ack file for the deleted segment
@@ -287,7 +287,7 @@ module LavinMQ
         ack_offset = afile.size.to_i64
         afile.write_bytes sp.position
         @replicator.try &.append_value(afile.path, sp.position, ack_offset)
-        @persister.try &.mark_dirty(afile) if @durable_acks
+        @persister.try &.mark_dirty(afile) if sync_ack
 
         # if all msgs in a segment are deleted then delete the segment
         return if sp.segment == @wfile_id # don't try to delete a segment we still write to

@@ -5,6 +5,67 @@ module MqttSpecs
   extend MqttMatchers
 
   describe "MQTT topic permissions: session user" do
+    it "keeps the user that took over a session across a restart" do
+      with_server do |server|
+        server.users.create("alice", "alice")
+        server.users.add_permission("alice", "/", /.*/, /.*/, /.*/)
+        server.users.create("bob", "bob")
+        server.users.add_permission("bob", "/", /.*/, /.*/, /.*/)
+        service = server.vhosts["/"].mqtt_permission_service
+        service.delete("default")
+        service.put(LavinMQ::MQTT::PermissionGroup.new("alice-read", "/", ["alice"],
+          [LavinMQ::MQTT::PermissionGroup::Rule.new("chat", "chat/#", read: true)]))
+        service.put(LavinMQ::MQTT::PermissionGroup.new("guest-write", "/", ["guest"],
+          [LavinMQ::MQTT::PermissionGroup::Rule.new("chat", "chat/#", write: true)]))
+        with_client_io(server) do |io|
+          connect(io, client_id: "dev", clean_session: false, username: "alice", password: "alice".to_slice)
+          subscribe(io, topic_filters: mk_topic_filters({"chat/#", 1}))
+          disconnect(io)
+        end
+        with_client_io(server) do |io|
+          connect(io, client_id: "dev", clean_session: false, username: "bob", password: "bob".to_slice)
+          pingpong(io)
+          disconnect(io)
+        end
+        restart_server(server)
+        with_client_io(server) do |pub_io|
+          connect(pub_io, client_id: "pub")
+          publish(pub_io, topic: "chat/a", payload: "after-restart".to_slice, qos: 1u8, packet_id: 1u16)
+          pingpong(pub_io)
+        end
+        server.vhosts["/"].session("mqtt.dev").message_count.should eq 0
+      end
+    end
+
+    it "keeps the user of a session bound outside a SUBSCRIBE across a restart" do
+      with_server do |server|
+        server.users.create("alice", "alice")
+        server.users.add_permission("alice", "/", /.*/, /.*/, /.*/)
+        service = server.vhosts["/"].mqtt_permission_service
+        service.delete("default")
+        service.put(LavinMQ::MQTT::PermissionGroup.new("alice-read", "/", ["alice"],
+          [LavinMQ::MQTT::PermissionGroup::Rule.new("chat", "chat/#", read: true),
+           LavinMQ::MQTT::PermissionGroup::Rule.new("dev", "dev/#", write: true)]))
+        service.put(LavinMQ::MQTT::PermissionGroup.new("guest-write", "/", ["guest"],
+          [LavinMQ::MQTT::PermissionGroup::Rule.new("chat", "chat/#", write: true)]))
+        with_client_io(server) do |io|
+          connect(io, client_id: "dev", clean_session: false, username: "alice", password: "alice".to_slice)
+          publish(io, topic: "dev/x", qos: 2u8, packet_id: 1u16)
+          pubrel(io, 1u16)
+          read_packet(io).should be_a(MQTT::Protocol::PubComp)
+          disconnect(io)
+        end
+        server.vhosts["/"].bind_queue("mqtt.dev", LavinMQ::MQTT::EXCHANGE, "chat/#", LavinMQ::MQTT.qos_arguments(1u8))
+        restart_server(server)
+        with_client_io(server) do |pub_io|
+          connect(pub_io, client_id: "pub")
+          publish(pub_io, topic: "chat/a", payload: "after-restart".to_slice, qos: 1u8, packet_id: 1u16)
+          pingpong(pub_io)
+        end
+        server.vhosts["/"].session("mqtt.dev").message_count.should eq 1
+      end
+    end
+
     it "checks a taken-over session against the new user" do
       with_server do |server|
         server.users.create("alice", "alice")
