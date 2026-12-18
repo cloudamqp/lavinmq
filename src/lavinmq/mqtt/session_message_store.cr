@@ -4,10 +4,19 @@ module LavinMQ
   module MQTT
     # A session's message store
     class SessionMessageStore < LavinMQ::MessageStore
-      # Like `shift_with_lease?`, for a caller that holds several messages at
-      # once: call under the store's lock, and `Envelope#release` each one.
-      def shift_leased? : Envelope?
-        shift?.try &.lease
+      # Consume exactly the head returned by first? without parsing it twice.
+      # The caller holds the lock from first? through this call and must
+      # release the lease even if persisting or sending the batch fails.
+      def shift_leased(env : Envelope) : Envelope
+        if env.redelivered
+          @requeued.shift?
+        else
+          @rfile.seek(env.segment_position.bytesize, IO::Seek::Current)
+        end
+        @bytesize -= env.segment_position.bytesize
+        @size -= 1
+        @empty.set(true) if @size.zero?
+        env.lease
       end
 
       # A purge or queue limit has already shifted this message. Restore
@@ -37,25 +46,16 @@ module LavinMQ
         @segments.has_key?(sp.segment) && !deleted?(sp.segment, sp.position)
       end
 
-      # Makes the delete of `sp` part of the next persister drain. When the
-      # delete emptied the segment, its files were unlinked instead, which
-      # only the directory's sync makes durable.
+      # An ack in a retired segment was already marked by unlink_files.
       def mark_delete_dirty(sp : SegmentPosition) : Nil
-        persister = @persister || return
-        if afile = @acks[sp.segment]?
-          persister.mark_dirty(afile)
-        else
-          persister.mark_dirty(@msg_dir)
+        if acks = @acks[sp.segment]?
+          @persister.try &.mark_dirty(acks)
         end
       end
 
-      # Unlinked right away rather than after the persister's next sync: nothing
-      # is moved out of a session, and a PUBREL must wait for a delete that
-      # emptied the segment, which `mark_delete_dirty` covers with the
-      # directory's sync only once the files are gone.
-      private def unlink_files(segment : MFile, acks : MFile?) : Nil
-        delete_file(segment, including_meta: true)
-        acks.try { |file| delete_file(file) }
+      # A later QoS 0 or 1 delivery can retire a segment with earlier QoS 2 acks.
+      def track_durable_acks : Nil
+        @durable_acks = true
       end
     end
   end

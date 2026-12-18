@@ -34,13 +34,16 @@ module LavinMQ
     @rfile_since : Time::Instant = RoughTime.instant
     # Set once a publish to this store is synced, see #readahead_for_writes
     @synced_writes = false
+    # Keep these acknowledgments until deletion of their segment is durable.
+    @durable_acks = false
     getter closed
     getter bytesize = 0u64
     getter size = 0u32
     getter empty = BoolChannel.new(true)
 
     def initialize(@msg_dir : String, replicator : Clustering::Replicator?, durable : Bool = true,
-                   metadata : ::Log::Metadata = ::Log::Metadata.empty, persister : Persister? = nil)
+                   metadata : ::Log::Metadata = ::Log::Metadata.empty, persister : Persister? = nil,
+                   @durable_acks = false)
       @log = Logger.new(Log, metadata)
       @durable = durable
       # Non-durable queues unlink their files at creation, so they cannot be
@@ -426,7 +429,7 @@ module LavinMQ
 
     private def unlink_files(segment : MFile, acks : MFile?) : Nil
       if persister = @persister
-        persister.unlink_after_sync(segment, meta_file_name(segment), acks)
+        persister.unlink_after_sync(segment, meta_file_name(segment), acks, durable_acks: @durable_acks)
       else
         # The segment first, see Persister#perform
         delete_file(segment, including_meta: true)

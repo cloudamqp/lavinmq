@@ -151,20 +151,18 @@ module LavinMQ
       # A limit or purge removed a requeued message. Free a QoS 1 id immediately.
       # For QoS 2 the subscriber may still hold the id, so return it to send
       # PUBREL and keep it reserved until PUBCOMP. [MQTT-4.3.3-2]
-      def dropped(sp : SegmentPosition) : UInt16?
+      def dropped(sp : SegmentPosition) : {UInt16, Bool}?
         id = @resend[sp]? || return
         qos2 = @entries[id].state.resend_qos2?
         delete(id)
-        return unless qos2
-        pubrec_done(id)
-        id
+        pubrec_done(id) if qos2
+        {id, qos2}
       end
 
-      # Restore an outstanding QoS 2 delivery. A nil position means the
-      # message was deleted at PUBREC or dropped from the queue.
-      def restore(id : UInt16, sp : SegmentPosition?) : Nil
+      # A missing QoS 2 message was deleted at PUBREC or dropped.
+      def restore(id : UInt16, sp : SegmentPosition?, *, qos1 = false) : Nil
         if sp
-          set(id, Entry.new(State::ResendQos2, sp))
+          set(id, Entry.new(qos1 ? State::ResendQos1 : State::ResendQos2, sp))
         else
           set(id, Entry.new(State::AwaitingPubComp))
         end

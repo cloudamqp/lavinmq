@@ -8,16 +8,16 @@ require "../rough_time"
 
 module LavinMQ
   module MQTT
-    # A durable session logs QoS 2 packet ids in both directions. Each
+    # A durable session logs outbound packet ids and inbound QoS 2 ids. Each
     # record names the packet that changed the state. Compaction rewrites
-    # only the ids still waiting for PUBREL or PUBCOMP.
+    # only the ids still in use.
     class PacketIdLog
       Log = LavinMQ::Log.for("packetidlog")
 
       # Not an IO::Error, so a disk failure is not mistaken for a socket one
       class Error < LavinMQ::Error; end
 
-      SCHEMA_VERSION = 1u32
+      SCHEMA_VERSION = 3u32
       HEADER_SIZE    =    4
       # Each record ends in a check byte, never zero, so a record torn at a
       # page boundary (its tail still the zeros of a sparse file) is not read
@@ -34,18 +34,31 @@ module LavinMQ
       COMPACTION_INTERVAL = 60.seconds
 
       enum State : UInt8
-        PublishReceived = 1 # inbound, held until PUBREL
-        PubrelReceived  = 2
+        PublishPending = 1 # legacy, written before routing was durable
+        PubrelReceived = 2
         # Written before the send: the subscriber may hold the id from here
         PublishSent     = 3
         PubcompReceived = 4
+        PublishReceived = 5 # inbound, durable until PUBREL
+        PublishSentQos1 = 6
+
+        def valid_for?(version : UInt32) : Bool
+          return version >= 3 if publish_sent_qos1?
+          return version >= 2 if publish_received?
+          true
+        end
+
+        def sent? : Bool
+          publish_sent? || publish_sent_qos1?
+        end
       end
 
+      record Sent, sp : SegmentPosition, state : State
+
       getter awaiting_pubrel = Set(UInt16).new
-      getter publish_sent = Hash(UInt16, SegmentPosition).new
+      getter publish_sent = Hash(UInt16, Sent).new
       @lock = Mutex.new
-      # Mapped on the first append: most durable sessions never use QoS 2,
-      # and should cost neither the fsyncs of creating the file nor a mapping.
+      # Map on the first append so idle sessions need no file or mapping.
       @mfile : MFile? = nil
       @closed = false
       @capacity = MIN_CAPACITY
@@ -54,9 +67,9 @@ module LavinMQ
 
       # Without `read_file`, a file at `path` is not read, and the first append
       # replaces it with the empty live view
-      def initialize(@path : String, @replicator : Clustering::Replicator?, @persister : Persister?, read_file = true, *, after_reboot = false)
+      def initialize(@path : String, @replicator : Clustering::Replicator?, @persister : Persister?, read_file = true)
         if read_file && File.exists?(@path)
-          load(after_reboot)
+          load
           # A duplicate PUBLISH can depend on any of the previous process's
           # destination files. A log with no live ids may have an unsynced release.
           @persister.try &.mark_recovered
@@ -72,8 +85,28 @@ module LavinMQ
         append(State::PubrelReceived, id) { @awaiting_pubrel.delete(id) }
       end
 
-      def publish_sent(id : UInt16, sp : SegmentPosition) : Nil
-        append(State::PublishSent, id, sp) { @publish_sent[id] = sp }
+      def publish_sent(id : UInt16, sp : SegmentPosition, qos = 2u8) : Nil
+        publish_sent(1) { {id, sp, qos} }
+      end
+
+      # A delivery batch is contiguous in the log. Replicate it as one
+      # append and tell the persister only after the last record.
+      def publish_sent(count : Int, & : Int32 -> {UInt16, SegmentPosition, UInt8}) : Nil
+        append_bytes(count * PUBLISH_SENT_SIZE) do |file|
+          buf = uninitialized UInt8[PUBLISH_SENT_SIZE]
+          count.times do |i|
+            id, sp, qos = yield i
+            state = qos == 1u8 ? State::PublishSentQos1 : State::PublishSent
+            file.write encode(buf.to_slice, state, id, sp)
+            @publish_sent[id] = Sent.new(sp, state)
+          end
+        end
+      end
+
+      # The message store records the deletion. Recovery discards a QoS 1
+      # id whose message is gone, so PUBACK needs no second disk record.
+      def forget_qos1(id : UInt16) : Nil
+        @lock.synchronize { @publish_sent.delete(id) }
       end
 
       def pubcomp_received(id : UInt16) : Nil
@@ -112,21 +145,23 @@ module LavinMQ
 
       # The live view changes under the lock, after the write, so memory and
       # disk cannot disagree and compaction never iterates a changing collection.
-      private def append(state : State, id : UInt16, sp : SegmentPosition? = nil, & : ->) : Nil
+      private def append(state : State, id : UInt16, & : ->) : Nil
+        append_bytes(RECORD_SIZE) do |file|
+          buf = uninitialized UInt8[RECORD_SIZE]
+          file.write encode(buf.to_slice, state, id, nil)
+          yield
+        end
+      end
+
+      private def append_bytes(size : Int, & : MFile ->) : Nil
         @lock.synchronize do
-          buf = uninitialized UInt8[PUBLISH_SENT_SIZE]
-          bytes = encode(buf.to_slice, state, id, sp)
           raise IO::Error.new("closed") if @closed
           mfile = @mfile || compact
           mfile = reopen(mfile) if mfile.closed?
-          begin
-            mfile.write bytes
-          rescue IO::EOFError
-            mfile = compact
-            mfile.write bytes
-          end
-          yield
-          @replicator.try &.append(mfile.path, mfile.size - bytes.size, bytes.size)
+          mfile = compact if mfile.size + size > mfile.capacity
+          offset = mfile.size
+          yield mfile
+          @replicator.try &.append(mfile.path, offset, size)
           @persister.try &.mark_dirty(mfile)
         end
       rescue ex : IO::Error | RuntimeError
@@ -224,7 +259,7 @@ module LavinMQ
         IO::ByteFormat::LittleEndian.encode(SCHEMA_VERSION, buf.to_slice[0, HEADER_SIZE])
         mfile.write buf.to_slice[0, HEADER_SIZE]
         @awaiting_pubrel.each { |id| mfile.write encode(buf.to_slice, State::PublishReceived, id, nil) }
-        @publish_sent.each { |id, sp| mfile.write encode(buf.to_slice, State::PublishSent, id, sp) }
+        @publish_sent.each { |id, sent| mfile.write encode(buf.to_slice, sent.state, id, sent.sp) }
       end
 
       # Use page-sized folios so syncing a small append doesn't rewrite a
@@ -235,40 +270,47 @@ module LavinMQ
         mfile
       end
 
-      # Stop at the first incomplete or invalid record. After a crash the
-      # file can still contain zeroes up to its mapped capacity.
-      private def load(after_reboot : Bool) : Nil
-        check_schema_version
+      # After a crash a mapped file can still contain zero padding.
+      # Never compact past an ambiguous record and lose later live ids.
+      private def load : Nil
+        version = check_schema_version
         mfile = map(@path, MIN_CAPACITY)
         @mfile = mfile
-        valid = scan(mfile.to_slice)
-        # Before PUBREC, a power loss can leave an inbound id on disk
-        # without its message. After a reboot, forget these ids so we route
-        # a retried PUBLISH even if that risks a duplicate. A publisher that
-        # received PUBREC will send PUBREL, which we can answer either way.
-        if after_reboot && !@awaiting_pubrel.empty?
-          Log.info { "#{@path}: host rebooted, releasing #{@awaiting_pubrel.size} held inbound QoS 2 packet ids" }
-          @awaiting_pubrel.clear
-          # Durably, before anything is written under this boot
-          compact
-        elsif valid && mfile.to_slice[valid..].all?(&.zero?)
+        bytes = mfile.to_slice
+        valid = scan(bytes)
+        padding = valid && bytes[valid..].all?(&.zero?)
+        unless padding || torn_tail?(bytes, valid)
+          mfile.close # also undoes any extension made by map
+          raise Error.new("#{@path}: corrupt packet id log at byte #{valid || 0}")
+        end
+        if version == SCHEMA_VERSION && valid && padding
           mfile.resize(valid)
           # Connected followers get the valid content only this way
           @replicator.try &.replace_file(mfile)
         else
-          # An unusable header, or a torn record that an append would only
-          # partly overwrite and a later load would read on from
+          # Upgrade older logs before writing new record types. Also
+          # repair an unusable header or a partially written tail.
           compact
         end
       end
 
+      # A torn final record has a known type and no check byte. Its
+      # missing suffix may read as zeros up to the file's mapped capacity.
+      private def torn_tail?(bytes : Bytes, pos : Int32?) : Bool
+        return bytes.size < HEADER_SIZE || bytes.all?(&.zero?) unless pos
+        state = State.from_value?(bytes[pos]) || return false
+        size = state.sent? ? PUBLISH_SENT_SIZE : RECORD_SIZE
+        check = pos + size - 1
+        check >= bytes.size || bytes[check..].all?(&.zero?)
+      end
+
       # An unknown version may contain live ids. Fail the session before
       # mapping the file so a downgrade leaves the log untouched.
-      private def check_schema_version : Nil
+      private def check_schema_version : UInt32
         version = File.open(@path) do |f|
           f.read_bytes(UInt32, IO::ByteFormat::LittleEndian) rescue 0u32
         end
-        return if version.zero? || version == SCHEMA_VERSION
+        return version if version <= SCHEMA_VERSION
         raise Error.new("#{@path}: unknown schema version #{version}")
       rescue ex : IO::Error
         raise Error.new("#{@path}: #{ex.message}", cause: ex)
@@ -279,23 +321,27 @@ module LavinMQ
         return if bytes.size < HEADER_SIZE
         version = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[0, HEADER_SIZE])
         # Zero: a file whose header never became durable
-        return unless version == SCHEMA_VERSION
+        return if version.zero?
         pos = HEADER_SIZE
         while pos < bytes.size
           state = State.from_value?(bytes[pos]) || break
-          len = state.publish_sent? ? PUBLISH_SENT_SIZE : RECORD_SIZE
+          break unless state.valid_for?(version)
+          len = state.sent? ? PUBLISH_SENT_SIZE : RECORD_SIZE
           break if pos + len > bytes.size
           break unless bytes[pos + len - 1] == check_byte(bytes[pos, len - 1])
           id = IO::ByteFormat::LittleEndian.decode(UInt16, bytes[pos + 1, 2])
           # Never written [MQTT-2.3.1-1]: a torn record with a zeroed id
           break if id.zero?
           case state
+          # A legacy pending id could have reached disk ahead of its
+          # destinations, even when the kernel boot id is unchanged.
+          in .publish_pending?  then @awaiting_pubrel.delete(id)
           in .publish_received? then @awaiting_pubrel << id
           in .pubrel_received?  then @awaiting_pubrel.delete(id)
-          in .publish_sent?
+          in .publish_sent?, .publish_sent_qos1?
             segment = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[pos + 3, 4])
             position = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[pos + 7, 4])
-            @publish_sent[id] = SegmentPosition.new(segment, position, 0u32)
+            @publish_sent[id] = Sent.new(SegmentPosition.new(segment, position, 0u32), state)
           in .pubcomp_received? then @publish_sent.delete(id)
           end
           pos += len

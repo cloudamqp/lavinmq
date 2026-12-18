@@ -20,6 +20,53 @@ module MqttSpecs
   end
 
   describe "qos2 as receiver" do
+    {0x40, 0x50, 0x62, 0x70}.each do |header|
+      it "rejects invalid flags and lengths on acknowledgement #{header.to_s(16)}" do
+        {Bytes[header ^ 2, 2, 0, 1], Bytes[header, 1, 0, 1], Bytes[header, 3, 0, 1, 0]}.each do |frame|
+          expect_raises(MQTT::Protocol::Error::PacketDecode) do
+            MQTT::Protocol::Packet.from_io(IO::Memory.new(frame))
+          end
+        end
+      end
+    end
+
+    {"PUBLISH", "SUBSCRIBE", "UNSUBSCRIBE"}.each do |kind|
+      it "rejects #{kind} reusing an inbound QoS 2 id until PUBREL" do
+        with_server do |server|
+          with_client_io(server) do |io|
+            connect(io)
+            publish(io, topic: "a", qos: 2u8, packet_id: 7u16)
+            case kind
+            when "PUBLISH"     then publish(io, topic: "b", qos: 1u8, packet_id: 7u16, expect_response: false)
+            when "SUBSCRIBE"   then subscribe(io, topic_filters: mk_topic_filters({"b", 1u8}), packet_id: 7u16, expect_response: false)
+            when "UNSUBSCRIBE" then unsubscribe(io, ["b"], packet_id: 7u16, expect_response: false)
+            end
+            io.should be_closed
+          end
+          with_client_io(server) do |io|
+            connect(io)
+            publish_qos2(io, 7u16, topic: "a", dup: true)
+            publish(io, topic: "b", qos: 1u8, packet_id: 7u16)
+          end
+        end
+      end
+    end
+
+    it "keeps the same packet id independent in the two directions" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub")
+          id = deliver_qos2(server, io).packet_id.should_not be_nil
+          publish(io, topic: "other", qos: 2u8, packet_id: id)
+          pubrec(io, id)
+          read_packet(io).as(MQTT::Protocol::PubRel).packet_id.should eq id
+          pubcomp(io, id)
+          pubrel(io, id)
+          read_packet(io).as(MQTT::Protocol::PubComp).packet_id.should eq id
+        end
+      end
+    end
+
     it "delivers a re-sent QoS 2 publish only once [MQTT-4.3.3-2]" do
       with_server do |server|
         with_client_io(server) do |sub_io|
@@ -384,6 +431,26 @@ module MqttSpecs
       end
     end
 
+    it "resumes PUBREL after rejecting a PUBCOMP with reserved bits set" do
+      with_server do |server|
+        id = with_client_io(server) do |io|
+          connect(io, client_id: "sub")
+          packet_id = deliver_qos2(server, io).packet_id.should_not be_nil
+          pubrec(io, packet_id)
+          read_packet(io).as(MQTT::Protocol::PubRel).packet_id.should eq packet_id
+          io.write_bytes_raw(Bytes[0x72, 2, packet_id >> 8, packet_id & 0xff])
+          io.should be_closed
+          packet_id
+        end
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub")
+          read_packet(io).as(MQTT::Protocol::PubRel).packet_id.should eq id
+          pubcomp(io, id)
+          pingpong(io)
+        end
+      end
+    end
+
     it "accepts a conformant PUBCOMP" do
       with_server do |server|
         with_client_io(server) do |io|
@@ -507,29 +574,64 @@ module MqttSpecs
       end
     end
 
-    it "does not retry a delete that already appended its ack before segment cleanup failed" do
-      segment_size = LavinMQ::Config.instance.segment_size
-      LavinMQ::Config.instance.segment_size = 64
-      with_server do |server|
-        with_client_io(server) do |io|
-          connect(io, client_id: "sub", clean_session: false)
-          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2u8}))
-          publish_two_qos2(server, "a/b")
-          first = read_publish(io)
-          read_publish(io)
-          session = server.vhosts["/"].session("mqtt.sub")
-          # Fail the unlink of the first segment's metadata after the ack write.
-          path = File.join(session.@data_dir, "meta.0000000001")
-          File.delete(path)
-          Dir.mkdir(path)
-          pubrec(io, first.packet_id.should_not be_nil)
-          wait_for { session.closed? || session.state.paused? }
-          session.closed?.should be_true
-          io.should be_closed
+    {1u8, 2u8}.each do |qos|
+      it "keeps later QoS #{qos} deliveries through restart when segment cleanup fails" do
+        segment_size = LavinMQ::Config.instance.segment_size
+        LavinMQ::Config.instance.segment_size = 64 # one message per segment
+        with_server(clean_dir: false) do |server|
+          with_client_io(server) do |io|
+            connect(io, client_id: "sub")
+            subscribe(io, topic_filters: mk_topic_filters({"a/b", qos}))
+            publish_two_qos2(server, "a/b")
+            first = read_publish(io).packet_id.should_not be_nil
+            read_publish(io)
+            session = client_session(server, "sub")
+            # Fail only the metadata unlink, after the first ack was written.
+            path = File.join(session.@data_dir, "meta.0000000001")
+            File.delete(path)
+            Dir.mkdir(path)
+            if qos == 2
+              pubrec(io, first)
+              read_packet(io).should(be_a(MQTT::Protocol::PubRel)).packet_id.should eq first
+              pubcomp(io, first)
+            else
+              puback(io, first)
+            end
+            disconnect(io)
+            wait_for { session.client.nil? }
+            server.persister.sync_marked
+            Dir.delete(path)
+          end
+
+          with_client_io(server) do |io|
+            connect(io, client_id: "healthy")
+            subscribe(io, topic_filters: mk_topic_filters({"a/b", qos}))
+            disconnect(io)
+          end
+          with_client_io(server) do |io|
+            connect(io, client_id: "publisher", clean_session: true)
+            if qos == 2
+              publish_qos2(io, 3u16, topic: "a/b", payload: "probe".to_slice)
+            else
+              publish(io, qos: qos, topic: "a/b", payload: "probe".to_slice)
+            end
+            disconnect(io)
+          end
         end
+
+        with_server do |server|
+          {"healthy", "sub"}.each do |id|
+            with_client_io(server) do |io|
+              connect(io, client_id: id)
+              read_publish(io).payload.should eq "1".to_slice if id == "sub"
+              read_publish(io).payload.should eq "probe".to_slice
+              expect_no_packet(io)
+            end
+          end
+        end
+      ensure
+        LavinMQ::Config.instance.segment_size = segment_size if segment_size
       end
-    ensure
-      LavinMQ::Config.instance.segment_size = segment_size if segment_size
     end
 
     it "redelivers the original message and id after a failed purge" do

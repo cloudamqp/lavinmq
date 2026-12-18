@@ -47,7 +47,8 @@ module LavinMQ
         # lock only for hash operations, never while closing or detaching.
         @clients = Sync::Exclusive(Hash(String, Client)).new(Hash(String, Client).new, :unchecked)
         @client_locks = Sync::Exclusive(Hash(String, ClientLock)).new(Hash(String, ClientLock).new, :unchecked)
-        @retain_store = RetainStore.new(File.join(@vhost.data_dir, "mqtt_retained_store"), @vhost.replicator, persister: @vhost.persister)
+        store = RetainStore.new(File.join(@vhost.data_dir, "mqtt_retained_store"), @vhost.replicator, persister: @vhost.persister)
+        @retain_store = Sync::Exclusive(RetainStore).new(store)
         @exchange = @vhost.mqtt_exchange
       end
 
@@ -83,8 +84,8 @@ module LavinMQ
       end
 
       # Every connection gets a session, which holds its inbound QoS 2 state.
-      # It becomes a queue only once it needs one, see `#register_session`, so
-      # only such a session is present for a returning client [MQTT-3.2.2-2].
+      # Persistent sessions are present even before the first subscription
+      # or QoS 2 publish makes them a queue. [MQTT-3.2.2-2]
       # Raises before anything is sent, so the CONNECT can still be refused.
       private def add_client(io, connection_info, user, packet) : {Client, Bool}
         with_client_lock(packet.client_id) { add_client_locked(io, connection_info, user, packet) }
@@ -116,6 +117,7 @@ module LavinMQ
             "queue \"#{SESSION_PREFIX}#{client_id}\" in vhost \"#{@vhost.name}\" is not an MQTT session")
         end
         session = existing || sessions.build(client_id, packet.clean_session?)
+        present = !existing.nil? || @vhost.connect_empty_session(session.name, packet.clean_session?)
         client = MQTT::Client.new(io,
           connection_info,
           user,
@@ -127,7 +129,7 @@ module LavinMQ
           packet.will)
         @clients.lock { |clients| clients[client_id] = client }
         @vhost.add_connection client
-        {client, !existing.nil?}
+        {client, present}
       end
 
       # One entry per client_id being connected or removed, so the map is empty
@@ -189,9 +191,28 @@ module LavinMQ
           raise TopicTooLong.new("topic is #{packet.topic.bytesize} bytes, max #{MAX_TOPIC_BYTESIZE}")
         end
         return false unless @vhost.flow?
-        @retain_store.retain(packet) if packet.retain?
-        @exchange.publish(packet, ctx)
+        if packet.retain?
+          publish_retained(packet, ctx)
+        else
+          @exchange.publish(packet, ctx)
+        end
         true
+      end
+
+      # A new subscriber gets the update either live or during replay.
+      # Take the snapshot under the same lock as binding and replay, then
+      # release it before delivering to potentially slow subscribers.
+      private def publish_retained(packet, ctx) : Nil
+        matches = ctx.retained_matches
+        begin
+          @retain_store.lock do |store|
+            store.retain(packet)
+            @exchange.snapshot(packet.topic, matches)
+          end
+          @exchange.publish(packet, ctx, matches)
+        ensure
+          matches.clear
+        end
       end
 
       def subscribe(client, topics) : Array(Protocol::SubAck::ReturnCode)
@@ -222,18 +243,16 @@ module LavinMQ
         # `Subscribe.from_io` has already rejected anything above 2.
         qos = tf.qos
         return Protocol::SubAck::ReturnCode::Failure if tf.topic.bytesize > MAX_TOPIC_BYTESIZE
-        return Protocol::SubAck::ReturnCode::Failure unless session.subscribe(tf.topic, qos)
-        ts = RoughTime.unix_ms
-        @retain_store.each(tf.topic) do |topic, body_io, body_bytesize|
-          # At the subscription's QoS, not capped like `Exchange#publish`
-          # [MQTT-3.8.4-6]: the retain store keeps no publish QoS, and adding
-          # it changes its file format. Listed in docs/mqtt.md Limitations.
-          props = AMQP::Properties.new(headers: RETAIN_HEADERS, delivery_mode: qos)
-          msg = Message.new(ts, EXCHANGE, topic, props, body_bytesize, body_io)
-          # A durable session records a QoS 2 delivery's packet id before the
-          # send, and that record must not outlive the message on power loss
-          msg.needs_sync = qos > 0
-          session.publish(msg)
+        @retain_store.lock do |store|
+          return Protocol::SubAck::ReturnCode::Failure unless session.subscribe(tf.topic, qos)
+          ts = RoughTime.unix_ms
+          store.each(tf.topic) do |topic, body_io, body_bytesize, published_qos|
+            delivery_qos = Math.min(qos, published_qos) # [MQTT-3.8.4-6]
+            props = AMQP::Properties.new(headers: RETAIN_HEADERS, delivery_mode: delivery_qos)
+            msg = Message.new(ts, EXCHANGE, topic, props, body_bytesize, body_io)
+            msg.needs_sync = delivery_qos > 0
+            session.publish(msg)
+          end
         end
         Protocol::SubAck::ReturnCode.from_int(qos)
       end
@@ -246,7 +265,7 @@ module LavinMQ
       end
 
       def close
-        @retain_store.close
+        @retain_store.lock(&.close)
       end
     end
   end

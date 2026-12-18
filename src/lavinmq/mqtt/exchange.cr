@@ -20,7 +20,7 @@ module LavinMQ
         super(vhost, name, false, false, true)
       end
 
-      def publish(packet : Protocol::Publish, ctx : PublishContext) : UInt32
+      def publish(packet : Protocol::Publish, ctx : PublishContext, matches = nil) : UInt32
         ctx.reset
         @publish_in_count.add(1, :relaxed)
         @vhost.count_mqtt_published(packet.qos)
@@ -34,7 +34,7 @@ module LavinMQ
         msg = Message.new(timestamp, EXCHANGE, packet.topic, properties, bodysize, body)
         msg.needs_sync = packet.qos > 0
         count = 0u32
-        @tree.each_entry(packet.topic) do |subscriber, qos, filter|
+        each_match(packet.topic, matches) do |subscriber, qos, filter|
           # The lower of the publish and the subscription QoS [MQTT-3.8.4-6].
           msg.properties.delivery_mode = Math.min(packet.qos, qos)
           if subscriber.deliver(msg, filter, ctx)
@@ -45,6 +45,20 @@ module LavinMQ
         @unroutable_count.add(1, :relaxed) if count.zero?
         @publish_out_count.add(count, :relaxed)
         count
+      end
+
+      def snapshot(topic : String, matches) : Nil
+        @vhost.synchronize_definitions do
+          @tree.each_entry(topic) { |subscriber, qos, filter| matches << {subscriber, qos, filter} }
+        end
+      end
+
+      private def each_match(topic, matches, &block : Subscriber, UInt8, String -> _) : Nil
+        if matches
+          matches.each { |subscriber, qos, filter| yield subscriber, qos, filter }
+        else
+          @tree.each_entry(topic, &block)
+        end
       end
 
       # The tree is shared with x-mqtt-topic exchanges, so only MQTT::Session

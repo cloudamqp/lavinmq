@@ -9,6 +9,8 @@ module LavinMQ
       getter exchanges = Set(AMQP::Exchange).new
       getter outcomes = Hash(AMQP::Exchange, Outcome).new
 
+      getter(retained_matches) { Array({Subscriber, UInt8, String}).new }
+
       def reset : self
         @outcomes.clear
         self

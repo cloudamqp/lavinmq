@@ -113,11 +113,12 @@ module MqttSpecs
       end
     end
 
-    it "syncs the retain index and message file of a retained QoS 1 publish" do
+    it "syncs a retained topic added at QoS 0 when a QoS 1 publish replaces it" do
       with_server do |server|
         with_client_io(server) do |io|
           connect(io)
-          publish(io, topic: "retained/a", payload: "a".to_slice, qos: 1u8, retain: true)
+          publish(io, topic: "retained/a", payload: "a".to_slice, qos: 0u8, retain: true)
+          publish(io, topic: "retained/a", payload: "b".to_slice, qos: 1u8, retain: true)
           store_dir = File.join(server.vhosts["/"].data_dir, "mqtt_retained_store")
           sync = server.persister.last_sync.should_not be_nil
           sync.paths.should contain File.join(store_dir, "index")
@@ -135,7 +136,9 @@ module MqttSpecs
           sync = server.persister.last_sync.should_not be_nil
           paths = sync.paths
           paths.should contain dir
-          paths.any? { |p| File.dirname(p) == dir && p.ends_with?(LavinMQ::MQTT::RetainStore::MESSAGE_FILE_SUFFIX) }.should be_true
+          path = File.join(dir, Digest::MD5.hexdigest("r/t") + ".msg")
+          paths.should contain path
+          paths.should contain "#{path}.qos.msg"
         end
       end
     end

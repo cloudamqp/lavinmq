@@ -37,7 +37,7 @@ module LavinMQ
       # An acknowledgement packet (3.1.1 4.3) that leaves once the state it
       # answers for is durable. `seq` orders them, so the persister's
       # cumulative confirm releases every one up to it.
-      record PendingAck, seq : UInt64, type : PacketType, packet_id : UInt16 do
+      record PendingAck, seq : UInt64, type : PacketType, packet_id : UInt16, generation : UInt32 = 0u32 do
         enum PacketType : UInt8
           PubAck
           PubRec
@@ -45,6 +45,31 @@ module LavinMQ
           PubComp
         end
       end
+
+      # A separate target keeps the second sync from releasing a later
+      # PUBLISH whose receipt still needs to be recorded. One per durable
+      # QoS 2 publisher, reused by its single ack writer.
+      private class ReceiptBatch
+        include Persister::ConfirmTarget
+
+        getter receipts = Array(PendingAck).new
+        @done = ::Channel(Nil).new(1)
+
+        def sync(vhost : VHost) : Bool
+          return false unless vhost.persister.enqueue_ack(self, 0u64, receipt: true)
+          @done.receive
+          true
+        rescue ::Channel::ClosedError
+          false
+        end
+
+        def enqueue_confirm_ack(msgid : UInt64) : Nil
+          @done.try_send(nil)
+        rescue ::Channel::ClosedError
+        end
+      end
+
+      @last_synced_ack = Atomic(UInt64).new(0u64)
 
       getter log, name, user, client_id, socket, connection_info, session
       @connected_at = RoughTime.unix_ms
@@ -58,7 +83,7 @@ module LavinMQ
       # Created with the ack writer fiber on the first queued ack of any kind (PUBACK, PUBREC, PUBREL, PUBCOMP)
       @ack_mailbox : ::Channel(UInt64)?
       # Set by the read loop on exit, which also stops the ack writer
-      @read_loop_done = false
+      @read_loop_done = Atomic(Bool).new(false)
       rate_stats({"send_oct", "recv_oct"})
       Log = LavinMQ::Log.for "mqtt.client"
 
@@ -258,31 +283,26 @@ module LavinMQ
           disconnect
           return
         end
-        packet_id = packet.packet_id
-        # A topic denial acks and drops, it never closes the connection. QoS 2
-        # takes a PUBREC, and the PUBREL that follows is answered by
-        # `receive_pubrel` like any unknown id.
+        id = packet.packet_id
+        if packet.qos == 2 && id
+          receive_qos2_publish(packet, id)
+        else
+          @session.check_inbound_id(id) if id
+          return refuse_publish_low_disk unless route(packet)
+          queue_ack(PendingAck::PacketType::PubAck, id) if id
+        end
+      end
+
+      # A denied publish is acknowledged and dropped. Reserve its QoS 2 id
+      # first so a later permission change cannot turn a retry into a delivery.
+      private def route(packet : Protocol::Publish) : Bool
         unless @broker.permission_service.can_write?(@permission_context, packet.topic)
-          Log.debug { "Publish refused: no topic permission rule allows user '#{@user.name}' (client '#{@client_id}') to write topic '#{packet.topic}'" }
-          # Queued like the others, so acknowledgements leave in publish order
-          if packet.qos > 0 && packet_id
-            queue_ack(ack_type(packet.qos), packet_id)
-          end
-          return
+          @log.debug { "Publish refused for user '#{@user.name}' on topic '#{packet.topic}'" }
+          return true
         end
-        if packet.qos == 2 && packet_id
-          receive_qos2_publish(packet, packet_id)
-          return
-        end
-        unless @broker.publish(packet, @publish_context)
-          refuse_publish_low_disk
-          return
-        end
+        return false unless @broker.publish(packet, @publish_context)
         vhost.event_tick(EventType::ClientPublish)
-        # Ok to not send anything if qos = 0 (fire and forget)
-        if packet.qos > 0 && packet_id
-          queue_ack(ack_type(packet.qos), packet_id)
-        end
+        true
       end
 
       # MQTT 3.1.1 has no negative PUBACK or PUBREC, so closing is the only way
@@ -292,41 +312,66 @@ module LavinMQ
         disconnect
       end
 
-      private def ack_type(qos : UInt8) : PendingAck::PacketType
-        qos == 2u8 ? PendingAck::PacketType::PubRec : PendingAck::PacketType::PubAck
-      end
-
       # The ack writer waits for persistence so callers can keep processing
       # packets. Once the read loop exits, no one can stop a new writer.
       # The session resends outstanding PUBRELs on the next connection.
       # One hold, as other fibers call it too: confirming a seq releases every
       # lower one, so acks must reach the persister in seq order.
-      def queue_ack(type : PendingAck::PacketType, packet_id : UInt16) : Nil
+      def queue_ack(type : PendingAck::PacketType, packet_id : UInt16, generation = 0u32) : Nil
         @pending_acks.lock do |pending|
-          next if @read_loop_done
+          next if @read_loop_done.get(:acquire)
           unless @ack_mailbox
             mailbox = @ack_mailbox = ::Channel(UInt64).new(1)
             spawn ack_writer(mailbox), name: "MQTT client #{@client_id} ack writer"
           end
           seq = @ack_seq &+= 1
-          pending.push(PendingAck.new(seq, type, packet_id))
-          enqueue_ack(seq)
+          pending.push(PendingAck.new(seq, type, packet_id, generation))
+          # A stopped persister never confirms, so the writer would wait forever.
+          receipt = type.pub_rec? && @session.durable?
+          @ack_mailbox.try &.close unless vhost.persister.enqueue_ack(self, seq, receipt: receipt)
         end
-      end
-
-      # A stopped persister never confirms, so the writer would wait forever
-      private def enqueue_ack(seq : UInt64) : Nil
-        @ack_mailbox.try &.close unless vhost.enqueue_ack(self, seq)
       end
 
       def enqueue_confirm_ack(msgid : UInt64) : Nil
         Persister::ConfirmTarget.offer(@ack_mailbox, msgid)
       end
 
+      def enqueue_confirm_ack(msgid : UInt64, synced : Bool) : Nil
+        @last_synced_ack.set(msgid, :release) if synced
+        enqueue_confirm_ack(msgid)
+      end
+
+      # Copy only the confirmed prefix. The delivery loop can queue a
+      # PUBREL under the session lock, so drop the ack lock before logging.
+      private def confirm_receipts(batch : ReceiptBatch, first : PendingAck, seq : UInt64) : Bool
+        # A later no-sync drain can replace a synced one in the mailbox.
+        synced = Math.min(seq, @last_synced_ack.get(:acquire))
+        return true if first.seq > synced
+        batch.receipts.clear
+        batch.receipts << first
+        @pending_acks.lock do |pending|
+          pending.each do |ack|
+            break if ack.seq > synced
+            batch.receipts << ack unless ack.generation.zero?
+          end
+        end
+        @session.confirm_receipts(batch.receipts)
+        # Another connection may have written these receipts after our
+        # first drain. Even in that case we must wait for the second.
+        batch.sync(vhost)
+      end
+
       private def ack_writer(mailbox : ::Channel(UInt64))
+        batch = nil
         while seq = mailbox.receive?
+          checked = false
           while pending = next_ack(seq)
-            send_ack(pending)
+            unless checked || pending.generation.zero?
+              batch ||= ReceiptBatch.new
+              return close_socket unless confirm_receipts(batch, pending, seq)
+              checked = true
+            end
+            send_ack(pending) unless @read_loop_done.get(:acquire)
           end
         end
       rescue ex
@@ -349,12 +394,12 @@ module LavinMQ
         close_socket
       end
 
-      # The writer only uses this connection's socket. After a takeover the
-      # client retries its packets and the session resends outstanding PUBRELs.
+      # Finish queued receipts after a disconnect, without sending to
+      # the old socket or delaying a takeover on a disk wait.
       private def stop_ack_writer : Nil
-        @pending_acks.lock do
-          @read_loop_done = true
-          @ack_mailbox.try &.close
+        @pending_acks.lock do |pending|
+          @read_loop_done.set(true, :release)
+          @ack_mailbox.try &.close if pending.all?(&.generation.zero?)
         end
       end
 
@@ -370,21 +415,25 @@ module LavinMQ
 
       private def next_ack(seq : UInt64) : PendingAck?
         @pending_acks.lock do |pending|
-          pending.shift if pending.first?.try(&.seq.<= seq)
+          if pending.empty?
+            @ack_mailbox.try &.close if @read_loop_done.get(:acquire)
+          elsif pending.first.seq <= seq
+            return pending.shift
+          end
+          nil
         end
       end
 
-      # For a new PUBLISH, reserve the id in memory, route the message, then
-      # log the id before queuing PUBREC. The persister confirms both writes
-      # together. A repeated id only needs another PUBREC. The DUP flag alone
-      # cannot tell us whether we saw the first PUBLISH (MQTT 3.3.1.1, Figure 4.3).
+      # Reserve before routing. A retry only needs another PUBREC. The DUP
+      # flag alone cannot tell us whether we saw the first PUBLISH (MQTT 3.3.1.1).
       private def receive_qos2_publish(packet : Protocol::Publish, packet_id : UInt16)
         # A durable session needs a queue to recover its packet ids on restart.
         # If registration fails we must disconnect. [MQTT-3.3.5-2]
         @broker.register_session(@session) if @session.durable? && !@session.registered?
-        if @session.publish_received(packet_id)
+        fresh, generation = @session.publish_received(packet_id)
+        if fresh
           published = begin
-            @broker.publish(packet, @publish_context)
+            route(packet)
           rescue ex
             # Keeping the id would make us discard the publisher's retry.
             @session.forget_publish_received(packet_id)
@@ -395,15 +444,8 @@ module LavinMQ
             refuse_publish_low_disk
             return
           end
-          vhost.event_tick(EventType::ClientPublish)
-          # Record the id before reading the next packet.
-          @session.publish_routed(packet_id)
-          queue_ack(PendingAck::PacketType::PubRec, packet_id)
-          return
         end
-        # Retry the log write if it failed on the first attempt.
-        @session.publish_resent(packet_id)
-        queue_ack(PendingAck::PacketType::PubRec, packet_id)
+        queue_ack(PendingAck::PacketType::PubRec, packet_id, generation)
       end
 
       def receive_pubrec(packet : Protocol::PubRec)
@@ -419,7 +461,7 @@ module LavinMQ
         unless @session.pubrel_received(id)
           # PUBCOMP is the only answer that lets the client release the id, and
           # an unknown id is ordinary: a new clean session holds none of the
-          # client's ids, and a topic denial PUBRECs without holding the id.
+          # client's ids.
           @log.debug { "PUBREL for unknown packet id '#{id}', answering PUBCOMP anyway" }
         end
         queue_ack(PendingAck::PacketType::PubComp, id)
@@ -431,6 +473,7 @@ module LavinMQ
       end
 
       def receive_subscribe(packet : Protocol::Subscribe)
+        @session.check_inbound_id(packet.packet_id)
         if Config.instance.mqtt_permission_check_enabled?
           unless user.can_read?(@broker.vhost.name, EXCHANGE) && user.can_write?(@broker.vhost.name, "mqtt.#{client_id}")
             Log.debug { "Access refused: user '#{user.name}' does not have permissions" }
@@ -446,6 +489,7 @@ module LavinMQ
       end
 
       def receive_unsubscribe(packet : Protocol::Unsubscribe)
+        @session.check_inbound_id(packet.packet_id)
         @broker.unsubscribe(self, packet.topics)
         send(Protocol::UnsubAck.new(packet.packet_id))
       end
@@ -510,7 +554,7 @@ module LavinMQ
       end
 
       # On takeover, wait for the old read fiber to finish routing and
-      # recording packet ids even if the socket is already closing.
+      # queuing receipts even if the socket is already closing.
       # If the client hasn't started yet, Broker#run_client sees closed?
       # and skips the read loop.
       def close(reason = "")

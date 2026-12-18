@@ -180,6 +180,84 @@ module MqttSpecs
       end
     end
 
+    it "keeps the subscription if interrupted after the first frame of a QoS change [MQTT-3.8.4-3]" do
+      with_server(clean_dir: false) do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub")
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1}))
+          path = File.join(server.vhosts["/"].data_dir, "definitions.amqp")
+          offset = File.size(path)
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2}))
+          disconnect(io)
+          File.open(path, "r+") do |file|
+            file.pos = offset
+            stream = AMQ::Protocol::Stream.new(file, format: IO::ByteFormat::SystemEndian)
+            stream.next_frame
+            file.truncate(file.pos)
+          end
+        end
+      end
+      with_server do |server|
+        server.vhosts["/"].session("mqtt.sub").@subscriptions.should eq({"a/b" => 2u8})
+      end
+    end
+
+    it "recovers a partial QoS replacement and can still persist the next subscription" do
+      with_server(clean_dir: false) do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub")
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1}))
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2}))
+          disconnect(io)
+        end
+        path = File.join(server.vhosts["/"].data_dir, "definitions.amqp")
+        File.open(path, "r+") { |f| f.truncate(f.size - 1) }
+      end
+      with_server(clean_dir: false) do |server|
+        server.vhosts["/"].session("mqtt.sub").@subscriptions.should eq({"a/b" => 1u8})
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub")
+          subscribe(io, topic_filters: mk_topic_filters({"c/d", 2}))
+          disconnect(io)
+        end
+      end
+      with_server do |server|
+        server.vhosts["/"].session("mqtt.sub").@subscriptions.should eq({"a/b" => 1u8, "c/d" => 2u8})
+      end
+    end
+
+    it "discards an interrupted compaction before rewriting the definitions" do
+      with_server(clean_dir: false) do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub")
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2}))
+          path = File.join(server.vhosts["/"].data_dir, "definitions.amqp")
+          File.copy(path, "#{path}.tmp")
+          unsubscribe(io, topics: ["a/b"])
+          disconnect(io)
+        end
+      end
+      2.times do |i|
+        with_server(clean_dir: i == 1) do |server|
+          server.vhosts["/"].session("mqtt.sub").@subscriptions.should be_empty
+        end
+      end
+    end
+
+    it "keeps an unsubscribe across restart even if an older broker supplied a different QoS" do
+      with_server(clean_dir: false) do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub")
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2}))
+          disconnect(io)
+        end
+        server.vhosts["/"].unbind_queue("mqtt.sub", LavinMQ::MQTT::EXCHANGE, "a/b", LavinMQ::MQTT::QOS1_ARGUMENTS)
+      end
+      with_server do |server|
+        server.vhosts["/"].session("mqtt.sub").@subscriptions.should be_empty
+      end
+    end
+
     it "rebinds when a resubscribe changes the granted qos" do
       with_server do |server|
         exchange = server.vhosts["/"].exchange(LavinMQ::MQTT::EXCHANGE).as(LavinMQ::MQTT::Exchange)
@@ -190,9 +268,6 @@ module MqttSpecs
           session.@subscriptions.should eq({"a/b" => 1u8, "c/#" => 1u8})
           exchange.bindings_details.find!(&.binding_key.routing_key.==("a/b")).binding_key.qos.should eq 1u8
 
-          # The unbind-and-rebind path. Unreachable for 1 -> 2 until QoS 2
-          # stopped collapsing onto QOS1_ARGUMENTS, which made the arguments
-          # compare equal and take the early return instead.
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 2}))
           exchange.bindings_details.size.should eq 2
           exchange.bindings_details.find!(&.binding_key.routing_key.==("a/b")).binding_key.qos.should eq 2u8

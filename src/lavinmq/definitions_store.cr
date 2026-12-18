@@ -24,6 +24,7 @@ module LavinMQ
       @exchanges = Hash(String, Exchange).new
       @queues = Hash(String, AMQP::Queue).new
       @sessions = Hash(String, MQTT::Session).new
+      @empty_sessions = Set(String).new
       @mqtt_exchange = MQTT::Exchange.new(@vhost, MQTT::EXCHANGE)
       @exchanges[MQTT::EXCHANGE] = @mqtt_exchange
       @definitions_lock = Mutex.new(:reentrant)
@@ -142,6 +143,36 @@ module LavinMQ
 
     # Session accessors
 
+    # A passive declaration remembers only the client name. Registering a
+    # queue replaces it with a normal declaration in the same log.
+    private EMPTY_SESSION = AMQP::Table.new({"x-queue-type" => "mqtt", "x-mqtt-empty" => true})
+
+    private def empty_session_frame(name : String)
+      AMQP::Frame::Queue::Declare.new(0_u16, 0_u16, name, true, true, false, false, false, EMPTY_SESSION)
+    end
+
+    def connect_empty_session(name : String, clean : Bool) : Bool
+      @definitions_lock.synchronize do
+        if clean
+          return false unless @empty_sessions.delete(name)
+          begin
+            store_definition(AMQP::Frame::Queue::Delete.new(0_u16, 0_u16, name, false, false, false), dirty: true)
+          rescue ex
+            @empty_sessions.add(name)
+            raise ex
+          end
+        else
+          return true if @empty_sessions.includes?(name)
+          if queue_or_session?(name)
+            raise MQTT::Sessions::NameTaken.new("queue \"#{name}\" already exists")
+          end
+          store_definition(empty_session_frame(name))
+          @empty_sessions.add(name)
+        end
+        false
+      end
+    end
+
     # Declares a session that already exists in memory, see
     # `MQTT::Sessions#register`. False if the name is taken.
     def register_session(session : MQTT::Session, fsync = true) : Bool
@@ -160,6 +191,7 @@ module LavinMQ
           remove_leftover_queue_dir(name)
           store_definition(AMQP::Frame::Queue::Declare.new(0_u16, 0_u16, name, false, true, false,
             session.auto_delete?, false, MQTT::Session::ARGUMENTS), fsync: fsync)
+          @empty_sessions.delete(name)
         end
         @sessions[name] = session
         @vhost.apply_policies([session] of Queue)
@@ -251,7 +283,10 @@ module LavinMQ
         remove_leftover_queue_dir(f.queue_name) if f.durable
         q = add_queue(f)
         @vhost.apply_policies([q] of Queue)
-        store_definition(f, fsync: fsync) if f.durable && !f.exclusive
+        if f.durable && !f.exclusive
+          store_definition(f, fsync: fsync)
+          @empty_sessions.delete(f.queue_name)
+        end
         @vhost.event_tick(EventType::QueueDeclared)
         true
       end
@@ -286,8 +321,9 @@ module LavinMQ
       @definitions_lock.synchronize do
         x = @exchanges[f.exchange_name]? || return false
         q = @queues[f.queue_name]? || @sessions[f.queue_name]? || return false
+        replacing = q.is_a?(MQTT::Session) && q.subscribed?(f.routing_key)
         return false unless x.bind(q, f.routing_key, f.arguments)
-        store_definition(f, fsync: fsync) if persist_binding?(x, q)
+        store_definition(f, dirty: replacing, fsync: fsync) if persist_binding?(x, q)
         true
       end
     end
@@ -375,6 +411,7 @@ module LavinMQ
         SchemaVersion.verify(io, :definition)
         stream = AMQ::Protocol::Stream.new(io, format: IO::ByteFormat::SystemEndian)
         loop do
+          break if io.peek.empty?
           f = stream.next_frame
           @log.trace { "Reading frame #{f.inspect}" }
           case f
@@ -411,16 +448,21 @@ module LavinMQ
             queue_bindings[f.queue_name] << f
             queues_bound_from[f.exchange_name] << f.queue_name
           when AMQP::Frame::Queue::Unbind
+            # For MQTT the QoS is mutable and older brokers can clamp it.
+            # Unsubscribing removes all earlier grants for this filter.
             queue_bindings[f.queue_name].reject! do |b|
               b.exchange_name == f.exchange_name &&
                 b.routing_key == f.routing_key &&
-                b.arguments == f.arguments
+                (f.exchange_name == MQTT::EXCHANGE || b.arguments == f.arguments)
             end
             should_compact = true
           else
             raise "Cannot apply frame #{f.class} in vhost #{@vhost.name}"
           end
         rescue IO::EOFError
+          # A partial final frame must be removed before appending again.
+          # Otherwise the next successful bind would complete a corrupt frame.
+          should_compact = true
           break
         end
       end
@@ -428,7 +470,14 @@ module LavinMQ
       @log.info { "Applying #{exchanges.size} exchanges" }
       exchanges.each_value { |f| restore(f) { add_exchange(f) } }
       @log.info { "Applying #{queues.size} queues" }
-      queues.each_value { |f| restore(f) { add_queue(f) unless queue_or_session?(f.queue_name) } }
+      queues.each_value do |f|
+        # Older brokers may have added bindings to a passive declaration.
+        if f.passive && f.arguments == EMPTY_SESSION && !queue_bindings[f.queue_name]?.try(&.present?)
+          @empty_sessions.add(f.queue_name)
+        else
+          restore(f) { add_queue(f) unless queue_or_session?(f.queue_name) }
+        end
+      end
       @log.info { "Applying #{exchange_bindings.each_value.sum(0, &.size)} exchange bindings" }
       exchange_bindings.each_value &.each { |f| restore(f) { restore_exchange_binding(f) } }
       @log.info { "Applying #{queue_bindings.each_value.sum(0, &.size)} queue bindings" }
@@ -479,7 +528,8 @@ module LavinMQ
         @log.info { "Compacting definitions" }
         # sync = true for the same reason as in #initialize: this file becomes
         # @definitions_file after the rename.
-        io = File.open("#{@definitions_file_path}.tmp", "a+").tap &.sync = true
+        # A previous compaction may have stopped before the rename.
+        io = File.open("#{@definitions_file_path}.tmp", "w+").tap &.sync = true
         SchemaVersion.prefix(io, :definition)
         # Durable only, which is what keeps the MQTT exchange out: it's created
         # with the store, and `make_exchange` can't build its type from a frame.
@@ -494,6 +544,7 @@ module LavinMQ
             q.auto_delete?, false, q.arguments)
           io.write_bytes f
         end
+        @empty_sessions.each { |name| io.write_bytes empty_session_frame(name) }
         @sessions.each_value.select(&.durable?).each do |s|
           f = AMQP::Frame::Queue::Declare.new(0_u16, 0_u16, s.name, false, s.durable?, s.exclusive?,
             s.auto_delete?, false, s.arguments)

@@ -1,5 +1,4 @@
 require "./filesystem"
-require "./boot_id"
 require "json"
 require "./vhost"
 require "./auth/base_user"
@@ -41,10 +40,7 @@ module LavinMQ
     def initialize(@data_dir : String, @users : Auth::UserStore, @replicator : Clustering::Replicator?, @persister : Persister)
       @vhosts = Hash(String, VHost).new
       @save_lock = Mutex.new
-      BootId.load(@data_dir) do |rebooted|
-        load!(rebooted)
-        @vhosts.each_value.none?(&.recovery_incomplete?)
-      end
+      load!
     end
 
     def []?(name : String) : VHost?
@@ -143,7 +139,7 @@ module LavinMQ
       end
     end
 
-    private def load!(rebooted : Bool)
+    private def load!
       path = File.join(@data_dir, "vhosts.json")
       if File.exists? path
         Log.debug { "Loading vhosts from file" }
@@ -152,7 +148,7 @@ module LavinMQ
             name = vhost["name"].as_s
             tags = vhost["tags"]?.try(&.as_a.map(&.to_s)) || [] of String
             description = vhost["description"]?.try &.as_s || ""
-            @vhosts[name] = VHost.new(name, @data_dir, @users, @replicator, @persister, description, tags, loading_after_reboot: rebooted)
+            @vhosts[name] = VHost.new(name, @data_dir, @users, @replicator, @persister, description, tags)
             @users.add_permission(@users.direct_user, name, /.*/, /.*/, /.*/)
           end
           @replicator.try &.register_file(f)

@@ -74,6 +74,14 @@ class LavinMQ::Clustering::Controller
       lease_released.wait
       return
     end
+    # The follower has stopped mutating the data directory. Even an old
+    # leader that left us in the ISR cannot promote a partial replica.
+    begin
+      LavinMQ::Clustering.ensure_complete!(@config.data_dir)
+    rescue ex : IO::Error
+      Log.fatal(exception: ex) { "Replica is incomplete, stepping down" }
+      step_down!
+    end
     @announced_leader.set(true)
     execute_shell_command(@config.clustering_on_leader_elected, "leader_elected")
     yield
@@ -207,6 +215,10 @@ class LavinMQ::Clustering::Controller
     return if isr.nil? # no ISR recorded yet (fresh cluster)
     return if isr.includes?(@id)
     Log.fatal { "Won the leader election but is not in the in-sync replica set (ISR: #{isr.to_a}), stepping down" }
+    step_down!
+  end
+
+  private def step_down! : NoReturn
     # Release the lease explicitly: the election key is bound to it, so this
     # revokes the just-won leadership at once instead of leaving the cluster
     # leaderless until the lease TTL expires.

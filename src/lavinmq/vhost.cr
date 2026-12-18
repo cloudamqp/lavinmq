@@ -201,6 +201,10 @@ module LavinMQ
       definitions.session?(name)
     end
 
+    def connect_empty_session(name : String, clean : Bool) : Bool
+      definitions.connect_empty_session(name, clean)
+    end
+
     def register_session(session : MQTT::Session) : Bool
       definitions.register_session(session)
     end
@@ -278,26 +282,9 @@ module LavinMQ
 
     Log = LavinMQ::Log.for "vhost"
 
-    # Whether the definitions being loaded were last written before a host
-    # reboot, see `BootId`. Only during `load!`: what is loaded later is from
-    # this boot.
-    getter? loading_after_reboot : Bool
-    # Set when state loaded after a reboot could not be recovered, so the next
-    # start counts as a reboot again, see `BootId.load`
-    @recovery_incomplete = Atomic(Bool).new(false)
-
-    def recovery_incomplete! : Nil
-      @recovery_incomplete.set(true, :relaxed)
-    end
-
-    def recovery_incomplete? : Bool
-      @recovery_incomplete.get(:relaxed)
-    end
-
     def initialize(@name : String, @server_data_dir : String, @users : Auth::UserStore,
                    @replicator : Clustering::Replicator?, @persister : Persister,
-                   @description = "", @tags = Array(String).new(0), mqtt_default_group = true,
-                   *, @loading_after_reboot = false)
+                   @description = "", @tags = Array(String).new(0), mqtt_default_group = true)
       @log = Logger.new(Log, vhost: @name)
       @dir = Digest::SHA1.hexdigest(@name)
       @data_dir = File.join(@server_data_dir, @dir)
@@ -313,7 +300,6 @@ module LavinMQ
       @upstreams = Federation::UpstreamStore.new(self)
       @definitions = DefinitionsStore.new(self, @data_dir, @replicator, @log)
       load!
-      @loading_after_reboot = false
       @mqtt_broker = MQTT::Broker.new(self)
       spawn check_consumer_timeouts_loop, name: "Consumer timeouts loop"
     end

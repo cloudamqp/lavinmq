@@ -26,41 +26,43 @@ Waiting for disk synchronization makes QoS 1 throughput depend on disk latency a
 
 A PUBACK acknowledges the broker's handling of a publish, not delivery to a subscriber. Session lifetime and subscriptions still determine whether messages are retained for later delivery; a publish denied by topic permissions is acknowledged and dropped as described below.
 
-A PUBLISH with QoS 1 or 2, a SUBSCRIBE or an UNSUBSCRIBE must carry a non-zero packet ID. One with packet ID 0 closes the connection, and the Will is published.
+PUBLISH at QoS 1 or 2, SUBSCRIBE and UNSUBSCRIBE require a nonzero packet ID. While the broker is waiting for PUBREL, a repeated QoS 2 PUBLISH with that ID is a retry. Reusing the ID for a QoS 1 PUBLISH, SUBSCRIBE or UNSUBSCRIBE closes the connection. The two directions have independent sets of IDs.
 
-A message is delivered at the lower of the QoS it was published with and the QoS of the subscription that matched it. Publishing at QoS 2 to a QoS 0 subscriber delivers at QoS 0, and publishing at QoS 0 to a QoS 2 subscriber delivers at QoS 0 as well. Retained messages are the exception, see [Limitations](#limitations).
+Acknowledgement packets must have a remaining length of two bytes. PUBCOMP must use the fixed header byte `0x70`. A legacy client sending `0x72` will be disconnected. The outstanding PUBREL will be sent again when the persistent session resumes.
+
+A message is delivered at the lower of the QoS it was published with and the QoS of the subscription that matched it. Publishing at QoS 2 to a QoS 0 subscriber delivers at QoS 0, and publishing at QoS 0 to a QoS 2 subscriber delivers at QoS 0 as well. This also applies to [retained messages](#retained-messages).
 
 ### QoS 2 exactly-once
 
 Exactly-once rests on remembering packet IDs, not messages. It applies per subscription: a client whose subscriptions overlap gets one copy of a message for each subscription that matches it, as MQTT 3.1.1 allows.
 
-When a client publishes at QoS 2, LavinMQ records the packet ID, routes the message, and answers PUBREC once the message is persisted to disk, like a QoS 1 PUBACK. PUBACKs and PUBRECs are sent in the order the publishes arrived. A re-sent PUBLISH carrying an ID that is still recorded is answered with another PUBREC and is not routed a second time, which is what makes the delivery exactly-once. The client's PUBREL releases the ID and is answered with PUBCOMP. A PUBREL for an ID LavinMQ is not holding is answered with PUBCOMP as well, so a client whose PUBCOMP was lost can always complete the exchange.
+When a client publishes at QoS 2, LavinMQ reserves its packet ID, routes the message and waits for persistence before sending PUBREC. PUBACKs and PUBRECs are sent in the order the publishes arrived. A re-sent PUBLISH carrying an ID that is still recorded is answered with another PUBREC and is not routed a second time, which is what makes the delivery exactly-once. The client's PUBREL releases the ID and is answered with PUBCOMP. A PUBREL for an ID LavinMQ is not holding is answered with PUBCOMP as well, so a client whose PUBCOMP was lost can always complete the exchange.
 
 When LavinMQ delivers at QoS 2, the packet ID stays outstanding across both round trips. The message itself is released at PUBREC, since the subscriber owns it from that point and it must never be sent again; the ID alone is held until PUBCOMP. `max_inflight_messages` therefore bounds outstanding *packet IDs* rather than outstanding messages, and a QoS 2 subscriber reaches that bound at a lower message rate than a QoS 1 one.
 
-For durable sessions (`clean_session=false`) the QoS 2 packet IDs held in both directions are persisted in a per-session `packet_ids.log`, created the first time the session uses QoS 2, and replicated to followers, so an unfinished exchange resumes after a broker restart or a failover. The broker releases the log's memory mapping when the client disconnects and after loading the log at startup. It keeps outstanding packet IDs in memory and maps the file again on the next write. Each mapped log counts once towards `vm.max_map_count`. Clean sessions keep this state in memory only.
+For a durable session (`clean_session=false`), LavinMQ records incoming QoS 2 IDs and outgoing QoS 1 and 2 IDs in a replicated per-session `packet_ids.log`. It creates the file on the first write. Each mapped log counts once towards `vm.max_map_count`. After startup or disconnect, the broker retains outstanding IDs in memory and releases the mapping until the next write. Clean sessions hold this state in memory only.
 
-An inbound PUBREC waits for one persister sync covering both the routed message and its packet ID record. PUBCOMP waits for the release record. For a durable subscriber, an outbound PUBLISH waits for its packet ID record and PUBREL waits for the deletion recorded at PUBREC. QoS 0 and QoS 1 are unaffected. Outbound QoS 2 deliveries to a durable session share a single sync in batches of up to 128. With `sync = false` the broker still waits for the persister and the in-sync followers but skips local disk synchronization. After a restart or failover, the first sync covers the whole filesystem, so writes the previous broker process left in the page cache are durable before anything relies on them.
+For a persistent publisher, LavinMQ first syncs the routed data. It then writes the packet ID to the log and syncs the log before sending PUBREC. Several publishes can share both syncs. If PUBREC is lost, the recorded ID survives a reboot and prevents a second delivery when the publisher retries. PUBCOMP waits for the release record. This second sync applies only to inbound QoS 2 from persistent clients.
 
-The inbound packet ID is recorded as soon as the message is routed, before the next packet from the client is read. If the broker process dies (for example `kill -9` or the OOM killer), both writes survive in the operating system's page cache, so a re-sent PUBLISH is answered without being routed again. A follower receives the writes in the same order, so after a failover it never holds an ID without its message. A re-send is routed a second time only if the broker crashes during the routing itself, before the ID is recorded, or, after a failover, if the follower received the message but not yet its ID record.
+If the publisher disconnects, the broker can still finish writing the receipt. If the broker crashes before recording the ID, a retry is routed again. This recovers a missing message but can produce a duplicate if the first copy survived. A change of leader before the receipt reaches the new leader has the same risk.
 
-A power loss, kernel panic or hard reset of the host can drop the page cache, and with it the order of the two writes, until the PUBREC's sync makes both durable. So when LavinMQ starts after the host rebooted, it releases the inbound packet IDs held for persistent sessions instead of trusting them: a client that had its PUBREC sends PUBREL, which is answered with PUBCOMP either way, and one that did not re-sends the PUBLISH, which is routed. That can deliver a message twice but never loses one. LavinMQ tells a reboot from a restart by the kernel's boot ID, which it keeps in `.boot_id` in the data directory; when it cannot tell, for example on systems without `/proc/sys/kernel/random/boot_id` or when `.boot_id` is missing, it handles the start as a reboot.
+For a durable subscriber, outgoing QoS 1 and 2 PUBLISH packets wait for the broker to persist their IDs in batches of up to 128. This adds a disk wait to QoS 1 delivery. PUBREL waits for the deletion recorded at PUBREC. In a cluster, each sync waits for the in-sync followers. With `sync = false` the broker still waits for replication but skips local disk synchronization. A publisher's new inbound IDs stay in memory when the destination sync is skipped. A restart can then cause duplicate routing even if the broker already sent PUBREC.
 
 A client with `clean_session=false` must keep its QoS 2 state across reconnects. If it loses it between PUBREC and PUBREL, for example on a reboot, its next PUBLISH under that packet ID is taken for a re-send and not routed, as [MQTT-4.3.3-2] requires. Clients that cannot keep their state should use `clean_session=true` or QoS 1.
 
-A publisher may hold at most `max_awaiting_pubrel` QoS 2 packet IDs between PUBLISH and PUBREL. The default, 65535, is every packet ID, so a compliant client never reaches it. Each held ID costs up to about 32 bytes of memory, so at the default a publisher that never sends PUBREL can hold about 2 MB. A lower value bounds that; going over it closes the connection. Set it no lower than the number of QoS 2 messages your clients keep in flight: a client re-sends its whole window on reconnect before it can send a PUBREL, so one with a larger window goes over the cap again on every reconnect and never gets back in.
+A publisher may hold at most `max_awaiting_pubrel` QoS 2 packet IDs between PUBLISH and PUBREL. The default, 65535, is every packet ID, so a compliant client never reaches it. The broker keeps these IDs in memory until PUBREL. A lower value bounds that; going over it closes the connection. Set it no lower than the number of QoS 2 messages your clients keep in flight: a client re-sends its whole window on reconnect before it can send a PUBREL, so one with a larger window goes over the cap again on every reconnect and never gets back in.
 
 ### Acknowledging with the wrong packet type
 
 A QoS 2 delivery is settled by PUBREC [MQTT-4.3.3-1] and a QoS 1 delivery by PUBACK. Acknowledging one with the other, or sending PUBCOMP before PUBREC, is a protocol violation, so the connection is closed [MQTT-4.8.0-1] and the client's Will is published, which [MQTT-3.1.2-8] requires for any close that does not follow a DISCONNECT. A client that cannot complete the QoS 2 handshake should subscribe at QoS 1 rather than QoS 2.
 
-A PUBREC, PUBCOMP or PUBREL for a packet ID the session has no record of is treated differently: the connection stays open. A PUBREL is answered with PUBCOMP, as described above, and a PUBREC with PUBREL, the answers that let the client release the ID; a PUBCOMP is ignored. The ID of an unknown PUBREC is not reused until its PUBCOMP, but it does not count towards `max_inflight_messages`. A PUBREC for an ID that a requeued message is waiting to be re-sent under is not answered, since releasing that ID would make the client take the re-sent PUBLISH for a new message. For a durable session the QoS 2 IDs survive a broker restart, but the broker can still meet IDs it has no record of: for a clean session, for QoS 1 (whose IDs are not persisted), and for a session that no longer exists, for example one that was deleted. [MQTT-4.4.0-1] has a resuming client re-send its PUBLISH and PUBREL packets, so such a client legitimately arrives with IDs the broker has no record of. That is a limitation of the broker rather than an error by the client. PUBACK is not covered by this: nothing in the protocol re-sends one, so an unknown ID there closes the connection like any other protocol violation.
+For an unknown packet ID, the broker answers PUBREL with PUBCOMP and PUBREC with PUBREL. It ignores an unknown PUBCOMP. These replies let a client finish after a session reset. The ID of an unknown PUBREC stays reserved until PUBCOMP and does not count towards `max_inflight_messages`. The broker ignores a late PUBREC for a requeued PUBLISH until it resends the PUBLISH under the same ID. An unknown PUBACK closes the connection.
 
 ## Sessions
 
-Each MQTT session is implemented as an internal AMQP queue named `mqtt.<client_id>`. The queue holds the session's pending QoS 1 and QoS 2 messages and tracks subscriptions as bindings. This is an implementation detail of how LavinMQ stores session state. MQTT clients never see the queue directly, but it explains why session names share the `mqtt.` prefix and why durability and lifetime follow the AMQP queue model.
+A persistent CONNECT records the name `mqtt.<client_id>` in the vhost definitions before CONNACK. This lets the broker set Session Present on reconnect even after restart and even if the client never subscribed [MQTT-3.2.2-2]. A clean CONNECT clears the previous session, including an empty one.
 
-Every connection has a session, which holds the client's inbound QoS 2 state as well as its subscriptions and pending messages. A session becomes a queue only when it needs one: at its first SUBSCRIBE, or for a persistent session at its first QoS 2 PUBLISH, since its held packet IDs must survive a restart. A client that only publishes at QoS 0 or QoS 1, or a clean session that only publishes, creates no queue, files or memory mappings. Only a persistent session that became a queue is reported as present on reconnect [MQTT-3.2.2-2]; one that held no state is not. Deleting the session queue, for example over the HTTP API, closes the client's connection; a reconnect gets a new, empty session. A durable session that publishes at QoS 2 keeps its `packet_ids.log`, see [QoS 2 exactly-once](#qos-2-exactly-once).
+The first SUBSCRIBE or the first persistent QoS 2 publish creates an internal queue with that name. Subscriptions are bindings on the queue. A client that only publishes at QoS 0 or 1 needs no queue, message files or packet log. Every distinct persistent client ID still takes space in the definitions and in memory. Use stable IDs or clean sessions for short-lived clients.
 
 ### Clean Sessions
 
@@ -74,15 +76,15 @@ When a client connects with `clean_session=true`:
 
 When a client connects with `clean_session=false`:
 
-- The session persists across disconnections, once it is a queue, see [Sessions](#sessions)
+- The session persists across disconnections from the first accepted CONNECT
 - Subscriptions are preserved
 - Unacknowledged QoS 1 and QoS 2 messages are requeued and redelivered on reconnect, under the packet IDs the client already holds and with the `dup` flag set
 - QoS 2 deliveries that reached PUBREC but not PUBCOMP have no message left to resend, so their PUBREL is re-sent instead, under the original packet ID [MQTT-4.4.0-1]
-- The session queue is durable
+- The session queue is durable once created
 
-QoS 1 packet IDs are not persisted. A QoS 1 message is re-sent under its original ID across a reconnect within the same process, but after a broker restart it is redelivered under a new ID. For a durable session the QoS 2 IDs are restored after a restart: an unacknowledged QoS 2 message is re-sent under its original ID with `dup` set, and one that is past PUBREC has its PUBREL re-sent. See [QoS 2 exactly-once](#qos-2-exactly-once). If a `max-length` policy or a purge discards a message the session still owes, a QoS 1 packet ID is forgotten along with it, while a QoS 2 one stays held and its PUBREL is sent, since the client may hold that ID until then; the messages that remain keep theirs.
+On restart, the broker restores the original ID and sets DUP for outstanding QoS 1 and 2 deliveries. After a purge or a queue limit removes a requeued message, the broker frees the QoS 1 ID. For QoS 2 it sends PUBREL and holds the ID until PUBCOMP.
 
-A persistent session whose state cannot be loaded at startup, for example an unreadable `packet_ids.log`, is closed and logged instead of stopping the rest of the vhost from loading. A persistent CONNECT to a closed session is answered with CONNACK return code 3 (server unavailable). A clean CONNECT, or deleting the session queue, replaces it with an empty session.
+The broker can recover a truncated final packet record. Ambiguous corruption or an unknown log version closes only the affected session and preserves the file for inspection. Persistent CONNECT then returns code 3 (server unavailable). Restore the session from a consistent backup or deliberately reset it. A reset discards subscriptions and queued messages.
 
 ### Session Takeover
 
@@ -108,17 +110,21 @@ AMQP clients and the HTTP API cannot create queues with the `mqtt.` prefix, but 
 
 A session can be paused and resumed like a [queue](queues.md#queue-states), through `PUT /api/queues/:vhost/mqtt.<client_id>/pause` and `/resume`, the management UI and `lavinmqctl`. Both need `configure` permission on `mqtt.<client_id>`. A paused session delivers nothing, but its client stays connected and messages routed to it are still stored. The pause is kept when the broker restarts.
 
-A session whose message store fails is handled like a [queue's](queues.md#message-store-errors). After a temporary error it's paused, with the `paused_reason` `store_error`: fix the cause and resume it. If its message data can't be read, its state is `failed` and a resume is refused. Messages routed to a failed session are dropped, and their publishers still get a PUBACK. [Delete the session](#deleting-a-session) to recover.
+A session whose message store fails is handled like a [queue's](queues.md#message-store-errors). After a temporary error it's paused, with the `paused_reason` `store_error`: fix the cause and resume it. If its message data can't be read, its state is `failed` and a resume is refused. A failed session drops new messages. Publishers can still receive PUBACK or PUBREC and other subscribers can still receive their copies. [Delete the session](#deleting-a-session) to recover.
 
 If the broker cannot record a deletion at PUBREC, resuming the session retries the deletion before sending PUBREL. If a purge or queue limit encounters the same error, the message stays in the queue. Resume the session to enforce the limit again or retry the purge.
 
-If replication or segment cleanup fails after the broker has written the acknowledgement, it closes the affected session to avoid recording the same deletion twice. Fix the underlying problem and restart the broker to recover the persistent session.
+If replication fails while the broker records an acknowledgement, the broker can close the affected session to avoid recording the same deletion twice. Fix the underlying problem and restart the broker to recover the persistent session.
+
+LavinMQ removes empty segments from persistent sessions in the background. If cleanup fails, the broker logs the error and the session can still receive messages. Check the storage error in the broker log. Leftover files may use disk space until recovery.
 
 ### Downgrading
 
-LavinMQ versions without QoS 2 support close the connection on a PUBREL. A persistent client in the middle of a QoS 2 publish re-sends its PUBREL on every reconnect [MQTT-4.4.0-1], so it is disconnected, and its Will published, each time. Before downgrading after clients used QoS 2, delete their persistent sessions, or have those clients connect once with `clean_session=true`. Those versions deliver messages stored for a QoS 2 subscription at QoS 1.
+**Do not carry active persistent sessions through a downgrade to a broker without QoS 2.** An older broker ignores `packet_ids.log` and disconnects a client sending PUBREL. If the broker later upgrades with a held ID intact, it can acknowledge the client's next publish under that ID as a retry without routing it.
 
-The older version ignores a session's `packet_ids.log`. If the session survives the downgrade, upgrading again restores the packet IDs it held then, unless the host rebooted in between. A client that no longer holds one of those IDs has its next QoS 2 publish under that ID acknowledged but not routed. A session deleted or cleaned on the older version leaves no such file.
+1. Stop new publishes, drain pending deliveries and finish the handshakes. Back up the data directory and record subscriptions and retained values.
+2. Before downgrading, reset affected clients and their sessions with a clean CONNECT or delete the session queues. This discards any remaining messages and subscriptions.
+3. Resubscribe on the older broker. After upgrading again, republish retained values at their desired QoS.
 
 ## Connection Limits
 
@@ -126,12 +132,13 @@ The `max-connections` vhost limit applies to MQTT connections as well as AMQP on
 
 ## Retained Messages
 
-Retained messages are stored per topic and delivered to new subscribers upon subscription.
+Publishing with the RETAIN flag replaces the retained message for that topic. An empty payload clears it. A new subscription receives each matching retained message at the lower of the original publish QoS and the granted subscription QoS. Existing subscribers receive the live update with RETAIN cleared.
 
-- When a message is published with the retain flag set, it is stored in the retain store
-- When a client subscribes to a topic, any matching retained message is delivered immediately
-- Publishing a retained message with an empty payload clears the retained message for that topic
-- Retained messages are replicated across cluster nodes
+LavinMQ keeps the payload in the original `.msg` file. For QoS 1 and 2, a small `.msg.qos.msg` file stores the level and a checksum covering the level and payload. The broker replicates both files to followers.
+
+Older releases did not record the publish QoS. After an upgrade, retained messages without matching QoS data are replayed at QoS 0. This can also happen if a replacement is interrupted before acknowledgment. Republish those messages at the desired QoS to restore their delivery guarantees.
+
+Older brokers recognize the raw payload and may log a warning when removing the unindexed QoS files. This prevents a stale QoS from being applied after the older broker rewrites an identical payload. An upgrade after that cleanup uses QoS 0 until the retained value is republished.
 
 ## Topic Matching
 
@@ -329,10 +336,9 @@ Note that connecting with a client_id already in use takes over that session, so
 
 - Only MQTT 3.1.0 and 3.1.1 are supported. MQTT 5 features (session expiry interval, shared subscriptions, topic aliases, message expiry, user properties, response topics) are not available.
 - QoS 2 state of a clean session is held in memory only, so it is lost with the session. For a durable session the packet IDs are persisted and replicated, see [QoS 2 exactly-once](#qos-2-exactly-once). The state is gone for a clean session and for a deleted session. In that case a re-sent PUBLISH is routed a second time and that message degrades to at-least-once. A re-sent PUBREL is always answered with PUBCOMP and completes normally.
-- A QoS 2 PUBLISH that was recorded but not yet sent when its subscriber reconnects is sent to the new connection with DUP=1, although it is its first send. Exactly-once still holds, since the subscriber dedupes on the packet ID. After a restart DUP=1 is correct: the broker cannot know whether a recorded PUBLISH went out.
-- After the host reboots, a persistent publisher's QoS 2 messages that had not completed their PUBREC can be routed twice, see [QoS 2 exactly-once](#qos-2-exactly-once). A process crash can cause this only for a publish it interrupts between routing and recording the ID. A failover can cause it only for a publish whose ID record had not reached the follower. Where LavinMQ cannot tell a reboot from a restart, it treats every restart as a reboot.
+- If the connection drops between recording an outbound ID and sending the PUBLISH, the subscriber may see DUP=1 on the first copy it receives. This applies to QoS 1 and 2.
+- A QoS 2 PUBLISH can be routed twice if the broker crashes or fails over before the packet ID is recorded. With synchronization enabled, the broker waits for this record before sending PUBREC. See [QoS 2 exactly-once](#qos-2-exactly-once).
 - A subscriber that answers PUBREC and never PUBCOMP holds its packet ID indefinitely. Enough of them fill the session's in-flight window and delivery to that session stops until the client completes the exchanges or the session is deleted. Nothing times these out, and MQTT 3.1.1 mandates no timeout.
-- Retained messages are delivered at the subscription's QoS, ignoring the QoS they were published with, because the retain store keeps only the topic and the payload. A message retained from a QoS 0 publish runs a full QoS 2 handshake when replayed to a QoS 2 subscriber, and for a durable session it also waits for its packet ID record.
 - Federation and shovels operate at the AMQP layer. There is no MQTT-level bridging between brokers.
 - An AMQP publisher cannot reach MQTT subscribers within the same broker. The other direction is supported through the [`x-mqtt-topic` exchange](#consuming-mqtt-messages-over-amqp).
 - MQTT topics are mapped to AMQP routing keys, so AMQP routing key constraints apply (length and encoding). Topics and topic filters can be at most 255 bytes, while MQTT allows 65535:

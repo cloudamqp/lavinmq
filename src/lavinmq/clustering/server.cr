@@ -358,7 +358,11 @@ module LavinMQ
             Log.error { "Disconnecting stale follower with id #{follower.id.to_s(36)}" }
             @followers.delete(stale_follower)
             stale_follower.close
+            @dirty_isr = true
           end
+          # A reconnecting follower can still be in the previous ISR.
+          # Revoke membership before it starts replacing files.
+          update_isr if @dirty_isr
           @followers << follower # Starts in Syncing state
         end
         sync_and_serve(follower)
@@ -392,6 +396,7 @@ module LavinMQ
             # tail if the cut landed mid-record (Follower#already_synced).
             cut = snapshot_sizes
             follower.full_sync(cut) # sync the last, capped at the cut
+            follower.confirm_full_sync(@ack_timeout)
             follower.capture_synced_baseline(cut)
             follower.mark_synced! # Change state to Synced
             update_isr

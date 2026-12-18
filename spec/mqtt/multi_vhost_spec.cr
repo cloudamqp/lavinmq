@@ -22,7 +22,7 @@ module MqttSpecs
         with_server do |server|
           broker = server.vhosts.create("new").mqtt_broker
           server.vhosts.delete("new")
-          broker.@retain_store.@index_file.closed?.should be_true
+          broker.@retain_store.lock { |store| store.@index_file.closed? }.should be_true
         end
       end
 
