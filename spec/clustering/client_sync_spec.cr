@@ -1224,6 +1224,7 @@ module ClientSyncSpec
           read_acks(leader_io, expected).should eq expected
           client.syncs_started.should eq 0
           client.fsynced_paths.should be_empty
+          client.fsync_batch_sizes.should be_empty
           client_socket.close
         end
       end
@@ -1278,26 +1279,6 @@ module ClientSyncSpec
           read_acks(leader_io, expected).should eq expected
           client.syncs_started.should eq 1
           client.fsync_batch_sizes.should be_empty
-          client_socket.close
-        end
-      end
-
-      it "acks replicated data without a sync when no sync is requested" do
-        with_datadir do |data_dir|
-          client = make_client(data_dir)
-          client_socket, leader_io = FakeSocket.pair
-          lz4_reader = Compress::LZ4::Reader.new(client_socket)
-          lz4_writer = Compress::LZ4::Writer.new(leader_io,
-            Compress::LZ4::CompressOptions.new(auto_flush: true, block_mode_linked: true))
-          spawn(name: "client stream_changes") do
-            client.stream_changes_public(client_socket, lz4_reader)
-          rescue IO::Error
-          end
-
-          write_append(lz4_writer, "file", "data")
-          read_acks(leader_io, record_size("file", 4)).should eq record_size("file", 4)
-          client.fsync_batch_sizes.should be_empty
-          client.syncs_started.should eq 0
           client_socket.close
         end
       end
