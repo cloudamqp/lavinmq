@@ -86,7 +86,8 @@ module LavinMQ
       # tracking ends. nil when we started seeing the file mid-content, so no
       # digest can cover the bytes already on disk (see #digest_for).
       @file_digests = Hash(String, Digest::SHA1?).new
-      @follower_done = Channel(Nil).new
+      # Buffered: #close may have stopped waiting when the follow loop ends
+      @follower_done = Channel(Nil).new(1)
       # Claimed by whichever of #follow and #close runs first, so #close only waits for a started follow loop
       @follow_claimed = Atomic(Bool).new(false)
       # Buffers acks (byte counts) and fsync requests (paths, "" for the whole
@@ -182,19 +183,24 @@ module LavinMQ
           handshake_retry = 1.second
           Log.info { "Streaming changes" }
           stream_changes(socket, lz4)
-        rescue ex : IO::Error | Error
+        rescue ex
           trust(false)
           lz4.try &.close
           socket.try &.close
           break if @closed
-          if ex.is_a?(Error)
-            # Back off persistent protocol, authentication and membership failures.
-            Log.error { "Handshake with server #{host}:#{port} failed (#{ex.message}), retrying in #{handshake_retry.total_seconds.to_i}s" }
-            break if closed_while_waiting?(handshake_retry)
-            handshake_retry = Math.min(handshake_retry * 2, MAX_HANDSHAKE_RETRY)
-          else
+          if ex.is_a?(IO::Error)
             Log.info { "Disconnected from server #{host}:#{port} (#{ex}), retrying..." }
             break if closed_while_waiting?(1.second)
+          else
+            # Back off persistent protocol, authentication and membership
+            # failures, and unexpected ones such as a corrupt stream.
+            if ex.is_a?(Error)
+              Log.error { "Handshake with server #{host}:#{port} failed (#{ex.message}), retrying in #{handshake_retry.total_seconds.to_i}s" }
+            else
+              Log.error(exception: ex) { "Following #{host}:#{port} failed, retrying in #{handshake_retry.total_seconds.to_i}s" }
+            end
+            break if closed_while_waiting?(handshake_retry)
+            handshake_retry = Math.min(handshake_retry * 2, MAX_HANDSHAKE_RETRY)
           end
         end
       ensure

@@ -75,6 +75,24 @@ private class TrustReportingClient < LavinMQ::Clustering::Replication::Client
   end
 end
 
+# Fails its first pass with an error that isn't an IO::Error, like a corrupt
+# stream, and can block a pass, like a connect that close can't interrupt
+private class StallingClient < LavinMQ::Clustering::Replication::Client
+  getter passes = Atomic(Int32).new(0)
+  property fail_first = false
+  getter stalled = Channel(Nil).new(1)
+  property stall : Channel(Nil)? = nil
+
+  private def hash_local_files : Nil
+    raise ArgumentError.new("corrupt (spec)") if passes.add(1) == 0 && fail_first
+    if stall = @stall
+      @stalled.send nil
+      stall.receive
+    end
+    super
+  end
+end
+
 describe LavinMQ::Clustering::Runner do
   describe ".advertised_uri" do
     it "advertises the client ports the node listens on" do
@@ -175,6 +193,41 @@ describe LavinMQ::Clustering::Replication::Client do
       client.follows?("127.0.0.1", 1).should be_true
     ensure
       client.try &.close
+    end
+  end
+
+  it "keeps following after an unexpected error" do
+    with_datadir do |data_dir|
+      config = LavinMQ::Config.new
+      config.data_dir = data_dir
+      client = StallingClient.new(config, 1, "secret")
+      client.fail_first = true
+      spawn client.follow("tcp://127.0.0.1:1") # no leader there, keeps retrying
+      wait_for { client.passes.get > 1 }
+    ensure
+      client.try &.close
+    end
+  end
+
+  it "lets its follow loop end after close stopped waiting for it" do
+    with_datadir do |data_dir|
+      config = LavinMQ::Config.new
+      config.data_dir = data_dir
+      client = StallingClient.new(config, 1, "secret")
+      stall = client.stall = Channel(Nil).new
+      ended = Channel(Nil).new(1)
+      spawn do
+        client.follow("tcp://127.0.0.1:1")
+        ended.send nil
+      end
+      client.stalled.receive
+      client.close # gives up waiting for the follow loop after 5 s
+      stall.send nil
+      select
+      when ended.receive
+      when timeout(3.seconds)
+        fail "the follow loop never ended"
+      end
     end
   end
 end
