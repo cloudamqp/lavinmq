@@ -385,6 +385,54 @@ describe Raft::Node do
     dir.try { |d| FileUtils.rm_rf d }
   end
 
+  it "removes the member a follower asks the leader to remove, for lavinmqctl" do
+    with_raft_cluster do |c|
+      leader = c.wait_for_leader
+      follower = c.nodes.values.find! { |n| n != leader }
+      removed = c.nodes.keys.find! { |a| c.nodes[a] != leader && c.nodes[a] != follower }
+      answer = follower.ask_leader(Raft::Action::Remove, removed, 5.seconds).as(Raft::JoinResponse)
+      answer.result.done?.should be_true
+      wait_for { c.wait_for_leader.membership.try { |m| !m.addresses.values.includes?(removed) } }
+      answer = follower.ask_leader(Raft::Action::Remove, removed, 5.seconds).as(Raft::JoinResponse)
+      answer.result.refused?.should be_true
+      answer.detail.should eq "#{removed} is not a member of the cluster"
+    end
+  end
+
+  it "asks the leader to hand over leadership for a follower, to the target it names or any" do
+    with_raft_cluster do |c|
+      requested = Channel(String?).new(4)
+      c.nodes.each_value do |node|
+        node.on_transfer_requested do |target|
+          requested.send target
+          target == "nobody" ? "nobody is not a member" : Raft::Transfer.new(2, "127.0.0.1:2", 1)
+        end
+      end
+      leader = c.wait_for_leader
+      follower = c.nodes.values.find! { |n| n != leader }
+      answer = follower.ask_leader(Raft::Action::Transfer, "2", 5.seconds).as(Raft::JoinResponse)
+      {answer.result, answer.detail}.should eq({Raft::JoinResult::Done, "127.0.0.1:2"})
+      requested.receive.should eq "2"
+      follower.ask_leader(Raft::Action::Transfer, "", 5.seconds).as(Raft::JoinResponse).result.done?.should be_true
+      requested.receive.should be_nil
+      answer = follower.ask_leader(Raft::Action::Transfer, "nobody", 5.seconds).as(Raft::JoinResponse)
+      {answer.result, answer.detail}.should eq({Raft::JoinResult::Refused, "nobody is not a member"})
+    end
+  end
+
+  it "refuses cluster commands from a node that isn't a member" do
+    with_raft_cluster(1) do |c|
+      leader = c.wait_for_leader
+      # Knows the password, but was removed or never joined
+      client = Raft::TCPTransport.new("secret", 41, "127.0.0.1:1", ->(_event : Raft::TransportEvent) { })
+      response = client.request_join(c.address(0), Raft::Action::Remove, 5.seconds, "1")
+      {response.result, response.detail}.should eq({Raft::JoinResult::Refused, "127.0.0.1:1 is not a member of the cluster"})
+      leader.membership.should_not(be_nil).voters.should eq Set{1}
+    ensure
+      client.try &.close
+    end
+  end
+
   it "rejects a join with a different password before admitting the learner" do
     with_raft_cluster(1) do |c|
       leader = c.wait_for_leader

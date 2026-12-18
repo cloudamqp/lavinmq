@@ -131,7 +131,7 @@ on_leader_lost = /usr/local/bin/drain-connections.sh
 
 ## Changing the cluster membership
 
-With the builtin backend, add nodes from the joining machine with `lavinmqctl join_cluster` and remove or hand over leadership on the leader or through `/api/cluster`. Change one member at a time; a concurrent change returns `409`.
+With the builtin backend, add nodes from the joining machine with `lavinmqctl join_cluster`. Remove members and hand over leadership with `lavinmqctl` on any member, which runs the command on the leader, or through `/api/cluster`. Change one member at a time; a concurrent change returns `409`.
 
 To remove a member by its address or node ID:
 
@@ -153,7 +153,7 @@ Choose a caught-up, responsive ISR voter or omit `--target` to let the leader ch
 
 1. Start the replacement with the same cluster password and [join it](#forming-a-cluster) as a voter.
 2. If the old node leads, [transfer leadership](#transferring-leadership) to the replacement.
-3. On the current leader, run `lavinmqctl remove_cluster_member <old-node>`. Stop the old node and clear its data directory before reusing it.
+3. On any member, run `lavinmqctl remove_cluster_member <old-node>`. Stop the old node and clear its data directory before reusing it.
 
 To change a node's cluster address when you cannot keep a stable hostname, use the same procedure to add the node at its new address and remove the old one.
 
@@ -217,6 +217,6 @@ For a load balancer, enable `tcp_proxy_protocol` and list it in `proxy_protocol_
 
 Keep replication, coordination and forwarded traffic on a trusted network. **Clustering traffic is unencrypted.**
 
-Use a unique password per cluster and restrict access to the cluster port to trusted nodes. The password lets a node request its own membership and promotion. Removing a node does not revoke its knowledge of the password.
+Use a unique password per cluster and restrict access to the cluster port to trusted nodes. The password lets a node request its own membership and promotion, and lets members remove members and transfer leadership for `lavinmqctl`. The leader only takes these commands from a member at its registered address, but clustering IDs are not secret, so anyone with the password can send them. Removing a node does not revoke its knowledge of the password.
 
 The builtin backend uses mutual HMAC-SHA256 challenges for coordination and replication. Replication protocol v3 keeps the password off the wire. Only etcd clusters allow fallback to older peers during rolling upgrades. Versions 1 and 2 send the secret in plaintext, and version 1 synchronizes the whole filesystem before each acknowledgment.

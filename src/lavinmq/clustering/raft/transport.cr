@@ -19,11 +19,19 @@ module LavinMQ::Clustering::Raft
   # connection, the others make a one-shot request. A node refuses an action
   # it doesn't know, so that newer members can add actions.
   # Only Add admits members. Retrying Promote cannot undo a removal. Neither
-  # takes an argument.
+  # takes an argument. Members ask the leader to Remove a member or Transfer
+  # leadership for lavinmqctl, with the target as the argument.
   enum Action : UInt8
-    None    = 0
-    Add     = 1
-    Promote = 2
+    None     = 0
+    Add      = 1
+    Promote  = 2
+    Remove   = 3
+    Transfer = 4
+
+    # The requesting node's own membership, not a command with a target
+    def joins? : Bool
+      add? || promote?
+    end
   end
 
   enum JoinResult : UInt8
