@@ -17,6 +17,10 @@ module LavinMQ
 
     CONNECT_TIMEOUT = 5.seconds
 
+    # Forwarded connections run on a thread of their own, so hashing, decompressing
+    # or fsyncing on a follower can't stall client traffic to the leader
+    FORWARD_CONTEXT = Fiber::ExecutionContext::Concurrent.new("Forward")
+
     enum Kind
       AMQP
       MQTT
@@ -202,7 +206,7 @@ module LavinMQ
             next unless route == @trusted_by
             # Tracked under the lock, so #serve closes it if it comes next
             @forwarded << client
-            spawn(name: "Forward #{l.kind} to the leader") { forward_to(l, client, route) }
+            FORWARD_CONTEXT.spawn(name: "Forward #{l.kind} to the leader") { forward_to(l, client, route) }
             return
           in Nil then nil
           end
@@ -257,7 +261,7 @@ module LavinMQ
       if tcp_client
         target.write_bytes proxy_header(tcp_client, inbound, downstream), IO::ByteFormat::NetworkEndian
       end
-      spawn(name: "Forward #{l.kind} from the leader") do
+      FORWARD_CONTEXT.spawn(name: "Forward #{l.kind} from the leader") do
         IO.copy(target, downstream)
       rescue IO::Error | OpenSSL::Error
       ensure
