@@ -249,7 +249,15 @@ module LavinMQ
             end
           end
         end
-        store_definition(f, dirty: true) if q.durable? && !q.exclusive?
+        begin
+          store_definition(f, dirty: true) if q.durable? && !q.exclusive?
+        rescue ex
+          # E.g. replication was fenced. VHost#close can't reach the queue
+          # anymore, so close it here: its expiry fibers must not act on its
+          # files once a follower syncs new ones to the same paths.
+          q.close
+          raise ex
+        end
         @vhost.event_tick(EventType::QueueDeleted)
         q.delete
         true
