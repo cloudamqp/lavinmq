@@ -42,9 +42,10 @@ module LavinMQ
     @listeners = Array(Listener).new
     # Where connections go: this node's protocol servers, the leader, or nowhere yet
     @route : (ProtocolServers | Clustering::Replication::Client::Leader)? = nil
-    # Forwarded client connections, closed when this node starts to serve,
-    # forwards to another leader or shuts down
-    @forwarded = Set(IO).new
+    # Forwarded client connections and their connections to the leader, closed
+    # together when this node starts to serve, forwards to another leader or
+    # shuts down
+    @forwarded = Hash(IO, IO?).new
     @forwarded_to : Clustering::Replication::Client::Leader? = nil
     # The leader that has authenticated this node's replication client, see #trust
     @trusted_by : Clustering::Replication::Client::Leader? = nil
@@ -112,7 +113,7 @@ module LavinMQ
         @accepting.set(true)
         @forwarded.dup.tap { @forwarded.clear }
       end
-      forwarded.each { |io| io.close rescue nil }
+      close_forwarded(forwarded)
       @listeners.each do |l|
         case l.kind
         in .amqp? then amqp.adopt(l.server)
@@ -155,7 +156,7 @@ module LavinMQ
         @accepting.set(true)
         @forwarded.dup.tap { @forwarded.clear }
       end
-      forwarded.each { |io| io.close rescue nil }
+      close_forwarded(forwarded)
       @listeners.each { |l| l.server.close rescue nil }
     end
 
@@ -172,7 +173,16 @@ module LavinMQ
         stale = @forwarded.dup
         @forwarded.clear
       end
-      stale.try &.each { |io| io.close rescue nil }
+      stale.try { |s| close_forwarded(s) }
+    end
+
+    # Closing the connection to the leader too wakes a write blocked on a
+    # leader that stopped reading
+    private def close_forwarded(forwarded : Hash(IO, IO?)) : Nil
+      forwarded.each do |client, target|
+        client.close rescue nil
+        target.try &.close rescue nil
+      end
     end
 
     # Called with @lock held
@@ -201,7 +211,7 @@ module LavinMQ
           in Clustering::Replication::Client::Leader
             next unless route == @trusted_by
             # Tracked under the lock, so #serve closes it if it comes next
-            @forwarded << client
+            @forwarded[client] = nil
             spawn(name: "Forward #{l.kind} to the leader") { forward_to(l, client, route) }
             return
           in Nil then nil
@@ -252,8 +262,10 @@ module LavinMQ
       inbound = inbound_proxy_header(tcp_client) if tcp_client
       downstream = terminate_tls(l, client)
       target = TCPSocket.new(host, port, connect_timeout: CONNECT_TIMEOUT)
+      # No write timeout: a leader that stops reading pauses the client, like
+      # the leader's own clients. Untracked, the client was already closed.
+      return unless @lock.synchronize { @forwarded.has_key?(client) && (@forwarded[client] = target) }
       set_socket_options(target)
-      target.write_timeout = @config.tcp_send_timeout.seconds
       if tcp_client
         target.write_bytes proxy_header(tcp_client, inbound, downstream), IO::ByteFormat::NetworkEndian
       end
