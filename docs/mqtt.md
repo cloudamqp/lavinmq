@@ -20,7 +20,7 @@ Unix domain sockets are also supported via `unix_path` in the `[mqtt]` section. 
 | 1 (at least once) | Yes | Incoming publishes are acknowledged with PUBACK after the affected durable data is synced, unless synchronization is disabled. |
 | 2 (exactly once) | Yes | PUBLISH, PUBREC, PUBREL and PUBCOMP in both directions. See [recovery guarantees](mqtt-qos2.md). |
 
-For each matching filter the live delivery QoS is the lower of the publication QoS and the subscription grant. For example, a QoS 0 publication reaches a QoS 2 subscriber at QoS 0. Overlapping filters can produce separate deliveries. The retained store keeps only the body, so retained replay continues to use the subscription grant.
+For each matching filter, live delivery and [retained replay](#retained-messages) use the lower of the publication QoS and the subscription grant. For example, a QoS 0 publication reaches a QoS 2 subscriber at QoS 0. Overlapping filters can produce separate deliveries.
 
 LavinMQ sends PUBACK for QoS 1 and PUBREC for QoS 2 in publication order after handling the publish and synchronizing the affected durable data. In a cluster this includes the in-sync followers, as for [publisher confirms](publisher-confirms.md#durability-and-synchronization). Acknowledgements cover broker handling. Delivery still depends on subscriptions, session lifetime, permissions and queue policies.
 
@@ -60,7 +60,7 @@ If a client connects with a client ID that already has an active connection, the
 
 ### Deleting a Session
 
-A session can be deleted like a queue, through the HTTP API, the management UI or `lavinmqctl`. This disconnects its client, and the client's Will is published. The session's subscriptions are deleted with it, so the client must subscribe again after it reconnects.
+A session can be deleted like a queue, through the HTTP API, the management UI or `lavinmqctl`. This disconnects its client, and the client's Will is published. Deletion discards all subscriptions, pending exchanges and queued messages, including messages already acknowledged to their publishers. The client must subscribe again after it reconnects.
 
 ### Session Limits
 
@@ -78,7 +78,11 @@ Sessions count towards the vhost's `max-queues` [limit](vhosts.md#vhost-limits),
 
 A session can be paused and resumed like a [queue](queues.md#queue-states), through `PUT /api/queues/:vhost/mqtt.<client_id>/pause` and `/resume`, the management UI and `lavinmqctl`. Both need `configure` permission on `mqtt.<client_id>`. A paused session delivers nothing, but its client stays connected and messages routed to it are still stored. The pause is kept when the broker restarts.
 
-A session whose message store fails is handled like a [queue's](queues.md#message-store-errors). After a temporary error it's paused, with the `paused_reason` `store_error`: fix the cause and resume it. If its message data can't be read, its state is `failed` and a resume is refused. QoS 1 publications to a failed session still get PUBACK. A QoS 2 publish that encounters a failed destination closes the publisher connection without PUBREC. [Delete the session](#deleting-a-session) to recover.
+A temporary [message store error](queues.md#message-store-errors) pauses delivery with `paused_reason` set to `store_error`. Fix the cause and resume the session. If the broker cannot safely read the message data or determine the state of a QoS 2 exchange, it reports `failed` and refuses to resume. A successful queue count only tells you how many messages the broker can read. It does not mean they can be delivered safely.
+
+A QoS 2 publish that encounters a failed destination closes the publisher connection without PUBREC. For QoS 0 and 1, the broker skips a subscriber whose journal failed recovery and continues routing to healthy subscribers. A QoS 1 publisher can receive PUBACK even though the failed subscriber missed that delivery. The same applies if an open store encounters unreadable message data.
+
+If a journal write fails during operation and the queue is healthy, LavinMQ can keep accepting QoS 1 messages for delivery after recovery. It refuses the publish if the message store itself could not open at startup or storing the message would evict an uncertain delivery. For known refusals, LavinMQ checks the matched sessions before routing any QoS 1 copies. A later failure during routing can still result in duplicates on retry. See [storage recovery](mqtt-qos2.md#storage-failures-and-recovery) before deleting a failed session.
 
 ## Connection Limits
 
@@ -91,7 +95,11 @@ Retained messages are stored per topic and delivered to new subscribers upon sub
 - When a message is published with the retain flag set, it is stored in the retain store
 - When a client subscribes to a topic, any matching retained message is delivered immediately
 - Publishing a retained message with an empty payload clears the retained message for that topic
-- Retained messages are replicated across cluster nodes
+- Retained messages and their publication QoS are replicated across cluster nodes
+
+Older versions stored only the payload. For those entries LavinMQ assumes QoS 1, so a QoS 2 subscription receives at most QoS 1. This can still raise a legacy QoS 0 publication to QoS 1. Republish the retained value to set its original level explicitly.
+
+A known refusal, such as a full bridge queue rejecting a QoS 2 publication, leaves the retained value unchanged. After the checks, the broker updates retained storage before sending live copies. A failure during delivery can leave the new value visible without a publisher acknowledgement. See [QoS 2 recovery](mqtt-qos2.md#when-a-publisher-retry-can-duplicate-a-delivery).
 
 ## Topic Matching
 

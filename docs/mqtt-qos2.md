@@ -1,51 +1,65 @@
-# MQTT QoS 2 recovery
+# MQTT QoS 2 delivery and recovery
 
-LavinMQ implements the four-packet handshake in both directions. Each direction has its own packet ID space. Exactly-once handling applies to one exchange within a session. A second matching subscription, application retry under another ID or new clean session can produce another delivery. See [MQTT 3.1.1 with Errata 01, sections 4.3.3, 4.4 and 4.6](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/errata01/os/mqtt-v3.1.1-errata01-os-complete.html).
+LavinMQ supports the MQTT 3.1.1 QoS 2 handshake in both directions. Each exchange uses PUBLISH, PUBREC, PUBREL and PUBCOMP. A persistent session can finish an exchange after retransmission, reconnection or takeover by another connection with the same client ID. The client must also preserve its side of the session. See [MQTT 3.1.1, sections 4.3.3, 4.4 and 4.6](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/errata01/os/mqtt-v3.1.1-errata01-os-complete.html).
 
-## Publishing to the broker
+## What the guarantee covers
 
-LavinMQ uses receiver Method B. It routes the PUBLISH immediately, then remembers the ID. An authorized publisher receives PUBREC only after routing succeeds and the publisher-confirm mechanism has covered the affected durable data. Topic permission denials follow the existing acknowledge-and-drop rule and also hold the ID. A held ID suppresses a repeat even if DUP is clear.
+For live and retained messages, each matching subscription receives the lower of the publication QoS and its granted QoS. [Legacy retained entries](mqtt.md#retained-messages) use QoS 1 as the publication level. Overlapping filters can each produce a delivery. A second publication with a new packet ID is a separate exchange even if its payload is identical.
 
-The old reader finishes its current operation before another connection with that client ID takes over. The replacement can request another PUBREC before the original drain finishes. The persister processes these requests in order. A late reply stays with the old socket.
+- **Publishing to LavinMQ.** The broker routes the message on PUBLISH. It waits for the durable destinations and persistent publisher state before sending PUBREC. While the ID awaits PUBREL, a repeated QoS 2 PUBLISH gets PUBREC without another delivery, even with DUP clear. The broker persists the release before PUBCOMP. An unknown or repeated PUBREL also gets PUBCOMP.
+- **Receiving from LavinMQ.** For a persistent session the broker records the message and packet ID before sending PUBLISH. On PUBREC it waits for durable settlement before sending PUBREL. After reconnect it sends outstanding PUBREL packets first and resends unacknowledged PUBLISH packets with DUP and their original IDs. A repeated PUBREC gets another PUBREL. PUBCOMP frees the ID. If completion was lost in a crash, the client can receive another PUBREL.
+- **Session lifetime.** Clean sessions discard unfinished exchanges when the connection ends. A persistent publisher creates a session on its first QoS 2 publish. Session Present stays set on reconnect even after that exchange finishes. A client that only publishes at QoS 0 or 1 and has no registered session gets Session Present cleared.
 
-| Interruption | Result for a persistent session |
+If a client sends PUBREC for an unknown ID, LavinMQ also replies with PUBREL and reserves the ID until PUBCOMP. A persistent session resends that PUBREL on reconnect while the session survives in memory. An unknown ID has no journal record, so this reservation ends on restart or failover.
+
+The two directions have independent packet IDs. Reusing an inbound ID awaiting PUBREL for a QoS 1 PUBLISH, SUBSCRIBE or UNSUBSCRIBE closes the connection. A client that lost its state can repeatedly hit this error on reconnect. Recover the client state if possible. Starting a clean session discards the previous subscriptions, queued messages and pending exchanges.
+
+[Permissions and session limits](mqtt.md) still apply. A topic permission denial acknowledges and drops the publication. Queue limits, purges and administrative deletion can remove messages. An offline session receives no QoS 0 messages. A Will that has yet to be published can be lost when the broker process exits abruptly.
+
+## When a publisher retry can duplicate a delivery
+
+The following assumes persistent sessions, synchronization enabled on every participating node, and intact storage. Routing to multiple destinations is not atomic.
+
+| Interruption | What happens on retry |
 | --- | --- |
-| Before routing or during a partial fan-out | No PUBREC. The sender must retry. Destinations reached before the interruption may see another copy. |
-| After routing, before a complete Received record | Same retry window. Retained writes and counters can also be repeated. |
-| After Received, before the drain | An intact receipt from the same boot suppresses a retry. Recovery first synchronizes prior writes, including files absent from the new process's dirty list. Power loss requires stronger evidence. |
-| After the drain, before PUBREC reaches the sender | A process restart or promotion of a current ordered replica retains the ID. After a reboot, losing the latest evidence can allow a duplicate even when the data survived. |
-| After PUBREC reaches the sender | The sender continues with PUBREL. The broker answers PUBCOMP even if the ID is unknown. It never needs the body again. |
-| During Released | The ID may still be held. Repeated PUBREL works in either state. PUBCOMP waits for the release to be durable, so a legitimate reuse cannot collide with the old receipt. |
+| Routing stops partway through, or finishes before the broker records the receipt | No PUBREC. A retry can deliver another copy to destinations already reached. A destination error can have the same effect. |
+| The broker process dies after recording the complete receipt, within the same OS boot | Recovery synchronizes earlier writes. The receipt suppresses another delivery even if PUBREC never arrived. |
+| An in-sync follower is promoted in the same boot in which it synchronized | A complete receipt on that replica covers the earlier routing writes. If replication stopped during routing, the partial delivery window applies. |
+| A host reboots or the broker cannot verify continuity of the writer or replica | A surviving receipt alone cannot prove that all destinations survived. If the publisher missed PUBREC and repeats PUBLISH, even a fully persisted message can be delivered again. |
+| The publisher has received PUBREC | It continues with PUBREL. The broker answers PUBCOMP without routing again, including after a reboot. If PUBCOMP is lost, repeat PUBREL. |
 
-Routing has no distributed transaction. A later enqueue failure also withholds PUBREC, even if an earlier destination accepted the message. A clean publisher loses its ID set when disconnected. A durable destination still participates in the acceptance barrier of a clean publication.
+## Storage failures and recovery
 
-### Why there is a durable prefix
+A failed enqueue to a required destination closes the QoS 2 publisher connection without PUBREC. Check broker logs and [session state](mqtt.md#pausing-a-session). Correct a temporary storage or capacity problem before resuming the session or reconnecting.
 
-On power loss a session log can reach disk before a different queue's segment. Suppressing a retry based on that log alone could lose a message. After each successful synchronized batch the reply writer appends a cumulative **DurableThrough** record for the confirmed receipts before writing PUBREC. It uses the sequence at the confirm boundary, even when newer publishes have arrived. This marker requests no additional drain. It normally becomes durable with subsequent work. Releasing and reusing a packet ID creates a new sequence.
+Before changing retained state or delivering any live copies, the broker checks for failed subscribers and for queues that would reject the QoS 2 publish through an `x-mqtt-topic` exchange. This includes copies from overlapping bindings. A known refusal leaves the prior retained value intact. An error opening the retained file stops delivery before the first live copy.
 
-The marker supplies extra evidence when the OS boot identity has changed or is unavailable. After such a restart, recovery keeps only proven inbound receipts, preserves outbound obligations, and atomically replaces the log before using the new identity. A failed replacement leaves that session unavailable. A missing marker can cause a duplicate when the sender missed PUBREC. This is the remaining cost of using a single drain.
+The checks do not reserve capacity. Bindings and queue contents can change, and a store can fail during delivery. For example, if A accepts a copy and B then fails, the broker has no receipt for the publication. After recovery a retry can leave two copies at A and one at B. The retained value may already have changed. A receipt written before B accepts the message could suppress the retry and lose B's copy.
 
-A follower applies the ordered replication stream. Receiving the receipt means the preceding routing writes reached that replica. After full synchronization the follower records its own boot identity in the node-local file `.replica-boot`. On promotion in that boot it can trust the ordered stream even when the leader's last marker is missing. Requiring the marker for every promotion would weaken duplicate suppression. Linux supplies the boot identity. Without reliable boot evidence recovery takes the conservative path.
+An incomplete final journal write can be discarded. A corrupt complete record, an ambiguous write or a missing or unreadable message needed for an outstanding packet ID can make the affected session unavailable. A missing message might already have reached the client. Reassigning its ID could cause the client to discard a different message.
 
-## Delivering to a subscriber
+If LavinMQ cannot open an existing session's message store at startup, it keeps that session unavailable while other sessions can connect. This also applies to QoS 1 sessions. A queue count of zero in this state can mean the broker could not load the queue. Readable segments and acknowledgement files remain available for [replica synchronization](clustering.md#bulk-sync). A read error during transfer aborts the join. Correct the file permissions or storage fault and restart the broker to reopen the session.
 
-The session owns one outbound ID table. A queued resend reserves its ID without occupying the delivery window until sent again. An outstanding PUBREL still occupies a slot. The broker replays outstanding PUBREL packets before sending new data.
+Check the logs for the client ID. Preserve the affected files and correct the storage problem. A restart can recover an ambiguous write by replaying the journal. If the session remains unavailable, restore a consistent data directory with the broker stopped. Avoid editing individual message, acknowledgement or session files. Deleting the session discards queued messages, including messages already acknowledged to their publishers.
 
-| Event | Persistent evidence and recovery |
-| --- | --- |
-| First delivery | Append Sent with ID, segment and position. Synchronize before sending PUBLISH. A recovered binding with a live message replays with the same ID and DUP, even if the first socket write never started. |
-| PUBREC | Append the queue position acknowledgement once. The broker waits for durability before PUBREL. A surviving acknowledgement or normally retired segment requires PUBREL only. Without that evidence it resends PUBLISH. |
-| Duplicate PUBREC | Repeat PUBREL without deleting another message. |
-| PUBCOMP | Append Complete and free the ID. The next durable send covers the record. A QoS 1 delivery also waits if a completion is outstanding. Losing an unsynced Complete can repeat PUBREL. |
-| Purge or length limit removes a queued resend | Discard the body under the normal queue policy. A QoS 2 ID still requires PUBREL and PUBCOMP. |
+A failure of the shared persistence service can stop the broker. On a fatal sync error the broker tries to invalidate local evidence that receipts cover their destinations. A publisher retry may then deliver another copy even without a reboot. If the broker logs that it cannot invalidate this evidence, stop automatic restarts and check storage integrity before bringing the node back. An interrupted full replica synchronization must finish before the node can serve clients.
 
-An acknowledgement file remains until its segment removal is durable locally and on the in-sync followers. This includes retirement by a later QoS 0 or 1 deletion. Deferred cleanup failure does not retry an already appended acknowledgement. A failed delete before append pauses delivery. Resuming retries outstanding PUBRECs in order. Disconnect instead restores the original queued resend. An ambiguous acknowledgement write fails the store.
+## Configuration and upgrades
 
-## Storage, compatibility and limits
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `[mqtt] max_awaiting_pubrel` | 65535 | Per-session limit on incoming QoS 2 IDs. At capacity, retransmissions and releases still work. A new ID closes the connection. |
+| `[mqtt] max_inflight_messages` | 65535 | Per-session outgoing window. QoS 2 uses a slot until PUBCOMP. |
+| `[main] sync` | true | Keep enabled on the leader and all followers for power-loss protection. |
 
-- Existing session directories need no migration. Only persistent sessions using QoS 2 create a `qos2` journal. An empty publisher session needs no message segment or delivery fiber. Subscriptions keep the existing metadata, binding and segment formats. QoS 1 ID recovery remains in memory.
-- The journal is a sparse 4 MiB mapping per open QoS 2 session. Each checksummed record uses 16 bytes. At capacity the broker rewrites the live records through a temporary file and durable rename. The old and replacement logs describe the same live state. Compaction, initial session declaration, recovery and segment retirement have separate synchronization costs.
-- Recovery discards an incomplete suffix. Unsupported formats, an interior gap, an inconsistent message position or an ambiguous journal write make that session unavailable. Inspect the error before deleting the session, since deletion discards its state. An append failure after routing can require recovery and a retry. A global persister failure retains the broker's existing failure behavior.
-- Publisher confirms require synchronization on each participating node for power-loss protection. With `sync=false`, protocol ordering and replication waits still apply. A skipped synchronization produces no new durable prefix. After re-enabling synchronization the next MQTT barrier covers previously unmarked writes.
-- Queue policies, permissions, explicit deletions and clean-session lifetime still apply. The retained store keeps only bodies, so a replay can exceed the original publication QoS. Will lifetime is unchanged. An unpublished Will can be lost when the process exits abruptly.
-- Older brokers cannot resume the new QoS 2 exchanges. Drain these exchanges before downgrading. An existing subscription previously granted QoS 1 remains at that grant until the client subscribes again.
+Both MQTT limits accept values from 1 to 65535. With `sync=false`, reply ordering and replication waits still apply, but acknowledgements can precede disk persistence. A host failure can lose acknowledged messages or exchange state. After synchronization is re-enabled, the next MQTT persistence barrier also covers earlier unsynchronized writes on that broker. This cannot recover data already lost.
+
+The retained topic index and raw payload files remain readable. QoS 0 and QoS 2 payloads have a companion `.msg.qos` file with the level and a payload checksum. Keep these files together when backing up the directory. An interrupted replacement can leave missing, incomplete or stale metadata. LavinMQ assumes QoS 1 if the metadata is absent, malformed or fails the checksum. An older writer replacing identical bytes at a different QoS cannot be detected.
+
+Existing released data directories need no migration. An existing subscription granted QoS 1 keeps that grant until the client subscribes again.
+
+### Downgrading
+
+An in-place downgrade followed by an upgrade with persistent QoS 2 state is unsupported. Older brokers can leave journals and subscription data untouched. On returning to a newer version, an unsubscribe can be undone or a new message using an old packet ID can be acknowledged without delivery. LavinMQ cannot reliably detect that an older broker ran in between.
+
+Before downgrading, stop new traffic, finish both directions of every exchange, drain the queues and back up the data directory. While still running the QoS 2 capable version, remove affected sessions, including persistent publishers, and reset the corresponding client state. Recreate subscriptions with supported QoS levels. If that is impractical, keep the backup isolated and use a separate data directory for the older broker. Never merge the directories.
