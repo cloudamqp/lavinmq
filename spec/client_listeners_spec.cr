@@ -50,6 +50,12 @@ end
 
 private AMQP_START = "AMQP\u0000\u0000\t\u0001"
 
+private def forwarding_fibers : Array(Fiber)
+  fibers = [] of Fiber
+  Fiber.list { |f| fibers << f if f.name.try &.starts_with?("Forward ") }
+  fibers
+end
+
 # Send the payload and AMQP header through a follower to a fake leader. Return
 # the bytes preceding the header and the client's address.
 private def forward_through_follower(payload : Bytes, *, tls = false, trusted = "")
@@ -268,6 +274,42 @@ describe LavinMQ::ClientListeners do
     client.try &.close
     reconnected.try &.close
     upstream.try &.close
+    listeners.try &.close
+    old_leader.try &.close
+    new_leader.try &.close
+  end
+
+  it "pauses a client while the leader doesn't read, and still closes it when forwarding to another leader" do
+    config = listener_config
+    config.amqps_port = -1
+    config.tcp_send_timeout = 1
+    old_leader = TCPServer.new("127.0.0.1", 0)
+    new_leader = TCPServer.new("127.0.0.1", 0)
+    listeners = LavinMQ::ClientListeners.new(config)
+    listeners.bind(nil, nil, nil)
+    forward_trusted(listeners, leader_at("127.0.0.1", {"amqp" => old_leader.local_address.port}))
+    client = TCPSocket.new("127.0.0.1", config.amqp_port)
+    upstream = old_leader.accept # never reads, e.g. busy with a follower's full sync
+    failed = Channel(Exception).new(1)
+    spawn(name: "client writing to a leader that doesn't read") do
+      chunk = Bytes.new(64 * 1024)
+      loop { client.write chunk }
+    rescue ex
+      failed.send ex
+    end
+    # Like the leader's own clients, not disconnected after tcp_send_timeout
+    select
+    when ex = failed.receive
+      fail "disconnected while the leader didn't read: #{ex.message}"
+    when timeout(3.seconds)
+    end
+    # The follower's write to the old leader is blocked, and the leader never
+    # reads again, as after a power loss: it must not keep the forwarding open
+    forward_trusted(listeners, leader_at("127.0.0.1", {"amqp" => new_leader.local_address.port}))
+    wait_for { forwarding_fibers.empty? }
+  ensure
+    client.try &.close rescue nil
+    upstream.try &.close rescue nil
     listeners.try &.close
     old_leader.try &.close
     new_leader.try &.close
