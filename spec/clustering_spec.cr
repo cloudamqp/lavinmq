@@ -79,12 +79,12 @@ end
 # stream, and can block a pass, like a connect that close can't interrupt
 private class StallingClient < LavinMQ::Clustering::Replication::Client
   getter passes = Atomic(Int32).new(0)
-  property fail_first = false
+  property? fail_first = false
   getter stalled = Channel(Nil).new(1)
   property stall : Channel(Nil)? = nil
 
   private def hash_local_files : Nil
-    raise ArgumentError.new("corrupt (spec)") if passes.add(1) == 0 && fail_first
+    raise ArgumentError.new("corrupt (spec)") if passes.add(1) == 0 && fail_first?
     if stall = @stall
       @stalled.send nil
       stall.receive
