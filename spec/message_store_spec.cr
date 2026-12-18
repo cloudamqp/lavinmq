@@ -1155,6 +1155,24 @@ describe LavinMQ::MessageStore do
   end
 
   describe "replication" do
+    it "unmaps a purged segment and deletes its meta file even if replicating the delete fails" do
+      with_store(replicator: StaleDeleteReplicator.new) do |store, dir|
+        msg_size = LavinMQ::Config.instance.segment_size.to_u64 - (LavinMQ::BytesMessage::MIN_BYTESIZE + 5)
+        msg = LavinMQ::Message.new(RoughTime.unix_ms, "e", "k", AMQ::Protocol::Properties.new, msg_size, IO::Memory.new("a" * msg_size))
+        3.times { store.push(msg) }
+        # Shifting into the second segment lets purge_all delete the first
+        store.shift?.should_not be_nil
+        store.shift?.should_not be_nil
+        segment = store.@segments.first_value
+        meta = File.join(dir, "meta.0000000001")
+        File.exists?(meta).should be_true
+        expect_raises(LavinMQ::Clustering::Coordinator::StaleLeadership) { store.purge_all }
+        # Left mapped, the deleted segment would keep its disk blocks allocated
+        segment.closed?.should be_true
+        File.exists?(meta).should be_false
+      end
+    end
+
     it "sends the shortened segment to followers after dropping a torn trailing record" do
       mktmpdir do |dir|
         store = LavinMQ::MessageStore.new(dir, nil)
