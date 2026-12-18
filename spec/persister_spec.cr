@@ -147,10 +147,10 @@ describe LavinMQ::Persister do
 
   it "syncs the whole filesystem when a confirm depends on more files than the threshold" do
     with_amqp_server do |s|
-      LavinMQ::Config.instance.syncfs_threshold = 4
+      threshold = LavinMQ::Config.instance.syncfs_threshold = 4
       with_channel(s) do |ch|
         x = ch.exchange("many", "fanout")
-        (LavinMQ::Config.instance.syncfs_threshold + 1).times do |i|
+        (threshold + 1).times do |i|
           ch.queue("many#{i}").bind(x.name, "")
         end
         ch.confirm_select
@@ -224,19 +224,35 @@ describe LavinMQ::Persister do
     end
   end
 
-  it "stops collecting paths at the threshold and syncs the whole filesystem instead" do
+  it "syncs the whole filesystem when more paths than the threshold are pending" do
     with_amqp_server do |s|
       LavinMQ::Config.instance.syncfs_threshold = 4
       with_channel(s) do |ch|
-        # Transient, so its confirms mark no segment and only the flag can
-        # make the drain sync the whole filesystem
+        # Transient, so its confirms mark no segment and only the pending
+        # paths can make the drain sync the whole filesystem
         q = ch.queue("confirmed", durable: false)
         q.publish_confirm "first" # syncs what earlier declares marked
         # Never confirmed, like on a server with QoS 0 only
         10.times do |i|
           s.vhosts["/"].declare_queue("prio#{i}", true, false, LavinMQ::AMQP::Table.new({"x-max-priority": 2}))
         end
-        s.persister.@pending.lock(&.paths.size).should eq 4
+        # Collected past the threshold, which only the drain applies
+        s.persister.@pending.lock(&.paths.size).should be >= 10
+        q.publish_confirm "second"
+        last_sync(s).syncfs.should be_true
+      end
+    end
+  end
+
+  it "caps the paths collected for a sync when the threshold is never reached" do
+    with_amqp_server do |s|
+      LavinMQ::Config.instance.syncfs_threshold = Int32::MAX
+      with_channel(s) do |ch|
+        q = ch.queue("confirmed", durable: false)
+        q.publish_confirm "first"
+        cap = LavinMQ::Persister::MAX_PENDING_PATHS
+        (cap + 1).times { |i| s.persister.mark_dirty(File.join(s.data_dir, "never-confirmed-#{i}")) }
+        s.persister.@pending.lock(&.paths.size).should eq cap
         q.publish_confirm "second"
         last_sync(s).syncfs.should be_true
       end
@@ -712,6 +728,90 @@ describe LavinMQ::Persister, "segments the stores have emptied" do
       ensure
         store.close
       end
+    end
+  end
+end
+
+private def mkfifo(path : String) : Nil
+  Process.run("mkfifo", {path}).success? || raise "mkfifo #{path} failed"
+end
+
+describe LavinMQ::FileSync do
+  it "isn't write through for a path it can't resolve" do
+    LavinMQ::FileSync.write_through?("/no/such/path").should be_false
+  end
+
+  it "splits a device number like glibc" do
+    LavinMQ::FileSync.dev_id(259_u64 << 8 | 2).should eq "259:2"
+    # Large minors keep their high bits above the major's
+    dev = (0x1234_u64 & 0xff) | ((8_u64 & 0xfff) << 8) | ((0x1234_u64 & ~0xff_u64) << 12)
+    LavinMQ::FileSync.dev_id(dev).should eq "8:4660"
+  end
+
+  it "syncs each file on a write-through disk unless a threshold is configured" do
+    config = LavinMQ::Config.new
+    LavinMQ::FileSync.syncfs_threshold(config, write_through: true).should eq Int32::MAX
+    LavinMQ::FileSync.syncfs_threshold(config, write_through: false).should eq 64
+    config.syncfs_threshold = 64
+    LavinMQ::FileSync.syncfs_threshold(config, write_through: true).should eq 64
+    LavinMQ::FileSync.syncfs_threshold(config, write_through: false).should eq 64
+  end
+
+  {% if flag?(:linux) %}
+    # fsync of a FIFO fails on Linux only
+    it "raises the error of a file that can't be synced" do
+      with_datadir do |dir|
+        fifo = File.join(dir, "fifo")
+        mkfifo(fifo)
+        # Opened read-write, so the read open in the sync doesn't block
+        held = LibC.open(fifo, LibC::O_RDWR | LibC::O_NONBLOCK)
+        file = File.join(dir, "file")
+        File.write(file, "x")
+        begin
+          # A pipe can't be fsynced
+          expect_raises(IO::Error) do
+            LavinMQ::FileSync.sync([fifo, file, dir]) { fail "fell back to syncfs" }
+          end
+        ensure
+          LibC.close(held)
+        end
+      end
+    end
+  {% end %}
+
+  {% if flag?(:linux) %}
+    # reads /proc/self/fd
+    it "syncs more files than it holds open at once" do
+      with_datadir do |dir|
+        chunk = LavinMQ::FileSync::SYNC_CHUNK
+        files = (0..chunk * 4).map do |i|
+          File.join(dir, "file#{i}").tap { |f| File.write(f, "x") }
+        end
+        # Room for 2 chunks more than are open, not for all files, leaving
+        # other threads some headroom. Counted, as open picks free numbers
+        # below the highest open one first.
+        open_fds = Dir.children("/proc/self/fd").size
+        rlimit = uninitialized LibC::Rlimit
+        LibC.getrlimit(LibC::RLIMIT_NOFILE, pointerof(rlimit)).should eq 0
+        original = rlimit.rlim_cur
+        rlimit.rlim_cur = typeof(original).new(open_fds + chunk * 2)
+        LibC.setrlimit(LibC::RLIMIT_NOFILE, pointerof(rlimit)).should eq 0
+        begin
+          LavinMQ::FileSync.sync(files) { fail "ran out of file descriptors" }.should be_false
+        ensure
+          rlimit.rlim_cur = original
+          LibC.setrlimit(LibC::RLIMIT_NOFILE, pointerof(rlimit))
+        end
+      end
+    end
+  {% end %}
+
+  it "skips paths that don't exist" do
+    with_datadir do |dir|
+      file = File.join(dir, "file")
+      File.write(file, "x")
+      paths = {file, File.join(dir, "gone"), File.join(dir, "gone/dir"), dir}
+      LavinMQ::FileSync.sync(paths) { fail "fell back to syncfs" }.should be_false
     end
   end
 end
