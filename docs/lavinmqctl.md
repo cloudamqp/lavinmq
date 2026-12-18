@@ -16,6 +16,8 @@ When no connection flag is given, `lavinmqctl` talks to the server over its loca
 
 Authentication uses `--user` and `--password` flags (default: `guest`/`guest`).
 
+By default `lavinmqctl` waits for an answer as long as it takes. Scripts and monitoring should pass `--timeout=<seconds>` so that a stopped or stuck node fails the command instead of hanging it. For `join_cluster`, `--timeout` is how long the node waits for synchronization instead.
+
 ## Commands
 
 ### User Management
