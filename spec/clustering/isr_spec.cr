@@ -154,6 +154,25 @@ describe LavinMQ::Clustering::Replication::Server do
       server.try &.close
       FileUtils.rm_rf LavinMQ::Config.instance.data_dir
     end
+
+    it "closes a queue whose delete fails once replication is fenced" do
+      Dir.mkdir_p(LavinMQ::Config.instance.data_dir)
+      replicator = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, SpyCoordinator.new, 0)
+      broker = LavinMQ::Server.new(LavinMQ::Config.instance, replicator)
+      vhost = broker.vhosts["/"]
+      vhost.declare_queue("fenced_delete", true, false)
+      q = vhost.queue("fenced_delete")
+      replicator.fence
+      expect_raises(LavinMQ::Clustering::Coordinator::StaleLeadership) { vhost.delete_queue("fenced_delete") }
+      vhost.queue?("fenced_delete").should be_nil
+      # VHost#close can't reach it anymore. Left open, its expiry fibers would
+      # act on the files a follower then syncs to the same paths.
+      q.closed?.should be_true
+    ensure
+      broker.try &.close
+      replicator.try &.close
+      FileUtils.rm_rf LavinMQ::Config.instance.data_dir
+    end
   end
 
   describe "closing the broker" do
