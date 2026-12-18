@@ -128,8 +128,10 @@ module LavinMQ::Clustering::Raft
       spawn(name: "raft outbound #{peer}") { outbound_loop(peer, ch) }
     end
 
+    # Not named after the peer's address: reading it fails for a connection
+    # that was reset before it was accepted, and would stop the accept loop.
     private def spawn_inbound(socket : TCPSocket) : Nil
-      spawn(name: "raft inbound #{socket.remote_address}") { inbound(socket) }
+      spawn(name: "raft inbound") { inbound(socket) }
     end
 
     def send(to : String, msg : Message) : Nil
