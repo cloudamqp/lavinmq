@@ -28,9 +28,32 @@ module LavinMQ
   class Persister
     Log = LavinMQ::Log.for "persister"
 
-    # Receives publish confirms once the confirmed data is durable
+    # Receives publish confirms once the confirmed data is durable. Ids are
+    # cumulative per target and only grow: confirming id N confirms every id
+    # up to N, and `enqueue_ack` keeps the highest id queued in a batch.
     module ConfirmTarget
       abstract def enqueue_confirm_ack(msgid : UInt64) : Nil
+
+      # A durable receipt requires every earlier write to be covered,
+      # even if sync was toggled before the writer received this confirm.
+      def enqueue_confirm_ack(msgid : UInt64, synced : Bool) : Nil
+        enqueue_confirm_ack(msgid)
+      end
+
+      # Non-blocking for an `enqueue_confirm_ack` that hands ids to a writer
+      # fiber: when the 1-slot mailbox is full the lower id is dropped, as
+      # confirms are cumulative. Ids can arrive out of order: a fiber can park
+      # between taking its id and enqueueing it, while a later one is drained.
+      def self.offer(mailbox : ::Channel(UInt64)?, msgid : UInt64) : Nil
+        mailbox = mailbox || return
+        loop do
+          return if mailbox.try_send(msgid)
+          if queued = mailbox.try_receive?
+            msgid = Math.max(msgid, queued)
+          end
+        end
+      rescue ::Channel::ClosedError
+      end
     end
 
     private class Batch
@@ -43,6 +66,8 @@ module LavinMQ
       getter files = Array(MFile).new
       getter paths = Set(String).new
       getter? syncfs = false
+      property? recovered = false
+      property? receipt = false
       # Callers of #sync, released by the drain that synced for them
       getter waiters = Array(::Channel(Nil)).new
       # Emptied segments to unlink once this batch is synced, and the callers
@@ -58,6 +83,12 @@ module LavinMQ
         !unlinks.empty? || !unlink_waiters.empty?
       end
 
+      # A recovered receipt or a moved message can depend on files the
+      # previous process wrote. An MQTT segment only depends on its own acks.
+      def depends_on_unmarked? : Bool
+        recovered? || !unlink_waiters.empty? || unlinks.any?(&.dependency.moved_messages?)
+      end
+
       # Past the syncfs threshold a drain syncs the whole filesystem and
       # doesn't look at the paths, so they stop being collected there, which
       # bounds them on a server that rarely confirms
@@ -70,8 +101,15 @@ module LavinMQ
       end
     end
 
+    # What must be durable before a store can retire a segment.
+    enum UnlinkDependency
+      MovedMessages
+      Acknowledgements
+      None
+    end
+
     # An emptied segment, with its ack file, see #unlink_after_sync
-    record Unlink, segment : MFile, meta_path : String, acks : MFile?
+    private record Unlink, segment : MFile, meta_path : String, acks : MFile?, dependency : UnlinkDependency
     # What a synced batch leaves for the unlink loop
     private record Synced, unlinks : Array(Unlink), waiters : Array(::Channel(Nil))
 
@@ -91,9 +129,10 @@ module LavinMQ
     {% end %}
 
     # The files written before this process started, or while sync was
-    # disabled, aren't marked dirty, so the next drain that something is
-    # unlinked after syncs the whole filesystem
+    # disabled, aren't marked dirty. Sync the filesystem before relying on
+    # those writes to confirm recovered work or unlink a moved message.
     @unmarked_writes = true
+    @skipped_sync = false
     # The directories with files, or that are themselves, still to be
     # unlinked, with how many, see #flush_unlinks
     @unlinking = Sync::Exclusive(Hash(String, Int32)).new(Hash(String, Int32).new(0), :unchecked)
@@ -126,10 +165,16 @@ module LavinMQ
     # Basic.Ack frames out of delivery-tag order (see #2078). The loop skips the
     # actual sync while sync is disabled (see drain), so no-sync only pays a
     # single hop to the loop, not a disk flush.
-    def enqueue_ack(target : ConfirmTarget, id : UInt64)
-      @pending.lock { |batch| batch.acks[target] = id }
+    # Returns false when the loop has stopped, so nothing will confirm the id.
+    def enqueue_ack(target : ConfirmTarget, id : UInt64, *, receipt = false) : Bool
+      @pending.lock do |batch|
+        batch.receipt = true if receipt
+        batch.acks[target] = Math.max(id, batch.acks[target]? || 0u64)
+      end
       @publish_confirm_requested.try_send true
+      true
     rescue ::Channel::ClosedError
+      false
     end
 
     # Register a file whose written data a later confirm depends on. Must be
@@ -145,6 +190,12 @@ module LavinMQ
     # drain, so many new entries in one directory cost one fsync.
     def mark_dirty(path : String) : Nil
       @pending.lock &.add_path(path)
+    end
+
+    # A recovered acknowledgement may depend on files written by the previous
+    # process. The first drain covers them all, even if the retry writes nothing.
+    def mark_recovered : Nil
+      @pending.lock &.recovered=(true)
     end
 
     # Makes *mfile* and *path* durable in a drain of their own, without
@@ -190,8 +241,11 @@ module LavinMQ
     # dirty so far is durable, here and on the in-sync followers, without
     # blocking the caller. The caller must have dropped its references to
     # the files, a delivery can still hold a lease on the mapping.
-    def unlink_after_sync(segment : MFile, meta_path : String, acks : MFile?) : Nil
-      unlink = Unlink.new(segment, meta_path, acks)
+    def unlink_after_sync(segment : MFile, meta_path : String, acks : MFile?, *,
+                          dependency : UnlinkDependency = :moved_messages) : Nil
+      # An MQTT PUBREL can depend on the very last ack in this file.
+      mark_dirty(acks) if dependency.acknowledgements? && acks
+      unlink = Unlink.new(segment, meta_path, acks, dependency)
       # Counted under the lock, so a #flush_unlinks that sees it queues its
       # waiter behind the unlink
       @pending.lock do |batch|
@@ -204,7 +258,7 @@ module LavinMQ
       # unless it's still pending.
       if unlink && @pending.lock &.unlinks.delete(unlink)
         syncfs_closed
-        perform(unlink)
+        perform([unlink])
       end
     end
 
@@ -259,20 +313,59 @@ module LavinMQ
       while open
         open = !@synced_added.receive?.nil?
         while synced = @synced.lock &.shift?
-          synced.unlinks.each { |unlink| perform(unlink) }
+          perform(synced.unlinks)
           synced.waiters.each &.close
         end
       end
     end
 
-    private def perform(unlink : Unlink) : Nil
-      # The segment first: a crash in between leaves an ack file without
-      # its segment, which the next start removes, not a segment without
-      # its acks, whose messages would come back
-      delete_file(unlink.segment, unlink.meta_path)
-      unlink.acks.try { |acks| delete_file(acks) }
+    # Only successful segment deletions with durable acks need a second
+    # pass. Group them by directory so one sync covers the whole batch.
+    private def perform(unlinks : Array(Unlink)) : Nil
+      dirs = nil
+      unlinks.select! do |unlink|
+        begin
+          delete_file(unlink.segment, unlink.meta_path)
+          if unlink.dependency.acknowledgements? && unlink.acks
+            (dirs ||= Set(String).new) << File.dirname(unlink.segment.path)
+            next true
+          end
+          unlink.acks.try { |acks| delete_file(acks) }
+        rescue ex
+          Log.error(exception: ex) { "Failed to unlink #{unlink.segment.path}" }
+        end
+        finish_unlink(unlink)
+        false
+      end
+      delete_durable_acks(unlinks, dirs) if dirs
+    end
+
+    # A crash that restores the segment without its acks can redeliver
+    # messages that already reached PUBREL. Keep the acks until the deletion
+    # is durable locally and on every in-sync follower.
+    private def delete_durable_acks(unlinks, dirs) : Nil
+      @replicator.try &.request_fsync(dirs)
+      dirs.each { |dir| FileSystem.fsync_dir(dir) }
+      @replicator.try &.wait_for_followers
+      unlinks.each do |unlink|
+        unlink.acks.try { |acks| delete_file(acks) }
+      rescue ex
+        Log.error(exception: ex) { "Failed to unlink acks for #{unlink.segment.path}" }
+      end
     rescue ex
-      Log.error(exception: ex) { "Failed to unlink #{unlink.segment.path}" }
+      Log.error(exception: ex) { "Failed to sync segment deletions, keeping ack files" }
+    ensure
+      unlinks.each { |unlink| finish_unlink(unlink) }
+    end
+
+    # A lease defers unmapping until the last reader is done. Leave any
+    # files that survived a failed cleanup intact for recovery.
+    private def finish_unlink(unlink : Unlink) : Nil
+      {unlink.segment, unlink.acks}.each do |file|
+        file.try &.close(truncate_to_size: false)
+      rescue ex
+        Log.error(exception: ex) { "Failed to close #{file.try &.path}" }
+      end
     ensure
       unlinked(File.dirname(unlink.segment.path))
     end
@@ -284,8 +377,6 @@ module LavinMQ
         replicator.delete_file(file.path)
       end
       File.delete?(meta_path) if meta_path
-      # A delivery may still be reading from the mapping, see Envelope#lease
-      file.close
     end
 
     private def publish_confirm_loop
@@ -322,7 +413,8 @@ module LavinMQ
       dirs = Set(String).new
       batch.files.each { |f| dirs << File.dirname(f.path) if f.take_created! }
       syncfs = batch.syncfs? || !batch.waiters.empty? ||
-               (@unmarked_writes && batch.after_sync?) ||
+               (@unmarked_writes && batch.depends_on_unmarked?) ||
+               (@skipped_sync && (batch.receipt? || batch.after_sync?)) ||
                batch.files.size + batch.paths.size + dirs.size > Config.instance.syncfs_threshold
       paths = batch.files.map(&.path).concat(batch.paths).concat(dirs) unless syncfs
       replicator = @replicator
@@ -346,9 +438,15 @@ module LavinMQ
           else
             syncfs_data_dir
           end
-          @unmarked_writes = false if syncfs
+          if syncfs
+            @unmarked_writes = false
+            @skipped_sync = false
+          end
         else
-          @unmarked_writes = true # the marks this batch took are gone
+          # Before recording a durable receipt, cover any destination
+          # writes whose marks a no-sync drain already consumed.
+          @skipped_sync = true
+          @unmarked_writes = true
         end
       rescue ex
         Log.fatal(exception: ex) { "Failed to sync: #{ex.message}" }
@@ -379,7 +477,7 @@ module LavinMQ
         end
       end
       batch.acks.each do |target, id|
-        target.enqueue_confirm_ack(id)
+        target.enqueue_confirm_ack(id, !@skipped_sync)
       end
       batch.waiters.each &.close
     end

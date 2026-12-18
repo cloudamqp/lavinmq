@@ -32,7 +32,10 @@ When a follower first connects (or has fallen too far behind), it performs a bul
 
 1. The leader sends a file index with checksums of all data files
 2. The follower requests files that are missing or have mismatching checksums
-3. While syncing, the leader queues changes
+3. The leader sends a second file list covering changes during the bulk transfer.
+4. The follower syncs the files to disk. With replication protocol v2, the leader waits for the follower to acknowledge completion before admitting it to the in-sync replica set.
+
+The follower creates `.replica-syncing` in its data directory before changing files. If synchronization is interrupted, the marker prevents the node from becoming leader or starting as a standalone broker. Reconnect it to a healthy leader to complete synchronization. Removing the marker manually risks serving a partial copy.
 
 ### Incremental Replication
 

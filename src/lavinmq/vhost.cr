@@ -201,6 +201,14 @@ module LavinMQ
       definitions.session?(name)
     end
 
+    def connect_empty_session(name : String, clean : Bool) : Bool
+      definitions.connect_empty_session(name, clean)
+    end
+
+    def register_session(session : MQTT::Session) : Bool
+      definitions.register_session(session)
+    end
+
     def session(name : String) : MQTT::Session
       definitions.session(name)
     end
@@ -248,9 +256,10 @@ module LavinMQ
       client.force_close if closed?
     end
 
+    # Ticks only when something was removed: MQTT removes a taken-over client
+    # twice, in the takeover and when its own fiber exits.
     def rm_connection(client : Client)
-      event_tick(EventType::ConnectionClosed)
-      @connections.delete client
+      event_tick(EventType::ConnectionClosed) if @connections.delete client
     end
 
     # Direct reply consumer accessors
@@ -273,7 +282,9 @@ module LavinMQ
 
     Log = LavinMQ::Log.for "vhost"
 
-    def initialize(@name : String, @server_data_dir : String, @users : Auth::UserStore, @replicator : Clustering::Replicator?, @persister : Persister, @description = "", @tags = Array(String).new(0), mqtt_default_group = true)
+    def initialize(@name : String, @server_data_dir : String, @users : Auth::UserStore,
+                   @replicator : Clustering::Replicator?, @persister : Persister,
+                   @description = "", @tags = Array(String).new(0), mqtt_default_group = true)
       @log = Logger.new(Log, vhost: @name)
       @dir = Digest::SHA1.hexdigest(@name)
       @data_dir = File.join(@server_data_dir, @dir)

@@ -11,9 +11,17 @@ module LavinMQ
     StartV2      = Bytes['R'.ord, 'E'.ord, 'P'.ord, 'L'.ord, 'I'.ord, 2, 0, 0]
     FSYNC_PREFIX = '$'
 
-    # This node's own files in the data dir, never replicated nor restored:
-    # the data dir lock and the clustering identity
-    NODE_LOCAL_FILES = {".lock", ".clustering_id"}
+    # Keep the legacy boot marker local when upgrading an existing data directory.
+    SYNC_MARKER      = ".replica-syncing"
+    NODE_LOCAL_FILES = {".lock", ".clustering_id", ".boot_id", SYNC_MARKER}
+
+    # A full sync replaces files individually. Until it completes a receipt
+    # can be present without its payload, even when the previous ISR lists us.
+    def self.ensure_complete!(dir : String) : Nil
+      File.info(File.join(dir, SYNC_MARKER), follow_symlinks: false)
+      raise IO::Error.new("Cannot serve an incomplete replica, finish full sync first")
+    rescue File::NotFoundError
+    end
 
     class Error < Exception; end
 

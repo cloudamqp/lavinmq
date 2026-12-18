@@ -20,6 +20,12 @@ module LavinMQ
   # Messages are refered to as SegmentPositions
   # Deleted messages are written to acks.#{segment}
   class MessageStore
+    # Some stores also append delivery records. Only deletions count
+    # towards retiring a segment.
+    class AckFile < MFile
+      property ack_count = 0u32
+    end
+
     PURGE_YIELD_INTERVAL = 16_384
     Log                  = LavinMQ::Log.for "message_store"
     @segments = Hash(UInt32, MFile).new
@@ -47,7 +53,7 @@ module LavinMQ
       # replicated by reading from disk. Skip replication entirely for them.
       @replicator = durable ? replicator : nil
       @persister = durable ? persister : nil
-      @acks = Hash(UInt32, MFile).new { |acks, seg| acks[seg] = open_ack_file(seg) }
+      @acks = Hash(UInt32, AckFile).new { |acks, seg| acks[seg] = open_ack_file(seg) }
       # Another instance can have emptied segments in the same directory,
       # e.g. the store of a deleted queue that is declared again
       @persister.try &.flush_unlinks(@msg_dir)
@@ -281,16 +287,17 @@ module LavinMQ
       afile = nil
       begin
         # The first ack of a segment opens its ack file, which can fail too
-        afile = @acks[sp.segment]
+        afile = ack_file(sp.segment, sizeof(UInt32))
         ack_offset = afile.size.to_i64
         afile.write_bytes sp.position
+        afile.ack_count += 1
+        ack_written = true
         @replicator.try &.append_value(afile.path, sp.position, ack_offset)
 
         # if all msgs in a segment are deleted then delete the segment
         return if sp.segment == @wfile_id # don't try to delete a segment we still write to
-        ack_count = afile.size // sizeof(UInt32)
         msg_count = @segment_msg_count[sp.segment]
-        if ack_count == msg_count
+        if afile.ack_count == msg_count
           @log.debug { "Deleting segment #{sp.segment} (delete sp): #{state_snapshot}" }
           select_next_read_segment if sp.segment == @rfile_id
           unlink_segment(sp.segment)
@@ -298,8 +305,15 @@ module LavinMQ
           @deleted.delete(sp.segment)
         end
       rescue ex
+        raise PartialDeleteError.new(afile || segment, cause: ex) if ack_written
         raise Error.new(afile || segment, cause: ex)
       end
+    end
+
+    # Called after shifting a ready message for removal. MQTT sessions
+    # restore it on failure so a pending delivery keeps its packet id.
+    protected def delete_ready(env : Envelope) : Nil
+      delete(env.segment_position)
     end
 
     # Deletes all "ready" messages (not unacked)
@@ -313,7 +327,7 @@ module LavinMQ
       count = 0u32
       while count < max_count && (env = shift?)
         sp = env.segment_position
-        delete(sp)
+        delete_ready(env)
         yield sp
         count += 1
         break if count >= max_count
@@ -350,7 +364,7 @@ module LavinMQ
           # more than @size holds: which msgs are ready is the subclass's to
           # decide, and a purge must not underflow the counter here, outside
           # the rescue below.
-          acked = @acks[seg_id]?.try { |f| (f.size // sizeof(UInt32)).to_u32 } || 0u32
+          acked = @acks[seg_id]?.try(&.ack_count) || 0u32
           ready = acked < msg_count ? msg_count - acked : 0u32
           @size -= Math.min(ready, @size)
         end
@@ -416,9 +430,13 @@ module LavinMQ
       end
     end
 
+    private def unlink_dependency : Persister::UnlinkDependency
+      Persister::UnlinkDependency::MovedMessages
+    end
+
     private def unlink_files(segment : MFile, acks : MFile?) : Nil
       if persister = @persister
-        persister.unlink_after_sync(segment, meta_file_name(segment), acks)
+        persister.unlink_after_sync(segment, meta_file_name(segment), acks, dependency: unlink_dependency)
       else
         # The segment first, see Persister#perform
         delete_file(segment, including_meta: true)
@@ -683,10 +701,19 @@ module LavinMQ
       io.write_bytes @segment_msg_count[seg]
     end
 
-    private def open_ack_file(id) : MFile
-      path = File.join(@msg_dir, "acks.#{id.to_s.rjust(10, '0')}")
+    private def ack_file(id, bytes) : AckFile
+      @acks[id]
+    end
+
+    private def map_ack_file(path : String) : AckFile
       capacity = Config.instance.segment_size // BytesMessage::MIN_BYTESIZE * 4 + 4
-      mfile = MFile.new(path, capacity, writeonly: true)
+      AckFile.new(path, capacity, writeonly: true)
+    end
+
+    private def open_ack_file(id, count = 0) : AckFile
+      path = File.join(@msg_dir, "acks.#{id.to_s.rjust(10, '0')}")
+      mfile = map_ack_file(path)
+      mfile.ack_count = count.to_u32
       # Page sized folios, so a sync doesn't rewrite up to 128 KiB of acks
       # for each 4 byte append (see #open_segment). A page fault
       # still covers 1024 acks, so it's cheap enough to always do.
@@ -694,6 +721,13 @@ module LavinMQ
       mfile.delete unless @durable # mark as deleted if non-durable
       @replicator.try &.register_file mfile
       mfile
+    end
+
+    # Return the size of the complete record. An incomplete final record
+    # must be discarded before any more appends.
+    private def read_ack(file, seg, pos, acked) : Int32
+      acked << pos
+      sizeof(UInt32)
     end
 
     private def load_acks_from_disk : Nil
@@ -724,19 +758,18 @@ module LavinMQ
         else
           acked = Array(UInt32).new
           File.open(path, "a+") do |file|
+            valid = 0i64
             loop do
               pos = UInt32.from_io(file, IO::ByteFormat::SystemEndian)
-              if pos.zero? # pos 0 doesn't exists (first valid is 4), must be a sparse file
-                file.truncate(file.pos - 4)
-                break
-              end
-              acked << pos
+              break if pos.zero? # sparse padding, the first valid position is 4
+              valid += read_ack(file, seg, pos, acked)
             rescue IO::EOFError
               break
             end
+            file.truncate(valid) if file.pos != valid
             @replicator.try &.register_file(file)
           end
-          @acks[seg] = open_ack_file(seg)
+          @acks[seg] = open_ack_file(seg, acked.size)
           @deleted[seg] = acked.sort! unless acked.empty?
         end
         count += 1
@@ -944,6 +977,10 @@ module LavinMQ
       rewrite_ack_file(seg, valid)
     end
 
+    private def write_ack_records(file, seg, positions) : Nil
+      positions.each { |p| file.write_bytes(p, IO::ByteFormat::SystemEndian) }
+    end
+
     private def rewrite_ack_file(seg : UInt32, positions : Array(UInt32)) : Nil
       return unless @durable
 
@@ -952,7 +989,7 @@ module LavinMQ
       tmp_path = File.join(@msg_dir, "tmp.#{basename}")
 
       File.open(tmp_path, "w") do |f|
-        positions.each { |p| f.write_bytes(p, IO::ByteFormat::SystemEndian) }
+        write_ack_records(f, seg, positions)
       end
 
       # Unmap the old file before renaming so mmap stops pinning the old inode.
@@ -966,7 +1003,7 @@ module LavinMQ
       # ReplaceAction captures the post-rename file size rather than the
       # capacity-sized file produced by open_ack_file's ftruncate.
       @replicator.try &.replace_file(final_path)
-      @acks[seg] = open_ack_file(seg)
+      @acks[seg] = open_ack_file(seg, positions.size)
     end
 
     # Overridden by specs, like #read_metadata_file
@@ -1038,7 +1075,7 @@ module LavinMQ
       @segments.reject! do |seg, mfile|
         next if seg == current_seg # don't the delete the segment still being written to
 
-        if (acks = @acks[seg]?) && @segment_msg_count[seg] <= (acks.size // sizeof(UInt32))
+        if (acks = @acks[seg]?) && @segment_msg_count[seg] <= acks.ack_count
           @log.debug { "Deleting unused segment #{seg}: #{state_snapshot}" }
           select_next_read_segment if seg == @rfile_id
           @segment_msg_count.delete seg
@@ -1089,6 +1126,10 @@ module LavinMQ
         super("path=#{mfile.path} pos=#{mfile.pos} size=#{mfile.size}", cause: cause)
       end
     end
+
+    # Replication or cleanup failed after the ack was appended. Retrying
+    # would count the message twice when deciding to unlink its segment.
+    class PartialDeleteError < Error; end
 
     # From a store with data it can't read, which stays failed until it's deleted
     class UnreadableError < Error

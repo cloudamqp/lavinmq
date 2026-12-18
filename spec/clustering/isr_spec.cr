@@ -44,8 +44,12 @@ end
 # Drives the clustering handshake + two full-sync passes (requesting no files)
 # so the follower reaches the Synced state on the leader.
 private def sync_follower(server, port, id : Int32) : TCPSocket
+  start_follower(server, port, id, LavinMQ::Clustering::Start).first
+end
+
+private def start_follower(server, port, id : Int32, header)
   io = TCPSocket.new("localhost", port)
-  io.write LavinMQ::Clustering::Start
+  io.write header
   io.write_bytes server.password.bytesize.to_u8, IO::ByteFormat::LittleEndian
   io.write server.password.to_slice
   io.read_byte # password-accepted byte
@@ -63,11 +67,32 @@ private def sync_follower(server, port, id : Int32) : TCPSocket
     io.write_bytes 0i32 # request no files
     io.flush
   end
-  io
+  {io, lz4}
 end
 
 describe LavinMQ::Clustering::Server do
   describe "ISR maintenance on follower disconnect" do
+    it "admits a v2 follower only after it acknowledges the completed full sync" do
+      config = LavinMQ::Config.instance
+      Dir.mkdir_p(config.data_dir)
+      coordinator = SpyCoordinator.new
+      server = LavinMQ::Clustering::Server.new(config, coordinator, 0)
+      listener = TCPServer.new("localhost", 0)
+      spawn server.listen(listener)
+      io, reader = start_follower(server, listener.local_address.port, 7, LavinMQ::Clustering::StartV2)
+      io.read_timeout = 1.second
+      length = reader.read_bytes(Int32, IO::ByteFormat::LittleEndian)
+      reader.read_string(length).should eq "$."
+      reader.read_bytes(Int64, IO::ByteFormat::LittleEndian).should eq 0
+      coordinator.last_isr.try(&.includes?(7)).should_not be_true
+      io.write_bytes((12 + length).to_i64, IO::ByteFormat::LittleEndian)
+      io.flush
+      wait_for { coordinator.last_isr.try &.includes?(7) }
+    ensure
+      io.try &.close
+      server.try &.close
+    end
+
     it "removes a follower that was behind from the ISR immediately, before the next write" do
       data_dir = LavinMQ::Config.instance.data_dir
       Dir.mkdir_p(data_dir)
@@ -141,6 +166,7 @@ describe LavinMQ::Clustering::Server do
       tcp_server = TCPServer.new("localhost", 0)
       spawn(server.listen(tcp_server), name: "isr join failure spec")
 
+      server.flush_isr           # make the next write the admission of the new member
       coordinator.failing = true # the join's ISR commit will raise after mark_synced!
       follower_id = 3
       client_io = sync_follower(server, tcp_server.local_address.port, follower_id)

@@ -20,22 +20,28 @@ module LavinMQ
         super(vhost, name, false, false, true)
       end
 
-      def publish(packet : Protocol::Publish, ctx : PublishContext) : UInt32
-        ctx.reset
+      # Never walk the live tree while delivering. A subscriber can yield
+      # and another connection can add or remove a binding in the meantime.
+      def snapshot(topic : String, ctx : PublishContext) : Nil
+        @vhost.synchronize_definitions do
+          @tree.each_entry(topic, &->ctx.add_match(Subscriber, UInt8, String))
+        end
+      end
+
+      def deliver_to_matches(packet : Protocol::Publish, ctx : PublishContext) : UInt32
         @publish_in_count.add(1, :relaxed)
         @vhost.count_mqtt_published(packet.qos)
-        properties = AMQP::Properties.new(headers: AMQP::Table.new)
-        properties.delivery_mode = packet.qos
 
         timestamp = RoughTime.unix_ms
         bodysize = packet.payload.bytesize.to_u64
         body = ::IO::Memory.new(packet.payload, writable: false)
 
-        msg = Message.new(timestamp, EXCHANGE, packet.topic, properties, bodysize, body)
+        msg = Message.new(timestamp, EXCHANGE, packet.topic, AMQP::Properties.new, bodysize, body)
         msg.needs_sync = packet.qos > 0
         count = 0u32
-        @tree.each_entry(packet.topic) do |subscriber, qos, filter|
-          msg.properties.delivery_mode = qos
+        ctx.matches.each do |subscriber, qos, filter|
+          # The lower of the publish and the subscription QoS [MQTT-3.8.4-6].
+          msg.properties.delivery_mode = Math.min(packet.qos, qos)
           if subscriber.deliver(msg, filter, ctx)
             count += 1
             msg.body_io.rewind
@@ -75,8 +81,9 @@ module LavinMQ
 
       def bind(destination : MQTT::Session, routing_key : String, arguments = nil) : Bool
         qos = MQTT.qos(arguments)
+        # Before routing to it, so the session's storage is ready
+        return false unless destination.subscription_bound(routing_key, qos)
         @tree.subscribe(routing_key, destination, qos)
-        destination.subscription_bound(routing_key, qos)
         true
       end
 

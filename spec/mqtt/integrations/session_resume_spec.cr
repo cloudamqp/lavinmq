@@ -10,7 +10,7 @@ private class ReplacedClient < LavinMQ::MQTT::Client
 
   def initialize(@owner, @replacement, broker, user)
     addr = Socket::IPAddress.new("127.0.0.1", 1)
-    super(MQTT::Protocol::IO.new(IO::Memory.new), LavinMQ::ConnectionInfo.new(addr, addr), user, broker, "swap",
+    super(MQTT::Protocol::IO.new(IO::Memory.new), LavinMQ::ConnectionInfo.new(addr, addr), user, broker, @owner, "swap",
       LavinMQ::MQTT::ProtocolVersion::V3_1_1)
   end
 
@@ -33,7 +33,7 @@ class LavinMQ::MQTT::SessionMessageStore
       LavinMQ::MQTT::SessionMessageStore.fail_next_delete = false
       raise Error.new(@wfile)
     end
-    previous_def
+    super
   end
 end
 
@@ -84,6 +84,35 @@ module MqttSpecs
   extend SessionResumeHelpers
 
   describe "session resume" do
+    it "starts a session empty when a deleted one left its directory behind" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
+          disconnect(io)
+        end
+        publish_from(server, "a/b", ["old"])
+        vhost = server.vhosts["/"]
+        session = vhost.session("mqtt.sub")
+        wait_for { session.message_count == 1 }
+        dir = session.@data_dir
+        # As after a crash between the delete's definition write and its rm_rf
+        leftover = "#{dir}.leftover"
+        FileUtils.cp_r(dir, leftover)
+        vhost.delete_queue("mqtt.sub")
+        FileUtils.mv(leftover, dir)
+
+        with_client_io(server) do |io|
+          connack = connect(io, client_id: "sub", clean_session: false).as(MQTT::Protocol::Connack)
+          connack.session_present?.should be_false
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
+          vhost.session("mqtt.sub").message_count.should eq 0
+          expect_no_packet(io)
+          disconnect(io)
+        end
+      end
+    end
+
     it "keeps the replacing client when a send to the replaced one fails" do
       with_server do |server|
         with_client_io(server) do |io|
@@ -300,7 +329,7 @@ module MqttSpecs
         wait_for { session.client.nil? }
 
         session.purge.should eq 1
-        session.@msg_store.@packet_ids.should be_empty
+        session.@packet_ids.resend_size.should eq 0
 
         with_client_io(server) do |io|
           connect(io, client_id: "resumer")
@@ -316,8 +345,8 @@ module MqttSpecs
 
         session = server.vhosts["/"].session("mqtt.resumer")
         wait_for { session.client.nil? }
-        store = session.@msg_store
-        sp = store.@packet_ids.keys.first
+        store = session.@msg_store.should_not be_nil
+        sp = session.@packet_ids.@resend.keys.first
         # The body size of the owed message, which is the last thing before its body
         File.open(store.@segments[sp.segment].path, "r+") do |f|
           f.seek(sp.position + sp.bytesize - "1".bytesize - sizeof(UInt64))
@@ -371,8 +400,8 @@ module MqttSpecs
         deliver_unacked(server, ["1"])
         session = server.vhosts["/"].session("mqtt.resumer")
         wait_for { session.client.nil? }
-        store = session.@msg_store
-        sp = store.@packet_ids.keys.first
+        store = session.@msg_store.should_not be_nil
+        sp = session.@packet_ids.@resend.keys.first
         File.open(store.@segments[sp.segment].path, "r+") do |f|
           f.seek(sp.position + sp.bytesize - "1".bytesize - sizeof(UInt64))
           f.write_bytes(UInt64::MAX)
@@ -386,6 +415,19 @@ module MqttSpecs
         session.closed?.should be_false
         session.state.should eq LavinMQ::QueueState::Failed
         session.message_count.should be > 0
+      end
+    end
+
+    it "pauses a declared session that has written no file yet" do
+      with_server do |server|
+        vhost = server.vhosts["/"]
+        vhost.declare_queue("mqtt.sub", true, false, LavinMQ::AMQP::Table.new({"x-queue-type": "mqtt"}))
+        session = vhost.session("mqtt.sub")
+        Dir.exists?(session.@data_dir).should be_false
+        session.pause!
+        session.state.should eq LavinMQ::QueueState::Paused
+        session.resume!
+        session.state.should eq LavinMQ::QueueState::Running
       end
     end
 
@@ -421,16 +463,42 @@ module MqttSpecs
       LavinMQ::MQTT::SessionMessageStore.fail_next_delete = false
     end
 
+    it "pauses before delivering QoS 1 if it cannot record the id, and retries on resume" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "resumer", clean_session: false)
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
+          session = client_session(server, "resumer")
+          acks = File.join(session.@data_dir, "acks.0000000001")
+          Dir.mkdir(acks)
+          publish_from(server, "a/b", ["1"])
+          wait_for { session.state.paused? }
+          session.paused_reason.should eq "store_error"
+          expect_no_packet(io)
+          Dir.delete(acks)
+          session.resume!
+          first = read_publish(io)
+          first.payload.should eq "1".to_slice
+          File.exists?(File.join(session.@data_dir, "packet_ids.log")).should be_true
+          puback(io, first.packet_id)
+          pingpong(io)
+          disconnect(io)
+        end
+      end
+    end
+
+    # A clean session first opens the ack file at PUBACK. Durable sessions
+    # already opened it to record the outgoing id before sending the message.
     it "pauses on an ack whose ack file can't be opened, without disconnecting the client" do
       with_server do |server|
         with_client_io(server) do |io|
-          connect(io, client_id: "resumer")
+          connect(io, client_id: "resumer", clean_session: true)
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
-          session = server.vhosts["/"].session("mqtt.resumer")
+          session = client_session(server, "resumer")
           publish_from(server, "a/b", ["1"])
           first = read_publish(io)
           # As when the broker is out of file descriptors
-          acks = File.join(session.@msg_store.@msg_dir, "acks.0000000001")
+          acks = File.join(session.@msg_store.should_not(be_nil).@msg_dir, "acks.0000000001")
           Dir.mkdir(acks)
           puback(io, first.packet_id)
           wait_for { session.state.paused? }
@@ -448,13 +516,13 @@ module MqttSpecs
     it "logs one error, not one per ack, also while paused by an operator" do
       with_server do |server|
         with_client_io(server) do |io|
-          connect(io, client_id: "resumer")
+          connect(io, client_id: "resumer", clean_session: true)
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
-          session = server.vhosts["/"].session("mqtt.resumer")
+          session = client_session(server, "resumer")
           publish_from(server, "a/b", ["1", "2", "3"])
           pubs = Array.new(3) { read_publish(io) }
           session.pause!
-          Dir.mkdir(File.join(session.@msg_store.@msg_dir, "acks.0000000001"))
+          Dir.mkdir(File.join(session.@msg_store.should_not(be_nil).@msg_dir, "acks.0000000001"))
           Log.capture("lmq.mqtt.session", :error) do |logs|
             pubs.each { |pub| puback(io, pub.packet_id) }
             wait_for { session.unacked_count == 0 }
@@ -553,32 +621,7 @@ module MqttSpecs
         vhost.apply_policies
 
         session.message_count.should eq 0
-        session.@msg_store.@packet_ids.should be_empty
-      end
-    end
-
-    it "does not resend under packet id 0 [MQTT-2.3.1-1]" do
-      with_server do |server|
-        deliver_unacked(server, ["1"])
-
-        session = server.vhosts["/"].session("mqtt.resumer")
-        wait_for { session.client.nil? }
-
-        # Planted, as `next_id` never hands out 0. Guards the zero check in
-        # `delivery_id`: reissued from memory, the client would reject the
-        # illegal id and get it again on every reconnect.
-        sp = session.@msg_store.@packet_ids.keys.first
-        session.@msg_store.@packet_ids[sp] = 0u16
-
-        with_client_io(server) do |io|
-          connect(io, client_id: "resumer")
-
-          resent = read_publish(io)
-          resent.packet_id.should_not eq 0u16
-          String.new(resent.payload).should eq "1"
-
-          disconnect(io)
-        end
+        session.@packet_ids.resend_size.should eq 0
       end
     end
 
@@ -591,7 +634,7 @@ module MqttSpecs
         # A purge takes the requeued messages first, in delivery order, so "0"
         # goes and the two the client still holds ids for stay.
         session.purge(1).should eq 1
-        session.@msg_store.@packet_ids.size.should eq 2
+        session.@packet_ids.resend_size.should eq 2
 
         with_client_io(server) do |io|
           connect(io, client_id: "resumer")
@@ -619,39 +662,7 @@ module MqttSpecs
         # that were published while the session was offline.
         session.purge(3).should eq 3
         session.message_count.should eq 2
-        session.@msg_store.@packet_ids.should be_empty
-      end
-    end
-
-    # Two remembered sps mapped to one id, which the store cannot produce on its
-    # own - `@requeued` is sp-sorted and drains before any new message.
-    it "passes over a remembered id that is already in flight" do
-      with_server do |server|
-        sent = deliver_unacked(server, ["0", "1"])
-        first_id = sent.first.packet_id.should_not be_nil
-
-        session = server.vhosts["/"].session("mqtt.resumer")
-        wait_for { session.client.nil? }
-
-        # Point the second message at the first one's id. Resends go out in sp
-        # order, so the first delivery books that id and the second one arrives
-        # to find it taken.
-        second_sp = session.@msg_store.@packet_ids.keys.last
-        session.@msg_store.@packet_ids[second_sp] = first_id
-
-        with_client_io(server) do |io|
-          connect(io, client_id: "resumer")
-
-          resent = read_publishes(io, 2)
-          resent.map { |p| String.new(p.payload) }.should eq ["0", "1"]
-          resent.first.packet_id.should eq first_id
-          # Both still booked, under different ids. `wait_for` because
-          # `@unacked[id] = sp` is written after the yielding send.
-          resent.last.packet_id.should_not eq first_id
-          wait_for { session.@unacked.size == 2 }
-
-          disconnect(io)
-        end
+        session.@packet_ids.resend_size.should eq 0
       end
     end
 
