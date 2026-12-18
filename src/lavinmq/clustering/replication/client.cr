@@ -129,11 +129,14 @@ module LavinMQ
       property? downgrade_allowed = true
 
       @on_trust : Proc(Leader, Bool, Nil)? = nil
+      # What #on_trust last reported, under @close_lock
+      @trusted = false
 
       # Set before #follow. Called with the leader and true once it has
       # authenticated this node, from when it trusts the PROXY headers of
       # client connections forwarded from here, and with false when that
-      # connection ends.
+      # connection ends or #close is called. Not called once #close returns.
+      # Called under a lock that #close takes: return quickly.
       def on_trust(&block : Leader, Bool -> Nil) : Nil
         @on_trust = block
       end
@@ -201,7 +204,18 @@ module LavinMQ
 
       MAX_HANDSHAKE_RETRY = 1.minute
 
+      # #close waits only so long for the follow loop, which may report later:
+      # by then another client may follow the same leader
       private def trust(trusted : Bool) : Nil
+        @close_lock.synchronize do
+          report_trust(trusted) unless @closed
+        end
+      end
+
+      # Called with @close_lock held
+      private def report_trust(trusted : Bool) : Nil
+        return if @trusted == trusted
+        @trusted = trusted
         leader = @leader.get || return
         @on_trust.try &.call(leader, trusted)
       end
@@ -880,6 +894,7 @@ module LavinMQ
         closing = @close_lock.synchronize do
           next false if @closed
           @closed = true
+          report_trust(false)
           follow_started = @follow_claimed.swap(true)
           true
         end

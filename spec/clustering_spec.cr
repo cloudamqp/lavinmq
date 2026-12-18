@@ -68,6 +68,13 @@ private def do_full_sync(tcp_server, replicator, wg : WaitGroup? = nil) : Fiber:
   end
 end
 
+# Reports trust changes like its follow loop does
+private class TrustReportingClient < LavinMQ::Clustering::Replication::Client
+  def report(trusted : Bool) : Nil
+    trust(trusted)
+  end
+end
+
 describe LavinMQ::Clustering::Runner do
   describe ".advertised_uri" do
     it "advertises the client ports the node listens on" do
@@ -130,6 +137,28 @@ describe LavinMQ::Clustering::Replication::Client do
       leader = LavinMQ::Clustering::Replication::Client::Leader.parse(URI.parse("tcp://leader"))
       leader.port.should eq 5679
       leader.forward_port("amqp", 5672).should eq 5672
+    end
+  end
+
+  it "reports no trust changes once closed, also from a follow loop that outlived #close" do
+    with_datadir do |data_dir|
+      config = LavinMQ::Config.new
+      config.data_dir = data_dir
+      client = TrustReportingClient.new(config, 1, "secret")
+      lock = Mutex.new
+      reports = Array(Bool).new
+      client.on_trust { |_, trusted| lock.synchronize { reports << trusted } }
+      spawn client.follow("tcp://127.0.0.1:1") # no leader there, keeps retrying
+      wait_for { client.follows?("tcp://127.0.0.1:1") }
+      client.report(true) # as when the leader has authenticated it
+      client.close
+      # A follow loop stuck past #close's wait reports when it gets going
+      # again, maybe while another client follows the same leader
+      client.report(true)
+      client.report(false)
+      lock.synchronize { reports.dup }.should eq [true, false]
+    ensure
+      client.try &.close
     end
   end
 
