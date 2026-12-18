@@ -273,6 +273,46 @@ describe LavinMQ::ClientListeners do
     new_leader.try &.close
   end
 
+  it "keeps forwarded connections flowing while the rest of the process doesn't yield" do
+    config = listener_config
+    config.amqps_port = -1
+    leader = TCPServer.new("127.0.0.1", 0)
+    listeners = LavinMQ::ClientListeners.new(config)
+    listeners.bind(nil, nil, nil)
+    forward_trusted(listeners, leader_at("127.0.0.1", {"amqp" => leader.local_address.port}))
+    client = TCPSocket.new("127.0.0.1", config.amqp_port)
+    client.read_timeout = 5.seconds
+    upstream = leader.accept
+    upstream.gets # the PROXY header
+    # The leader and the client run on threads of their own, so only the
+    # forwarding could be held up by the busy default execution context
+    Fiber::ExecutionContext::Isolated.new("spec leader") do
+      buf = Bytes.new(4)
+      upstream.read_fully buf
+      upstream.write buf
+    rescue IO::Error
+    end
+    reply = Atomic(Int32).new(0) # 0: waiting, 1: echoed, -1: failed
+    Fiber::ExecutionContext::Isolated.new("spec client") do
+      client.write "ping".to_slice
+      buf = Bytes.new(4)
+      client.read_fully buf
+      reply.set(String.new(buf) == "ping" ? 1 : -1)
+    rescue IO::Error
+      reply.set(-1)
+    end
+    # Like a CPU bound follower fiber, e.g. one hashing or decompressing
+    deadline = Time.instant + 5.seconds
+    while reply.get.zero? && Time.instant < deadline
+    end
+    reply.get.should eq 1
+  ensure
+    client.try &.close
+    upstream.try &.close
+    listeners.try &.close
+    leader.try &.close
+  end
+
   it "lets connections wait while neither serving nor knowing of a leader" do
     with_amqp_server do |s|
       config = listener_config
