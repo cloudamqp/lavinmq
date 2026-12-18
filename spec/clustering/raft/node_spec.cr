@@ -354,6 +354,23 @@ describe Raft::Node do
     end
   end
 
+  it "reports a join as timed out when the member doesn't answer before the deadline" do
+    # The kernel accepts connections into the backlog, nobody answers them
+    silent = TCPServer.new("127.0.0.1", 0)
+    server = TCPServer.new("127.0.0.1", 0)
+    dir = File.tempname("raft-node-spec")
+    Dir.mkdir_p dir
+    joining = new_node(dir, 40, "127.0.0.1:#{server.local_address.port}")
+    joining.run(server, "secret")
+    joining.join_cluster("127.0.0.1:#{silent.local_address.port}", 200.milliseconds)
+      .should eq "Timed out joining the cluster, retry join_cluster to resume"
+  ensure
+    joining.try &.close
+    server.try &.close
+    silent.try &.close
+    dir.try { |d| FileUtils.rm_rf d }
+  end
+
   it "rejects a join with a different password before admitting the learner" do
     with_raft_cluster(1) do |c|
       leader = c.wait_for_leader

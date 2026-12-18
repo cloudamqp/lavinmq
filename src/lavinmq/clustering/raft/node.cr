@@ -266,7 +266,13 @@ module LavinMQ::Clustering::Raft
           return "Timed out joining the cluster, retry join_cluster to resume" if waiting_for.empty?
           return "Timed out joining the cluster: #{waiting_for}. Retry join_cluster to resume, or try another member"
         end
-        response = transport.request_join(peer, action, remaining)
+        response = begin
+          transport.request_join(peer, action, remaining)
+        rescue ex : IO::TimeoutError
+          # The member didn't answer before the deadline: the join timed out
+          raise ex if Time.instant < deadline
+          next
+        end
         case response.result
         in .done?
           return if action.promote?
