@@ -46,6 +46,8 @@ module LavinMQ
     # forwards to another leader or shuts down
     @forwarded = Set(IO).new
     @forwarded_to : Clustering::Replication::Client::Leader? = nil
+    # The leader that has authenticated this node's replication client, see #trust
+    @trusted_by : Clustering::Replication::Client::Leader? = nil
     @lock = Mutex.new
     @closed = false
     # Leave connections in the backlog until a route is available. Wake accept
@@ -120,8 +122,25 @@ module LavinMQ
       end
     end
 
+    # New connections wait until the leader trusts this node, see #trust
     def forward(leader : Clustering::Replication::Client::Leader) : Nil
       route(leader)
+    end
+
+    # The leader trusts the PROXY headers of connections forwarded from here
+    # once it has authenticated this node's replication client, until that
+    # connection ends. Before that it would take the header for the client's
+    # protocol and reject the connection.
+    def trust(leader : Clustering::Replication::Client::Leader, trusted : Bool) : Nil
+      @lock.synchronize do
+        return if @closed
+        if trusted
+          @trusted_by = leader
+        elsif @trusted_by == leader
+          @trusted_by = nil
+        end
+        @accepting.set(routable?)
+      end
     end
 
     # Connections already forwarded stay connected
@@ -147,13 +166,22 @@ module LavinMQ
       @lock.synchronize do
         return if @closed
         @route = to
-        @accepting.set(!to.nil?)
+        @accepting.set(routable?)
         next if to.nil? || to == @forwarded_to
         @forwarded_to = to
         stale = @forwarded.dup
         @forwarded.clear
       end
       stale.try &.each { |io| io.close rescue nil }
+    end
+
+    # Called with @lock held
+    private def routable? : Bool
+      case route = @route
+      in ProtocolServers                         then true
+      in Clustering::Replication::Client::Leader then route == @trusted_by
+      in Nil                                     then false
+      end
     end
 
     private def accept_loop(l : Listener) : Nil
@@ -171,6 +199,7 @@ module LavinMQ
           case route = @route
           in ProtocolServers then route
           in Clustering::Replication::Client::Leader
+            next unless route == @trusted_by
             # Tracked under the lock, so #serve closes it if it comes next
             @forwarded << client
             spawn(name: "Forward #{l.kind} to the leader") { forward_to(l, client, route) }
@@ -193,9 +222,6 @@ module LavinMQ
       end
     end
 
-    # Forward as soon as the leader is known. Until replication authenticates,
-    # the leader rejects forwarded AMQP and MQTT connections because it cannot
-    # yet trust the follower's PROXY headers.
     private def forward_to(l : Listener, client : Socket, leader : Clustering::Replication::Client::Leader) : Nil
       host = leader.host
       unless port = l.leader_port(leader)

@@ -209,7 +209,7 @@ Followers normally terminate TLS with their own certificates and forward plainte
 
 For AMQP and MQTT, followers preserve client addresses with PROXY v1, or v2 with TLS details when terminating TLS. For TLS passthrough the header precedes the handshake. HTTP and HTTPS receive no PROXY header.
 
-The leader accepts these headers from authenticated replication peers. Until replication authenticates, forwarded AMQP and MQTT connections close and clients must retry. Persistent failures can indicate a password mismatch or an unreachable cluster port.
+The leader accepts these headers from authenticated replication peers, so a follower forwards new connections only while its replication connection to the leader is authenticated. Until then, for example while a new leader starts, connections wait in the listen backlog. If they keep waiting, check the follower's log for replication errors such as a password mismatch or an unreachable cluster port.
 
 For a load balancer, enable `tcp_proxy_protocol` and list it in `proxy_protocol_trusted_sources`. Send its header before TLS. The follower rejects untrusted headers and forwards a single trusted header, replacing SSL details when terminating TLS. For v2 `LOCAL`, it reports the load balancer's address.
 

@@ -128,6 +128,16 @@ module LavinMQ
 
       property? downgrade_allowed = true
 
+      @on_trust : Proc(Leader, Bool, Nil)? = nil
+
+      # Set before #follow. Called with the leader and true once it has
+      # authenticated this node, from when it trusts the PROXY headers of
+      # client connections forwarded from here, and with false when that
+      # connection ends.
+      def on_trust(&block : Leader, Bool -> Nil) : Nil
+        @on_trust = block
+      end
+
       def inspect(io : IO)
         io << "#<" << self.class << ": " << "@id=" << @id.to_s(36) << ">"
       end
@@ -170,6 +180,7 @@ module LavinMQ
           Log.info { "Streaming changes" }
           stream_changes(socket, lz4)
         rescue ex : IO::Error | Error
+          trust(false)
           lz4.try &.close
           socket.try &.close
           break if @closed
@@ -184,10 +195,16 @@ module LavinMQ
           end
         end
       ensure
+        trust(false)
         @follower_done.send(nil)
       end
 
       MAX_HANDSHAKE_RETRY = 1.minute
+
+      private def trust(trusted : Bool) : Nil
+        leader = @leader.get || return
+        @on_trust.try &.call(leader, trusted)
+      end
 
       private def closed_while_waiting?(span : Time::Span) : Bool
         select
@@ -222,6 +239,7 @@ module LavinMQ
         Log.info { "Connected" }
         authenticate(socket)
         Log.info { "Authenticated" }
+        trust(true)
         set_socket_opts(socket)
         full_sync(socket, lz4)
       end
