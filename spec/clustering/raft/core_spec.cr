@@ -583,6 +583,19 @@ describe Raft::Core, "membership" do
     leader.quorum.should eq 2
   end
 
+  it "refuses to remove a voter when the voters left wouldn't have a quorum that answers" do
+    sim = SimCluster.new(3)
+    leader = sim.elect(Set{1, 2, 3})
+    live, down = sim.cores.keys.reject(leader.id)
+    sim.crash(down)
+    sim.advance(200.milliseconds) # longer than the election timeout
+    leader.role.leader?.should be_true
+    sim.change(leader, Raft::MembershipChange::Remove, live).should eq Raft::MembershipError::NoQuorum
+    leader.role.leader?.should be_true
+    # The voters left after removing the one that's down still answer
+    sim.change(leader, Raft::MembershipChange::Remove, down).should be_a(Int64)
+  end
+
   it "doesn't let a removed node with a stale configuration win an election" do
     sim = SimCluster.new(3)
     leader = sim.elect(Set{1, 2, 3})
