@@ -264,6 +264,8 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   # election timeout.
   private def hand_over_leadership(target : Int32? = nil) : Nil
     lost = @node.leadership_lost || return
+    # A single voter has nobody to hand over to
+    return if target.nil? && @node.membership.try(&.voters.size.<= 1)
     if refusal = @node.transfer_leadership(target)
       Log.warn { "Leadership transfer refused: #{refusal}" }
       return

@@ -135,7 +135,7 @@ describe "control socket" do
       {response.status_code, response.body}
     end
     get.call.should eq({503, "This node is a follower and does not handle lavinmqctl commands. \n" \
-                             "Please connect to the leader node by using the --host option."})
+                             "Connect to the leader with the --uri option."})
     socket.starting
     get.call.should eq({503, "This node is starting and does not handle lavinmqctl commands yet, try again shortly."})
     with_amqp_server do |s|

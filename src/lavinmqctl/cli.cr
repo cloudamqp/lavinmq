@@ -680,10 +680,11 @@ class LavinMQCtl
     handle_response(resp, 200)
     body = JSON.parse(resp.body)
     if followers = body[0].dig("followers").as_a
+      described = followers.join(", ") { |f| "#{f["id"]?} (#{f["remote_address"]?}, #{f["lag_in_bytes"]?} bytes behind)" }
       cluster_status_obj = {
         this_node: body.dig(0, "name"),
         version:   body.dig(0, "applications", 0, "version"),
-        followers: followers,
+        followers: @options["format"]? == "json" ? followers : described,
       }
       output cluster_status_obj
     end

@@ -150,7 +150,7 @@ module LavinMQ
           context.response.print "This node is starting and does not handle lavinmqctl commands yet, try again shortly."
         else
           context.response.print "This node is a follower and does not handle lavinmqctl commands. \n" \
-                                 "Please connect to the leader node by using the --host option."
+                                 "Connect to the leader with the --uri option."
         end
       end
     end
