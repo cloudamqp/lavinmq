@@ -72,8 +72,12 @@ module ClusteringSpecHelper
       authenticate(socket)
     end
 
-    private def fsync_path(path : String) : Nil
-      @fsynced_paths << path
+    # Paths per fsync_to_disk call
+    getter fsync_batch_sizes = Array(Int32).new
+
+    private def fsync_to_disk(paths : Set(String)) : Nil
+      @fsynced_paths.concat(paths) if @config.sync?
+      @fsync_batch_sizes << paths.size
       super
     end
 
