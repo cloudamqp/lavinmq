@@ -107,7 +107,7 @@ With the builtin backend, a leader that steps down disconnects followers to stop
 
 ### Builtin elections
 
-The leader sends heartbeats every `heartbeat_interval` (default 250 ms, at most half the election timeout). After `election_timeout` (default 1500 ms) without a heartbeat, voters start an election. A leader that loses contact with a majority for that long steps down. Nodes must also authenticate each other's connections within an election timeout (at least one second), so raise it above the round-trip time between nodes for slow links.
+The leader sends heartbeats every `heartbeat_interval` (default 250 ms, at most half the election timeout). After `election_timeout` (default 1500 ms) without a heartbeat, voters start an election. A leader that loses contact with a majority for that long steps down. Nodes must also authenticate each other's connections within an election timeout (at least one second), so raise it above the round-trip time between nodes for slow links. LavinMQ warns about an election timeout below 500 ms, where short stalls such as a slow fsync can start elections, or above 30 s, since a failover takes at least that long.
 
 Candidates start their election timeout after saving their own vote. Voters reset theirs after saving a vote for a candidate.
 

@@ -483,10 +483,29 @@ describe LavinMQ::Config do
       end
     end
 
+    it "warns about an election_timeout outside 500 ms to 30 s" do
+      {"200" => /below 500 ms/, "60000" => /above 30 s/, "1500" => nil}.each do |timeout, warning|
+        io = IO::Memory.new
+        config = LavinMQ::Config.new(io)
+        config.parse(["--clustering", "--clustering-backend=builtin", "--clustering-advertised-uri=tcp://a:5679",
+                      "--clustering-password=secret", "--clustering-heartbeat-interval=50",
+                      "--clustering-election-timeout=#{timeout}"])
+        if warning
+          io.to_s.should match warning
+        else
+          io.to_s.should_not contain "election_timeout"
+        end
+      end
+    end
+
     it "rejects malformed cluster ports and unbracketed IPv6 addresses" do
       {"node1:", "node1:abc", "node1:65536", "[::1]:", "::1", "fe80::1:5679"}.each do |address|
         LavinMQ::Config.cluster_address_error(address).should_not be_nil
       end
+    end
+
+    it "says a cluster address has no scheme rather than calling it IPv6" do
+      LavinMQ::Config.cluster_address_error("tcp://node1:5679").should eq "must be host:port, without a scheme"
     end
 
     it "defaults to the etcd backend" do
