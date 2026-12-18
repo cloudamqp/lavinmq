@@ -470,6 +470,13 @@ class NoOpReplicator
   end
 end
 
+# Replicating a delete fails, as once leadership is lost
+class StaleDeleteReplicator < NoOpReplicator
+  def delete_file(path : String)
+    raise LavinMQ::Clustering::Coordinator::StaleLeadership.new("Not the leader (spec)")
+  end
+end
+
 def with_http_server(authenticator : LavinMQ::Auth::Authenticator? = nil,
                      replicator = nil,
                      extra_tls_listener = false,

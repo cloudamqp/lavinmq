@@ -452,6 +452,8 @@ module LavinMQ
         replicator.delete_file(meta_file_name(file)) if including_meta
         replicator.delete_file(file.path)
       end
+    ensure
+      # Even if replicating the delete raised, see Persister#delete_file
       File.delete?(meta_file_name(file)) if including_meta
       # A delivery may still be reading from the mapping, see Envelope#lease
       file.close
