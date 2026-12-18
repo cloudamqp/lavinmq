@@ -21,7 +21,7 @@ LavinMQ: message queue and streaming server (AMQP 0-9-1, MQTT 3.1.1) in Crystal.
 ## Code style
 - Lead with the happy path when the condition does the work: `x = fetch || return`, `do_this_thing || return false`, not `return false unless do_this_thing`. Plain state checks (`return unless @closed`) are fine.
 - Keep dependencies one-way. A class must not call back into its owner, and two classes must not depend on each other. Avoid callbacks and procs for this; return a value and let the caller act on it. Existing code has two-way links (Channel ↔ Client, Queue ↔ VHost); don't add new ones.
-- When a hook is unavoidable (C/GC/signal callbacks), register it with a block, `LavinGC.on_pause { |ns| record(ns) }`, not a proc setter, `LavinGC.on_pause = ->(ns : UInt64) { record(ns) }`. If only the function pointer is kept, raise when `block.closure?` is true.
+- When a hook is unavoidable (C/GC/signal callbacks), register it with a block, like `ctx.on_server_name { |hostname| ... }` (`src/stdlib/openssl_on_server_name.cr`), not a proc setter like `ctx.on_server_name = ->(hostname : String) { ... }`. If only the function pointer is kept, raise when `block.closure?` is true.
 
 ## Specs
 - Bug fixes get a regression spec that fails before the fix. New behavior gets specs only where it could plausibly break (protocol semantics, persistence/recovery, concurrency).
