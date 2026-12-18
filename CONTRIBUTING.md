@@ -114,11 +114,11 @@ Your schedule won't allow you make code contributions? Still fine, you can:
 ### [Report an issue](https://github.com/cloudamqp/lavinmq/issues/new)
 
 - This could be an easily reproducible bug or even a feature request.
-- If you spot an unexpected behaviour but you are not yet sure what the underlying bug is, the best place to post is [LavinMQ's community Slack](https://join.slack.com/t/lavinmq/shared_invite/zt-1v28sxova-wOyhOvDEKYVQMQpLePNUrg). This would allow us to interactively figure out what is going on.
+- If you spot an unexpected behaviour but you are not yet sure what the underlying bug is, the best place to post is [LavinMQ's community Discord](https://discord.gg/maJfQTDkhw). This would allow us to interactively figure out what is going on.
 
 ### [Give us some feedback](https://github.com/cloudamqp/lavinmq/discussions)
 
-We are also curious and happy to hear about your experience with LavinMQ. You can email us via <contact@cloudamqp.com> or reach us on Slack. Not sure what to write to us?
+We are also curious and happy to hear about your experience with LavinMQ. You can email us via <contact@cloudamqp.com> or reach us on Discord. Not sure what to write to us?
 
 - You can write to us about your first impression of LavinMQ
 - You can talk to us about features that are most important to you or your organization
