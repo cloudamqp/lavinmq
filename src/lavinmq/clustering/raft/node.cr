@@ -109,8 +109,9 @@ module LavinMQ::Clustering::Raft
     @committed_membership : Membership? = nil
     @last_published_leader_uri : String? = nil
     @member_removed : (Int32 -> Nil)? = nil
+    @transfer_requested : (String? -> Transfer | String)? = nil
     # Guards @core (only during non-blocking steps, never across select or disk I/O),
-    # @role, @leadership_lost, and @member_removed.
+    # @role, @leadership_lost, @member_removed and @transfer_requested.
     @core_lock = Mutex.new
     @stopped = Channel(Nil).new
     @transport : TCPTransport? = nil
@@ -151,7 +152,8 @@ module LavinMQ::Clustering::Raft
     # Serves raft on *server*, and connects to the peers, with a TCPTransport
     def run(server : TCPServer, password : String, on_replication : Proc(TCPSocket, Nil)? = nil) : Nil
       transport = TCPTransport.new(password, @id, @address, ->deliver(TransportEvent),
-        on_replication: on_replication, on_join: ->handle_join(Int32, String, JoinAction))
+        connect_timeout: {@election_timeout, 1.second}.max,
+        on_replication: on_replication, on_join: ->handle_join(Int32, String, Action, String))
       execution_context.spawn(name: "Cluster listener") { transport.listen(server) }
       @transport = transport
       execution_context.spawn(name: "raft node #{@id.to_s(36)}") { event_loop }
@@ -211,6 +213,13 @@ module LavinMQ::Clustering::Raft
       @core_lock.synchronize { @member_removed = block }
     end
 
+    # Called on the leader when another member asks it to hand over
+    # leadership, with the target it named. Returns the planned transfer or
+    # why there is none.
+    def on_transfer_requested(&block : String? -> Transfer | String) : Nil
+      @core_lock.synchronize { @transfer_requested = block }
+    end
+
     # Replicate an ISR change. Blocks until committed (true) or until this
     # node stops being the leader of the term it was proposed in (false).
     def propose_isr(isr : Set(Int32)) : Bool
@@ -245,36 +254,57 @@ module LavinMQ::Clustering::Raft
                  if committed && committed.includes?(@id)
                    # Also as a voter: the member says if it knows this node
                    # at this address
-                   JoinAction::Promote
+                   Action::Promote
                  else
-                   JoinAction::Add
+                   Action::Add
                  end
                else
-                 JoinAction::Add
+                 Action::Add
                end
-      request_membership(transport, peer, action, Time.instant + timeout)
+      case answer = ask(transport, peer, action, "", Time.instant + timeout)
+      in String       then answer
+      in JoinResponse then answer.detail if answer.result.refused?
+      end
     end
 
-    private def request_membership(transport : TCPTransport, peer : String, action : JoinAction,
-                                   deadline : Time::Instant) : String?
+    # Runs a lavinmqctl command on the leader, for a member that doesn't serve
+    # the HTTP API: Remove or Transfer the *target* member, or for a Transfer
+    # an empty target for any. Returns the leader's answer, with the address
+    # it hands over to for a Transfer, or why there's none.
+    def ask_leader(action : Action, target : String, timeout : Time::Span) : JoinResponse | String
+      return "Raft node unavailable" if @stopped.closed?
+      transport = @transport || return "Raft transport unavailable"
+      view = status || return "The raft node didn't answer in time, try again"
+      leader = view.leader.try { |l| view.address_of(l) } || return "No leader is known, try again"
+      ask(transport, leader, action, target, Time.instant + timeout)
+    end
+
+    # Follows redirects to the leader and retries until it accepts or refuses
+    # the request or the deadline passes. Returns its answer or why there's
+    # none. A node that was added continues with its promotion.
+    private def ask(transport : TCPTransport, peer : String, action : Action, target : String,
+                    deadline : Time::Instant) : JoinResponse | String
       redirects = 0
       waiting_for = ""
       loop do
         remaining = deadline - Time.instant
-        unless remaining.positive?
-          return "Timed out joining the cluster, retry join_cluster to resume" if waiting_for.empty?
-          return "Timed out joining the cluster: #{waiting_for}. Retry join_cluster to resume, or try another member"
+        return timed_out(action, waiting_for) unless remaining.positive?
+        response = begin
+          request(transport, peer, action, target, remaining)
+        rescue ex : IO::TimeoutError
+          # The member didn't answer before the deadline: the request timed out
+          raise ex if Time.instant < deadline
+          next
         end
-        response = transport.request_join(peer, action, remaining)
         case response.result
         in .done?
-          return if action.promote?
-          action = JoinAction::Promote
+          return response unless action.add?
+          action = Action::Promote
         in .refused?
-          return response.detail
+          return response
         in .redirect?
           redirects += 1
-          return "Leader changed repeatedly, retry join_cluster" if redirects > 3
+          return "Leader changed repeatedly, #{action.joins? ? "retry join_cluster" : "try again"}" if redirects > 3
           peer = response.detail
         in .retry?
           waiting_for = response.detail
@@ -285,12 +315,28 @@ module LavinMQ::Clustering::Raft
         end
       end
     rescue ex : TCPTransport::AuthError | IO::Error | Socket::Error | ArgumentError
-      "Cannot join through #{peer}: #{ex.message}"
+      action.joins? ? "Cannot join through #{peer}: #{ex.message}" : "Cannot reach the leader at #{peer}: #{ex.message}"
+    end
+
+    private def request(transport, peer, action, target, remaining) : JoinResponse
+      # This node leads, but doesn't serve the API yet
+      return handle_join(@id, @address, action, target) if peer == @address
+      transport.request_join(peer, action, remaining, target)
+    end
+
+    private def timed_out(action : Action, waiting_for : String) : String
+      if action.joins?
+        return "Timed out joining the cluster, retry join_cluster to resume" if waiting_for.empty?
+        "Timed out joining the cluster: #{waiting_for}. Retry join_cluster to resume, or try another member"
+      else
+        return "Timed out waiting for the leader, try again" if waiting_for.empty?
+        "Timed out waiting for the leader: #{waiting_for}"
+      end
     end
 
     # Runs on a separate authenticated connection, never on the event loop.
     # Only the requesting node's own identity can be admitted or promoted.
-    private def handle_join(id : Int32, address : String, action : JoinAction) : JoinResponse
+    private def handle_join(id : Int32, address : String, action : Action, target : String) : JoinResponse
       view = status || return JoinResponse.new(:retry)
       unless view.role.leader?
         leader = view.leader.try { |l| view.address_of(l) }
@@ -299,8 +345,10 @@ module LavinMQ::Clustering::Raft
         # retries until its own timeout
         return JoinResponse.new(:retry, "#{@address} knows no leader")
       end
-      committed = @core_lock.synchronize { @core.committed_membership }
-      return JoinResponse.new(:retry) unless committed && committed == view.membership
+      committed = @core_lock.synchronize { @core.committed_membership } || return JoinResponse.new(:retry)
+      # As in the API, a command doesn't wait for a pending change to commit
+      return handle_command(view, committed, id, address, action, target) unless action.joins?
+      return JoinResponse.new(:retry) unless committed == view.membership
       if committed.includes?(id)
         return JoinResponse.new(:refused, "Node id already in use at another address") unless committed.addresses[id] == address
         return JoinResponse.new(:done) unless action.promote? && committed.learner?(id)
@@ -309,6 +357,35 @@ module LavinMQ::Clustering::Raft
         admit_learner(id, address)
       else
         JoinResponse.new(:refused, "This node is not a member of that cluster")
+      end
+    end
+
+    # A lavinmqctl command that another member runs on the leader. Its id
+    # isn't secret, but a node that was removed is told so.
+    private def handle_command(view : Status, committed : Membership, id : Int32, address : String,
+                               action : Action, target : String) : JoinResponse
+      unless committed.addresses[id]? == address
+        return JoinResponse.new(:refused, "#{address} is not a member of the cluster")
+      end
+      if action.remove?
+        member = view.resolve(target) || return JoinResponse.new(:refused, "#{target} is not a member of the cluster")
+        case error = remove_member(member)
+        in nil
+          JoinResponse.new(:done)
+        in MembershipError::NotLeader, MembershipError::NotServing
+          # Leadership is changing, ask the next leader. The API refuses a
+          # pending change instead of waiting for it, and so does this.
+          JoinResponse.new(:retry, error.message)
+        in MembershipError
+          JoinResponse.new(:refused, error.message)
+        end
+      else
+        handler = @core_lock.synchronize { @transfer_requested } ||
+                  return JoinResponse.new(:refused, "This node can't hand over leadership")
+        case plan = handler.call(target.presence)
+        in Transfer then JoinResponse.new(:done, plan.address)
+        in String   then JoinResponse.new(:refused, plan)
+        end
       end
     end
 

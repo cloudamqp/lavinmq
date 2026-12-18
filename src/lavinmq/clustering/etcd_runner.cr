@@ -154,7 +154,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     isr = @coordinator.isr
     return true if isr.nil? || isr.includes?(@id)
 
-    Log.info { "ISR: #{isr.to_a}" }
+    Log.info { "ISR: #{isr.join(", ", &.to_s(36))}" }
     Log.info { "Not in sync, waiting for a leader" }
     in_sync = Channel(Nil).new
     spawn(name: "ISR watcher") do

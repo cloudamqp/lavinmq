@@ -76,6 +76,10 @@ module LavinMQ
       @client_listeners.hold
     end
 
+    def trust(leader : Clustering::Replication::Client::Leader, trusted : Bool) : Nil
+      @client_listeners.trust(leader, trusted)
+    end
+
     # Standalone brokers have no replicator. Yields right before routing
     # client connections to the newly started protocol servers.
     def start(replicator : Clustering::Replication::Replicator?) : Nil

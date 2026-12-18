@@ -16,6 +16,8 @@ When no connection flag is given, `lavinmqctl` talks to the server over its loca
 
 Authentication uses `--user` and `--password` flags (default: `guest`/`guest`).
 
+By default `lavinmqctl` waits for an answer as long as it takes. Scripts and monitoring should pass `--timeout=<seconds>` so that a stopped or stuck node fails the command instead of hanging it. For `join_cluster`, `--timeout` is how long the node waits for synchronization instead.
+
 ## Commands
 
 ### User Management
@@ -103,7 +105,7 @@ Run `bootstrap_cluster` and `join_cluster` on the node being configured. Both us
 | `bootstrap_cluster [--use-existing-data]` | Create a cluster on exactly one pending node. Use `--use-existing-data` only when this node holds the authoritative copy of the broker data. |
 | `join_cluster <address> [--timeout=<seconds>]` | Join through an existing member. Joining can overwrite local data. The node joins as a learner and becomes a voter once synchronized. The timeout defaults to 60 seconds. Rerun to resume an interrupted join. |
 
-For membership removals and leadership transfers, use the leader's control socket or `--uri` with any node. Followers forward management HTTP requests to the leader. See [Changing the cluster membership](clustering.md#changing-the-cluster-membership).
+Membership removals and leadership transfers work on any member's control socket: a follower runs them on the leader. With `--uri`, any node works too, as followers forward management HTTP requests to the leader. See [Changing the cluster membership](clustering.md#changing-the-cluster-membership).
 
 | Command | Description |
 |---------|-------------|

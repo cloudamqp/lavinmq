@@ -577,5 +577,43 @@ describe LavinMQ::Clustering::Replication::Server do
       tcp_server.try &.close
       FileUtils.rm_rf LavinMQ::Config.instance.data_dir
     end
+
+    it "closes a publisher with CONNECTION_FORCED when the ISR write finds leadership lost" do
+      data_dir = LavinMQ::Config.instance.data_dir
+      Dir.mkdir_p(data_dir)
+      coordinator = SpyCoordinator.new
+      server = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, coordinator, 0)
+      tcp_server = TCPServer.new("localhost", 0)
+      spawn(server.listen(tcp_server), name: "isr stale leadership spec")
+
+      with_amqp_server(replicator: server) do |s|
+        s.vhosts["/"].declare_queue("isr_stale_leadership", true, false)
+        follower_id = 9
+        client_io = sync_follower(server, tcp_server.local_address.port, follower_id)
+        wait_for { server.followers.any? &.id.== follower_id }
+        client_io.close # caught-up disconnect: the next write commits the ISR
+        wait_for { server.followers.empty? }
+        coordinator.stale = true # another node was elected meanwhile
+
+        with_raw_amqp_connection(s) do |io, stream|
+          io.write_bytes AMQ::Protocol::Frame::Channel::Open.new(1_u16), IO::ByteFormat::NetworkEndian
+          io.flush
+          stream.next_frame.as(AMQ::Protocol::Frame::Channel::OpenOk)
+          body = "m".to_slice
+          io.write_bytes AMQ::Protocol::Frame::Basic::Publish.new(1_u16, 0_u16, "", "isr_stale_leadership", false, false),
+            IO::ByteFormat::NetworkEndian
+          io.write_bytes AMQ::Protocol::Frame::Header.new(1_u16, 60_u16, 0_u16, body.size.to_u64,
+            AMQ::Protocol::Properties.new(delivery_mode: 2_u8)), IO::ByteFormat::NetworkEndian
+          io.write_bytes AMQ::Protocol::Frame::BytesBody.new(1_u16, body.size.to_u32, body), IO::ByteFormat::NetworkEndian
+          io.flush
+          close = stream.next_frame.as(AMQ::Protocol::Frame::Connection::Close)
+          close.reply_code.should eq LavinMQ::AMQP::ConnectionReplyCode::CONNECTION_FORCED.value
+        end
+      end
+    ensure
+      server.try &.close
+      tcp_server.try &.close
+      FileUtils.rm_rf LavinMQ::Config.instance.data_dir
+    end
   end
 end

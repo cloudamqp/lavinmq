@@ -156,6 +156,18 @@ module LavinMQ
       if @clustering_heartbeat_interval * 2 > @clustering_election_timeout
         raise Error.new("clustering heartbeat_interval must be at most half the election_timeout")
       end
+      warn_about_election_timeout
+    end
+
+    private def warn_about_election_timeout : Nil
+      timeout = @clustering_election_timeout
+      if timeout < 500
+        @io.puts "WARNING: clustering election_timeout #{timeout} ms is below 500 ms, " \
+                 "short stalls like a slow fsync can start elections"
+      elsif timeout > 30_000
+        @io.puts "WARNING: clustering election_timeout #{timeout} ms is above 30 s, " \
+                 "a failover takes at least that long"
+      end
     end
 
     # When joining or adding a cluster member, an
@@ -170,6 +182,7 @@ module LavinMQ
 
     # Why *address* (see .normalize_cluster_address) isn't a valid cluster address, nil when it is
     def self.cluster_address_error(address : String) : String?
+      return "must be host:port, without a scheme" if address.includes?("://")
       host, sep, port = address.rpartition(':')
       return "must be host:port" if sep.empty? || host.empty? || port.to_u16?.nil?
       # "::1" would be taken for host ":" and port 1

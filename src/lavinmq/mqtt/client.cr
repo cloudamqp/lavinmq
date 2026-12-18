@@ -137,6 +137,10 @@ module LavinMQ
       rescue ex : ::IO::Error
         @log.error { "Client unexpectedly closed connection: #{ex.message}" } unless @closed
         publish_will
+      rescue ex : Clustering::Coordinator::StaleLeadership
+        # Another node leads now, the client reconnects to it. A will
+        # published here couldn't be made durable either.
+        @log.info { "Closing connection: #{ex.message}" }
       rescue ex
         @log.error(exception: ex) { "Read Loop error" }
         publish_will

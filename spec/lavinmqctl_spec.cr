@@ -67,6 +67,33 @@ describe "LavinMQCtl" do
     socket.try &.close
   end
 
+  it "gives up on a control socket that doesn't answer within --timeout" do
+    path = File.tempname("stuck", ".sock")
+    # Never accepts, like a stopped or stuck node: connections wait in the backlog
+    server = UNIXServer.new(path)
+    started = Time.instant
+    result = run_lavinmqctl("", ["--control-unix-path", path, "--timeout=1", "status"], local: true)
+    result[:exit].should eq 1
+    result[:stderr].should contain "didn't answer within 1s"
+    (Time.instant - started).should be < 5.seconds
+  ensure
+    server.try &.close
+  end
+
+  it "waits for a join answer past --timeout, which the node waits for synchronization" do
+    path = File.tempname("join", ".sock")
+    socket = HTTP::Server.new do |context|
+      sleep 1.5.seconds
+      context.response.status_code = 204
+    end
+    socket.bind_unix(path)
+    spawn socket.listen
+    args = ["--control-unix-path", path, "join_cluster", "node1:5679", "--timeout=1"]
+    run_lavinmqctl("", args, local: true)[:exit].should eq 0
+  ensure
+    socket.try &.close
+  end
+
   describe "with http server" do
     it "should list users" do
       with_http_server do |(http, s)|

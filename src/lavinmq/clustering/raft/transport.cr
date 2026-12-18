@@ -15,10 +15,23 @@ module LavinMQ::Clustering::Raft
 
   alias TransportEvent = Message | Connected | Disconnected
 
-  # Only Add admits members. Retrying Promote cannot undo a removal.
-  enum JoinAction : UInt8
-    Add
-    Promote
+  # Every handshake ends with an action and its argument. None opens a Raft
+  # connection, the others make a one-shot request. A node refuses an action
+  # it doesn't know, so that newer members can add actions.
+  # Only Add admits members. Retrying Promote cannot undo a removal. Neither
+  # takes an argument. Members ask the leader to Remove a member or Transfer
+  # leadership for lavinmqctl, with the target as the argument.
+  enum Action : UInt8
+    None     = 0
+    Add      = 1
+    Promote  = 2
+    Remove   = 3
+    Transfer = 4
+
+    # The requesting node's own membership, not a command with a target
+    def joins? : Bool
+      add? || promote?
+    end
   end
 
   enum JoinResult : UInt8
@@ -39,8 +52,7 @@ module LavinMQ::Clustering::Raft
   class TCPTransport
     Log = LavinMQ::Log.for "clustering.raft.transport"
 
-    MAGIC      = "LMQRAFT3".to_slice
-    JOIN_MAGIC = "LMQJOIN1".to_slice
+    MAGIC      = "LMQRAFT4".to_slice
     NONCE_SIZE = Clustering::NONCE_SIZE
     MAC_SIZE   = Clustering::MAC_SIZE
     QUEUE_SIZE = 256
@@ -72,7 +84,7 @@ module LavinMQ::Clustering::Raft
     def initialize(@password : String, @id : Int32, @address : String,
                    @handler : TransportEvent ->, @connect_timeout = 1.second, @write_timeout = 2.seconds,
                    @on_replication : Proc(TCPSocket, Nil)? = nil,
-                   @on_join : Proc(Int32, String, JoinAction, JoinResponse)? = nil)
+                   @on_join : Proc(Int32, String, Action, String, JoinResponse)? = nil)
     end
 
     def inspect(io : IO)
@@ -248,7 +260,12 @@ module LavinMQ::Clustering::Raft
           raise IO::Error.new("Frame too large (#{len} bytes)") if len > Codec::MAX_FRAME
           buf = Bytes.new(len)
           socket.read_fully(buf)
-          @handler.call Codec.decode(buf)
+          msg = Codec.decode(buf)
+          # A member can't speak for another: votes and acks count per id
+          unless msg.from == id
+            raise AuthError.new("#{address} (#{id.to_s(36)}) sent a message from #{msg.from.to_s(36)}")
+          end
+          @handler.call msg
         end
       ensure
         release(id, address)
@@ -325,23 +342,22 @@ module LavinMQ::Clustering::Raft
     # Returns the client's clustering id and address for a Raft connection,
     # or nil after handling a one-shot join request.
     private def authenticate_server(socket : IO, magic : Bytes) : Tuple(Int32, String)?
-      raise AuthError.new("Bad protocol header") unless magic == MAGIC || magic == JOIN_MAGIC
+      raise AuthError.new("Bad protocol header") unless magic == MAGIC
       nonce = Random::Secure.random_bytes(NONCE_SIZE)
       socket.write nonce
-      verify_client(socket, nonce, magic)
+      verify_client(socket, nonce)
     end
 
-    private def verify_client(socket : IO, nonce : Bytes, magic : Bytes) : Tuple(Int32, String)?
-      if magic == JOIN_MAGIC
-        action = JoinAction.from_value?(socket.read_byte || raise IO::EOFError.new) || raise AuthError.new("Unknown join action")
-      end
+    private def verify_client(socket : IO, nonce : Bytes) : Tuple(Int32, String)?
       client_nonce = Bytes.new(NONCE_SIZE)
       socket.read_fully(client_nonce)
       id = socket.read_bytes Int32, Codec::Format
       address = read_str(socket, min: 1) { |len| AuthError.new("Invalid address length #{len}") }
+      action = Action.new(socket.read_byte || raise IO::EOFError.new)
+      argument = read_str(socket) { |len| AuthError.new("Invalid argument length #{len}") }
       mac = Bytes.new(MAC_SIZE)
       socket.read_fully(mac)
-      unless Clustering.verify_mac(mac, client_mac(nonce, client_nonce, id, address, action))
+      unless Clustering.verify_mac(mac, client_mac(nonce, client_nonce, id, address, action, argument))
         socket.write_byte Reply::BadPassword.value
         raise AuthError.new("Bad password")
       end
@@ -350,8 +366,8 @@ module LavinMQ::Clustering::Raft
         raise AuthError.new("#{address} has the same clustering id as this node, " \
                             "delete .raft_state on the node with a copied data dir")
       end
-      if action
-        answer_join(socket, nonce, client_nonce, id, address, action)
+      unless action.none?
+        answer_join(socket, nonce, client_nonce, id, address, action, argument)
         return
       end
       if holder = claim(id, address)
@@ -384,17 +400,18 @@ module LavinMQ::Clustering::Raft
       id
     end
 
-    private def send_identity(socket : IO, action : JoinAction? = nil) : Tuple(Bytes, Bytes)
-      socket.write(action ? JOIN_MAGIC : MAGIC)
+    private def send_identity(socket : IO, action = Action::None, argument = "") : Tuple(Bytes, Bytes)
+      socket.write MAGIC
       socket.flush
       nonce = Bytes.new(NONCE_SIZE)
       socket.read_fully(nonce)
       client_nonce = Random::Secure.random_bytes(NONCE_SIZE)
-      socket.write_byte action.value if action
       socket.write client_nonce
       socket.write_bytes @id, Codec::Format
       write_str socket, @address
-      socket.write client_mac(nonce, client_nonce, @id, @address, action)
+      socket.write_byte action.value
+      write_str socket, argument
+      socket.write client_mac(nonce, client_nonce, @id, @address, action, argument)
       socket.flush
       case Reply.from_value?(socket.read_byte || raise IO::EOFError.new)
       when Reply::Ok
@@ -409,12 +426,12 @@ module LavinMQ::Clustering::Raft
       end
     end
 
-    # Sign the join action and response, including redirects, so an ordinary
-    # handshake cannot authorize a membership change.
-    def request_join(peer : String, action : JoinAction, remaining : Time::Span) : JoinResponse
+    # Sign the join action, its argument and the response, including
+    # redirects, so an ordinary handshake cannot authorize a membership change.
+    def request_join(peer : String, action : Action, remaining : Time::Span, argument = "") : JoinResponse
       socket = connect(peer)
       socket.read_timeout = Math.min(remaining, 5.seconds)
-      nonce, client_nonce = send_identity(socket, action)
+      nonce, client_nonce = send_identity(socket, action, argument)
       result = JoinResult.from_value?(socket.read_byte || raise IO::EOFError.new) || raise IO::Error.new("Unknown join result")
       detail = read_str(socket) { IO::Error.new("Invalid join reply length") }
       response = JoinResponse.new(result, detail)
@@ -428,9 +445,13 @@ module LavinMQ::Clustering::Raft
       socket.try &.close rescue nil
     end
 
-    private def answer_join(socket, nonce, client_nonce, id, address, action) : Nil
+    private def answer_join(socket, nonce, client_nonce, id, address, action, argument) : Nil
       handler = @on_join || raise AuthError.new("Join unavailable")
-      response = handler.call(id, address, action)
+      response = if Action.valid?(action)
+                   handler.call(id, address, action, argument)
+                 else
+                   JoinResponse.new(JoinResult::Refused, "#{@address} doesn't support this request, upgrade it first")
+                 end
       socket.write_byte Reply::Ok.value
       socket.write_byte response.result.value
       write_str socket, response.detail
@@ -449,26 +470,34 @@ module LavinMQ::Clustering::Raft
     end
 
     private def join_mac(nonce, client_nonce, id, action, response) : Bytes
-      mac("join-reply-#{action.value}-#{response.result.value}", nonce, client_nonce, id, response.detail)
+      mac("join-reply-#{action.value}-#{response.result.value}", nonce, client_nonce, id) do |data|
+        data.write response.detail.to_slice
+      end
     end
 
     # The label keeps a client's MAC from being reflected as a server's, the
     # nonces bind both to this connection
-    private def client_mac(server_nonce : Bytes, client_nonce : Bytes, id : Int32, address : String, action : JoinAction?) : Bytes
-      mac(action ? "join-#{action.value}" : "client", server_nonce, client_nonce, id, address)
+    private def client_mac(server_nonce : Bytes, client_nonce : Bytes, id : Int32, address : String,
+                           action : Action, argument : String) : Bytes
+      mac("client", server_nonce, client_nonce, id) do |data|
+        # Delimited, so that the address can't absorb the action
+        write_str data, address
+        data.write_byte action.value
+        data.write argument.to_slice
+      end
     end
 
     private def server_mac(client_nonce : Bytes, server_nonce : Bytes, id : Int32) : Bytes
-      mac("server", server_nonce, client_nonce, id, "")
+      mac("server", server_nonce, client_nonce, id) { }
     end
 
-    private def mac(label : String, server_nonce : Bytes, client_nonce : Bytes, id : Int32, address : String) : Bytes
+    private def mac(label : String, server_nonce : Bytes, client_nonce : Bytes, id : Int32, & : IO ->) : Bytes
       Clustering.hmac(@password) do |data|
         data.write label.to_slice
         data.write server_nonce
         data.write client_nonce
         data.write_bytes id, Codec::Format
-        data.write address.to_slice
+        yield data
       end
     end
 

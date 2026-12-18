@@ -15,6 +15,8 @@ class LavinMQCtl
   @headers = HTTP::Headers{"Content-Type" => "application/json"}
   @parser = OptionParser.new
   @http : HTTP::Client?
+  # From --timeout, nil waits for an answer as long as it takes
+  @timeout : Time::Span?
   @io : IO
   @err_io : IO
 
@@ -108,6 +110,8 @@ class LavinMQCtl
     end
   rescue ex : OptionParser::MissingOption
     abort ex
+  rescue IO::TimeoutError
+    abort "LavinMQ didn't answer within #{@timeout.try &.total_seconds.to_i}s"
   rescue ex : IO::Error
     abort ex
   ensure
@@ -136,6 +140,7 @@ class LavinMQCtl
           abort "Please run lavinmqctl as root or as the same user as LavinMQ."
         end
         socket = UNIXSocket.new(path)
+        socket.read_timeout = socket.write_timeout = @timeout
         HTTP::Client.new(socket)
       rescue ex : Socket::ConnectError
         abort "Can't connect to LavinMQ: #{ex.message}"
@@ -151,6 +156,9 @@ class LavinMQCtl
 
   private def client_from_uri(uri : URI)
     c = HTTP::Client.new(uri)
+    if timeout = @timeout
+      c.connect_timeout = c.read_timeout = c.write_timeout = timeout
+    end
     uri.user = @options["user"] if @options["user"]?
     uri.password = @options["password"] if @options["password"]?
     c.basic_auth(uri.user, uri.password) if uri.user
@@ -197,6 +205,11 @@ class LavinMQCtl
     end
     @parser.on("--control-unix-path=PATH", "Path to the LavinMQ control socket (default: #{LavinMQ::HTTP::DEFAULT_CONTROL_UNIX_PATH})") do |v|
       @options["control_unix_path"] = v
+    end
+    @parser.on("-t seconds", "--timeout=seconds", "Give up when LavinMQ hasn't answered after this many seconds (default: no limit)") do |v|
+      timeout = v.to_i?
+      abort "Expected a positive timeout" unless timeout && timeout > 0
+      @timeout = timeout.seconds
     end
     @parser.on("-n node", "--node=node", "Specify node") do |v|
       # Only used by tests in cloudamqp/rabbitmq-java-client
@@ -680,10 +693,11 @@ class LavinMQCtl
     handle_response(resp, 200)
     body = JSON.parse(resp.body)
     if followers = body[0].dig("followers").as_a
+      described = followers.join(", ") { |f| "#{f["id"]?} (#{f["remote_address"]?}, #{f["lag_in_bytes"]?} bytes behind)" }
       cluster_status_obj = {
         this_node: body.dig(0, "name"),
         version:   body.dig(0, "applications", 0, "version"),
-        followers: followers,
+        followers: @options["format"]? == "json" ? followers : described,
       }
       output cluster_status_obj
     end
@@ -730,15 +744,18 @@ class LavinMQCtl
     handle_response(resp, 204)
   end
 
-  @[Cmd("Join a cluster through a member at its cluster address", "<address> [--timeout=seconds]", section: "Cluster")]
-  @[Opt("--timeout=seconds", "How long to wait for synchronization (60)", options: "timeout")]
+  # How long after its --timeout the node may take to answer a join
+  JOIN_ANSWER_MARGIN = 10.seconds
+
+  @[Cmd("Join a cluster through a member at its cluster address, waiting --timeout seconds (60) for synchronization", "<address> [--timeout=seconds]", section: "Cluster")]
   private def join_cluster
     address = ARGV.shift?
     abort @banner unless address && ARGV.empty?
     abort "Join requires a local control socket" if @options["host"]? || @options["uri"]? || @options["hostname"]?
-    timeout = (@options["timeout"]? || "60").to_i?
-    abort "Expected a positive timeout" unless timeout && timeout > 0
-    params = URI::Params.encode({"address" => address, "timeout" => timeout.to_s})
+    timeout = @timeout || 60.seconds
+    # The node gives up after the timeout, then answers
+    @timeout = timeout + JOIN_ANSWER_MARGIN
+    params = URI::Params.encode({"address" => address, "timeout" => timeout.total_seconds.to_i.to_s})
     handle_response(http.post("/api/cluster/join?#{params}", @headers), 204)
   end
 

@@ -31,6 +31,12 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
       heartbeat_interval: @config.clustering_heartbeat_interval.milliseconds)
     # Disconnect removed members even if the broker is already running.
     @node.on_member_removed { |id| @replicator.get.try &.drop_follower(id) }
+    # For lavinmqctl on another member, see ControlSocket
+    @node.on_transfer_requested do |target|
+      plan = nil
+      error = transfer_leadership(target) { |p| plan = p }
+      error || plan || "The leadership transfer wasn't planned"
+    end
   end
 
   # Its election state can't be made up again: without it the node can't
@@ -264,6 +270,8 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   # election timeout.
   private def hand_over_leadership(target : Int32? = nil) : Nil
     lost = @node.leadership_lost || return
+    # A single voter has nobody to hand over to
+    return if target.nil? && @node.membership.try(&.voters.size.<= 1)
     if refusal = @node.transfer_leadership(target)
       Log.warn { "Leadership transfer refused: #{refusal}" }
       return

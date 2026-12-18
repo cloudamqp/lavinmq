@@ -9,6 +9,21 @@ private def leader_at(host : String, ports : Hash(String, Int32)) : Leader
   Leader.new(host, 5679, ports)
 end
 
+# Forward to a leader that has authenticated this node's replication client
+private def forward_trusted(listeners : LavinMQ::ClientListeners, leader : Leader) : LavinMQ::ClientListeners
+  listeners.trust(leader, true)
+  listeners.forward(leader)
+  listeners
+end
+
+# The connection the leader accepted within *span*, if any
+private def accepted_within(accepted : Channel(TCPSocket), span : Time::Span) : TCPSocket?
+  select
+  when socket = accepted.receive then socket
+  when timeout(span) then nil
+  end
+end
+
 private def tls_context : OpenSSL::SSL::Context::Server
   ctx = OpenSSL::SSL::Context::Server.new
   ctx.certificate_chain = "spec/resources/server_certificate.pem"
@@ -42,7 +57,7 @@ private def forward_through_follower(payload : Bytes, *, tls = false, trusted = 
   config.tcp_proxy_protocol = true
   config.proxy_protocol_trusted_sources = LavinMQ::IPMatcher.parse_list(trusted) unless trusted.empty?
   leader = TCPServer.new("127.0.0.1", 0)
-  listeners = LavinMQ::ClientListeners.new(config).tap(&.forward(leader_at("127.0.0.1", {"amqp" => leader.local_address.port})))
+  listeners = forward_trusted(LavinMQ::ClientListeners.new(config), leader_at("127.0.0.1", {"amqp" => leader.local_address.port}))
   listeners.bind(tls_context, nil, nil)
   socket = TCPSocket.new("127.0.0.1", tls ? config.amqps_port : config.amqp_port)
   client_address = socket.local_address
@@ -108,7 +123,7 @@ describe LavinMQ::ClientListeners do
       with_proxy_protocol do # how the leader trusts a follower's PROXY header
         s.@config.default_user_only_loopback = false
         config = listener_config
-        listeners = LavinMQ::ClientListeners.new(config).tap(&.forward(leader_at("localhost", {"amqp" => amqp_port(s)})))
+        listeners = forward_trusted(LavinMQ::ClientListeners.new(config), leader_at("localhost", {"amqp" => amqp_port(s)}))
         listeners.bind(tls_context, nil, nil)
         begin
           plain = AMQP::Client.new(host: "127.0.0.1", port: config.amqp_port).connect
@@ -141,7 +156,7 @@ describe LavinMQ::ClientListeners do
         s.@config.default_user_only_loopback = false
         config = listener_config
         config.amqp_port = -1
-        listeners = LavinMQ::ClientListeners.new(config).tap(&.forward(leader_at("localhost", {"amqps" => amqp_tls_port(s)})))
+        listeners = forward_trusted(LavinMQ::ClientListeners.new(config), leader_at("localhost", {"amqps" => amqp_tls_port(s)}))
         listeners.bind(tls_context, nil, nil)
         begin
           tls = AMQP::Client.new(host: "127.0.0.1", port: config.amqps_port, tls: tls_client).connect
@@ -167,7 +182,7 @@ describe LavinMQ::ClientListeners do
       config.tcp_proxy_protocol = true
       config.proxy_protocol_trusted_sources = LavinMQ::IPMatcher.parse_list("10.9.9.9")
       leader = TCPServer.new("127.0.0.1", 0)
-      listeners = LavinMQ::ClientListeners.new(config).tap(&.forward(leader_at("127.0.0.1", {"amqp" => leader.local_address.port})))
+      listeners = forward_trusted(LavinMQ::ClientListeners.new(config), leader_at("127.0.0.1", {"amqp" => leader.local_address.port}))
       listeners.bind(tls_context, nil, nil)
       {LB_V1_HEADER.to_slice, proxy_v2_header_with_tlvs}.each do |lb_header|
         socket = TCPSocket.new("127.0.0.1", config.amqp_port)
@@ -232,19 +247,19 @@ describe LavinMQ::ClientListeners do
     new_leader = TCPServer.new("127.0.0.1", 0)
     listeners = LavinMQ::ClientListeners.new(config)
     listeners.bind(nil, nil, nil)
-    listeners.forward(leader_at("127.0.0.1", {"amqp" => old_leader.local_address.port}))
+    forward_trusted(listeners, leader_at("127.0.0.1", {"amqp" => old_leader.local_address.port}))
     client = TCPSocket.new("127.0.0.1", config.amqp_port)
     # Never closed by the leader, as after a power loss or behind a partition
     upstream = old_leader.accept
 
     # No leader for a while and then the same again, e.g. after missed heartbeats
     listeners.hold
-    listeners.forward(leader_at("127.0.0.1", {"amqp" => old_leader.local_address.port}))
+    forward_trusted(listeners, leader_at("127.0.0.1", {"amqp" => old_leader.local_address.port}))
     client.read_timeout = 100.milliseconds
     expect_raises(IO::TimeoutError) { client.read_byte } # not closed
 
     listeners.hold
-    listeners.forward(leader_at("127.0.0.1", {"amqp" => new_leader.local_address.port}))
+    forward_trusted(listeners, leader_at("127.0.0.1", {"amqp" => new_leader.local_address.port}))
     client.read_timeout = 5.seconds
     client.read_byte.should be_nil # closed, so the client reconnects
     reconnected = TCPSocket.new("127.0.0.1", config.amqp_port)
@@ -269,7 +284,7 @@ describe LavinMQ::ClientListeners do
       early.read_timeout = 100.milliseconds
       expect_raises(IO::TimeoutError) { early.read_byte } # not closed
 
-      listeners.forward(leader_at("127.0.0.1", {"amqp" => leader.local_address.port}))
+      forward_trusted(listeners, leader_at("127.0.0.1", {"amqp" => leader.local_address.port}))
       leader.accept.close # forwarded once there's a leader
 
       # The leader is gone, e.g. this node won the election and loads its data
@@ -288,5 +303,101 @@ describe LavinMQ::ClientListeners do
       listeners.try &.close
       leader.try &.close
     end
+  end
+
+  # As when a follower learns of a new leader that is still starting
+  it "forwards connections once the leader has authenticated this node's replication client" do
+    leader_config = LavinMQ::Config.instance.dup
+    replicator = LavinMQ::Clustering::Replication::Server.new(leader_config, NullCoordinator.new, 0)
+    cluster_listener = TCPServer.new("localhost", 0)
+    spawn(replicator.listen(cluster_listener), name: "spec replication listener")
+    with_amqp_server(replicator: replicator) do |s|
+      s.@config.clustering = true
+      s.@config.default_user_only_loopback = false
+      config = listener_config
+      config.amqps_port = -1
+      leader = Leader.new("localhost", cluster_listener.local_address.port, {"amqp" => amqp_port(s)})
+      listeners = LavinMQ::ClientListeners.new(config).tap(&.forward(leader))
+      listeners.bind(nil, nil, nil)
+      connected = Channel(AMQP::Client::Connection | Exception).new(1)
+      spawn(name: "spec client") do
+        connected.send AMQP::Client.new(host: "127.0.0.1", port: config.amqp_port).connect
+      rescue ex
+        connected.send ex
+      end
+      # The leader would take the PROXY header for an AMQP protocol header
+      select
+      when result = connected.receive then fail "Forwarded before the leader trusted this node: #{result.inspect}"
+      when timeout(200.milliseconds)
+      end
+      with_datadir do |follower_dir|
+        follower_config = leader_config.dup.tap &.data_dir = follower_dir
+        follower = LavinMQ::Clustering::Replication::Client.new(follower_config, 1, replicator.password)
+        follower.on_trust { |l, trusted| listeners.trust(l, trusted) }
+        spawn(follower.follow(leader), name: "spec follower")
+        result = select
+        when r = connected.receive then r
+        when timeout(10.seconds) then fail "Not forwarded once the leader trusted this node"
+        end
+        conn = result.as?(AMQP::Client::Connection) || fail "Not connected: #{result.inspect}"
+        conn.channel.queue("through-trusted-follower").publish_confirm("m").should be_true
+        proxied_connections(s).should eq [true]
+
+        # The leader stops trusting this node when the replication connection ends
+        follower.close
+        held = TCPSocket.new("127.0.0.1", config.amqp_port)
+        held.write AMQP_START.to_slice
+        held.read_timeout = 200.milliseconds
+        expect_raises(IO::TimeoutError) { held.read_byte }
+        conn.closed?.should be_false
+      ensure
+        conn.try &.close
+        held.try &.close
+        follower.try &.close
+      end
+    ensure
+      listeners.try &.close
+    end
+  ensure
+    replicator.try &.close
+    cluster_listener.try &.close
+  end
+
+  it "only lets the leader it forwards to stop trusting this node" do
+    config = listener_config
+    config.amqps_port = -1
+    leader_server = TCPServer.new("127.0.0.1", 0)
+    accepted = Channel(TCPSocket).new(8)
+    spawn(name: "spec leader") do
+      while socket = leader_server.accept?
+        accepted.send socket
+      end
+    end
+    leader = leader_at("127.0.0.1", {"amqp" => leader_server.local_address.port})
+    previous = leader_at("127.0.0.1", {"amqp" => 1})
+    listeners = LavinMQ::ClientListeners.new(config)
+    listeners.bind(nil, nil, nil)
+    listeners.trust(previous, true)
+    listeners.forward(leader)
+    waiting = TCPSocket.new("127.0.0.1", config.amqp_port)
+    accepted_within(accepted, 200.milliseconds).should be_nil
+    listeners.trust(leader, true)
+    first = accepted_within(accepted, 5.seconds).should_not be_nil
+
+    # The previous leader's replication connection ends late
+    listeners.trust(previous, false)
+    later = TCPSocket.new("127.0.0.1", config.amqp_port)
+    second = accepted_within(accepted, 5.seconds).should_not be_nil
+
+    listeners.trust(leader, false)
+    held = TCPSocket.new("127.0.0.1", config.amqp_port)
+    accepted_within(accepted, 200.milliseconds).should be_nil
+    # Connections already forwarded stay connected
+    waiting.read_timeout = 100.milliseconds
+    expect_raises(IO::TimeoutError) { waiting.read_byte }
+  ensure
+    {waiting, later, held, first, second}.each { |socket| socket.try &.close }
+    listeners.try &.close
+    leader_server.try &.close
   end
 end

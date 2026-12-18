@@ -1,6 +1,7 @@
 require "http/server"
 require "../logger"
 require "../runner"
+require "../clustering/cluster_admin"
 
 module LavinMQ
   module HTTP
@@ -11,9 +12,13 @@ module LavinMQ
 
     # Keep lavinmqctl's Unix socket bound across role changes. Route to the
     # broker API while serving. Otherwise report local cluster status when
-    # available and return 503 for broker requests.
+    # available, run cluster commands on the leader and return 503 for broker
+    # requests.
     class ControlSocket
       Log = LavinMQ::Log.for "http.control_socket"
+
+      # How long a member waits for the leader to run a cluster command
+      CLUSTER_COMMAND_TIMEOUT = 10.seconds
 
       # Verifies that the control socket path is safe to bind to.
       # Deletes the file if it's a socket no one is listening on,
@@ -135,6 +140,63 @@ module LavinMQ
         true
       end
 
+      # The leader's API runs these. Other members ask the leader over the
+      # cluster port and answer like the API, with 409 for any refusal.
+      private def cluster_command(context) : Bool
+        cluster = @runner.as?(Clustering::ClusterAdmin) || return false
+        request = context.request
+        if request.method == "DELETE" && (member = request.path.lchop?("/api/cluster/members/"))
+          member = URI.decode_www_form(member)
+          case answer = cluster.node.ask_leader(:remove, member, CLUSTER_COMMAND_TIMEOUT)
+          in String then unavailable(context, answer)
+          in Clustering::Raft::JoinResponse
+            if answer.result.refused?
+              error(context, 409, "conflict", answer.detail)
+            else
+              context.response.status_code = 204
+            end
+          end
+        elsif request.method == "POST" && request.path == "/api/cluster/transfer-leadership"
+          target = transfer_target(context) || return true
+          case answer = cluster.node.ask_leader(:transfer, target, CLUSTER_COMMAND_TIMEOUT)
+          in String then unavailable(context, answer)
+          in Clustering::Raft::JoinResponse
+            if answer.result.refused?
+              error(context, 409, "conflict", answer.detail)
+            else
+              context.response.status_code = 202
+              context.response.content_type = "application/json"
+              {target: answer.detail}.to_json(context.response)
+            end
+          end
+        else
+          return false
+        end
+        true
+      end
+
+      # Absent or null is any caught-up voter, as in the API
+      private def transfer_target(context) : String?
+        body = context.request.body.try(&.gets_to_end).presence || "{}"
+        json = JSON.parse(body).as_h? || return error(context, 400, "bad_request", "Expected a JSON object")
+        target = json["target"]?
+        return "" if target.nil? || target.raw.nil?
+        target.as_s?.presence || error(context, 400, "bad_request", "target must be a cluster address or clustering id")
+      rescue JSON::ParseException
+        error(context, 400, "bad_request", "Malformed JSON")
+      end
+
+      private def unavailable(context, reason : String) : Nil
+        context.response.status_code = 503
+        context.response.print reason
+      end
+
+      private def error(context, status : Int32, error : String, reason : String) : Nil
+        context.response.status_code = status
+        context.response.content_type = "application/json"
+        {error: error, reason: reason}.to_json(context.response)
+      end
+
       private def handle(context : ::HTTP::Server::Context) : Nil
         return if formation_request(context)
         api, starting = @api_lock.synchronize { {@api, @starting} }
@@ -145,12 +207,13 @@ module LavinMQ
           context.response.print json
           return
         end
+        return if !starting && cluster_command(context)
         context.response.status_code = 503
         if starting
           context.response.print "This node is starting and does not handle lavinmqctl commands yet, try again shortly."
         else
           context.response.print "This node is a follower and does not handle lavinmqctl commands. \n" \
-                                 "Please connect to the leader node by using the --host option."
+                                 "Connect to the leader with the --uri option."
         end
       end
     end

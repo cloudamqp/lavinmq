@@ -3,13 +3,14 @@ set -e
 
 if [[ "$1" == "-h" || "$1" == "--help" ]]; then
   echo "Usage: $0 [NODES]"
-  echo "Start a LavinMQ cluster of NODES nodes (default: 3), in tmux panes or Ghostty tabs"
+  echo "Start a LavinMQ cluster of NODES nodes (default: 3), in tmux panes or Ghostty tabs (Ghostty 1.4.0+ on Linux)"
   echo "Control sockets: /tmp/lavinmqctl1.sock, /tmp/lavinmqctl2.sock, ..."
   exit 0
 fi
 
-if [[ -z $TMUX && $TERM_PROGRAM != ghostty ]]; then
-  echo "Run this inside tmux or Ghostty" >&2
+# ghostty +new-tab is only in the Linux/FreeBSD app, from Ghostty 1.4.0
+if [[ -z $TMUX && ($TERM_PROGRAM != ghostty || $OSTYPE == darwin*) ]]; then
+  echo "Run this inside tmux, or Ghostty 1.4.0+ on Linux" >&2
   exit 1
 fi
 

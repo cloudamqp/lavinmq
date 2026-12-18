@@ -22,6 +22,8 @@ NoNewPrivileges=true
 Nice=-1
 OOMScoreAdjust=-250
 TimeoutStartSec=300
+# A stop during startup waits for the data to load, as long as a start may take
+TimeoutStopSec=300
 Environment="GC_UNMAP_THRESHOLD=1"
 Environment="CRYSTAL_LOAD_DEBUG_INFO=1"
 

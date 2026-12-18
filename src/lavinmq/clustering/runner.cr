@@ -93,6 +93,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     service.forward(leader)
     client = Replication::Client.new(@config, @id, secret)
     client.downgrade_allowed = downgrade_allowed
+    client.on_trust { |l, trusted| service.trust(l, trusted) }
     @replication_client.set(client)
     spawn client.follow(leader), name: "Replication client #{uri}"
     client

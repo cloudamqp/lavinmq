@@ -19,6 +19,33 @@ private def save_voters(dir, id, addrs)
   Raft::Storage.new(dir).save(Raft::HardState.new(1, nil, snap, [] of Raft::Entry, id))
 end
 
+# Forwards connections to *target*, delaying each chunk by *delay* in both
+# directions, like a slow network link
+private def delay_proxy(target : String, delay : Time::Span) : TCPServer
+  proxy = TCPServer.new("127.0.0.1", 0)
+  host, _, port = target.rpartition(':')
+  relay = ->(from : TCPSocket, to : TCPSocket) do
+    spawn(name: "delay proxy relay") do
+      buf = Bytes.new(4096)
+      while (count = from.read(buf)) > 0
+        sleep delay
+        to.write buf[0, count]
+      end
+    rescue IO::Error
+    ensure
+      to.close rescue nil
+    end
+  end
+  spawn(name: "delay proxy") do
+    while client = proxy.accept?
+      upstream = TCPSocket.new(host, port.to_i)
+      relay.call(client, upstream)
+      relay.call(upstream, client)
+    end
+  end
+  proxy
+end
+
 private class TCPRaftCluster
   getter nodes = Hash(String, Raft::Node).new
   getter dirs = Array(String).new
@@ -304,7 +331,7 @@ describe Raft::Node do
       leader = c.wait_for_leader
       address, _ = c.start_extra(40)
       client = Raft::TCPTransport.new("secret", 41, address, ->(_event : Raft::TransportEvent) { })
-      client.request_join(c.address(0), Raft::JoinAction::Add, 5.seconds).result.refused?.should be_true
+      client.request_join(c.address(0), Raft::Action::Add, 5.seconds).result.refused?.should be_true
       leader.membership.should_not(be_nil).learners.should be_empty
     ensure
       client.try &.close
@@ -320,8 +347,102 @@ describe Raft::Node do
       wait_for { joining.membership.try { |m| !m.includes?(40) } }
       joining.join_cluster(c.address(0), 5.seconds).should_not(be_nil).should contain "removed"
       client = Raft::TCPTransport.new("secret", 40, address, ->(_event : Raft::TransportEvent) { })
-      client.request_join(c.address(0), Raft::JoinAction::Promote, 5.seconds).result.refused?.should be_true
+      client.request_join(c.address(0), Raft::Action::Promote, 5.seconds).result.refused?.should be_true
       leader.membership.should_not(be_nil).includes?(40).should be_false
+    ensure
+      client.try &.close
+    end
+  end
+
+  it "refuses a join action it doesn't know with a signed answer" do
+    with_raft_cluster(1) do |c|
+      leader = c.wait_for_leader
+      client = Raft::TCPTransport.new("secret", 40, "127.0.0.1:1", ->(_event : Raft::TransportEvent) { })
+      # As a newer member would send it
+      response = client.request_join(c.address(0), Raft::Action.new(255u8), 5.seconds, "argument")
+      response.result.refused?.should be_true
+      response.detail.should eq "#{c.address(0)} doesn't support this request, upgrade it first"
+      leader.membership.should_not(be_nil).includes?(40).should be_false
+    ensure
+      client.try &.close
+    end
+  end
+
+  it "reports a join as timed out when the member doesn't answer before the deadline" do
+    # The kernel accepts connections into the backlog, nobody answers them
+    silent = TCPServer.new("127.0.0.1", 0)
+    server = TCPServer.new("127.0.0.1", 0)
+    dir = File.tempname("raft-node-spec")
+    Dir.mkdir_p dir
+    joining = new_node(dir, 40, "127.0.0.1:#{server.local_address.port}")
+    joining.run(server, "secret")
+    joining.join_cluster("127.0.0.1:#{silent.local_address.port}", 200.milliseconds)
+      .should eq "Timed out joining the cluster, retry join_cluster to resume"
+  ensure
+    joining.try &.close
+    server.try &.close
+    silent.try &.close
+    dir.try { |d| FileUtils.rm_rf d }
+  end
+
+  it "removes the member a follower asks the leader to remove, for lavinmqctl" do
+    with_raft_cluster do |c|
+      leader = c.wait_for_leader
+      follower = c.nodes.values.find! { |n| n != leader }
+      removed = c.nodes.keys.find! { |a| c.nodes[a] != leader && c.nodes[a] != follower }
+      answer = follower.ask_leader(Raft::Action::Remove, removed, 5.seconds).as(Raft::JoinResponse)
+      answer.result.done?.should be_true
+      wait_for { c.wait_for_leader.membership.try { |m| !m.addresses.values.includes?(removed) } }
+      answer = follower.ask_leader(Raft::Action::Remove, removed, 5.seconds).as(Raft::JoinResponse)
+      answer.result.refused?.should be_true
+      answer.detail.should eq "#{removed} is not a member of the cluster"
+    end
+  end
+
+  it "refuses a follower's command while another membership change is pending, as the API does" do
+    # Long enough for the leader to keep its lease while a voter is down
+    with_raft_cluster(election_timeout: 1.second) do |c|
+      leader = c.wait_for_leader
+      asking, down = c.nodes.keys.reject { |a| c.nodes[a] == leader }
+      asking_id = c.nodes[asking].status.should_not(be_nil).id
+      c.stop(down)
+      # Needs the stopped voter to commit, so it stays pending
+      spawn leader.remove_member(asking_id)
+      wait_for { leader.membership.try { |m| !m.includes?(asking_id) } }
+      answer = c.nodes[asking].ask_leader(Raft::Action::Remove, down, 5.seconds)
+      answer.should eq Raft::JoinResponse.new(:refused, "Another membership change is pending")
+    end
+  end
+
+  it "asks the leader to hand over leadership for a follower, to the target it names or any" do
+    with_raft_cluster do |c|
+      requested = Channel(String?).new(4)
+      c.nodes.each_value do |node|
+        node.on_transfer_requested do |target|
+          requested.send target
+          target == "nobody" ? "nobody is not a member" : Raft::Transfer.new(2, "127.0.0.1:2", 1)
+        end
+      end
+      leader = c.wait_for_leader
+      follower = c.nodes.values.find! { |n| n != leader }
+      answer = follower.ask_leader(Raft::Action::Transfer, "2", 5.seconds).as(Raft::JoinResponse)
+      {answer.result, answer.detail}.should eq({Raft::JoinResult::Done, "127.0.0.1:2"})
+      requested.receive.should eq "2"
+      follower.ask_leader(Raft::Action::Transfer, "", 5.seconds).as(Raft::JoinResponse).result.done?.should be_true
+      requested.receive.should be_nil
+      answer = follower.ask_leader(Raft::Action::Transfer, "nobody", 5.seconds).as(Raft::JoinResponse)
+      {answer.result, answer.detail}.should eq({Raft::JoinResult::Refused, "nobody is not a member"})
+    end
+  end
+
+  it "refuses cluster commands from a node that isn't a member" do
+    with_raft_cluster(1) do |c|
+      leader = c.wait_for_leader
+      # Knows the password, but was removed or never joined
+      client = Raft::TCPTransport.new("secret", 41, "127.0.0.1:1", ->(_event : Raft::TransportEvent) { })
+      response = client.request_join(c.address(0), Raft::Action::Remove, 5.seconds, "1")
+      {response.result, response.detail}.should eq({Raft::JoinResult::Refused, "127.0.0.1:1 is not a member of the cluster"})
+      leader.membership.should_not(be_nil).voters.should eq Set{1}
     ensure
       client.try &.close
     end
@@ -355,6 +476,25 @@ describe Raft::Node do
     wait_for(5.seconds) { node.serving? }
     node.membership.should eq Raft::Membership.new(Set{1}, {1 => addr})
   ensure
+    node.try &.close
+    server.try &.close
+    FileUtils.rm_rf(dir) if dir
+  end
+
+  it "authenticates peers over a link slower than a second when the election timeout allows it" do
+    server = TCPServer.new("127.0.0.1", 0)
+    addr = "127.0.0.1:#{server.local_address.port}"
+    dir = File.tempname("raft-node-spec")
+    Dir.mkdir_p dir
+    node = new_node(dir, 1, addr, election_timeout: 3.seconds, heartbeat: 500.milliseconds)
+    node.run(server, "secret")
+    proxy = delay_proxy(addr, 700.milliseconds) # a round trip of 1.4 s
+    client = Raft::TCPTransport.new("secret", 2, "client:1", ->(_e : Raft::TransportEvent) { },
+      connect_timeout: 3.seconds)
+    client.probe("127.0.0.1:#{proxy.local_address.port}").should eq 1
+  ensure
+    client.try &.close
+    proxy.try &.close
     node.try &.close
     server.try &.close
     FileUtils.rm_rf(dir) if dir
@@ -413,6 +553,26 @@ describe Raft::TCPTransport do
     peer.try &.close
   end
 
+  it "disconnects a peer that sends messages from another clustering id than it authenticated with" do
+    server = TCPServer.new("127.0.0.1", 0)
+    addr = "127.0.0.1:#{server.local_address.port}"
+    events = Channel(Raft::TransportEvent).new(16)
+    peer = Raft::TCPTransport.new("secret", 1, addr, ->(e : Raft::TransportEvent) { events.send e })
+    spawn peer.listen(server)
+    client = Raft::TCPTransport.new("secret", 2, "client:1", ->(_e : Raft::TransportEvent) { }).tap &.update_peers([addr])
+    events.receive.should eq Raft::Connected.new(2, "client:1")
+    client.send(addr, Raft::AppendResponse.new(3, 7, true, 9)) # as if from node 3
+    select
+    when event = events.receive
+      event.should eq Raft::Disconnected.new(2, "client:1")
+    when timeout(3.seconds)
+      fail "the peer kept the connection"
+    end
+  ensure
+    client.try &.close
+    peer.try &.close
+  end
+
   # Something at a peer's address that doesn't know the password, e.g. after
   # the peer went down, mustn't be taken for it
   it "refuses a peer that accepts it without knowing the password" do
@@ -421,8 +581,9 @@ describe Raft::TCPTransport do
     spawn do
       while socket = rogue.accept?
         socket.write Bytes.new(Raft::TCPTransport::NONCE_SIZE)
-        # MAGIC, nonce, id, address, MAC
+        # MAGIC, nonce, id, address, action, argument, MAC
         socket.read_fully(Bytes.new(Raft::TCPTransport::MAGIC.size + Raft::TCPTransport::NONCE_SIZE + 4))
+        socket.read_fully(Bytes.new(socket.read_bytes(Int32, Raft::Codec::Format) + 1))
         socket.read_fully(Bytes.new(socket.read_bytes(Int32, Raft::Codec::Format) + Raft::TCPTransport::MAC_SIZE))
         socket.write_byte 1u8 # Ok
         socket.write_bytes 99, Raft::Codec::Format

@@ -486,7 +486,7 @@ module LavinMQ
         # Closed, its followers were disconnected: they mustn't leave the ISR
         # for that, e.g. the target of a leadership handover
         raise_if_fenced
-        Log.info { "In-sync replicas: #{ids.to_a}" }
+        Log.info { "In-sync replicas: #{ids.join(", ", &.to_s(36))}" }
         begin
           @coordinator.update_isr(ids)
         rescue ex : Coordinator::StaleLeadership
