@@ -495,11 +495,34 @@ describe LavinMQ::Server do
   end
 
   describe "tcp_send_timeout" do
-    it "disconnects a consumer that doesn't read" do
+    it "disconnects a consumer that doesn't read, and logs the timeout as the reason" do
       LavinMQ::Config.instance.tcp_send_timeout = 1
       with_amqp_server do |s|
-        with_stuck_consumer(s, "tcp_send_timeout") do |client|
-          wait_for(10.seconds) { client.closed? }
+        Log.capture("lmq.amqp.client", :info) do |logs|
+          with_stuck_consumer(s, "tcp_send_timeout") do |client|
+            wait_for(10.seconds) { client.closed? }
+          end
+          logs.@entries.any? { |e| e.severity.info? && e.message.starts_with?("Timeout while sending") }.should be_true
+        end
+      end
+    end
+
+    it "doesn't disconnect a consumer that reads slowly" do
+      LavinMQ::Config.instance.tcp_send_timeout = 5
+      with_amqp_server do |s|
+        with_stuck_consumer(s, "tcp_send_timeout_slow_reader") do |client, io|
+          # far slower than a third of an autotuned send buffer per timeout,
+          # which is when the socket would report writable without
+          # TCP_NOTSENT_LOWAT
+          buf = Bytes.new(16 * 1024)
+          read = 0
+          deadline = Time.instant + 12.seconds
+          while Time.instant < deadline
+            read += io.read(buf)
+            sleep 100.milliseconds
+          end
+          read.should be > 0
+          client.closed?.should be_false
         end
       end
     end
