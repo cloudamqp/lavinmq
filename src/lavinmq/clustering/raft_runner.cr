@@ -151,8 +151,8 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     end
     begin
       stop_following(service)
-      prepare_leadership
-      start_serving(service, leadership_lost)
+      ensure_in_isr!
+      start_serving(service, leadership_lost, narrow_isr: true)
       SystemD.notify_status("Leading")
       wait_for_leadership_end(leadership_lost)
     rescue Coordinator::StaleLeadership
@@ -164,13 +164,11 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     end
   end
 
-  # Followers rejoin the ISR as they finish syncing with the new leader.
-  private def prepare_leadership : Nil
+  private def ensure_in_isr! : Nil
     if (isr = @node.committed_isr) && !isr.includes?(@id)
       Log.fatal { "Elected leader but not in the in-sync replica set (ISR: #{isr.to_a}), stepping down" }
       exit 3
     end
-    update_isr(Set{@id})
   end
 
   private def wait_for_leadership_end(leadership_lost : Channel(Nil)) : Raft::Transfer?
