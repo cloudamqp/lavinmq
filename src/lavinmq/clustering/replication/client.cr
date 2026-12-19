@@ -86,8 +86,8 @@ module LavinMQ
       # tracking ends. nil when we started seeing the file mid-content, so no
       # digest can cover the bytes already on disk (see #digest_for).
       @file_digests = Hash(String, Digest::SHA1?).new
-      # Buffered: #close may have stopped waiting when the follow loop ends
-      @follower_done = Channel(Nil).new(1)
+      # Closed when the follow loop ends: #close may have stopped waiting by then
+      @follower_done = Channel(Nil).new
       # Claimed by whichever of #follow and #close runs first, so #close only waits for a started follow loop
       @follow_claimed = Atomic(Bool).new(false)
       # Buffers acks (byte counts) and fsync requests (paths, "" for the whole
@@ -205,7 +205,7 @@ module LavinMQ
         end
       ensure
         trust(false)
-        @follower_done.send(nil)
+        @follower_done.close
       end
 
       MAX_HANDSHAKE_RETRY = 1.minute
@@ -913,7 +913,7 @@ module LavinMQ
         @socket.try &.close
         if follow_started
           select
-          when @follower_done.receive
+          when @follower_done.receive?
           when timeout(5.seconds)
             Log.warn { "Follower loop did not exit within timeout, forcing shutdown" }
           end
