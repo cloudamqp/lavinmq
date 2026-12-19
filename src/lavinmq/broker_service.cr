@@ -10,6 +10,7 @@ require "./http/control_socket"
 require "./client_listeners"
 require "./definitions"
 require "./runner"
+require "../stdlib/openssl_keylog"
 require "../stdlib/openssl_on_server_name"
 
 module LavinMQ
@@ -39,12 +40,14 @@ module LavinMQ
       @control_socket = HTTP::ControlSocket.new(@config.control_unix_path, @runner)
       @metrics_server = HTTP::MetricsServer.new(@runner) unless @config.metrics_http_port == -1
       if @config.tls_configured?
-        @amqp_tls_context = create_tls_context
-        @mqtt_tls_context = create_tls_context
-        @http_tls_context = create_tls_context
+        begin
+          @amqp_tls_context, @mqtt_tls_context, @http_tls_context = create_tls_contexts
+        rescue e : OpenSSL::Error
+          Log.error { "Failed to initiate the OpenSSL context: #{e.message}" }
+          exit 1
+        end
         warn_if_ktls_unavailable if @config.tls_ktls?
       end
-      setup_sni_callbacks
     end
 
     # Binds the ports before the runner knows this node's role, so followers
@@ -128,14 +131,16 @@ module LavinMQ
 
     # Permanently close the listeners and prevent any further startup.
     def close : Nil
-      @lock.synchronize do
+      contexts = @lock.synchronize do
         return if @closed
         @closed = true
         @client_listeners.close
         close_servers rescue nil
         @control_socket.close
         @metrics_server.try &.close rescue nil
+        {@amqp_tls_context, @mqtt_tls_context, @http_tls_context}
       end
+      contexts.each &.try &.close_keylog
     end
 
     # Propagate broker close failures. It may still be writing to disk.
@@ -174,13 +179,26 @@ module LavinMQ
       Log.error(exception: ex) { "Could not apply authentication changes on reload, a restart is required: #{ex.message}" }
     end
 
-    private def create_tls_context
+    private def create_tls_contexts
+      amqp = create_tls_context(:amqp, "AMQP")
+      mqtt = create_tls_context(:mqtt, "MQTT")
+      http = create_tls_context(:http, "HTTP")
+      {amqp, mqtt, http}
+    rescue ex
+      amqp.try &.close_keylog
+      mqtt.try &.close_keylog
+      http.try &.close_keylog
+      raise ex
+    end
+
+    private def create_tls_context(protocol : Symbol, label : String) : OpenSSL::SSL::Context::Server
       ctx = OpenSSL::SSL::Context::Server.new
       configure_tls_context(ctx)
+      setup_sni_callback(ctx, protocol, label)
       ctx
-    rescue e : OpenSSL::Error
-      Log.error { "Failed to initiate the OpenSSL context: #{e.message}" }
-      exit 1
+    rescue ex
+      ctx.try &.close_keylog
+      raise ex
     end
 
     private def warn_if_ktls_unavailable
@@ -200,10 +218,18 @@ module LavinMQ
         Log.warn { "Disabling TLS requires a restart to take effect" }
         return
       end
-      {@amqp_tls_context, @mqtt_tls_context, @http_tls_context}.each do |ctx|
-        next if ctx.nil?
-        configure_tls_context(ctx)
+      return unless @amqp_tls_context
+      # Build new contexts rather than changing the ones in use, as handshakes
+      # on the Forward thread read them meanwhile
+      amqp, mqtt, http = create_tls_contexts
+      to_close = @lock.synchronize do
+        next {amqp, mqtt, http} if @closed
+        prev = {@amqp_tls_context, @mqtt_tls_context, @http_tls_context}
+        @amqp_tls_context, @mqtt_tls_context, @http_tls_context = amqp, mqtt, http
+        @client_listeners.reload_tls(amqp, mqtt, http)
+        prev
       end
+      to_close.each &.try &.close_keylog
     rescue e : OpenSSL::Error
       Log.error { "Failed to reload the OpenSSL context, keeping previous configuration: #{e.message}" }
     end
@@ -239,30 +265,21 @@ module LavinMQ
           ctx.add_options(OpenSSL::SSL::Options::ENABLE_KTLS)
         {% end %}
       end
-      reload_ssl_keylog(ctx)
+      configure_ssl_keylog(ctx)
     end
 
-    private def reload_ssl_keylog(ctx)
+    private def configure_ssl_keylog(ctx)
       keylog_file = @config.tls_keylog_file
       keylog_file = ENV.fetch("SSLKEYLOGFILE", "") if keylog_file.empty?
-      if keylog_file.empty?
-        ctx.keylog_file = nil
-      else
+      unless keylog_file.empty?
         ctx.keylog_file = keylog_file
         Log.info { "SSL keylog enabled, writing to #{keylog_file}" }
       end
     end
 
-    private def setup_sni_callbacks
-      setup_sni_callbacks_for(@amqp_tls_context, :amqp, "AMQP")
-      setup_sni_callbacks_for(@mqtt_tls_context, :mqtt, "MQTT")
-      setup_sni_callbacks_for(@http_tls_context, :http, "HTTP")
-    end
-
     # SNI selects the certificate and mTLS settings. All hosts inherit the
     # listener's TLS version and cipher settings.
-    private def setup_sni_callbacks_for(ctx : OpenSSL::SSL::Context::Server?, protocol : Symbol, label : String) : Nil
-      return unless ctx
+    private def setup_sni_callback(ctx : OpenSSL::SSL::Context::Server, protocol : Symbol, label : String) : Nil
       ctx.on_server_name do |hostname|
         if sni_host = @config.sni_manager.get_host(hostname)
           Log.debug { "SNI (#{label}): Using certificate for hostname '#{hostname}'" }

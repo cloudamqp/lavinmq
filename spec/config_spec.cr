@@ -21,6 +21,12 @@ class LavinMQ::BrokerService
   setter server : LavinMQ::Server?
 end
 
+class OpenSSL::SSL::Context::Server
+  def self.spec_keylog_file(ctx : self) : File?
+    @@keylog_lock.synchronize { @@keylog_files[ctx.to_unsafe]? }
+  end
+end
+
 # Returns the path of a 0600 password file, delete it when done.
 private def clustering_password_file(secret = "secret") : String
   path = File.tempfile("clustering_password", &.print(secret)).path
@@ -1438,6 +1444,7 @@ describe LavinMQ::Launcher do
           tls_key = spec/resources/server_key.pem
           INI
         launcher.reload!
+        amqp_ctx = launcher.@service.@amqp_tls_context.not_nil!("AMQP TLS context not set")
         served_cn(amqp_ctx, "foobar.localhost").should eq "anders"
       end
     end
@@ -1462,6 +1469,7 @@ describe LavinMQ::Launcher do
           tls_key = spec/resources/foobar_localhost_key.pem
           INI
         launcher.reload!
+        amqp_ctx = launcher.@service.@amqp_tls_context.not_nil!("AMQP TLS context not set")
         served_cn(amqp_ctx, "foobar.localhost").should eq "foobar.localhost"
       end
     end
@@ -1483,7 +1491,12 @@ describe LavinMQ::Launcher do
           tls_prefer_server_ciphers = false
           INI
         launcher.reload!
-        amqp_ctx.options.includes?(OpenSSL::SSL::Options::CIPHER_SERVER_PREFERENCE).should be_false
+        reloaded = launcher.@service.@amqp_tls_context.not_nil!("AMQP TLS context not set")
+        reloaded.options.includes?(OpenSSL::SSL::Options::CIPHER_SERVER_PREFERENCE).should be_false
+        # Replaced, not changed, as handshakes on the Forward thread may be using it
+        amqp_ctx.options.includes?(OpenSSL::SSL::Options::CIPHER_SERVER_PREFERENCE).should be_true
+        listeners = launcher.@service.@client_listeners
+        listeners.@tls_contexts[LavinMQ::ClientListeners::Kind::AMQP].should be reloaded
       end
     end
 
@@ -1506,7 +1519,9 @@ describe LavinMQ::Launcher do
           tls_ciphersuites = TLS_AES_256_GCM_SHA384
           INI
         launcher.reload!
-        negotiated_cipher(amqp_ctx).should eq "TLS_AES_256_GCM_SHA384"
+        reloaded = launcher.@service.@amqp_tls_context.not_nil!("AMQP TLS context not set")
+        negotiated_cipher(reloaded).should eq "TLS_AES_256_GCM_SHA384"
+        negotiated_cipher(amqp_ctx).should eq "TLS_AES_128_GCM_SHA256"
       end
     end
 
@@ -1658,6 +1673,195 @@ describe LavinMQ::Launcher do
           logs.check(:warn, /Disabling TLS requires a restart/)
         end
       end
+    end
+
+    it "closes old listener and SNI keylog files on reload" do
+      keylog1 = File.tempname("reload-keylog-1", ".txt")
+      keylog2 = File.tempname("reload-keylog-2", ".txt")
+      sni_keylog1 = File.tempname("reload-sni-keylog-1", ".txt")
+      sni_keylog2 = File.tempname("reload-sni-keylog-2", ".txt")
+      with_launcher(<<-INI) do |launcher, config, config_file|
+        [main]
+        tls_cert = spec/resources/server_certificate.pem
+        tls_key = spec/resources/server_key.pem
+        tls_keylog_file = #{keylog1}
+
+        [sni:foobar.localhost]
+        tls_cert = spec/resources/foobar_localhost_certificate.pem
+        tls_key = spec/resources/foobar_localhost_key.pem
+        tls_keylog_file = #{sni_keylog1}
+        INI
+        old_amqp = launcher.@service.@amqp_tls_context.should_not be_nil
+        old_mqtt = launcher.@service.@mqtt_tls_context.should_not be_nil
+        old_http = launcher.@service.@http_tls_context.should_not be_nil
+        old_sni_host = config.sni_manager.get_host("foobar.localhost").should_not be_nil
+        old_sni_amqp = old_sni_host.amqp_tls_context
+        old_sni_mqtt = old_sni_host.mqtt_tls_context
+        old_sni_http = old_sni_host.http_tls_context
+
+        old_files = {old_amqp, old_mqtt, old_http, old_sni_amqp, old_sni_mqtt, old_sni_http}.map do |ctx|
+          OpenSSL::SSL::Context::Server.spec_keylog_file(ctx).should_not be_nil
+        end
+
+        served_cn(old_amqp, "other.example.com").should eq "anders"
+        served_cn(old_amqp, "foobar.localhost").should eq "foobar.localhost"
+        File.read(keylog1).should contain("CLIENT_HANDSHAKE_TRAFFIC_SECRET")
+        File.read(sni_keylog1).should contain("CLIENT_HANDSHAKE_TRAFFIC_SECRET")
+
+        File.write(config_file.path, <<-INI)
+          [main]
+          tls_cert = spec/resources/server_certificate.pem
+          tls_key = spec/resources/server_key.pem
+          tls_keylog_file = #{keylog2}
+
+          [sni:foobar.localhost]
+          tls_cert = spec/resources/foobar_localhost_certificate.pem
+          tls_key = spec/resources/foobar_localhost_key.pem
+          tls_keylog_file = #{sni_keylog2}
+          INI
+        launcher.reload!
+
+        old_files.each(&.closed?.should(be_true))
+        {old_amqp, old_mqtt, old_http, old_sni_amqp, old_sni_mqtt, old_sni_http}.each do |ctx|
+          OpenSSL::SSL::Context::Server.spec_keylog_file(ctx).should be_nil
+        end
+
+        # Handshake using an old context still succeeds after its keylog closed
+        served_cn(old_amqp, "other.example.com").should eq "anders"
+
+        new_amqp = launcher.@service.@amqp_tls_context.should_not be_nil
+        new_amqp.should_not be old_amqp
+        new_sni_host = config.sni_manager.get_host("foobar.localhost").should_not be_nil
+        new_files = {
+          new_amqp,
+          launcher.@service.@mqtt_tls_context.should_not(be_nil),
+          launcher.@service.@http_tls_context.should_not(be_nil),
+          new_sni_host.amqp_tls_context,
+          new_sni_host.mqtt_tls_context,
+          new_sni_host.http_tls_context,
+        }.map { |ctx| OpenSSL::SSL::Context::Server.spec_keylog_file(ctx).should_not be_nil }
+
+        served_cn(new_amqp, "other.example.com").should eq "anders"
+        served_cn(new_amqp, "foobar.localhost").should eq "foobar.localhost"
+        File.read(keylog2).should contain("CLIENT_HANDSHAKE_TRAFFIC_SECRET")
+        File.read(sni_keylog2).should contain("CLIENT_HANDSHAKE_TRAFFIC_SECRET")
+
+        # Disabling keylog on reload closes the files without leaving entries
+        File.write(config_file.path, <<-INI)
+          [main]
+          tls_cert = spec/resources/server_certificate.pem
+          tls_key = spec/resources/server_key.pem
+
+          [sni:foobar.localhost]
+          tls_cert = spec/resources/foobar_localhost_certificate.pem
+          tls_key = spec/resources/foobar_localhost_key.pem
+          INI
+        launcher.reload!
+
+        new_files.each(&.closed?.should(be_true))
+        launcher.@service.close
+      end
+    ensure
+      {keylog1, keylog2, sni_keylog1, sni_keylog2}.each { |p| p.try { |path| File.delete?(path) } }
+    end
+
+    it "reloads TLS contexts and keylog safely while forwarded handshakes run" do
+      keylog = File.tempname("reload-forward-keylog", ".txt")
+      leader = TCPServer.new("127.0.0.1", 0)
+      spawn do
+        while upstream = leader.accept?
+          spawn { upstream.close rescue nil }
+        end
+      end
+      amqp_port = free_port
+      amqps_port = free_port
+      ini_for = ->(cert : String, key : String) do
+        <<-INI
+          [main]
+          tls_cert = #{cert}
+          tls_key = #{key}
+          tls_keylog_file = #{keylog}
+
+          [amqp]
+          bind = 127.0.0.1
+          port = #{amqp_port}
+          tls_port = #{amqps_port}
+          unix_path =
+
+          [mqtt]
+          port = -1
+          tls_port = -1
+          unix_path =
+
+          [mgmt]
+          port = -1
+          tls_port = -1
+          unix_path =
+
+          [sni:foobar.localhost]
+          tls_cert = spec/resources/foobar_localhost_certificate.pem
+          tls_key = spec/resources/foobar_localhost_key.pem
+          tls_keylog_file = #{keylog}
+          INI
+      end
+      with_launcher(ini_for.call("spec/resources/server_certificate.pem", "spec/resources/server_key.pem")) do |launcher, config, config_file|
+        listeners = launcher.@service.@client_listeners
+        target = LavinMQ::Clustering::Replication::Client::Leader.new(
+          "127.0.0.1", 5679, {"amqp" => leader.local_address.port}
+        )
+        listeners.trust(target, true)
+        listeners.forward(target)
+        listeners.bind(
+          launcher.@service.@amqp_tls_context,
+          launcher.@service.@mqtt_tls_context,
+          launcher.@service.@http_tls_context
+        )
+
+        client_ctx = OpenSSL::SSL::Context::Client.new
+        client_ctx.verify_mode = OpenSSL::SSL::VerifyMode::NONE
+        clients_done = Channel(Exception?).new(1)
+        Fiber::ExecutionContext::Isolated.new("spec-tls-clients") do
+          30.times do |i|
+            hostname = i.even? ? "other.example.com" : "foobar.localhost"
+            ssl = OpenSSL::SSL::Socket::Client.new(
+              TCPSocket.new("127.0.0.1", amqps_port), client_ctx, sync_close: true, hostname: hostname
+            )
+            cn = ssl.peer_certificate.try(&.subject.to_a.to_h["CN"]?)
+            raise "Missing CN" unless cn
+            if hostname == "foobar.localhost"
+              raise "Unexpected SNI CN: #{cn}" unless cn == "foobar.localhost"
+            elsif cn != "anders" && cn != "foobar.localhost"
+              raise "Unexpected default CN: #{cn}"
+            end
+            ssl.close
+          end
+          clients_done.send nil
+        rescue ex
+          clients_done.send ex
+        end
+
+        certs = [
+          {"spec/resources/foobar_localhost_certificate.pem", "spec/resources/foobar_localhost_key.pem"},
+          {"spec/resources/server_certificate.pem", "spec/resources/server_key.pem"},
+        ]
+        20.times do |i|
+          cert, key = certs[i % 2]
+          File.write(config_file.path, ini_for.call(cert, key))
+          launcher.reload!
+          Fiber.yield
+        end
+
+        if ex = clients_done.receive
+          raise ex
+        end
+        File.read(keylog).should contain("CLIENT_HANDSHAKE_TRAFFIC_SECRET")
+      ensure
+        launcher.@service.close
+        config.sni_manager.close_keylogs
+      end
+    ensure
+      leader.try &.close
+      keylog.try { |p| File.delete?(p) }
     end
   end
 end
