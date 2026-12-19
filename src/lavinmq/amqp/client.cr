@@ -299,8 +299,9 @@ module LavinMQ
           s = @socket
           s.write_bytes frame, IO::ByteFormat::NetworkEndian
           s.flush
+          @last_sent_frame = RoughTime.instant
+          @unflushed_deliveries = false
         end
-        @last_sent_frame = RoughTime.instant
         @send_oct_count.add(8_u64 + frame.bytesize, :relaxed)
         @vhost.add_send_bytes(8_u64 + frame.bytesize)
         if frame.is_a?(AMQP::Frame::Connection::CloseOk)
@@ -330,6 +331,8 @@ module LavinMQ
       end
 
       @write_lock = Mutex.new(:checked)
+      # Deliveries written but not flushed yet, guarded by @write_lock
+      @unflushed_deliveries = false
 
       def deliver(frame, msg, flush = true)
         return false if closed?
@@ -378,7 +381,12 @@ module LavinMQ
             pos += length
           end
           socket.flush if flush && !websocket # Websockets need to send one frame per WS frame
-          @last_sent_frame = RoughTime.instant if flush || websocket
+          if flush || websocket
+            @last_sent_frame = RoughTime.instant
+            @unflushed_deliveries = false
+          else
+            @unflushed_deliveries = true
+          end
         end
         true
       rescue ex : IO::Error | OpenSSL::SSL::Error
@@ -1101,11 +1109,16 @@ module LavinMQ
         with_channel frame, &.basic_get(frame)
       end
 
+      # Consumers flush whenever their deliver loop waits, also when they
+      # haven't written anything. Only a flush of deliveries sends data, and
+      # stamping an empty flush would hold back the heartbeats to a client
+      # whose own heartbeats keep the read from timing out.
       def flush
         @write_lock.synchronize do
           @socket.flush
+          @last_sent_frame = RoughTime.instant if @unflushed_deliveries
+          @unflushed_deliveries = false
         end
-        @last_sent_frame = RoughTime.instant
       end
     end
   end
