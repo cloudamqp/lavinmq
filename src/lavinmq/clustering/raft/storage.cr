@@ -16,7 +16,6 @@ module LavinMQ::Clustering::Raft
 
     class CorruptError < Exception; end
 
-    getter dir : String
     getter path : String
     @directory : File?
 

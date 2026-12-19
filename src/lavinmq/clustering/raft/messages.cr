@@ -18,10 +18,6 @@ module LavinMQ::Clustering::Raft
       addresses.has_key?(id)
     end
 
-    def voter?(id : Int32) : Bool
-      voters.includes?(id)
-    end
-
     def learner?(id : Int32) : Bool
       addresses.has_key?(id) && !voters.includes?(id)
     end

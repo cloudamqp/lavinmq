@@ -12,7 +12,6 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   @releasing_lease = Atomic(Bool).new(false)
   # Set before an explicit step-down release so #watch_lease does not exit twice.
   @stepping_down = Atomic(Bool).new(false)
-  @announced_leader = Atomic(Bool).new(false)
   @election_won = BoolChannel.new(false)
   # Serialize monitor updates with promotion and shutdown.
   @follow_lock = Mutex.new
@@ -55,11 +54,11 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     return lease_watcher.wait unless wait_until_in_sync(lease)
     return lease_watcher.wait if @stopping.get || !win_election
 
+    @election_won.set(true) # retires the follower monitor
     stop_following(service)
     ensure_in_isr!
     return lease_watcher.wait if @stopping.get
 
-    @announced_leader.set(true)
     lead(service, leadership_lost)
     lease_watcher.wait
   rescue Etcd::LeaseAlreadyExists
@@ -94,7 +93,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
 
   private def lose_leadership(message : String) : NoReturn
     @replicator.get.try &.fence
-    run_hook(@config.clustering_on_leader_lost, "leader_lost")
+    run_leader_lost_hook
     @stepping_down.set(true)
     release_lease
     Log.fatal { message }
@@ -110,7 +109,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     return if @stepping_down.get || @releasing_lease.get
     leadership_lost.close
     @replicator.get.try &.fence
-    run_hook(@config.clustering_on_leader_lost, "leader_lost") if @announced_leader.swap(false)
+    run_leader_lost_hook
     Log.fatal { "Lease expired: #{ex.cause.try(&.message) || ex.message}" }
     exit 3
   end
@@ -122,13 +121,13 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     @releasing_lease.set(true)
     release_lease
     # Stopping loses leadership too
-    run_hook(@config.clustering_on_leader_lost, "leader_lost") if @announced_leader.swap(false)
+    run_leader_lost_hook
   end
 
-  private def release_lease : Nil
+  private def release_lease(while_doing = "stopping") : Nil
     @lease.swap(nil).try &.release
   rescue ex
-    Log.warn(exception: ex) { "Failed to release lease while stopping, it will expire on its own" }
+    Log.warn(exception: ex) { "Failed to release lease while #{while_doing}, it will expire on its own" }
   end
 
   # Releasing our lease can't interrupt a campaign waiting on another leader's
@@ -175,11 +174,11 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     end
   end
 
-  # Stop the monitor before holding connections to prevent renewed forwarding.
-  # Keep the client visible until its final file writes finish.
-  private def stop_following(service : BrokerService, retire_monitor = true) : Nil
+  # Set @election_won first to retire the monitor, unless it's the caller, so
+  # it can't forward held connections again. Keep the client visible until its
+  # final file writes finish.
+  private def stop_following(service : BrokerService) : Nil
     client = @follow_lock.synchronize do
-      @election_won.set(true) if retire_monitor
       service.hold
       @replication_client.get
     end || return
@@ -192,7 +191,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
       return if @election_won.value || @stopping.get
       if client = @replication_client.get
         next if client.follows?(uri) # etcd may repeat the leader on reconnect
-        stop_following(service, retire_monitor: false)
+        stop_following(service)
       end
       if uri.nil? # no leader yet
         Log.warn { "No leader available" }
@@ -227,7 +226,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     client = @follow_lock.synchronize do
       next if @election_won.value || @stopping.get
       # Creating the client takes over checksums.sha1 in the data directory.
-      spawn_replication_client(service, uri, leader, secret)
+      spawn_replication_client(service, leader, secret)
     end
     return false unless client
     SystemD.notify_ready
@@ -242,11 +241,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     Log.fatal { "Won the leader election but is not in the in-sync replica set (ISR: #{isr.to_a}), stepping down" }
     # Release the election key immediately so an in-sync node can win.
     @stepping_down.set(true)
-    begin
-      @lease.get.try &.release
-    rescue ex
-      Log.warn(exception: ex) { "Failed to release lease while stepping down, it will expire on its own" }
-    end
+    release_lease("stepping down")
     exit 3
   end
 

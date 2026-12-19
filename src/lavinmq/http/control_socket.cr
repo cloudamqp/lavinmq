@@ -131,9 +131,7 @@ module LavinMQ
           return false
         end
         if error
-          context.response.status_code = 409
-          context.response.content_type = "application/json"
-          {error: "conflict", reason: error}.to_json(context.response)
+          error(context, 409, "conflict", error)
         else
           context.response.status_code = 204
         end

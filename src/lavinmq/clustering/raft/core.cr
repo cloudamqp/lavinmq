@@ -230,10 +230,6 @@ module LavinMQ::Clustering::Raft
       @progress[id]?.try(&.match_index) || 0i64
     end
 
-    def voter?(id : Int32) : Bool
-      @voters.includes?(id)
-    end
-
     # Time since last leader contact, even after forgetting the leader.
     def leader_heard_ago(now : Time::Instant) : Time::Span?
       return if @role.leader?

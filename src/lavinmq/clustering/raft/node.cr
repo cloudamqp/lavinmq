@@ -119,7 +119,6 @@ module LavinMQ::Clustering::Raft
     # The Core#version last published, nil before the first flush
     @published_version : UInt64? = nil
     @election_timeout : Time::Span
-    @heartbeat_interval : Time::Span
     @id : Int32
 
     # Isolate Raft from busy broker threads so heartbeats meet election
@@ -135,9 +134,9 @@ module LavinMQ::Clustering::Raft
     # Load *state* from *storage*. Raft uses *address* and followers use *uri*
     # for replication.
     def initialize(@storage : Storage, *, state : HardState, @address : String, uri : String,
-                   @election_timeout : Time::Span, @heartbeat_interval : Time::Span)
+                   @election_timeout : Time::Span, heartbeat_interval : Time::Span)
       @id = state.node_id
-      @core = Core.new(@id, @address, uri, @election_timeout, @heartbeat_interval,
+      @core = Core.new(@id, @address, uri, @election_timeout, heartbeat_interval,
         Time.instant, state)
       @role = NoLeader.new(@core.term)
       @committed_membership = @core.committed_membership

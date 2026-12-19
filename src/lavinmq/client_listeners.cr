@@ -111,7 +111,7 @@ module LavinMQ
         return if @closed
         @route = {amqp, mqtt, http}
         @accepting.set(true)
-        @forwarded.dup.tap { @forwarded.clear }
+        take_forwarded
       end
       close_forwarded(forwarded)
       @listeners.each do |l|
@@ -154,7 +154,7 @@ module LavinMQ
         @closed = true
         @route = nil
         @accepting.set(true)
-        @forwarded.dup.tap { @forwarded.clear }
+        take_forwarded
       end
       close_forwarded(forwarded)
       @listeners.each { |l| l.server.close rescue nil }
@@ -170,10 +170,16 @@ module LavinMQ
         @accepting.set(routable?)
         next if to.nil? || to == @forwarded_to
         @forwarded_to = to
-        stale = @forwarded.dup
-        @forwarded.clear
+        stale = take_forwarded
       end
       stale.try { |s| close_forwarded(s) }
+    end
+
+    # Called with @lock held
+    private def take_forwarded : Hash(IO, IO?)
+      forwarded = @forwarded
+      @forwarded = Hash(IO, IO?).new
+      forwarded
     end
 
     # Closing the connection to the leader too wakes a write blocked on a
@@ -298,10 +304,7 @@ module LavinMQ
     private def terminate_tls(l : Listener, client : Socket) : IO
       tls = l.tls
       return client if tls.nil? || l.tls_passthrough
-      # A client that never completes the handshake mustn't hold the fiber
-      client.read_timeout = ProxyProtocol::HANDSHAKE_TIMEOUT
-      ssl = OpenSSL::SSL::Socket::Server.new(client, tls, sync_close: true)
-      client.read_timeout = nil
+      ssl = AcceptLoop.tls_handshake(client, tls)
       # IO.copy flushes nothing, and has its own buffer
       ssl.sync = true
       ssl.read_buffering = false
