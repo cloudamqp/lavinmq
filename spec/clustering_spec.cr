@@ -75,6 +75,34 @@ private class TrustReportingClient < LavinMQ::Clustering::Replication::Client
   end
 end
 
+private class SpecExit < Exception; end
+
+# Can fail its first pass, and block a pass, like a connect that close
+# can't interrupt. Records exits instead of exiting.
+private class StallingClient < LavinMQ::Clustering::Replication::Client
+  getter passes = Atomic(Int32).new(0)
+  property fail_first : Exception? = nil
+  getter stalled = Channel(Nil).new(1)
+  property stall : Channel(Nil)? = nil
+  getter exit_codes = Channel(Int32).new(1)
+
+  def exit(code : Int32) : NoReturn
+    @exit_codes.send code
+    raise SpecExit.new
+  end
+
+  private def hash_local_files : Nil
+    if passes.add(1) == 0 && (ex = fail_first)
+      raise ex
+    end
+    if stall = @stall
+      @stalled.send nil
+      stall.receive
+    end
+    super
+  end
+end
+
 describe LavinMQ::Clustering::Runner do
   describe ".advertised_uri" do
     it "advertises the client ports the node listens on" do
@@ -175,6 +203,67 @@ describe LavinMQ::Clustering::Replication::Client do
       client.follows?("127.0.0.1", 1).should be_true
     ensure
       client.try &.close
+    end
+  end
+
+  it "reconnects after a corrupt stream" do
+    with_datadir do |data_dir|
+      config = LavinMQ::Config.new
+      config.data_dir = data_dir
+      client = StallingClient.new(config, 1, "secret")
+      client.fail_first = Compress::LZ4::LZ4Error.new("corrupt (spec)")
+      spawn client.follow("tcp://127.0.0.1:1") # no leader there, keeps retrying
+      wait_for { client.passes.get > 1 }
+      select
+      when code = client.exit_codes.receive
+        fail "exited with #{code}"
+      else
+      end
+    ensure
+      client.try &.close
+    end
+  end
+
+  it "exits on an unexpected error" do
+    with_datadir do |data_dir|
+      config = LavinMQ::Config.new
+      config.data_dir = data_dir
+      client = StallingClient.new(config, 1, "secret")
+      client.fail_first = ArgumentError.new("a bug (spec)")
+      spawn do
+        client.follow("tcp://127.0.0.1:1")
+      rescue SpecExit
+      end
+      select
+      when code = client.exit_codes.receive
+        code.should eq 1
+      when timeout(3.seconds)
+        fail "kept following after an unexpected error"
+      end
+    ensure
+      client.try &.close
+    end
+  end
+
+  it "lets its follow loop end after close stopped waiting for it" do
+    with_datadir do |data_dir|
+      config = LavinMQ::Config.new
+      config.data_dir = data_dir
+      client = StallingClient.new(config, 1, "secret")
+      stall = client.stall = Channel(Nil).new
+      ended = Channel(Nil).new(1)
+      spawn do
+        client.follow("tcp://127.0.0.1:1")
+        ended.send nil
+      end
+      client.stalled.receive
+      client.close # gives up waiting for the follow loop after 5 s
+      stall.send nil
+      select
+      when ended.receive
+      when timeout(3.seconds)
+        fail "the follow loop never ended"
+      end
     end
   end
 end

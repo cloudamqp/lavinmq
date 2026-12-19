@@ -86,6 +86,7 @@ module LavinMQ
       # tracking ends. nil when we started seeing the file mid-content, so no
       # digest can cover the bytes already on disk (see #digest_for).
       @file_digests = Hash(String, Digest::SHA1?).new
+      # Closed when the follow loop ends: #close may have stopped waiting by then
       @follower_done = Channel(Nil).new
       # Claimed by whichever of #follow and #close runs first, so #close only waits for a started follow loop
       @follow_claimed = Atomic(Bool).new(false)
@@ -182,7 +183,7 @@ module LavinMQ
           handshake_retry = 1.second
           Log.info { "Streaming changes" }
           stream_changes(socket, lz4)
-        rescue ex : IO::Error | Error
+        rescue ex : IO::Error | Error | Compress::LZ4::LZ4Error
           trust(false)
           lz4.try &.close
           socket.try &.close
@@ -193,13 +194,19 @@ module LavinMQ
             break if closed_while_waiting?(handshake_retry)
             handshake_retry = Math.min(handshake_retry * 2, MAX_HANDSHAKE_RETRY)
           else
+            # A corrupt stream too: the reconnect syncs every file again
             Log.info { "Disconnected from server #{host}:#{port} (#{ex}), retrying..." }
             break if closed_while_waiting?(1.second)
           end
+        rescue ex
+          break if @closed # e.g. #close closed the ack channel
+          # A bug, and what it left behind is unknown: start over cleanly
+          Log.fatal(exception: ex) { "Unexpected error following #{host}:#{port}" }
+          exit 1
         end
       ensure
         trust(false)
-        @follower_done.send(nil)
+        @follower_done.close
       end
 
       MAX_HANDSHAKE_RETRY = 1.minute
@@ -907,7 +914,7 @@ module LavinMQ
         @socket.try &.close
         if follow_started
           select
-          when @follower_done.receive
+          when @follower_done.receive?
           when timeout(5.seconds)
             Log.warn { "Follower loop did not exit within timeout, forcing shutdown" }
           end
