@@ -165,6 +165,12 @@ class LavinMQCtl
     c
   end
 
+  private def require_control_socket(command : String) : Nil
+    if @options["host"]? || @options["uri"]? || @options["hostname"]?
+      abort "#{command} requires a local control socket"
+    end
+  end
+
   private def validate_connection_args(input_arg : String)
     invalid_args = Array(String).new
     invalid_args << "hostname" if @options["hostname"]?
@@ -738,7 +744,7 @@ class LavinMQCtl
   @[Opt("--use-existing-data", "Confirm this node holds the authoritative broker data", options: "use_existing_data", value: "true")]
   private def bootstrap_cluster
     abort @banner unless ARGV.empty?
-    abort "Bootstrap requires a local control socket" if @options["host"]? || @options["uri"]? || @options["hostname"]?
+    require_control_socket("Bootstrap")
     existing = @options.has_key?("use_existing_data")
     resp = http.post "/api/cluster/bootstrap?use_existing_data=#{existing}", @headers
     handle_response(resp, 204)
@@ -751,7 +757,7 @@ class LavinMQCtl
   private def join_cluster
     address = ARGV.shift?
     abort @banner unless address && ARGV.empty?
-    abort "Join requires a local control socket" if @options["host"]? || @options["uri"]? || @options["hostname"]?
+    require_control_socket("Join")
     timeout = @timeout || 60.seconds
     # The node gives up after the timeout, then answers
     @timeout = timeout + JOIN_ANSWER_MARGIN

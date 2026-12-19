@@ -102,14 +102,6 @@ private def with_leader_and_candidate(name : String, candidate_ttl = 10, &)
 end
 
 # Exit code of *runner* within *within*, or nil
-private def exit_code(runner : ExitRecordingRunner, within : Time::Span) : Int32?
-  select
-  when code = runner.exit_codes.receive
-    code
-  when timeout(within)
-  end
-end
-
 # Test-only seam: drive the SIGTERM shutdown path without raising the signal.
 class LavinMQ::Launcher
   def shutdown_for_spec
@@ -269,7 +261,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       begin
         replicator = await(served, "wasn't elected", 10.seconds).should_not be_nil
         LavinMQ::Etcd.new("localhost:12379").lease_revoke(runner.id)
-        exit_code(runner, within: 5.seconds).should eq 3
+        receive_within(runner.exit_codes, 5.seconds).should eq 3
         replicator.fenced?.should be_true
         wait_for { runner.leader_lost_hook_ran? }
       ensure
@@ -289,7 +281,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         await(served, "wasn't elected", 10.seconds).should_not be_nil
         runner.shutdown(service)
         wait_for { runner.leader_lost_hook_ran? }
-        exit_code(runner, within: 100.milliseconds).should be_nil
+        receive_within(runner.exit_codes, 100.milliseconds).should be_nil
       ensure
         runner.shutdown(service) rescue nil
       end
@@ -310,7 +302,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         replicator = await(served, "wasn't elected", 10.seconds).should_not be_nil
         coordinator.stale = true
         expect_raises(LavinMQ::Clustering::Coordinator::StaleLeadership) { replicator.flush_isr }
-        exit_code(runner, within: 5.seconds).should eq 3
+        receive_within(runner.exit_codes, 5.seconds).should eq 3
         wait_for { runner.leader_lost_hook_ran? }
       ensure
         runner.shutdown(service) rescue nil
@@ -394,7 +386,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         # Like a keepalive that hit "etcdserver: no leader" on 2.10.x: the
         # lease is gone while the node follows as if nothing happened
         etcd.lease_revoke(candidate.id)
-        exit_code(candidate, within: 5.seconds).should eq 3
+        receive_within(candidate.exit_codes, 5.seconds).should eq 3
       end
     end
 
@@ -402,10 +394,10 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       with_leader_and_candidate("lease-isr") do |leader, candidate, etcd|
         etcd.put("lavinmq/isr", leader.id.to_s(36))
         leader.shutdown(leader.service)
-        exit_code(candidate, within: 5.seconds).should eq 3
+        receive_within(candidate.exit_codes, 5.seconds).should eq 3
         # Stepping down releases the lease, which the lease watcher mustn't
         # take for a lost lease
-        exit_code(candidate, within: 1.second).should be_nil
+        receive_within(candidate.exit_codes, 1.second).should be_nil
         candidate.leader_lost_hook_ran?.should be_false
       end
     end
@@ -413,7 +405,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     it "does not exit when a follower is stopped" do
       with_leader_and_candidate("lease-stop") do |_leader, candidate, _etcd|
         candidate.shutdown(candidate.service)
-        exit_code(candidate, within: 1.second).should be_nil
+        receive_within(candidate.exit_codes, 1.second).should be_nil
         candidate.leader_lost_hook_ran?.should be_false
       end
     end
@@ -434,7 +426,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         begin
           replicator = await(started, "runner was not elected leader").should_not be_nil
           LavinMQ::Etcd.new("localhost:12379").lease_revoke(runner.id)
-          exit_code(runner, within: 5.seconds).should eq 3
+          receive_within(runner.exit_codes, 5.seconds).should eq 3
           replicator.fenced?.should be_true
           expect_raises(LavinMQ::Clustering::Coordinator::StaleLeadership) { replicator.wait_for_followers }
         ensure

@@ -321,6 +321,16 @@ def await(channel : Channel, message : String, within = 5.seconds, file = __FILE
   end
 end
 
+# The next value on *channel*, or nil if none arrives within *span*
+def receive_within(channel : Channel(T), span : Time::Span) : T? forall T
+  select
+  when value = channel.receive
+    value
+  when timeout(span)
+    nil
+  end
+end
+
 # Lowers the soft limit on open files to 0 until the block returns, so that
 # opening another file or socket fails with EMFILE, while open ones still work.
 # Unlike a limit at the lowest free descriptor, it holds when a descriptor is

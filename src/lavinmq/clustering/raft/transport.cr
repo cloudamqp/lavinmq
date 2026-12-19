@@ -129,7 +129,7 @@ module LavinMQ::Clustering::Raft
     end
 
     # Not named after the peer's address: reading it fails for a connection
-    # that was reset before it was accepted, and would stop the accept loop.
+    # that was reset before it was accepted.
     private def spawn_inbound(socket : TCPSocket) : Nil
       spawn(name: "raft inbound") { inbound(socket) }
     end

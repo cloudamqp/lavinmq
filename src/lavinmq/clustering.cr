@@ -25,14 +25,6 @@ module LavinMQ
     # or rolling back .raft_state could let the node vote twice in a term.
     NODE_LOCAL_FILES = {".lock", ".clustering_id", ".raft_state", ".raft_state.tmp"}
 
-    # Ignore backups, node-local files, sockets and entries that disappear
-    # during the scan.
-    def self.node_local?(data_dir : String, child : String) : Bool
-      return true if child == "backups" || child.in?(NODE_LOCAL_FILES)
-      type = File.info?(File.join(data_dir, child), follow_symlinks: false).try(&.type)
-      type.nil? || type.socket? || type.pipe?
-    end
-
     # What a broker writes at the top of its data dir, see .broker_data?
     BROKER_FILES = {"schema_version", "vhosts.json", "users.json"}
 

@@ -14,8 +14,6 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   @transfer_requests = Channel(Raft::Transfer).new(1)
   @transferring = Atomic(Bool).new(false)
   @forming = Atomic(Bool).new(false)
-  # Set when the leader_elected hook runs, so leader_lost only follows it
-  @announced_leader = Atomic(Bool).new(false)
 
   def initialize(config : Config)
     FileSystem.mkdir_p config.data_dir
@@ -73,7 +71,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   private def stop_coordination(service : BrokerService) : Nil
     hand_over_leadership
     # Stopping loses leadership too, and #lead leaves it to shutdown
-    run_hook(@config.clustering_on_leader_lost, "leader_lost") if @announced_leader.swap(false)
+    run_leader_lost_hook
     @stop_signal.close
     @node.close
   end
@@ -117,7 +115,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     end
     Log.info { "Leader: #{uri}" }
     # Raft clusters have no older nodes, so forbid downgrade to plaintext password
-    spawn_replication_client(service, uri, leader, password, downgrade_allowed: false)
+    spawn_replication_client(service, leader, password, downgrade_allowed: false)
     SystemD.notify_status("Following #{uri}")
   end
 
@@ -156,7 +154,6 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     begin
       stop_following(service)
       prepare_leadership
-      @announced_leader.set(true)
       start_serving(service, leadership_lost)
       SystemD.notify_status("Leading")
       wait_for_leadership_end(leadership_lost)
@@ -194,10 +191,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
 
   private def end_leadership(service : BrokerService, transfer : Raft::Transfer?) : Nil
     # Not if leadership was lost before this node was announced as leader
-    if @announced_leader.swap(false)
-      Log.warn { transfer ? "Stepping down, handing over leadership to #{transfer.address}" : "Lost leadership, continuing as a follower" }
-      run_hook(@config.clustering_on_leader_lost, "leader_lost")
-    end
+    run_leader_lost_hook(transfer ? "Stepping down, handing over leadership to #{transfer.address}" : "Lost leadership, continuing as a follower")
     @replicator.get.try &.fence unless transfer
     stop_serving(service, transfer.try(&.target))
   ensure
@@ -234,24 +228,16 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     return "A leadership transfer is already in progress" if @transferring.swap(true)
     begin
       plan = check_transfer(target)
-    rescue ex
-      @transferring.set(false)
-      raise ex
-    end
-    unless plan.is_a?(Raft::Transfer)
-      @transferring.set(false)
-      return plan
-    end
-    begin
+      return plan if plan.is_a?(String)
       yield plan
+      nil
     ensure
-      # Also if the block raised, e.g. as the HTTP client had disconnected.
-      # A queued transfer stays claimed until the role loop is done with it.
-      unless @node.term == plan.term && @transfer_requests.try_send?(plan)
-        @transferring.set(false)
-      end
+      # Queue it also if the block raised, e.g. as the HTTP client had
+      # disconnected. A queued transfer stays claimed until the role loop is
+      # done with it.
+      queued = plan.is_a?(Raft::Transfer) && @node.term == plan.term && @transfer_requests.try_send?(plan)
+      @transferring.set(false) unless queued
     end
-    nil
   end
 
   private def check_transfer(target : String?) : Raft::Transfer | String

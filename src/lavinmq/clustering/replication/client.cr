@@ -879,9 +879,10 @@ module LavinMQ
           case header
           when StartV2 then 2
           when Start   then 1
-          else              raise Error.new("Unsupported replication protocol: #{String.new(header).inspect}")
           end
-        raise Error.new("Unsupported replication protocol: #{String.new(header).inspect}") if version >= @protocol_version
+        unless version && version < @protocol_version
+          raise Error.new("Unsupported replication protocol: #{String.new(header).inspect}")
+        end
         # False in a cluster without older nodes, where an older "leader"
         # would be someone trying to get the password in clear text
         # It won't change by itself, so not an IO::Error: those are retried every second

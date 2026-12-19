@@ -157,15 +157,6 @@ end
 
 private alias RunnerDemotion = Tuple(LavinMQ::Clustering::RaftRunner, Bool)
 
-private def receive_within(channel : Channel(T), span : Time::Span) : T? forall T
-  select
-  when value = channel.receive
-    value
-  when timeout(span)
-    nil
-  end
-end
-
 private def should_not_have_exited(cluster) : Nil
   if exit = receive_within(cluster.exits, 0.seconds)
     fail "exited with #{exit[1]}"
