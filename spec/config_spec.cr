@@ -1483,7 +1483,12 @@ describe LavinMQ::Launcher do
           tls_prefer_server_ciphers = false
           INI
         launcher.reload!
-        amqp_ctx.options.includes?(OpenSSL::SSL::Options::CIPHER_SERVER_PREFERENCE).should be_false
+        reloaded = launcher.@service.@amqp_tls_context.not_nil!("AMQP TLS context not set")
+        reloaded.options.includes?(OpenSSL::SSL::Options::CIPHER_SERVER_PREFERENCE).should be_false
+        # Replaced, not changed, as handshakes on other threads may be using it
+        amqp_ctx.options.includes?(OpenSSL::SSL::Options::CIPHER_SERVER_PREFERENCE).should be_true
+        listeners = launcher.@service.@client_listeners
+        listeners.@tls_contexts[LavinMQ::ClientListeners::Kind::AMQP].should be reloaded
       end
     end
 
@@ -1506,6 +1511,7 @@ describe LavinMQ::Launcher do
           tls_ciphersuites = TLS_AES_256_GCM_SHA384
           INI
         launcher.reload!
+        amqp_ctx = launcher.@service.@amqp_tls_context.not_nil!("AMQP TLS context not set")
         negotiated_cipher(amqp_ctx).should eq "TLS_AES_256_GCM_SHA384"
       end
     end

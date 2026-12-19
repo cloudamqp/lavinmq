@@ -319,6 +319,51 @@ describe LavinMQ::ClientListeners do
     leader.try &.close
   end
 
+  it "spreads forwarded connections over threads, with each one's TLS session on one" do
+    config = listener_config
+    leader = TCPServer.new("127.0.0.1", 0)
+    listeners = forward_trusted(LavinMQ::ClientListeners.new(config), leader_at("127.0.0.1", {"amqp" => leader.local_address.port}))
+    listeners.bind(tls_context, nil, nil)
+    clients = [] of OpenSSL::SSL::Socket::Client
+    upstreams = [] of TCPSocket
+    contexts = Array.new(2) do
+      seen = forwarding_fibers
+      clients << OpenSSL::SSL::Socket::Client.new(TCPSocket.new("127.0.0.1", config.amqps_port), tls_client, sync_close: true)
+      upstreams << leader.accept
+      wait_for { forwarding_fibers.size == seen.size + 2 }
+      # Both directions use the TLS session, which two threads mustn't use at once
+      pair = (forwarding_fibers - seen).map(&.execution_context).uniq!
+      pair.size.should eq 1
+      pair.first.should be_a Fiber::ExecutionContext::Concurrent
+      pair.first
+    end
+    if LavinMQ::ClientListeners::FORWARD_CONTEXTS.size > 1
+      contexts.uniq.size.should eq 2
+    end
+  ensure
+    clients.try &.each { |c| c.close rescue nil }
+    upstreams.try &.each(&.close)
+    listeners.try &.close
+    leader.try &.close
+  end
+
+  it "terminates TLS with the contexts of the latest reload" do
+    config = listener_config
+    leader = TCPServer.new("127.0.0.1", 0)
+    listeners = forward_trusted(LavinMQ::ClientListeners.new(config), leader_at("127.0.0.1", {"amqp" => leader.local_address.port}))
+    listeners.bind(tls_context, nil, nil)
+    reloaded = OpenSSL::SSL::Context::Server.new
+    reloaded.certificate_chain = "spec/resources/foobar_localhost_certificate.pem"
+    reloaded.private_key = "spec/resources/foobar_localhost_key.pem"
+    listeners.reload_tls(reloaded, nil, nil)
+    client = OpenSSL::SSL::Socket::Client.new(TCPSocket.new("127.0.0.1", config.amqps_port), tls_client, sync_close: true)
+    client.peer_certificate.try(&.subject.to_a.to_h["CN"]?).should eq "foobar.localhost"
+  ensure
+    client.try &.close rescue nil
+    listeners.try &.close
+    leader.try &.close
+  end
+
   it "pauses a client while the leader doesn't read, and still closes it when forwarding to another leader" do
     config = listener_config
     config.amqps_port = -1
