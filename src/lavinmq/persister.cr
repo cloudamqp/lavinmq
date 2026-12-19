@@ -296,6 +296,9 @@ module LavinMQ
         replicator.delete_file(meta_path) if meta_path
         replicator.delete_file(file.path)
       end
+    ensure
+      # Even if replicating the delete raised, e.g. once leadership is lost:
+      # left mapped, the deleted segment keeps its disk blocks allocated
       File.delete?(meta_path) if meta_path
       # A delivery may still be reading from the mapping, see Envelope#lease
       file.close

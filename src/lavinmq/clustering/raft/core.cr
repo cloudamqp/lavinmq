@@ -46,6 +46,7 @@ module LavinMQ::Clustering::Raft
     NotInIsr
     NotCaughtUp
     AddressInUse
+    NoQuorum
     # The next leader may still commit the change.
     Lost
 
@@ -61,6 +62,7 @@ module LavinMQ::Clustering::Raft
       in NotInIsr      then "Not in the in-sync replica set yet"
       in NotCaughtUp   then "Not caught up with the leader's log yet"
       in AddressInUse  then "Another member has that address"
+      in NoQuorum      then "The voters left wouldn't have a quorum that answers the leader, bring the others back first"
       in Lost          then "Leadership was lost before the change was committed, check the cluster status"
       end
     end
@@ -339,6 +341,11 @@ module LavinMQ::Clustering::Raft
       in .remove?
         return MembershipError::IsLeader if id == @id
         return MembershipError::UnknownMember unless current.includes?(id)
+        # The voters left must commit the removal, and elect leaders after it
+        if voters.includes?(id)
+          left = voters.reject(id)
+          return MembershipError::NoQuorum if left.count { |v| v == @id || responsive?(v) } <= left.size // 2
+        end
         departing_address = address_of(id)
         voters.delete(id)
         addresses.delete(id)

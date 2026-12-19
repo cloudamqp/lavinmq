@@ -139,7 +139,7 @@ To remove a member by its address or node ID:
 lavinmqctl remove_cluster_member node2.example.com:5679
 ```
 
-Removing a member also removes it from the ISR and disconnects replication. Transfer leadership before removing the leader.
+Removing a member also removes it from the ISR and disconnects replication. Transfer leadership before removing the leader. A voter can't be removed while the voters left wouldn't have a majority that answers the leader, because the cluster then couldn't commit the removal or elect a leader; bring the other voters back first.
 
 ### Transferring leadership
 

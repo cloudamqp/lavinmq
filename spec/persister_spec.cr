@@ -722,6 +722,25 @@ describe LavinMQ::Persister, "segments the stores have emptied" do
     end
   end
 
+  it "unmaps an unlinked segment and deletes its meta file even if replicating the delete fails" do
+    with_datadir do |data_dir|
+      persister = LavinMQ::Persister.new(data_dir, StaleDeleteReplicator.new)
+      dir = File.join(data_dir, "q")
+      Dir.mkdir(dir)
+      segment = MFile.new(File.join(dir, "msgs.0000000001"), 4096)
+      segment.write(Bytes.new(8))
+      meta = File.join(dir, "meta.0000000001")
+      File.write(meta, "1")
+      persister.unlink_after_sync(segment, meta, nil)
+      persister.sync_marked
+      # Left mapped, the deleted segment would keep its disk blocks allocated
+      segment.closed?.should be_true
+      File.exists?(meta).should be_false
+    ensure
+      persister.try &.close
+    end
+  end
+
   it "has unlinked the handed over segments when #sync_marked returns" do
     with_datadir do |data_dir|
       persister = LavinMQ::Persister.new(data_dir)

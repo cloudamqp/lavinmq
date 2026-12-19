@@ -154,6 +154,63 @@ describe LavinMQ::Clustering::Replication::Server do
       server.try &.close
       FileUtils.rm_rf LavinMQ::Config.instance.data_dir
     end
+
+    it "closes a queue whose delete fails once replication is fenced" do
+      Dir.mkdir_p(LavinMQ::Config.instance.data_dir)
+      replicator = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, SpyCoordinator.new, 0)
+      broker = LavinMQ::Server.new(LavinMQ::Config.instance, replicator)
+      vhost = broker.vhosts["/"]
+      vhost.declare_queue("fenced_delete", true, false)
+      q = vhost.queue("fenced_delete")
+      replicator.fence
+      expect_raises(LavinMQ::Clustering::Coordinator::StaleLeadership) { vhost.delete_queue("fenced_delete") }
+      vhost.queue?("fenced_delete").should be_nil
+      # VHost#close can't reach it anymore. Left open, its expiry fibers would
+      # act on the files a follower then syncs to the same paths.
+      q.closed?.should be_true
+    ensure
+      broker.try &.close
+      replicator.try &.close
+      FileUtils.rm_rf LavinMQ::Config.instance.data_dir
+    end
+  end
+
+  describe "closing a fenced broker" do
+    it "closes every consumer of a channel whose close fails to delete an auto-delete queue" do
+      Dir.mkdir_p(LavinMQ::Config.instance.data_dir)
+      replicator = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, SpyCoordinator.new, 0)
+      broker = LavinMQ::Server.new(LavinMQ::Config.instance, replicator)
+      tcp_server = TCPServer.new("localhost", 0)
+      broker.amqp_server.bind_tcp(tcp_server)
+      spawn(name: "amqp listener") { broker.amqp_server.listen }
+      conn = AMQP::Client.new(port: tcp_server.local_address.port).connect
+      ch = conn.channel
+      ch.prefetch(1)
+      # Deleting this queue raises once the channel closes
+      ch.queue("fenced_auto_delete", durable: true, auto_delete: true).subscribe(no_ack: false) { }
+      # This consumer's deliver loop waits for prefetch capacity
+      q = ch.queue("fenced_prefetch", durable: true)
+      2.times { q.publish "m" }
+      q.subscribe(no_ack: false) { }
+      wait_for { broker.vhosts["/"].queue("fenced_prefetch").unacked_count == 1 }
+      replicator.fence
+      closing = true
+      closed = Channel(Nil).new(1)
+      spawn(name: "close fenced broker spec") do
+        broker.close
+        closed.send nil
+      end
+      select
+      when closed.receive
+      when timeout(10.seconds)
+        fail "closing the broker kept waiting for a consumer"
+      end
+    ensure
+      conn.try &.close rescue nil
+      broker.try &.close unless closing
+      replicator.try &.close
+      FileUtils.rm_rf LavinMQ::Config.instance.data_dir
+    end
   end
 
   describe "closing the broker" do
