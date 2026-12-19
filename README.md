@@ -220,7 +220,7 @@ Use [lavinmqperf](https://lavinmq.com/documentation/lavinmqperf) to benchmark yo
 
 LavinMQ can be fully clustered with multiple other LavinMQ nodes. One node is always the leader and the others stream all changes in real-time. Failover happens instantly when the leader is unavailable.
 
-[etcd](https://etcd.io/) is used for leader election and maintaining the In-Sync-Replica (ISR) set. LavinMQ then uses a custom replication protocol between the nodes. When a follower disconnects it will fall out of the ISR set, and will then not be eligible to be a new leader.
+Leader election and the In-Sync-Replica (ISR) set are handled either by the nodes themselves with a built-in Raft implementation (selected by setting `backend = builtin`, recommended for new clusters, no external coordination service needed) or by [etcd](https://etcd.io/) (kept for existing clusters). LavinMQ then uses a custom replication protocol between the nodes. When a follower disconnects it will fall out of the ISR set, and will then not be eligible to be a new leader.
 
 See [Setting up Clustering with LavinMQ](https://lavinmq.com/documentation/clustering) for more information on Clustering in LavinMQ.
 
@@ -233,15 +233,19 @@ Enable clustering with the following config:
 enabled = true
 bind = ::
 port = 5679
-advertised_uri = tcp://my-ip:5679
-etcd_endpoints = localhost:2379
+advertised_uri = tcp://node1:5679
+backend = builtin
+password_file = /etc/lavinmq/clustering_password # same secret on every node, chmod 600
 ```
 
 or start LavinMQ with:
 
 ```sh
-lavinmq --data-dir /var/lib/lavinmq --clustering --clustering-bind :: --clustering-advertised-uri=tcp://my-ip:5679
+lavinmq --data-dir /var/lib/lavinmq --clustering --clustering-bind :: --clustering-password-file=/etc/lavinmq/clustering_password \
+  --clustering-advertised-uri=tcp://node1:5679 --clustering-backend=builtin
 ```
+
+Run `lavinmqctl bootstrap_cluster` on exactly one new node. On each other node, run `lavinmqctl join_cluster node1` to join through the cluster port (default `5679`) using the shared clustering password. See [Forming a cluster](docs/clustering.md#forming-a-cluster) for the full procedure.
 
 ### Stream Queues
 

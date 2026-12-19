@@ -452,8 +452,8 @@ describe "SNI end-to-end" do
         ssl_client.close
       end
 
-      # A reload that removes tls_cert is refused by the launcher, which keeps
-      # serving, so SNI contexts built after it must still get the ciphers
+      # BrokerService keeps serving TLS until restart when a reload removes
+      # tls_cert. New SNI contexts must still apply the configured ciphers.
       File.write(config_file, config_content.sub("tls_cert = spec/resources/server_certificate.pem", "tls_cert ="))
       config.reload
       config.tls_configured?.should be_false

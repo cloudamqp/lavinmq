@@ -1,0 +1,90 @@
+require "../spec_helper"
+require "../../src/lavinmq/clustering/raft_runner"
+require "../../src/lavinmq/clustering/raft/transport"
+
+# A single node raft cluster behind the HTTP API
+private def with_cluster_api(&)
+  with_datadir do |dir|
+    port = free_port
+    config = LavinMQ::Config.new
+    config.data_dir = dir
+    config.clustering = true
+    config.clustering_bind = "127.0.0.1"
+    config.clustering_backend = LavinMQ::ClusteringBackend::Builtin
+    config.clustering_secret = "cluster-api-spec"
+    config.clustering_election_timeout = 300
+    config.clustering_heartbeat_interval = 50
+    config.clustering_port = port
+    config.clustering_advertised_uri = "tcp://127.0.0.1:#{config.clustering_port}"
+    config.metrics_http_port = -1
+    runner = LavinMQ::Clustering::RaftRunner.new(config)
+    serving = Channel(Nil).new
+    service = SpecService.new { serving.send nil }
+    runner.bind
+    spawn(name: "cluster api spec") { runner.run(service) }
+    runner.bootstrap_cluster(false).should be_nil
+    select
+    when serving.receive
+    when timeout(5.seconds)
+      fail "single node cluster didn't elect itself"
+    end
+    begin
+      with_amqp_server do |s|
+        h = LavinMQ::HTTP::Server.new(s, s.amqp_server, s.mqtt_server, runner)
+        addr = h.bind_tcp("127.0.0.1", 0)
+        spawn(name: "http listen") { h.listen }
+        Fiber.yield
+        yield HTTPSpecHelper.new(addr), "127.0.0.1:#{port}"
+        h.close
+      end
+    ensure
+      runner.shutdown(service)
+    end
+  end
+end
+
+describe LavinMQ::HTTP::ClusterController do
+  it "returns 404 without clustering" do
+    with_http_server do |http, _|
+      http.get("/api/cluster").status_code.should eq 404
+      http.delete("/api/cluster/members/a:1").status_code.should eq 404
+      http.post("/api/cluster/transfer-leadership", body: "{}").status_code.should eq 404
+    end
+  end
+
+  it "reports the leader and the members" do
+    with_cluster_api do |http, addr|
+      response = http.get("/api/cluster")
+      response.status_code.should eq 200
+      body = JSON.parse(response.body)
+      body["leader"].as_s.should eq addr
+      members = body["members"].as_a
+      members.size.should eq 1
+      members[0]["address"].as_s.should eq addr
+      members[0]["node_id"].as_s.should_not be_empty
+      members[0]["role"].as_s.should eq "voter"
+      members[0]["leader"].as_bool.should be_true
+      members[0]["caught_up"].as_bool.should be_true
+      members[0]["connected"].as_bool.should be_true
+    end
+  end
+
+  it "refuses removing the leader with 409 and unknown members with 404" do
+    with_cluster_api do |http, addr|
+      http.delete("/api/cluster/members/25").status_code.should eq 404
+      http.delete("/api/cluster/members/#{URI.encode_www_form(addr)}").status_code.should eq 409
+    end
+  end
+
+  it "finds a member by its host name alone when it has the default port" do
+    membership = LavinMQ::Clustering::Raft::Membership.new(Set{1}, {1 => "node1:5679", 4 => "node4:5679", 5 => "[::1]:5679"})
+    status = LavinMQ::Clustering::Raft::Status.new(1, "node1:5679", LavinMQ::Clustering::Raft::Role::Leader, 1_i64, 1, membership,
+      Hash(Int32, Int64).new, 0_i64, nil)
+    status.resolve("node4").should eq 4
+    status.resolve("node4:5679").should eq 4
+    status.resolve("4").should eq 4
+    status.resolve("[::1]").should eq 5
+    status.resolve("node4:5681").should be_nil
+    status.resolve("node9").should be_nil
+  end
+end

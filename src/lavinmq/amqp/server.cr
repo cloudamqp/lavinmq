@@ -16,7 +16,7 @@ module LavinMQ
       end
 
       def url
-        addr = @listeners
+        addr = @listeners_lock.synchronize { @listeners.dup }
           .select(TCPServer)
           .first
           .local_address

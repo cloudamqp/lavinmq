@@ -9,6 +9,8 @@ LavinMQ exposes metrics in Prometheus format on a dedicated HTTP endpoint at `ht
 | `metrics_http_bind` | `[main]` | `127.0.0.1` | Bind address for the metrics endpoint |
 | `metrics_http_port` | `[main]` | `15692` | Port for the metrics endpoint |
 
+Runtime and clustering metrics are available once the node locks its data directory, even without a leader. The leader adds broker metrics when it starts serving clients.
+
 Metrics are prefixed with `lavinmq_`. Both `/metrics` and `/metrics/detailed` accept a `prefix` query parameter (defaults to `lavinmq`) and a `vhost` parameter (repeatable) to filter by vhost.
 
 ### `/metrics`
@@ -19,7 +21,7 @@ Aggregate broker, queue, runtime, and clustering metrics.
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `identity_info` | gauge | Server version and hostname as labels |
+| `identity_info` | gauge | Server version, hostname and clustering backend (`etcd`, `builtin` or `none`) as labels |
 | `connections_opened_total` | counter | Total number of connections opened |
 | `connections_closed_total` | counter | Total number of connections closed or terminated |
 | `channels_opened_total` | counter | Total number of channels opened |
@@ -95,6 +97,17 @@ A joining follower first copies files in bulk and starts streaming once it is
 caught up. That phase is reported per follower by `GET /api/nodes`, where
 `uncompressed_bytes` and `compressed_bytes` cover every byte written to the
 follower, bulk transfer included.
+
+#### Clustering
+
+Every node with `backend = builtin` reports election metrics, even without a leader.
+
+| Metric | Type | Description |
+|--------|------|-------------|
+| `clustering_is_leader` | gauge | 1 if this node is the leader |
+| `clustering_term` | gauge | Current election term |
+| `clustering_isr_size` | gauge | Nodes in the committed in-sync replica set |
+| `clustering_peer_connected` | gauge | 1 if this node is connected to the cluster member `peer` (its clustering id) |
 
 #### Socket buffer pool
 

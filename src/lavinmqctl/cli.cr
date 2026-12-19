@@ -15,6 +15,8 @@ class LavinMQCtl
   @headers = HTTP::Headers{"Content-Type" => "application/json"}
   @parser = OptionParser.new
   @http : HTTP::Client?
+  # From --timeout, nil waits for an answer as long as it takes
+  @timeout : Time::Span?
   @io : IO
   @err_io : IO
 
@@ -23,7 +25,7 @@ class LavinMQCtl
 
   SECTIONS = {"User Management", "Virtual Hosts", "Queues", "Exchanges",
               "Policies", "Connections", "Definitions", "Shovels",
-              "Federation", "Server"}
+              "Federation", "Cluster", "Server"}
 
   def initialize(@io : IO = STDOUT, @err_io : IO = STDERR, @input : IO = STDIN)
     self.banner = "Usage: #{PROGRAM_NAME} [arguments] entity"
@@ -108,6 +110,8 @@ class LavinMQCtl
     end
   rescue ex : OptionParser::MissingOption
     abort ex
+  rescue IO::TimeoutError
+    abort "LavinMQ didn't answer within #{@timeout.try &.total_seconds.to_i}s"
   rescue ex : IO::Error
     abort ex
   ensure
@@ -136,6 +140,7 @@ class LavinMQCtl
           abort "Please run lavinmqctl as root or as the same user as LavinMQ."
         end
         socket = UNIXSocket.new(path)
+        socket.read_timeout = socket.write_timeout = @timeout
         HTTP::Client.new(socket)
       rescue ex : Socket::ConnectError
         abort "Can't connect to LavinMQ: #{ex.message}"
@@ -151,6 +156,9 @@ class LavinMQCtl
 
   private def client_from_uri(uri : URI)
     c = HTTP::Client.new(uri)
+    if timeout = @timeout
+      c.connect_timeout = c.read_timeout = c.write_timeout = timeout
+    end
     uri.user = @options["user"] if @options["user"]?
     uri.password = @options["password"] if @options["password"]?
     c.basic_auth(uri.user, uri.password) if uri.user
@@ -197,6 +205,11 @@ class LavinMQCtl
     end
     @parser.on("--control-unix-path=PATH", "Path to the LavinMQ control socket (default: #{LavinMQ::HTTP::DEFAULT_CONTROL_UNIX_PATH})") do |v|
       @options["control_unix_path"] = v
+    end
+    @parser.on("-t seconds", "--timeout=seconds", "Give up when LavinMQ hasn't answered after this many seconds (default: no limit)") do |v|
+      timeout = v.to_i?
+      abort "Expected a positive timeout" unless timeout && timeout > 0
+      @timeout = timeout.seconds
     end
     @parser.on("-n node", "--node=node", "Specify node") do |v|
       # Only used by tests in cloudamqp/rabbitmq-java-client
@@ -667,19 +680,49 @@ class LavinMQCtl
     output(status_obj)
   end
 
-  @[Cmd("Display cluster status", "", section: "Server")]
+  @[Cmd("Display cluster status", "", section: "Cluster")]
   private def cluster_status
+    # Fall back to the follower list only for 400 (unsupported backend) or 404
+    # (clustering disabled or endpoint unavailable).
+    resp = http.get "/api/cluster", @headers
+    unless resp.status_code.in?(400, 404)
+      handle_response(resp, 200)
+      return raft_cluster_status(JSON.parse(resp.body))
+    end
     resp = http.get "/api/nodes"
     handle_response(resp, 200)
     body = JSON.parse(resp.body)
     if followers = body[0].dig("followers").as_a
+      described = followers.join(", ") { |f| "#{f["id"]?} (#{f["remote_address"]?}, #{f["lag_in_bytes"]?} bytes behind)" }
       cluster_status_obj = {
         this_node: body.dig(0, "name"),
         version:   body.dig(0, "applications", 0, "version"),
-        followers: followers,
+        followers: @options["format"]? == "json" ? followers : described,
       }
       output cluster_status_obj
     end
+  end
+
+  private def raft_cluster_status(status : JSON::Any) : Nil
+    if @options["format"]? == "json"
+      output status
+      return
+    end
+    unless quiet?
+      heard = status["leader_heard_ago_ms"]?.try(&.as_i64?).try { |ms| ", last heard from #{(ms / 1000).round(1)}s ago" }
+      @io.puts "Leader: #{status["leader"].as_s? || "none"} (term #{status["term"]}#{heard})"
+      if status["local"]?.try(&.as_bool?)
+        # Answered by this node over the control socket, not by the leader
+        @io.puts "This node: #{status["node"]} (#{status["role"]}), its own view; only the leader knows how far members have caught up"
+      end
+      @io.puts "In-sync replicas: #{status["isr"].as_a.join(", ")}"
+    end
+    members = status["members"].as_a.map do |m|
+      {address: m["address"].to_s, node_id: m["node_id"].to_s, role: m["role"].to_s, in_isr: m["in_isr"].to_s,
+       match_index: m["match_index"].to_s, caught_up: m["caught_up"].to_s, leader: m["leader"].to_s,
+       connected: m["connected"]?.to_s}
+    end
+    output members
   end
 
   @[Cmd("Trigger a garbage collection cycle and print GC stats", "", section: "Server")]
@@ -689,6 +732,49 @@ class LavinMQCtl
     resp = http.get "/api/nodes/gc_stats"
     handle_response(resp, 200)
     output JSON.parse(resp.body).as_h
+  end
+
+  @[Cmd("Create a single-voter cluster on this pending node via its local control socket", "[--use-existing-data]", section: "Cluster")]
+  @[Opt("--use-existing-data", "Confirm this node holds the authoritative broker data", options: "use_existing_data", value: "true")]
+  private def bootstrap_cluster
+    abort @banner unless ARGV.empty?
+    abort "Bootstrap requires a local control socket" if @options["host"]? || @options["uri"]? || @options["hostname"]?
+    existing = @options.has_key?("use_existing_data")
+    resp = http.post "/api/cluster/bootstrap?use_existing_data=#{existing}", @headers
+    handle_response(resp, 204)
+  end
+
+  # How long after its --timeout the node may take to answer a join
+  JOIN_ANSWER_MARGIN = 10.seconds
+
+  @[Cmd("Join a cluster through a member at its cluster address, waiting --timeout seconds (60) for synchronization", "<address> [--timeout=seconds]", section: "Cluster")]
+  private def join_cluster
+    address = ARGV.shift?
+    abort @banner unless address && ARGV.empty?
+    abort "Join requires a local control socket" if @options["host"]? || @options["uri"]? || @options["hostname"]?
+    timeout = @timeout || 60.seconds
+    # The node gives up after the timeout, then answers
+    @timeout = timeout + JOIN_ANSWER_MARGIN
+    params = URI::Params.encode({"address" => address, "timeout" => timeout.total_seconds.to_i.to_s})
+    handle_response(http.post("/api/cluster/join?#{params}", @headers), 204)
+  end
+
+  @[Cmd("Remove a node from the cluster", "<address|node_id>", section: "Cluster")]
+  private def remove_cluster_member
+    member = ARGV.shift?
+    abort @banner unless member
+    resp = http.delete "/api/cluster/members/#{URI.encode_www_form(member)}", @headers
+    handle_response(resp, 204)
+  end
+
+  @[Cmd("Hand over leadership to a node, the leader continues as a follower", "[--target=address|node_id]", section: "Cluster")]
+  @[Opt("--target=address|node_id", "Cluster address or clustering id of the node to hand over to, default any caught-up voter", options: "target")]
+  private def transfer_leadership
+    body = @options["target"]?.try { |t| {target: t}.to_json } || "{}"
+    resp = http.post "/api/cluster/transfer-leadership", @headers, body
+    handle_response(resp, 202)
+    target = JSON.parse(resp.body)["target"].as_s
+    @io.puts "Handing over leadership to #{target}" unless quiet?
   end
 
   @[Cmd("Stop the AMQP broker", "", section: "Server")]

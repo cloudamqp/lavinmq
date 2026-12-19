@@ -1,10 +1,49 @@
 require "./spec_helper"
-require "../src/lavinmq/clustering/client"
+require "../src/lavinmq/http/control_socket"
 
-class LavinMQ::Clustering::Client
-  def local_leader_host_for_spec?(host : String)
-    local_leader_host?(host)
+# Expose the local broker's HTTP API as BrokerService does while serving.
+private class StatusRunner < LavinMQ::StandaloneRunner
+  def initialize(@status : String)
   end
+
+  def cluster_status : String?
+    @status
+  end
+end
+
+private alias Raft = LavinMQ::Clustering::Raft
+
+# Answers lavinmqctl's cluster commands as the leader does
+private class AnsweringNode < Raft::Node
+  getter asked = Array({Raft::Action, String}).new
+  property answer : Raft::JoinResponse | String = Raft::JoinResponse.new(:done)
+
+  def ask_leader(action : Raft::Action, target : String, timeout : Time::Span) : Raft::JoinResponse | String
+    @asked << {action, target}
+    @answer
+  end
+end
+
+# A follower of a builtin cluster
+private class FollowerRunner < LavinMQ::StandaloneRunner
+  include LavinMQ::Clustering::ClusterAdmin
+  getter node : Raft::Node
+
+  def initialize(@node : Raft::Node)
+  end
+
+  def transfer_leadership(target : String?, & : Raft::Transfer ->) : String?
+    "This node is not the leader"
+  end
+end
+
+private def with_control_api(http_server, path, &)
+  socket = LavinMQ::HTTP::ControlSocket.new(path)
+  socket.bind!
+  socket.api = http_server.handler
+  yield
+ensure
+  socket.try &.close
 end
 
 describe "control socket" do
@@ -18,19 +57,30 @@ describe "control socket" do
     config.control_unix_path = socket_path
     begin
       with_amqp_server do |s|
-        h = s.http_server
-        h.bind_internal_unix
-        spawn(name: "control socket listen") { h.listen }
-        Fiber.yield
-        client = HTTP::Client.new(UNIXSocket.new(socket_path))
-        response = client.get("/api/whoami")
-        response.status_code.should eq 200
-        response.body.should contain "__direct"
+        with_control_api(s.http_server, socket_path) do
+          client = HTTP::Client.new(UNIXSocket.new(socket_path))
+          response = client.get("/api/whoami")
+          response.status_code.should eq 200
+          response.body.should contain "__direct"
+          client.close
+        end
       end
     ensure
       config.control_unix_path = original_path
       File.delete?(socket_path)
     end
+  end
+
+  it "lets only the owner and its group connect" do
+    path = File.tempname("lavinmqctl-spec", ".sock")
+    socket = LavinMQ::HTTP::ControlSocket.new(path)
+    socket.bind.should be_true
+    File.info(path).permissions.value.should eq 0o660
+    socket.close
+    File.exists?(path).should be_false
+  ensure
+    socket.try &.close
+    File.delete?(path) if path
   end
 
   it "uses the socket bound at startup even after the config is reloaded" do
@@ -41,15 +91,15 @@ describe "control socket" do
     begin
       with_amqp_server do |s|
         h = s.http_server # captures socket_path
-        h.bind_internal_unix
-        spawn(name: "control socket listen") { h.listen }
-        Fiber.yield
-        # Simulate a SIGHUP reload that changes the configured path
-        config.control_unix_path = File.tempname("lavinmqctl-reloaded", ".sock")
-        client = HTTP::Client.new(UNIXSocket.new(socket_path))
-        response = client.get("/api/whoami")
-        response.status_code.should eq 200
-        response.body.should contain "__direct"
+        with_control_api(h, socket_path) do
+          # Simulate a SIGHUP reload that changes the configured path
+          config.control_unix_path = File.tempname("lavinmqctl-reloaded", ".sock")
+          client = HTTP::Client.new(UNIXSocket.new(socket_path))
+          response = client.get("/api/whoami")
+          response.status_code.should eq 200
+          response.body.should contain "__direct"
+          client.close
+        end
       end
     ensure
       config.control_unix_path = original_path
@@ -57,44 +107,10 @@ describe "control socket" do
     end
   end
 
-  it "removes the control socket it bound when closed" do
-    config = LavinMQ::Config.instance
-    original_path = config.control_unix_path
-    socket_path = File.tempname("lavinmqctl-spec", ".sock")
-    config.control_unix_path = socket_path
-    begin
-      with_amqp_server do |s|
-        s.http_server.bind_internal_unix
-        File.exists?(socket_path).should be_true
-        # Simulate a SIGHUP reload that changes the configured path
-        config.control_unix_path = File.tempname("lavinmqctl-reloaded", ".sock")
-      end
-      File.exists?(socket_path).should be_false
-    ensure
-      config.control_unix_path = original_path
-      File.delete?(socket_path)
-    end
-  end
-
-  it "leaves a control socket it didn't bind when closed" do
-    config = LavinMQ::Config.instance
-    original_path = config.control_unix_path
-    socket_path = File.tempname("lavinmqctl-spec", ".sock")
-    serving = UNIXServer.new(socket_path) # like another node's
-    config.control_unix_path = socket_path
-    begin
-      with_http_server { } # listens on TCP only
-      File.exists?(socket_path).should be_true
-    ensure
-      config.control_unix_path = original_path
-      serving.close
-    end
-  end
-
-  describe "prepare_control_socket" do
+  describe "ControlSocket.prepare" do
     it "does nothing if the path does not exist" do
       path = File.tempname("ctl", ".sock")
-      LavinMQ::HTTP::Server.prepare_control_socket(path)
+      LavinMQ::HTTP::ControlSocket.prepare(path)
       File.exists?(path).should be_false
     end
 
@@ -102,7 +118,7 @@ describe "control socket" do
       path = File.tempname("ctl", ".sock")
       File.touch(path)
       expect_raises(Exception, /not a socket/) do
-        LavinMQ::HTTP::Server.prepare_control_socket(path)
+        LavinMQ::HTTP::ControlSocket.prepare(path)
       end
       File.exists?(path).should be_true
     ensure
@@ -115,7 +131,7 @@ describe "control socket" do
       sock.bind(Socket::UNIXAddress.new(path))
       sock.close
       File.info(path, follow_symlinks: false).type.socket?.should be_true
-      LavinMQ::HTTP::Server.prepare_control_socket(path)
+      LavinMQ::HTTP::ControlSocket.prepare(path)
       File.exists?(path).should be_false
     ensure
       File.delete?(path) if path
@@ -125,7 +141,7 @@ describe "control socket" do
       path = File.tempname("ctl", ".sock")
       server = UNIXServer.new(path)
       expect_raises(LavinMQ::HTTP::ControlSocketInUseError, /already in use/) do
-        LavinMQ::HTTP::Server.prepare_control_socket(path)
+        LavinMQ::HTTP::ControlSocket.prepare(path)
       end
       File.exists?(path).should be_true
     ensure
@@ -134,79 +150,107 @@ describe "control socket" do
     end
   end
 
-  describe "follower_internal_socket_http_server" do
+  it "tells that the node is starting until it serves, and that it's a follower after" do
+    socket_path = File.tempname("lavinmqctl-spec", ".sock")
+    socket = LavinMQ::HTTP::ControlSocket.new(socket_path)
+    socket.bind!
+    get = -> do
+      client = HTTP::Client.new(UNIXSocket.new(socket_path))
+      response = client.get("/api/overview")
+      client.close
+      {response.status_code, response.body}
+    end
+    get.call.should eq({503, "This node is a follower and does not handle lavinmqctl commands. \n" \
+                             "Connect to the leader with the --uri option."})
+    socket.starting
+    get.call.should eq({503, "This node is starting and does not handle lavinmqctl commands yet, try again shortly."})
+    with_amqp_server do |s|
+      socket.api = s.http_server.handler
+      get.call[0].should eq 401 # the broker's API, which wants credentials here
+    end
+    socket.api = nil # stopped serving, e.g. lost leadership
+    get.call[1].should start_with "This node is a follower"
+  ensure
+    socket.try &.close
+  end
+
+  describe "ControlSocket#bind" do
     it "skips binding when another node serves the control socket" do
-      config = LavinMQ::Config.instance
-      original_path = config.control_unix_path
       socket_path = File.tempname("lavinmqctl-spec", ".sock")
-      config.control_unix_path = socket_path
       leader = UNIXServer.new(socket_path)
-      LavinMQ::HTTP::Server.follower_internal_socket_http_server.should be_nil
+      socket = LavinMQ::HTTP::ControlSocket.new(socket_path)
+      socket.bind.should be_false
+      expect_raises(LavinMQ::HTTP::ControlSocketInUseError) { socket.bind! }
+      socket.close
+      File.exists?(socket_path).should be_true # left to the node serving it
     ensure
       leader.try &.close
-      config.control_unix_path = original_path if config && original_path
       File.delete?(socket_path) if socket_path
     end
 
     it "skips binding instead of raising when the socket can not be prepared" do
-      config = LavinMQ::Config.instance
-      original_path = config.control_unix_path
       socket_path = File.tempname("lavinmqctl-spec", ".sock")
-      config.control_unix_path = socket_path
-      File.touch(socket_path) # not a socket: prepare_control_socket raises a plain Exception
-      LavinMQ::HTTP::Server.follower_internal_socket_http_server.should be_nil
+      File.touch(socket_path) # not a socket: ControlSocket.prepare raises
+      LavinMQ::HTTP::ControlSocket.new(socket_path).bind.should be_false
     ensure
-      config.control_unix_path = original_path if config && original_path
       File.delete?(socket_path) if socket_path
     end
 
-    it "binds when alone on the machine" do
-      config = LavinMQ::Config.instance
-      original_path = config.control_unix_path
+    it "answers GET /api/cluster with the given cluster status while there's no API" do
       socket_path = File.tempname("lavinmqctl-spec", ".sock")
-      config.control_unix_path = socket_path
-      server = LavinMQ::HTTP::Server.follower_internal_socket_http_server
-      server.should_not be_nil
-      UNIXSocket.open(socket_path) { }
+      runner = StatusRunner.new(%({"leader":null}))
+      socket = LavinMQ::HTTP::ControlSocket.new(socket_path, runner)
+      socket.bind.should be_true
+      client = HTTP::Client.new(UNIXSocket.new(socket_path))
+      response = client.get("/api/cluster")
+      response.status_code.should eq 200
+      response.body.should eq %({"leader":null})
+      client.get("/api/queues").status_code.should eq 503
     ensure
-      server.try &.close
-      config.control_unix_path = original_path if config && original_path
+      client.try &.close
+      socket.try &.close
       File.delete?(socket_path) if socket_path
     end
   end
 
-  describe "clustering follower control socket" do
-    it "does not bind before the leader host is known" do
-      original_config = LavinMQ::Config.instance
+  it "runs cluster commands on the leader while there's no API" do
+    with_datadir do |dir|
+      storage = Raft::Storage.new(dir)
+      node = AnsweringNode.new(storage, state: storage.load_or_create(1), address: "127.0.0.1:5679",
+        uri: "tcp://127.0.0.1:5679", election_timeout: 1.second, heartbeat_interval: 100.milliseconds)
       socket_path = File.tempname("lavinmqctl-spec", ".sock")
-      config = LavinMQ::Config.new
-      config.control_unix_path = socket_path
-      config.metrics_http_port = -1
+      socket = LavinMQ::HTTP::ControlSocket.new(socket_path, FollowerRunner.new(node))
+      socket.bind!
+      client = HTTP::Client.new(UNIXSocket.new(socket_path))
+      client.delete("/api/cluster/members/#{URI.encode_www_form("node 2:5679")}").status_code.should eq 204
 
-      begin
-        LavinMQ::Config.instance = config
-        with_datadir do |data_dir|
-          config.data_dir = data_dir
-          begin
-            client = LavinMQ::Clustering::Client.new(config, 1, "secret", proxy: false)
-            File.exists?(socket_path).should be_false
-          ensure
-            client.try &.close
-          end
-        end
-      ensure
-        LavinMQ::Config.instance = original_config
-        File.delete?(socket_path)
-      end
-    end
+      node.answer = Raft::JoinResponse.new(:done, "127.0.0.1:2")
+      response = client.post("/api/cluster/transfer-leadership", body: %({"target":"2"}))
+      {response.status_code, response.body}.should eq({202, %({"target":"127.0.0.1:2"})})
+      client.post("/api/cluster/transfer-leadership", body: "{}").status_code.should eq 202
+      client.post("/api/cluster/transfer-leadership", body: %({"target":null})).status_code.should eq 202
+      client.post("/api/cluster/transfer-leadership", body: %({"target":2})).status_code.should eq 400
 
-    it "recognizes loopback leader hosts as local" do
-      client = LavinMQ::Clustering::Client.allocate
-      {"localhost", "LOCALHOST", "127.0.0.1", "127.1", "::1", "[::1]", System.hostname}.each do |host|
-        client.local_leader_host_for_spec?(host).should be_true
-      end
+      node.answer = Raft::JoinResponse.new(:refused, "2 is not a voter")
+      response = client.post("/api/cluster/transfer-leadership", body: %({"target":"2"}))
+      {response.status_code, response.body}.should eq({409, %({"error":"conflict","reason":"2 is not a voter"})})
+      node.answer = "No leader is known, try again"
+      response = client.delete("/api/cluster/members/2")
+      {response.status_code, response.body}.should eq({503, "No leader is known, try again"})
 
-      client.local_leader_host_for_spec?("192.0.2.10").should be_false
+      socket.starting # becomes the leader
+      client.delete("/api/cluster/members/2").body.should start_with "This node is starting"
+      node.asked.should eq [
+        {Raft::Action::Remove, "node 2:5679"},
+        {Raft::Action::Transfer, "2"},
+        {Raft::Action::Transfer, ""},
+        {Raft::Action::Transfer, ""},
+        {Raft::Action::Transfer, "2"},
+        {Raft::Action::Remove, "2"},
+      ]
+    ensure
+      client.try &.close
+      socket.try &.close
     end
   end
 end
