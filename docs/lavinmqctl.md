@@ -39,7 +39,7 @@ When the password is left out, `add_user`, `change_password` and `hash_password`
 | `list_vhosts` | List all vhosts |
 | `add_vhost <vhost>` | Create a vhost |
 | `delete_vhost <vhost>` | Delete a vhost |
-| `set_vhost_limits <json>` | Set vhost limits (max-connections, max-queues) |
+| `set_vhost_limits <json>` | Set vhost limits (max-connections, max-queues, max-retained-messages, max-retained-bytes, retained-overflow) |
 
 ### Queue Management
 
