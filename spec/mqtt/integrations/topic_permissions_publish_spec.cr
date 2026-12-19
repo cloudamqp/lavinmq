@@ -86,6 +86,60 @@ module MqttSpecs
       end
     end
 
+    it "drops a retained publish that no write rule with a matching retain condition allows" do
+      with_server do |server|
+        server.users.create("alice", "alice")
+        server.users.add_permission("alice", "/", /.*/, /.*/, /.*/)
+        service = server.vhosts["/"].mqtt_permission_service
+
+        # Stored while the default group still allows retained publishes everywhere
+        with_client_io(server) do |io|
+          connect(io, client_id: "setup", username: "alice", password: "alice".to_slice)
+          publish(io, topic: "game/chat", payload: "kept".to_slice, qos: 1u8, retain: true)
+          disconnect(io)
+        end
+
+        service.delete("default")
+        service.put(LavinMQ::MQTT::PermissionGroup.new("players", "/", ["alice"], [
+          LavinMQ::MQTT::PermissionGroup::Rule.new("game", "game/#", read: true, write: true, retain: false),
+          LavinMQ::MQTT::PermissionGroup::Rule.new("saves", "game/saves/#", write: true, retain: true),
+        ]))
+
+        with_client_io(server) do |sub_io|
+          connect(sub_io, client_id: "live", username: "alice", password: "alice".to_slice)
+          subscribe(sub_io, topic_filters: mk_topic_filters({"game/#", 0}))
+          read_publish(sub_io).payload.should eq("kept".to_slice)
+
+          with_client_io(server) do |io|
+            connect(io, client_id: "player", username: "alice", password: "alice".to_slice)
+            # The game rule matches only publishes without the retain flag
+            publish(io, topic: "game/moves", payload: "e4".to_slice, qos: 1u8, retain: true)
+            # Neither can a retained publish with an empty payload clear a topic
+            publish(io, topic: "game/chat", payload: Bytes.empty, qos: 1u8, retain: true)
+            publish(io, topic: "game/saves/1", payload: "save".to_slice, qos: 1u8, retain: true)
+            publish(io, topic: "game/moves", payload: "d4".to_slice, qos: 1u8, retain: false)
+            disconnect(io)
+          end
+
+          # Delivered in order, so the marker comes right after the save
+          read_publish(sub_io).payload.should eq("save".to_slice)
+          read_publish(sub_io).payload.should eq("d4".to_slice)
+        end
+
+        retained = Hash(String, String).new
+        with_client_io(server) do |io|
+          connect(io, client_id: "late", username: "alice", password: "alice".to_slice)
+          subscribe(io, topic_filters: mk_topic_filters({"game/#", 0}))
+          2.times do
+            pub = read_publish(io)
+            retained[pub.topic] = String.new(pub.payload)
+          end
+          disconnect(io)
+        end
+        retained.should eq({"game/chat" => "kept", "game/saves/1" => "save"})
+      end
+    end
+
     it "acks a denied qos>0 publish but does not deliver it, keeping connection open" do
       with_server do |server|
         server.users.create("alice", "alice")

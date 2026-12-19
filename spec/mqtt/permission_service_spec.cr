@@ -48,6 +48,57 @@ describe LavinMQ::MQTT::PermissionService do
     end
   end
 
+  describe "the retain condition of a rule" do
+    it "narrows a write rule to publishes with the same retain flag" do
+      with_service do |service|
+        rules = [
+          LavinMQ::MQTT::PermissionGroup::Rule.new("game", "game/#", read: true, write: true, retain: false),
+          LavinMQ::MQTT::PermissionGroup::Rule.new("saves", "game/saves/#", write: true, retain: true),
+        ]
+        service.put(group("g", ["c1"], rules))
+        service.can_write?(ctx("c1"), "game/chat").should be_true
+        service.can_write?(ctx("c1"), "game/chat", retain: true).should be_false
+        service.can_write?(ctx("c1"), "game/saves/1").should be_true
+        service.can_write?(ctx("c1"), "game/saves/1", retain: true).should be_true
+        service.can_write?(ctx("c2"), "game/saves/1", retain: true).should be_false
+      end
+    end
+
+    it "lets a write rule with retain true match only retained publishes" do
+      with_service do |service|
+        rules = [LavinMQ::MQTT::PermissionGroup::Rule.new("state", "state/#", write: true, retain: true)]
+        service.put(group("g", ["c1"], rules))
+        service.can_write?(ctx("c1"), "state/x", retain: true).should be_true
+        service.can_write?(ctx("c1"), "state/x").should be_false
+      end
+    end
+
+    it "does not apply to read" do
+      with_service do |service|
+        rules = [LavinMQ::MQTT::PermissionGroup::Rule.new("r", "a/#", read: true, retain: false)]
+        service.put(group("g", ["c1"], rules))
+        service.can_read?(ctx("c1"), "a/b").should be_true
+      end
+    end
+
+    it "is absent in a rule stored without it, which matches both kinds of publish" do
+      json = %({"name":"g","vhost":"/","members":["c1"],"rules":[{"identifier":"r","pattern":"a/#","write":true}]})
+      with_service do |service|
+        service.put(LavinMQ::MQTT::PermissionGroup.from_json(json))
+        service.can_write?(ctx("c1"), "a/b").should be_true
+        service.can_write?(ctx("c1"), "a/b", retain: true).should be_true
+      end
+      LavinMQ::MQTT::PermissionGroup.from_json(json).to_json.should_not contain "retain"
+    end
+
+    it "is absent in the default group" do
+      with_data_dir do |data_dir|
+        service = LavinMQ::MQTT::PermissionService.new("/", data_dir, nil)
+        service.can_write?(ctx("c1"), "a/b", retain: true).should be_true
+      end
+    end
+  end
+
   it "keeps the default group's grant next to a narrower group" do
     with_data_dir do |data_dir|
       service = LavinMQ::MQTT::PermissionService.new("/", data_dir, nil)
