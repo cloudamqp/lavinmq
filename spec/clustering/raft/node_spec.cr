@@ -20,15 +20,15 @@ private def save_voters(dir, id, addrs)
 end
 
 # Forwards connections to *target*, delaying each chunk by *delay* in both
-# directions, like a slow network link
-private def delay_proxy(target : String, delay : Time::Span) : TCPServer
+# directions, like a slow network link. Calls *accepted* for each connection.
+private def delay_proxy(target : String, delay : Time::Span, accepted : -> = -> { }) : TCPServer
   proxy = TCPServer.new("127.0.0.1", 0)
   host, _, port = target.rpartition(':')
   relay = ->(from : TCPSocket, to : TCPSocket) do
     spawn(name: "delay proxy relay") do
       buf = Bytes.new(4096)
       while (count = from.read(buf)) > 0
-        sleep delay
+        sleep delay if delay.positive?
         to.write buf[0, count]
       end
     rescue IO::Error
@@ -38,6 +38,7 @@ private def delay_proxy(target : String, delay : Time::Span) : TCPServer
   end
   spawn(name: "delay proxy") do
     while client = proxy.accept?
+      accepted.call
       upstream = TCPSocket.new(host, port.to_i)
       relay.call(client, upstream)
       relay.call(upstream, client)
@@ -250,6 +251,28 @@ describe Raft::Node do
       wait_for { joining.membership.try &.voters.includes?(40) }
       joining.join_cluster(peer, 5.seconds).should be_nil
       c.wait_for_leader.membership.should_not(be_nil).voters.should eq Set{1, 2, 3, 40}
+    end
+  end
+
+  it "waits for the ISR in its own log instead of asking the leader while it syncs" do
+    with_raft_cluster do |c|
+      leader = c.wait_for_leader
+      requests = Atomic(Int32).new(0)
+      proxy = delay_proxy(c.nodes.key_for(leader), Time::Span.zero, -> { requests.add(1); nil })
+      peer = "127.0.0.1:#{proxy.local_address.port}"
+      _, joining = c.start_extra(40)
+      error = joining.join_cluster(peer, 1.5.seconds)
+      # The admission, and promotion requests until it has the learner entry
+      requests.get.should be <= 3
+      error.should_not(be_nil).should contain "Not in the in-sync replica set yet"
+      done = Channel(String?).new(1)
+      spawn(name: "join spec") { done.send joining.join_cluster(peer, 5.seconds) }
+      sleep 300.milliseconds
+      c.propose_isr(Set{1, 2, 3, 40})
+      await(done, "The learner wasn't promoted once in the ISR", 2.seconds).should be_nil
+      c.wait_for_leader.membership.should_not(be_nil).voters.should contain 40
+    ensure
+      proxy.try &.close
     end
   end
 
