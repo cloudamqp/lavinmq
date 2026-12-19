@@ -39,14 +39,12 @@ module LavinMQ
       @control_socket = HTTP::ControlSocket.new(@config.control_unix_path, @runner)
       @metrics_server = HTTP::MetricsServer.new(@runner) unless @config.metrics_http_port == -1
       if @config.tls_configured?
-        begin
-          @amqp_tls_context, @mqtt_tls_context, @http_tls_context = create_tls_contexts
-        rescue e : OpenSSL::Error
-          Log.error { "Failed to initiate the OpenSSL context: #{e.message}" }
-          exit 1
-        end
+        @amqp_tls_context = create_tls_context
+        @mqtt_tls_context = create_tls_context
+        @http_tls_context = create_tls_context
         warn_if_ktls_unavailable if @config.tls_ktls?
       end
+      setup_sni_callbacks
     end
 
     # Binds the ports before the runner knows this node's role, so followers
@@ -176,15 +174,13 @@ module LavinMQ
       Log.error(exception: ex) { "Could not apply authentication changes on reload, a restart is required: #{ex.message}" }
     end
 
-    private def create_tls_contexts
-      {create_tls_context(:amqp, "AMQP"), create_tls_context(:mqtt, "MQTT"), create_tls_context(:http, "HTTP")}
-    end
-
-    private def create_tls_context(protocol : Symbol, label : String) : OpenSSL::SSL::Context::Server
+    private def create_tls_context
       ctx = OpenSSL::SSL::Context::Server.new
       configure_tls_context(ctx)
-      setup_sni_callback(ctx, protocol, label)
       ctx
+    rescue e : OpenSSL::Error
+      Log.error { "Failed to initiate the OpenSSL context: #{e.message}" }
+      exit 1
     end
 
     private def warn_if_ktls_unavailable
@@ -204,13 +200,9 @@ module LavinMQ
         Log.warn { "Disabling TLS requires a restart to take effect" }
         return
       end
-      return unless @amqp_tls_context
-      # New contexts rather than changes to the ones in use, as handshakes on
-      # the forwarding threads read them meanwhile
-      amqp, mqtt, http = create_tls_contexts
-      @lock.synchronize do
-        @amqp_tls_context, @mqtt_tls_context, @http_tls_context = amqp, mqtt, http
-        @client_listeners.reload_tls(amqp, mqtt, http)
+      {@amqp_tls_context, @mqtt_tls_context, @http_tls_context}.each do |ctx|
+        next if ctx.nil?
+        configure_tls_context(ctx)
       end
     rescue e : OpenSSL::Error
       Log.error { "Failed to reload the OpenSSL context, keeping previous configuration: #{e.message}" }
@@ -261,9 +253,16 @@ module LavinMQ
       end
     end
 
+    private def setup_sni_callbacks
+      setup_sni_callbacks_for(@amqp_tls_context, :amqp, "AMQP")
+      setup_sni_callbacks_for(@mqtt_tls_context, :mqtt, "MQTT")
+      setup_sni_callbacks_for(@http_tls_context, :http, "HTTP")
+    end
+
     # SNI selects the certificate and mTLS settings. All hosts inherit the
     # listener's TLS version and cipher settings.
-    private def setup_sni_callback(ctx : OpenSSL::SSL::Context::Server, protocol : Symbol, label : String) : Nil
+    private def setup_sni_callbacks_for(ctx : OpenSSL::SSL::Context::Server?, protocol : Symbol, label : String) : Nil
+      return unless ctx
       ctx.on_server_name do |hostname|
         if sni_host = @config.sni_manager.get_host(hostname)
           Log.debug { "SNI (#{label}): Using certificate for hostname '#{hostname}'" }

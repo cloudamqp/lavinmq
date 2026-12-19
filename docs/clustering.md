@@ -192,7 +192,7 @@ To roll back to etcd, follow these steps in order.
 
 ## Clustering proxy
 
-Nodes keep client ports bound across leadership changes. Followers forward AMQP, MQTT, management HTTP and WebSocket connections to the leader, on threads of their own, so work on a follower doesn't hold up its clients. There is one thread per CPU, or as many as `CRYSTAL_WORKERS` sets. During elections and broker startup, connections can wait in the listen backlog. A follower closes the connections it forwarded to the old leader when it becomes leader or learns of another leader, so clients reconnect. The leader doesn't count forwarded connections as loopback, so with `default_user_only_loopback` (the default) the default user can't log in through a follower.
+Nodes keep client ports bound across leadership changes. Followers forward AMQP, MQTT, management HTTP and WebSocket connections to the leader. During elections and broker startup, connections can wait in the listen backlog. A follower closes the connections it forwarded to the old leader when it becomes leader or learns of another leader, so clients reconnect. The leader doesn't count forwarded connections as loopback, so with `default_user_only_loopback` (the default) the default user can't log in through a follower.
 
 ### Ports and TLS
 
