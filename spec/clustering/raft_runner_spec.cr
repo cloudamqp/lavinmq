@@ -284,7 +284,7 @@ private class RunnerCluster
     loop do
       select
       when c = @serving.receive
-        return c if c.node.leader?
+        return c if c.raft_node.leader?
       when timeout(deadline - Time.instant)
         fail "no leader elected within #{timeout}"
       end
@@ -337,19 +337,19 @@ describe LavinMQ::Clustering::RaftRunner do
       runner = LoopRunner.new(loop_runner_config(data_dir))
       service = logging_service(log) { }
       runner.while_running(service) do
-        runner.node.role = RaftNode::Follow.new("tcp://127.0.0.1:1", 1)
+        runner.raft_node.role = RaftNode::Follow.new("tcp://127.0.0.1:1", 1)
         wait_for { runner.replication_client.try &.follows?("tcp://127.0.0.1:1") }
         log.to_a.last.should eq "forward"
         client = runner.replication_client
-        runner.node.role = RaftNode::NoLeader.new(1)
+        runner.raft_node.role = RaftNode::NoLeader.new(1)
         wait_for { log.to_a.last == "hold" }
         runner.replication_client.should be client
         # The same leader is heard from again
-        runner.node.role = RaftNode::Follow.new("tcp://127.0.0.1:1", 1)
+        runner.raft_node.role = RaftNode::Follow.new("tcp://127.0.0.1:1", 1)
         wait_for { log.to_a.last == "forward" }
         runner.replication_client.should be client
         # Another leader: it replicates from that one
-        runner.node.role = RaftNode::Follow.new("tcp://127.0.0.1:2", 2)
+        runner.raft_node.role = RaftNode::Follow.new("tcp://127.0.0.1:2", 2)
         wait_for { runner.replication_client.try &.follows?("tcp://127.0.0.1:2") }
         runner.replication_client.should_not be client
       end
@@ -364,15 +364,15 @@ describe LavinMQ::Clustering::RaftRunner do
       log = EventLog.new
       service = logging_service(log) { }
       NeverAnnouncedRunner.new(config).while_running(service) do |runner|
-        runner.node.role = RaftNode::Lead.new(1)
+        runner.raft_node.role = RaftNode::Lead.new(1)
         wait_for { log.to_a.includes?("stop") }
         sleep 200.milliseconds # the hook runs in a fiber of its own
         File.exists?(lost).should be_false
       end
       LoopRunner.new(config).while_running(service) do |runner|
-        runner.node.role = RaftNode::Lead.new(1)
+        runner.raft_node.role = RaftNode::Lead.new(1)
         wait_for { log.to_a.includes?("started") }
-        runner.node.role = RaftNode::NoLeader.new(1)
+        runner.raft_node.role = RaftNode::NoLeader.new(1)
         wait_for { File.exists?(lost) }
       end
     end
@@ -386,7 +386,7 @@ describe LavinMQ::Clustering::RaftRunner do
       log = EventLog.new
       service = logging_service(log) { }
       LoopRunner.new(config).while_running(service) do |runner|
-        runner.node.role = RaftNode::Lead.new(1)
+        runner.raft_node.role = RaftNode::Lead.new(1)
         wait_for { log.to_a.includes?("started") }
       end
       wait_for { File.exists?(lost) }
@@ -399,9 +399,9 @@ describe LavinMQ::Clustering::RaftRunner do
       runner = LoopRunner.new(loop_runner_config(data_dir))
       service = logging_service(log) { }
       runner.while_running(service) do
-        runner.node.role = RaftNode::Lead.new(1)
+        runner.raft_node.role = RaftNode::Lead.new(1)
         wait_for { log.to_a.includes?("started") }
-        runner.node.role = RaftNode::Follow.new("tcp://127.0.0.1:1", 2)
+        runner.raft_node.role = RaftNode::Follow.new("tcp://127.0.0.1:1", 2)
         wait_for { runner.replication_client }
         # No connection reaches the stopping broker, nor is one forwarded before it stopped
         events = log.to_a
@@ -417,12 +417,12 @@ describe LavinMQ::Clustering::RaftRunner do
       startups = 0
       service = logging_service(log) do
         if (startups += 1) == 1
-          runner.node.role = RaftNode::Follow.new("tcp://127.0.0.1:1", 2)
-          runner.node.role = RaftNode::Lead.new(3)
+          runner.raft_node.role = RaftNode::Follow.new("tcp://127.0.0.1:1", 2)
+          runner.raft_node.role = RaftNode::Lead.new(3)
         end
       end
       runner.while_running(service) do
-        runner.node.role = RaftNode::Lead.new(1)
+        runner.raft_node.role = RaftNode::Lead.new(1)
         wait_for { log.to_a.count("started") == 2 }
         # The leader of term 2 is never followed
         log.to_a.should_not contain "forward"
@@ -436,8 +436,8 @@ describe LavinMQ::Clustering::RaftRunner do
       log = EventLog.new
       runner = LoopRunner.new(loop_runner_config(data_dir))
       service = logging_service(log) { }
-      term = runner.node.term
-      runner.node.role = RaftNode::Lead.new(term)
+      term = runner.raft_node.term
+      runner.raft_node.role = RaftNode::Lead.new(term)
       runner.while_running(service) do
         wait_for { log.to_a.includes?("started") }
         # The scripted node has no peers and stays in the same role.
@@ -486,7 +486,7 @@ describe LavinMQ::Clustering::RaftRunner do
       leader = cluster.next_leader
       leader.coordinator.update_isr(cluster.runners.map(&.id).to_set)
       follower = cluster.runners.find! { |c| c != leader }
-      term = leader.node.status.should_not(be_nil).term
+      term = leader.raft_node.status.should_not(be_nil).term
       busy_until = Time.instant + 300.milliseconds * 5
       # Watches from a thread of its own how long the follower's raft node
       # takes to answer, and how long ago it heard from the leader
@@ -495,7 +495,7 @@ describe LavinMQ::Clustering::RaftRunner do
         max = Time::Span.zero
         until Time.instant >= busy_until
           asked = Time.instant
-          status = follower.node.status.should_not(be_nil)
+          status = follower.raft_node.status.should_not(be_nil)
           max = {max, Time.instant - asked, status.leader_heard_ago || Time::Span.zero}.max
           sleep 20.milliseconds
         end
@@ -512,8 +512,8 @@ describe LavinMQ::Clustering::RaftRunner do
       end
       hogs.wait
       worst.receive.should be < 300.milliseconds
-      leader.node.status.should_not(be_nil).role.leader?.should be_true
-      cluster.runners.each(&.node.status.should_not(be_nil).term.should(eq(term)))
+      leader.raft_node.status.should_not(be_nil).role.leader?.should be_true
+      cluster.runners.each(&.raft_node.status.should_not(be_nil).term.should(eq(term)))
     end
   end
 
@@ -553,7 +553,7 @@ describe LavinMQ::Clustering::RaftRunner do
       chosen.bootstrap_cluster(true).should be_nil
       cluster.next_leader.should eq chosen
       chosen.bootstrap_cluster(true).should_not be_nil
-      chosen.node.membership.should_not(be_nil).voters.should eq Set{chosen.id}
+      chosen.raft_node.membership.should_not(be_nil).voters.should eq Set{chosen.id}
     end
   end
 
@@ -601,10 +601,10 @@ describe LavinMQ::Clustering::RaftRunner do
       others.each &.shutdown
       receive_within(cluster.demotions, 5.seconds).should eq({first, true})
       should_not_have_exited(cluster)
-      first.node.leader?.should be_false
+      first.raft_node.leader?.should be_false
       # When its peers are back it can be elected again, in the same process
       others.each { |c| cluster.restart(c) }
-      wait_for(10.seconds) { cluster.runners.any?(&.node.serving?) }
+      wait_for(10.seconds) { cluster.runners.any?(&.raft_node.serving?) }
       should_not_have_exited(cluster)
     end
   end
@@ -615,7 +615,7 @@ describe LavinMQ::Clustering::RaftRunner do
     with_runners(election_timeout: 1000) do |cluster|
       cluster.start_all
       a = cluster.next_leader
-      wait_for(10.seconds) { a.node.committed_isr == cluster.runners.map(&.id).to_set }
+      wait_for(10.seconds) { a.raft_node.committed_isr == cluster.runners.map(&.id).to_set }
 
       # A new node waits for admission without campaigning.
       port = cluster.reserve_port
@@ -623,12 +623,12 @@ describe LavinMQ::Clustering::RaftRunner do
       cluster.start(d)
       d_addr = cluster.address(d)
       sleep 100.milliseconds
-      d.node.leader?.should be_false
-      d.node.leader_uri.should be_nil
+      d.raft_node.leader?.should be_false
+      d.raft_node.leader_uri.should be_nil
 
       d.join_cluster(cluster.address(a), 10.seconds).should be_nil
-      a.node.membership.should_not(be_nil).voters.should contain(d.id)
-      wait_for(10.seconds) { a.node.status.try(&.caught_up?(d.id)) }
+      a.raft_node.membership.should_not(be_nil).voters.should contain(d.id)
+      wait_for(10.seconds) { a.raft_node.status.try(&.caught_up?(d.id)) }
 
       a.transfer_leadership("localhost:1").should be_a String # not a member
       a.transfer_leadership(d_addr) do
@@ -647,20 +647,20 @@ describe LavinMQ::Clustering::RaftRunner do
 
       # The old leader continues as a follower, in the same process, and
       # replicates from the new one
-      wait_for(10.seconds) { d.node.committed_isr.try(&.includes?(a.id)) }
+      wait_for(10.seconds) { d.raft_node.committed_isr.try(&.includes?(a.id)) }
       d.@replicator.get.should_not(be_nil).all_followers.map(&.id).should contain(a.id)
 
-      d.node.remove_member(a.id).should be_nil
-      d.node.remove_member(a.id).should eq LavinMQ::Clustering::Raft::MembershipError::UnknownMember
-      d.node.committed_isr.should_not(be_nil).should_not contain(a.id)
-      d.node.membership.should_not(be_nil).members.should_not contain(a.id)
+      d.raft_node.remove_member(a.id).should be_nil
+      d.raft_node.remove_member(a.id).should eq LavinMQ::Clustering::Raft::MembershipError::UnknownMember
+      d.raft_node.committed_isr.should_not(be_nil).should_not contain(a.id)
+      d.raft_node.membership.should_not(be_nil).members.should_not contain(a.id)
 
       # It's told, disconnected and refused when it comes back
-      wait_for(10.seconds) { a.node.membership.try { |m| !m.includes?(a.id) } }
+      wait_for(10.seconds) { a.raft_node.membership.try { |m| !m.includes?(a.id) } }
       wait_for(10.seconds) { d.@replicator.get.should_not(be_nil).all_followers.none? { |f| f.id == a.id } }
       sleep 2.5.seconds # a few reconnect attempts
       d.@replicator.get.should_not(be_nil).all_followers.none? { |f| f.id == a.id }.should be_true
-      d.node.committed_isr.should_not(be_nil).should_not contain(a.id)
+      d.raft_node.committed_isr.should_not(be_nil).should_not contain(a.id)
     end
   end
 end

@@ -26,14 +26,9 @@ end
 
 # A follower of a builtin cluster
 private class FollowerRunner < LavinMQ::StandaloneRunner
-  include LavinMQ::Clustering::ClusterAdmin
-  getter node : Raft::Node
+  getter raft_node : Raft::Node
 
-  def initialize(@node : Raft::Node)
-  end
-
-  def transfer_leadership(target : String?, & : Raft::Transfer ->) : String?
-    "This node is not the leader"
+  def initialize(@raft_node : Raft::Node)
   end
 end
 

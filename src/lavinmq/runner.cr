@@ -1,4 +1,5 @@
 require "./broker_service"
+require "./clustering/raft/node"
 
 module LavinMQ
   # Launcher calls #bind once, then #run on the main fiber. A signal
@@ -26,6 +27,17 @@ module LavinMQ
     end
 
     def join_cluster(address : String, timeout : Time::Span) : String?
+      "Requires the builtin clustering backend"
+    end
+
+    # The builtin backend's Raft node, for the cluster API. Nil with the etcd
+    # backend and without clustering.
+    def raft_node : Clustering::Raft::Node?
+    end
+
+    # Validate and claim a leadership transfer. Yields it before the handover
+    # so HTTP callers can respond first.
+    def transfer_leadership(target : String? = nil, & : Clustering::Raft::Transfer ->) : String?
       "Requires the builtin clustering backend"
     end
 
