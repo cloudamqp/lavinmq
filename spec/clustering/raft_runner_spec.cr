@@ -92,13 +92,13 @@ private class LoopRunner < LavinMQ::Clustering::RaftRunner
     @replication_client.get
   end
 
-  private def prepare_leadership : Nil
+  def update_isr(synced_node_ids : Set(Int32)) : Nil
   end
 end
 
 # Loses leadership before its first ISR change is committed
 private class NeverAnnouncedRunner < LoopRunner
-  private def prepare_leadership : Nil
+  def update_isr(synced_node_ids : Set(Int32)) : Nil
     raise LavinMQ::Clustering::Coordinator::StaleLeadership.new("spec")
   end
 end
@@ -528,6 +528,20 @@ describe LavinMQ::Clustering::RaftRunner do
       spawn { first.shutdown }
       cluster.next_leader(timeout: 2.seconds)
       (Time.instant - started).should be < 1.second
+    end
+  end
+
+  it "commits its ISR once as it starts to lead, not again on the first write" do
+    with_runners(size: 1) do |cluster|
+      cluster.start_all
+      leader = cluster.next_leader
+      # Before the broker started
+      leader.raft_node.committed_isr.should eq Set{leader.id}
+      log_index = leader.raft_node.status.should_not be_nil
+      replicator = leader.@replicator.get.should_not be_nil
+      # Like the persister before its first publish confirm
+      replicator.wait_for_followers
+      leader.raft_node.status.try(&.last_index).should eq log_index.last_index
     end
   end
 

@@ -32,6 +32,8 @@ module LavinMQ
       # they authenticate, before they're registered (see #follower_address?)
       @follower_addresses = Hash(String, Int32).new(0)
       @password : String
+      # The coordinator's ISR may list followers that haven't synced with this
+      # leader, until #flush_isr commits the server's view
       @dirty_isr = true
       @id : Int32
       @config : Config
