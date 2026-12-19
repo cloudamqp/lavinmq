@@ -110,8 +110,11 @@ module LavinMQ::Clustering::Raft
     @last_published_leader_uri : String? = nil
     @member_removed : (Int32 -> Nil)? = nil
     @transfer_requested : (String? -> Transfer | String)? = nil
+    # Closed and replaced whenever the state changes, see #publish_state
+    @state_published = Channel(Nil).new
     # Guards @core (only during non-blocking steps, never across select or disk I/O),
-    # @role, @leadership_lost, @member_removed and @transfer_requested.
+    # @role, @leadership_lost, @member_removed, @transfer_requested and
+    # @state_published.
     @core_lock = Mutex.new
     @stopped = Channel(Nil).new
     @transport : TCPTransport? = nil
@@ -289,7 +292,7 @@ module LavinMQ::Clustering::Raft
         remaining = deadline - Time.instant
         return timed_out(action, waiting_for) unless remaining.positive?
         response = begin
-          request(transport, peer, action, target, remaining)
+          request(transport, peer, action, target, deadline)
         rescue ex : IO::TimeoutError
           # The member didn't answer before the deadline: the request timed out
           raise ex if Time.instant < deadline
@@ -317,10 +320,32 @@ module LavinMQ::Clustering::Raft
       action.joins? ? "Cannot join through #{peer}: #{ex.message}" : "Cannot reach the leader at #{peer}: #{ex.message}"
     end
 
-    private def request(transport, peer, action, target, remaining) : JoinResponse
+    private def request(transport, peer, action, target, deadline) : JoinResponse
+      if action.promote? && !await_isr(deadline)
+        return JoinResponse.new(:retry, MembershipError::NotInIsr.message)
+      end
       # This node leads, but doesn't serve the API yet
       return handle_join(@id, @address, action, target) if peer == @address
-      transport.request_join(peer, action, remaining, target)
+      transport.request_join(peer, action, deadline - Time.instant, target)
+    end
+
+    # A learner is promoted once the leader has added it to the ISR, which
+    # takes as long as copying the broker data. The learner sees that commit
+    # in its own log, so it waits for it here instead of asking the leader.
+    # False if the deadline passes or the node stops first.
+    private def await_isr(deadline : Time::Instant) : Bool
+      loop do
+        published = @core_lock.synchronize do
+          return true unless @core.committed_membership.try(&.learner?(@id))
+          return true if @core.committed_isr.try(&.includes?(@id))
+          @state_published
+        end
+        select
+        when published.receive?
+        when @stopped.receive? then return false
+        when timeout(deadline - Time.instant) then return false
+        end
+      end
     end
 
     private def timed_out(action : Action, waiting_for : String) : String
@@ -704,9 +729,10 @@ module LavinMQ::Clustering::Raft
     end
 
     private def publish_state : Nil
-      changed_leader, uri, term, removed, callback, role_updated = @core_lock.synchronize do
+      changed_leader, uri, term, removed, callback, role_updated, published = @core_lock.synchronize do
         publish_state_locked
       end
+      published.close
       if changed_leader
         Log.info { uri ? "Leader: #{uri} (term #{term})" : "No leader (term #{term})" }
       end
@@ -729,7 +755,9 @@ module LavinMQ::Clustering::Raft
       new_role = current_role(leader, uri, term)
       role_updated = new_role != @role
       @role = new_role
-      {changed_leader, uri, term, removed, callback, role_updated}
+      published = @state_published
+      @state_published = Channel(Nil).new
+      {changed_leader, uri, term, removed, callback, role_updated, published}
     end
 
     private def update_leadership_locked(leader : Bool, term : Int64) : Nil
