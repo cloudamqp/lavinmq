@@ -183,25 +183,26 @@ module LavinMQ
           handshake_retry = 1.second
           Log.info { "Streaming changes" }
           stream_changes(socket, lz4)
-        rescue ex
+        rescue ex : IO::Error | Error | Compress::LZ4::LZ4Error
           trust(false)
           lz4.try &.close
           socket.try &.close
           break if @closed
-          if ex.is_a?(IO::Error)
-            Log.info { "Disconnected from server #{host}:#{port} (#{ex}), retrying..." }
-            break if closed_while_waiting?(1.second)
-          else
-            # Back off persistent protocol, authentication and membership
-            # failures, and unexpected ones such as a corrupt stream.
-            if ex.is_a?(Error)
-              Log.error { "Handshake with server #{host}:#{port} failed (#{ex.message}), retrying in #{handshake_retry.total_seconds.to_i}s" }
-            else
-              Log.error(exception: ex) { "Following #{host}:#{port} failed, retrying in #{handshake_retry.total_seconds.to_i}s" }
-            end
+          if ex.is_a?(Error)
+            # Back off persistent protocol, authentication and membership failures.
+            Log.error { "Handshake with server #{host}:#{port} failed (#{ex.message}), retrying in #{handshake_retry.total_seconds.to_i}s" }
             break if closed_while_waiting?(handshake_retry)
             handshake_retry = Math.min(handshake_retry * 2, MAX_HANDSHAKE_RETRY)
+          else
+            # A corrupt stream too: the reconnect syncs every file again
+            Log.info { "Disconnected from server #{host}:#{port} (#{ex}), retrying..." }
+            break if closed_while_waiting?(1.second)
           end
+        rescue ex
+          break if @closed # e.g. #close closed the ack channel
+          # A bug, and what it left behind is unknown: start over cleanly
+          Log.fatal(exception: ex) { "Unexpected error following #{host}:#{port}" }
+          exit 1
         end
       ensure
         trust(false)
