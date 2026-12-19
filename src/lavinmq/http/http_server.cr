@@ -3,7 +3,7 @@ require "../proxy_protocol"
 require "../../stdlib/http_server"
 require "json"
 require "./constants"
-require "./listener"
+require "../accept_loop"
 require "./handler/*"
 require "./controller"
 require "./controller/*"
@@ -61,7 +61,6 @@ module LavinMQ
           LogsController.new(@server),
         ].select(::HTTP::Handler) # drops nil entries and types the array to Array(::HTTP::Handler)
         @handler = ::HTTP::Server.build_middleware(handlers)
-        @http = ::HTTP::Server.new(@handler)
         @processor = ::HTTP::Server::RequestProcessor.new(@handler)
       end
 
@@ -98,26 +97,6 @@ module LavinMQ
         end
       end
 
-      def bind_tcp(address, port)
-        tcp = HTTP.tcp_listener(address, port) { |socket| @http.bind(socket) }
-        Log.info { "Bound to #{tcp.local_address}" }
-        tcp.local_address
-      end
-
-      def bind_tls(address, port, ctx)
-        tcp = HTTP.tcp_listener(address, port) do |socket|
-          tls = OpenSSL::SSL::Server.new(socket, ctx)
-          tls.start_immediately = false
-          @http.bind(tls)
-        end
-        Log.info { "Bound on #{tcp.local_address}" }
-        tcp.local_address
-      end
-
-      def listen
-        @http.listen
-      end
-
       def close
         clients = @clients_lock.synchronize do
           return if @closed
@@ -126,7 +105,6 @@ module LavinMQ
         end
         # Ends busy keep-alive connections after their current request
         @processor.close
-        @http.try &.close
         # Idle ones would otherwise wait for their next request, and serve it
         # from the closed broker
         clients.each { |c| c.close rescue nil }

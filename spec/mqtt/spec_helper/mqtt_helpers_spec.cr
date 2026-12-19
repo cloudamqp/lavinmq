@@ -46,10 +46,8 @@ module MqttHelpers
     amqp = s.amqp_server
     mqtt = s.mqtt_server
     begin
-      amqp.bind_tcp(amqp_server)
-      mqtt.bind_tcp(mqtt_server)
-      spawn(name: "amqp listener") { amqp.listen }
-      spawn(name: "mqtt listener") { mqtt.listen }
+      amqp.serve_for_specs(amqp_server)
+      mqtt.serve_for_specs(mqtt_server)
       Fiber.yield
       yield s
     ensure

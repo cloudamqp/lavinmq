@@ -1,6 +1,7 @@
 require "socket"
 require "openssl"
 require "./config"
+require "./accept_loop"
 require "./proxy_protocol"
 require "./amqp/server"
 require "./mqtt/server"

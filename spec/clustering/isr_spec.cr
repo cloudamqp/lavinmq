@@ -181,8 +181,7 @@ describe LavinMQ::Clustering::Replication::Server do
       replicator = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, SpyCoordinator.new, 0)
       broker = LavinMQ::Server.new(LavinMQ::Config.instance, replicator)
       tcp_server = TCPServer.new("localhost", 0)
-      broker.amqp_server.bind_tcp(tcp_server)
-      spawn(name: "amqp listener") { broker.amqp_server.listen }
+      broker.amqp_server.serve_for_specs(tcp_server)
       conn = AMQP::Client.new(port: tcp_server.local_address.port).connect
       ch = conn.channel
       ch.prefetch(1)
