@@ -1,9 +1,7 @@
 require "socket"
 require "openssl"
-require "wait_group"
 require "./server"
 require "./proxy_protocol"
-require "./accept_loop"
 require "../stdlib/io_buffered"
 
 module LavinMQ
@@ -13,16 +11,12 @@ module LavinMQ
   end
 
   abstract class ProtocolServer
+    # Owned by ClientListeners, which accepts on them, see #adopt
     @listeners = Array(Socket::Server).new
-    # Listed, but owned by ClientListeners, which accepts on them
-    @adopted = Array(Socket::Server).new
-    @tls_contexts = Hash(TCPServer, OpenSSL::SSL::Context::Server).new
-    # Guards @listeners, @adopted and @tls_contexts: a promotion adopts
-    # listeners while the HTTP API lists them
+    # A promotion adopts listeners while the HTTP API lists them
     @listeners_lock = Mutex.new
     @closed = BoolChannel.new(false)
     @config : Config
-    @listening = false
     Log = LavinMQ::Log.for "server"
 
     def initialize(@server : LavinMQ::Server, @config : Config, @protocol : Protocol)
@@ -32,55 +26,11 @@ module LavinMQ
       @closed.value
     end
 
-    def listening? : Bool
-      @listening
-    end
-
-    def bind_tcp(s : TCPServer)
-      bind(s)
-      addr = s.local_address
-      Log.info { "Bound #{@protocol} to #{addr}" }
-      addr
-    end
-
-    def bind_tcp(bind : String, port : Int)
-      bind_tcp(TCPServer.new(bind, port, backlog: AcceptLoop::BACKLOG))
-    rescue ex : Socket::BindError
-      abort "Error: #{ex.message}"
-    end
-
-    def bind_tls(s : TCPServer, context : OpenSSL::SSL::Context::Server)
-      bind(s)
-      @listeners_lock.synchronize { @tls_contexts[s] = context }
-      addr = s.local_address
-      Log.info { "Bound #{@protocol} to #{addr} (TLS)" }
-      addr
-    end
-
-    def bind_tls(bind : String, port : Int, context : OpenSSL::SSL::Context::Server)
-      bind_tls(TCPServer.new(bind, port, backlog: AcceptLoop::BACKLOG), context)
-    rescue ex : Socket::BindError
-      abort "Error: #{ex.message}"
-    end
-
-    def bind_unix(path : String)
-      File.delete?(path)
-      s = UNIXServer.new(path, backlog: AcceptLoop::BACKLOG)
-      File.chmod(path, 0o666)
-      bind(s)
-      addr = s.local_address
-      Log.info { "Bound #{@protocol} to #{addr}" }
-      addr
-    rescue ex : Socket::BindError
-      abort "Error: #{ex.message}"
-    end
-
     # A listener ClientListeners owns, listed by #listeners. It hands this
-    # server what it accepts, see #accept, and it's not closed with it.
+    # server what it accepts, see #accept, and closes it itself.
     def adopt(s : Socket::Server) : Nil
       @listeners_lock.synchronize do
         return if closed? || @listeners.includes?(s)
-        @adopted << s
         @listeners << s
       end
     end
@@ -92,48 +42,6 @@ module LavinMQ
       when TCPSocket  then tls ? accept_tls(client, tls) : accept_tcp(client)
       when UNIXSocket then accept_unix(client)
       else                 client.close
-      end
-    end
-
-    def listen : Nil
-      sockets, tls_contexts = start_listening
-      begin
-        WaitGroup.wait do |wg|
-          sockets.each do |socket|
-            wg.spawn(name: "#{@protocol} listener") do
-              tls = socket.is_a?(TCPServer) ? tls_contexts[socket]? : nil
-              AcceptLoop.each(socket, "#{@protocol} listener") do |client|
-                accept(client.as(Socket), tls)
-              end
-            rescue ex : IO::Error | OpenSSL::Error
-              next if closed?
-              abort "Unrecoverable error in listener: #{ex.inspect_with_backtrace}"
-            end
-          end
-        end
-      ensure
-        @listening = false
-      end
-    end
-
-    private def bind(s : Socket::Server)
-      @listeners_lock.synchronize do
-        raise "Can't add socket to running #{@protocol} server" if listening?
-        raise "Can't add socket to closed #{@protocol} server" if closed?
-
-        @listeners << s unless @listeners.includes?(s)
-      end
-    end
-
-    # The sockets to accept on and their TLS contexts, as they are now
-    private def start_listening
-      @listeners_lock.synchronize do
-        raise "Can't re-start closed #{@protocol} server" if closed?
-        raise "Can't start #{@protocol} server with no sockets to listen to, use bind first" if @listeners.empty?
-        raise "Can't start running #{@protocol} server" if listening?
-
-        @listening = true
-        {@listeners.dup, @tls_contexts.dup}
       end
     end
 
@@ -158,19 +66,11 @@ module LavinMQ
       end
     end
 
+    # The listeners stay open for the next server, ClientListeners owns them
     def close
       return if @closed.swap(true)
-      Log.debug { "Closing #{@protocol} listeners" }
-      @listeners_lock.synchronize do
-        @listeners.each do |listener|
-          next if @adopted.includes?(listener)
-          listener.close rescue nil
-        end
-        @listeners.clear
-        @adopted.clear
-        @tls_contexts.clear
-        @listening = false
-      end
+      Log.debug { "Closing #{@protocol} server" }
+      @listeners_lock.synchronize { @listeners.clear }
     end
 
     abstract def handle_connection(socket, connection_info)

@@ -110,37 +110,73 @@ class LavinMQ::Server
   end
 end
 
-private def protocol_server_state(server : LavinMQ::ProtocolServer)
-  tcp_listener = server.@listeners.select(TCPServer).first?
-  {
-    config:      server.@config,
-    address:     tcp_listener.try(&.local_address.address),
-    port:        tcp_listener.try(&.local_address.port),
-    tls_context: tcp_listener.try { |listener| server.@tls_contexts[listener]? },
-    listening:   server.listening?,
-  }
+# Stands in for ClientListeners: accepts on listeners a spec binds and hands
+# the connections to the server, until the server closes
+module SpecListeners
+  @spec_listeners = Array({Socket::Server, OpenSSL::SSL::Context::Server?}).new
+  @spec_listeners_lock = Mutex.new
+
+  def serve_for_specs(socket : Socket::Server, tls : OpenSSL::SSL::Context::Server? = nil) : Nil
+    @spec_listeners_lock.synchronize { @spec_listeners << {socket, tls} }
+    spawn(name: "spec listener #{socket.local_address}") do
+      LavinMQ::AcceptLoop.each(socket, "Spec listener") { |client| accept(client.as(Socket), tls) }
+    end
+  end
+
+  def serve_for_specs(host : String, port : Int32, tls : OpenSSL::SSL::Context::Server? = nil) : Socket::IPAddress
+    socket = TCPServer.new(host, port)
+    serve_for_specs(socket, tls)
+    socket.local_address
+  end
+
+  def spec_listeners
+    @spec_listeners_lock.synchronize { @spec_listeners.dup }
+  end
+
+  private def close_spec_listeners : Nil
+    spec_listeners.each { |socket, _| socket.close rescue nil }
+  end
 end
 
-private def restore_protocol_listener(server : LavinMQ::ProtocolServer, state, name : String) : Nil
-  address = state[:address] || return
-  port = state[:port] || return
+abstract class LavinMQ::ProtocolServer
+  include SpecListeners
 
-  socket = rebind_tcp(address, port)
-  if tls_context = state[:tls_context]
-    server.bind_tls(socket, tls_context)
-  else
-    server.bind_tcp(socket)
+  # Listed like the listeners ClientListeners hands over
+  def serve_for_specs(socket : Socket::Server, tls : OpenSSL::SSL::Context::Server? = nil) : Nil
+    adopt(socket)
+    super
   end
-  spawn(name: name) { server.listen } if state[:listening]
+
+  def close
+    previous_def
+    close_spec_listeners
+  end
+end
+
+class LavinMQ::HTTP::Server
+  include SpecListeners
+
+  def close
+    previous_def
+    close_spec_listeners
+  end
+end
+
+# The open TCP listeners a spec serves *server* on, to serve its replacement
+# on the same ports after a restart
+private def spec_tcp_listeners(server : LavinMQ::ProtocolServer)
+  server.spec_listeners.compact_map do |socket, tls|
+    {socket.local_address, tls} if socket.is_a?(TCPServer) && !socket.closed?
+  end
 end
 
 # The restart only just closed the listener on this port, and binding it again
 # right away sometimes fails with "Address already in use" on macOS, so retry
 # for a while. The port must stay the same, as specs may hold URLs to it.
-private def rebind_tcp(address : String, port : Int32) : TCPServer
+private def rebind_tcp(address : Socket::IPAddress) : TCPServer
   deadline = Time.instant + 5.seconds
   loop do
-    return TCPServer.new(address, port)
+    return TCPServer.new(address.address, address.port)
   rescue ex : Socket::BindError
     raise ex if Time.instant >= deadline
     sleep 10.milliseconds
@@ -180,14 +216,14 @@ end
 def restart_server(server : LavinMQ::Server)
   # Read the raw ivars (not the lazy getters) so we don't build a frontend a
   # spec never had just to capture its state.
-  amqp_state = server.@amqp_server.try { |amqp| protocol_server_state(amqp) }
-  mqtt_state = server.@mqtt_server.try { |mqtt| protocol_server_state(mqtt) }
+  amqp_listeners = server.@amqp_server.try { |amqp| spec_tcp_listeners(amqp) }
+  mqtt_listeners = server.@mqtt_server.try { |mqtt| spec_tcp_listeners(mqtt) }
 
   server.reset_protocol_servers_for_specs
   server.restart_stores_for_specs
 
-  restore_protocol_listener(server.amqp_server, amqp_state, "amqp listener") if amqp_state
-  restore_protocol_listener(server.mqtt_server, mqtt_state, "mqtt listener") if mqtt_state
+  amqp_listeners.try &.each { |address, tls| server.amqp_server.serve_for_specs(rebind_tcp(address), tls) }
+  mqtt_listeners.try &.each { |address, tls| server.mqtt_server.serve_for_specs(rebind_tcp(address), tls) }
   Fiber.yield
 end
 
@@ -226,8 +262,8 @@ def amqp_port(s)
 end
 
 def amqp_tls_port(s)
-  tls_listeners = s.amqp_server.@tls_contexts.keys.compact_map(&.as?(TCPServer))
-  tls_listeners.first.local_address.port
+  s.amqp_server.spec_listeners.find! { |socket, tls| tls && socket.is_a?(TCPServer) }[0]
+    .as(TCPServer).local_address.port
 end
 
 def with_raw_amqp_connection(s, heartbeat = 0_u16, &)
@@ -370,17 +406,16 @@ def with_amqp_server(tls = false, replicator = nil,
       {% if OpenSSL::SSL::Options.has_constant?(:ENABLE_KTLS) %}
         ctx.add_options(OpenSSL::SSL::Options::ENABLE_KTLS) if ktls
       {% end %}
-      amqp_server.bind_tls(tcp_server, ctx)
+      amqp_server.serve_for_specs(tcp_server, ctx)
     else
-      amqp_server.bind_tcp(tcp_server)
+      amqp_server.serve_for_specs(tcp_server)
     end
     if extra_tls_listener
       ctx = OpenSSL::SSL::Context::Server.new
       ctx.certificate_chain = "spec/resources/server_certificate.pem"
       ctx.private_key = "spec/resources/server_key.pem"
-      amqp_server.bind_tls("localhost", 0, ctx)
+      amqp_server.serve_for_specs("localhost", 0, ctx)
     end
-    spawn(name: "amqp listener") { amqp_server.listen }
     Fiber.yield
     yield s
   ensure
@@ -494,8 +529,7 @@ def with_http_server(authenticator : LavinMQ::Auth::Authenticator? = nil,
   with_amqp_server(replicator: replicator, authenticator: authenticator,
     extra_tls_listener: extra_tls_listener, file: file, line: line) do |s|
     h = s.http_server
-    addr = h.bind_tcp("127.0.0.1", ENV.has_key?("NATIVE_PORTS") ? 15672 : 0)
-    spawn(name: "http listen") { h.listen }
+    addr = h.serve_for_specs("127.0.0.1", ENV.has_key?("NATIVE_PORTS") ? 15672 : 0)
     Fiber.yield
     yield({HTTPSpecHelper.new(addr), s})
     # the HTTP and protocol servers are closed when the outer `with_amqp_server` closes `s`
