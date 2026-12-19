@@ -1,15 +1,13 @@
 require "wait_group"
 require "./runner"
 require "./raft/node"
-require "./cluster_admin"
 require "../../stdlib/channel"
 
 # Raft elects a leader and commits the in-sync replica set (ISR).
 class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   include Coordinator
-  include ClusterAdmin
 
-  getter node : Raft::Node
+  @node : Raft::Node
 
   @transfer_requests = Channel(Raft::Transfer).new(1)
   @transferring = Atomic(Bool).new(false)
@@ -216,6 +214,10 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
     ensure
       done.close
     end
+  end
+
+  def raft_node : Raft::Node
+    @node
   end
 
   # Validate and claim a transfer. Yields the plan before scheduling handover

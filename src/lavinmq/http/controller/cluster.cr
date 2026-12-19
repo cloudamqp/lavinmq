@@ -1,20 +1,19 @@
 require "../controller"
-require "../../clustering/cluster_admin"
+require "../../runner"
 
 module LavinMQ
   module HTTP
     # The builtin leader handles membership and transfer requests. Followers
     # forward them to the leader.
     class ClusterController < Controller
-      def initialize(server : LavinMQ::Server, @cluster : Clustering::ClusterAdmin?)
+      def initialize(server : LavinMQ::Server, @runner : LavinMQ::Runner)
         super(server)
       end
 
       private def register_routes
         get "/api/cluster" do |context, _params|
           refuse_unless_administrator(context, user(context))
-          cluster = require_cluster(context)
-          status = require_status(context, cluster)
+          status = require_status(context, require_node(context))
           JSON.build(context.response) do |json|
             status.to_json(json)
           end
@@ -23,10 +22,10 @@ module LavinMQ
 
         delete "/api/cluster/members/:member" do |context, params|
           refuse_unless_administrator(context, user(context))
-          cluster = require_cluster(context)
+          node = require_node(context)
           member = params["member"]
-          id = require_member(context, cluster, member)
-          if error = cluster.node.remove_member(id)
+          id = require_member(context, node, member)
+          if error = node.remove_member(id)
             not_found(context, "#{member} is not a member of the cluster") if error.unknown_member?
             conflict(context, error.message)
           end
@@ -36,14 +35,14 @@ module LavinMQ
 
         post "/api/cluster/transfer-leadership" do |context, _params|
           refuse_unless_administrator(context, user(context))
-          cluster = require_cluster(context)
+          require_node(context)
           body = parse_body(context)
           # Absent or null is any caught-up voter, anything else must name one
           target = nil
           if (t = body["target"]?) && !t.raw.nil?
             target = t.as_s?.presence || bad_request(context, "target must be a cluster address or clustering id")
           end
-          error = cluster.transfer_leadership(target) do |plan|
+          error = @runner.transfer_leadership(target) do |plan|
             # Complete the response before stopping the broker and this connection.
             context.response.status_code = 202
             {target: plan.address, node_id: plan.target.to_s(36), term: plan.term}.to_json(context.response)
@@ -54,9 +53,9 @@ module LavinMQ
         end
       end
 
-      private def require_cluster(context) : Clustering::ClusterAdmin
-        if cluster = @cluster
-          return cluster
+      private def require_node(context) : Clustering::Raft::Node
+        if node = @runner.raft_node
+          return node
         end
         if Config.instance.clustering?
           bad_request(context, "Requires the builtin clustering backend")
@@ -65,8 +64,8 @@ module LavinMQ
         end
       end
 
-      private def require_status(context, cluster : Clustering::ClusterAdmin) : Clustering::Raft::Status
-        status = cluster.node.status ||
+      private def require_status(context, node : Clustering::Raft::Node) : Clustering::Raft::Status
+        status = node.status ||
                  halt(context, 503, {error: "service_unavailable", reason: "The cluster didn't answer in time, try again"})
         conflict(context, "This node is not the leader") unless status.role.leader?
         status
@@ -74,8 +73,8 @@ module LavinMQ
 
       # The clustering id of the member `ref` (a clustering id or cluster address)
       # refers to.
-      private def require_member(context, cluster : Clustering::ClusterAdmin, ref : String) : Int32
-        status = require_status(context, cluster)
+      private def require_member(context, node : Clustering::Raft::Node, ref : String) : Int32
+        status = require_status(context, node)
         status.resolve(ref) || not_found(context, "#{ref} is not a member of the cluster")
       end
     end

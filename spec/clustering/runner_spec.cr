@@ -36,14 +36,14 @@ end
 private def form_cluster(launchers)
   leader, follower = launchers.map { |l| l.@runner.as(LavinMQ::Clustering::RaftRunner) }
   leader.bootstrap_cluster(false).should be_nil
-  wait_for { leader.node.serving? }
-  address = leader.node.status.should_not(be_nil).address
+  wait_for { leader.raft_node.serving? }
+  address = leader.raft_node.status.should_not(be_nil).address
   path = launchers[1].@config.control_unix_path
   wait_for { File.exists?(path) }
   client = HTTP::Client.new(UNIXSocket.new(path))
   response = client.post("/api/cluster/join?address=#{address}&timeout=10")
   response.status_code.should eq(204), response.body
-  leader.node.status.should_not(be_nil).membership.should_not(be_nil).voters.should contain follower.id
+  leader.raft_node.status.should_not(be_nil).membership.should_not(be_nil).voters.should contain follower.id
 ensure
   client.try &.close
 end
