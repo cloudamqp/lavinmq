@@ -292,7 +292,7 @@ module LavinMQ::Clustering::Raft
         remaining = deadline - Time.instant
         return timed_out(action, waiting_for) unless remaining.positive?
         response = begin
-          request(transport, peer, action, target, deadline)
+          request(transport, peer, action, target, remaining)
         rescue ex : IO::TimeoutError
           # The member didn't answer before the deadline: the request timed out
           raise ex if Time.instant < deadline
@@ -310,40 +310,54 @@ module LavinMQ::Clustering::Raft
           peer = response.detail
         in .retry?
           waiting_for = response.detail
-          select
-          when @stopped.receive? then return "Raft node stopped"
-          when timeout((deadline - Time.instant).clamp(Time::Span.zero, 250.milliseconds))
-          end
+          wait_before_retry(action, response.detail, deadline) || return "Raft node stopped"
         end
       end
     rescue ex : TCPTransport::AuthError | IO::Error | Socket::Error | ArgumentError
       action.joins? ? "Cannot join through #{peer}: #{ex.message}" : "Cannot reach the leader at #{peer}: #{ex.message}"
     end
 
-    private def request(transport, peer, action, target, deadline) : JoinResponse
-      if action.promote? && !await_isr(deadline)
-        return JoinResponse.new(:retry, MembershipError::NotInIsr.message)
+    private def wait_before_retry(action : Action, detail : String, deadline : Time::Instant) : Bool
+      if action.promote? && detail == MembershipError::NotInIsr.message && await_isr(deadline)
+        return !@stopped.closed?
       end
+      select
+      when @stopped.receive?
+        false
+      when timeout((deadline - Time.instant).clamp(Time::Span.zero, 250.milliseconds))
+        true
+      end
+    end
+
+    private def request(transport, peer, action, target, remaining) : JoinResponse
       # This node leads, but doesn't serve the API yet
       return handle_join(@id, @address, action, target) if peer == @address
-      transport.request_join(peer, action, deadline - Time.instant, target)
+      transport.request_join(peer, action, remaining, target)
     end
 
     # A learner is promoted once the leader has added it to the ISR, which
     # takes as long as copying the broker data. The learner sees that commit
     # in its own log, so it waits for it here instead of asking the leader.
-    # False if the deadline passes or the node stops first.
+    # Returns true once the local log changed (or the deadline passed or the
+    # node stopped), false if the local log wasn't waiting on the ISR so the
+    # caller backs off before retrying.
     private def await_isr(deadline : Time::Instant) : Bool
+      waited = false
       loop do
         published = @core_lock.synchronize do
-          return true unless @core.committed_membership.try(&.learner?(@id))
-          return true if @core.committed_isr.try(&.includes?(@id))
+          return waited if @core.committed_isr.try(&.includes?(@id))
+          if m = @core.latest_membership
+            return waited unless m.learner?(@id)
+          end
           @state_published
         end
+        remaining = deadline - Time.instant
+        return true unless remaining.positive?
+        waited = true
         select
         when published.receive?
-        when @stopped.receive? then return false
-        when timeout(deadline - Time.instant) then return false
+        when @stopped.receive? then return true
+        when timeout(remaining) then return true
         end
       end
     end
@@ -425,7 +439,7 @@ module LavinMQ::Clustering::Raft
         JoinResponse.new(:done)
       when MembershipError::NotInIsr, MembershipError::NotCaughtUp, MembershipError::Pending, MembershipError::Lost,
            MembershipError::NotServing, MembershipError::NotLeader, MembershipError::AlreadyMember
-        JoinResponse.new(:retry)
+        JoinResponse.new(:retry, error.message)
       else
         JoinResponse.new(:refused, error.message)
       end

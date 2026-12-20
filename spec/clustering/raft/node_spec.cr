@@ -276,6 +276,27 @@ describe Raft::Node do
     end
   end
 
+  it "asks the leader right away when a learner was removed while down" do
+    with_raft_cluster(1) do |c|
+      leader = c.wait_for_leader
+      dir = c.new_dir
+      address, joining = c.start_extra(40, dir)
+      joining.join_cluster(c.address(0), 250.milliseconds).should_not(be_nil).should contain "Timed out"
+      wait_for { Raft::Storage.new(dir).load.try &.snapshot.membership.try &.learner?(40) }
+      c.stop(address)
+      leader.remove_member(40).should be_nil
+      # After the leader forgets the departing node (timeout or restart), the
+      # learner's own log never learns it was removed.
+      c.stop(c.address(0))
+      c.start(c.address(0), 0, 1, c.dirs[0])
+      c.wait_for_leader
+      joining = c.start(address, 0, 40, dir)
+      started = Time.instant
+      joining.join_cluster(c.address(0), 2.seconds).should_not(be_nil).should contain "not a member"
+      (Time.instant - started).should be < 1.second
+    end
+  end
+
   it "keeps a replacement at a listed address pending until it's admitted" do
     with_raft_cluster do |c|
       c.propose_isr(Set{1, 2, 3})
