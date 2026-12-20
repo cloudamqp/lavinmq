@@ -9,15 +9,26 @@ end
 # Faster Raft timing for single member clusters; with more members, a stalled member would trigger elections
 ETCD_SPEC_TIMING_FLAGS = {"--heartbeat-interval=25", "--election-timeout=250"}
 
-# A port nothing listens on, for etcd, which can't be given port 0. Picked below
-# the ports the OS gives out for port 0, so that no spec gets it before etcd
-# has bound it.
+# A port nothing listens on, for a process that can't be given port 0, or for a
+# port to bind again after closing it. Picked below the ports the OS gives out
+# for port 0, so that no other spec gets it in between, and never the same
+# port twice.
 def unused_port : Int32
   loop do
     port = rand(10_000..29_999)
+    next unless UnusedPorts.claim(port)
     TCPServer.new("127.0.0.1", port).close
     return port
   rescue Socket::BindError
+  end
+end
+
+module UnusedPorts
+  @@claimed = Set(Int32).new
+  @@lock = Mutex.new
+
+  def self.claim(port : Int32) : Bool
+    @@lock.synchronize { @@claimed.add?(port) }
   end
 end
 

@@ -266,17 +266,16 @@ describe LavinMQ::Clustering::Client do
   # The controller binds the listeners right after its close returns, so that
   # close must not return while the other one still holds the proxy ports.
   it "waits for a concurrent close to release the proxy ports" do
-    free_port = -> { TCPServer.open("127.0.0.1", 0, &.local_address.port) }
     with_datadir do |data_dir|
       config = LavinMQ::Config.new
       config.data_dir = data_dir
       config.amqp_bind = config.http_bind = config.mqtt_bind = "127.0.0.1"
-      config.amqp_port = free_port.call
-      config.http_port = free_port.call
-      config.mqtt_port = free_port.call
+      config.amqp_port = unused_port
+      config.http_port = unused_port
+      config.mqtt_port = unused_port
       client = LavinMQ::Clustering::Client.new(config, 1, "secret")
-      spawn client.follow("127.0.0.1", free_port.call) # no leader there, keeps retrying
-      Fiber.yield                                      # let the proxies start accepting
+      spawn client.follow("127.0.0.1", unused_port) # no leader there, keeps retrying
+      Fiber.yield                                   # let the proxies start accepting
       ports = {config.amqp_port, config.http_port, config.mqtt_port}
       bind_errors = [] of String
       wg = WaitGroup.new
