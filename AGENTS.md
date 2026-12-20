@@ -1,7 +1,7 @@
 LavinMQ: message queue and streaming server (AMQP 0-9-1, MQTT 3.1.1) in Crystal.
 
 ## Commands
-- `make test SPEC=spec/foo_spec.cr` — one spec (iterate with this); `make test` — full suite, once at the end
+- `make test SPEC=spec/foo_spec.cr` — one spec (iterate with this); `make test` — full suite in parallel processes, once at the end
 - `make lint`; `crystal tool format`
 - `make bin/lavinmq CRYSTAL_FLAGS=` — debug build; `bin/lavinmq --data-dir ./tmp/data --debug` — run
 - Frontend (views/, static/js/): `make views`, then `make test-frontend [SPEC=spec/frontend/foo.spec.js]` against a running server
@@ -19,6 +19,7 @@ LavinMQ: message queue and streaming server (AMQP 0-9-1, MQTT 3.1.1) in Crystal.
 - New code and refactors must be thread safe: avoid unprotected shared mutable state. Do not copy the single-thread assumptions that some existing code still has.
 
 ## Specs
+- `make test` runs examples in several processes at once: use port 0 and `with_datadir` or the per-example data dir, never fixed ports or paths. Tag what can't avoid fixed ports `fixed_ports`.
 - Add specs for behavior that could plausibly break (protocol semantics, persistence/recovery, concurrency, edge cases); bug fixes get a regression spec that fails before the fix.
 - Skip trivial code (getters, covered refactors, config plumbing); extend existing spec files rather than adding new ones.
 

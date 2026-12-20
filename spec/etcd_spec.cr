@@ -489,7 +489,16 @@ class EtcdCluster
   @ports : Array(Int32)
 
   def initialize(nodes = 3)
-    @ports = (100..999).sample(nodes)
+    # Other spec processes run clusters at the same time
+    @ports = (100..999).to_a.shuffle!.each.select { |p| port_free?(23000 + p) && port_free?(24000 + p) }.first(nodes).to_a
+    @data_dir = File.tempname("etcd", "spec")
+  end
+
+  private def port_free?(port) : Bool
+    TCPServer.new("127.0.0.1", port).close
+    true
+  rescue Socket::BindError
+    false
   end
 
   def endpoints
@@ -544,10 +553,11 @@ class EtcdCluster
 
   def start_process(port, node_number)
     initial_cluster = @ports.map_with_index { |p, i| "l#{i}=http://127.0.0.1:24#{p}" }.join(",")
-    FileUtils.rm_rf "/tmp/l#{node_number}.etcd"
+    data_dir = File.join(@data_dir, "l#{node_number}.etcd")
+    FileUtils.rm_rf data_dir
     args = [
       "--name=l#{node_number}",
-      "--data-dir=/tmp/l#{node_number}.etcd",
+      "--data-dir=#{data_dir}",
       "--listen-peer-urls=http://127.0.0.1:24#{port}",
       "--listen-client-urls=http://127.0.0.1:23#{port}",
       "--advertise-client-urls=http://127.0.0.1:23#{port}",
@@ -563,7 +573,7 @@ class EtcdCluster
 
   def stop(etcds)
     etcds.each { |p| p.terminate(graceful: false) if p.exists? }
-    etcds.size.times { |i| FileUtils.rm_rf "/tmp/l#{i}.etcd" }
+    FileUtils.rm_rf @data_dir
   end
 
   private def wait_until_online(retries = 3)

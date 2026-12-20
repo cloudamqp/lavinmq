@@ -565,7 +565,7 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
   end
 end
 
-describe LavinMQ::Clustering::Client, tags: %w[etcd slow] do
+describe LavinMQ::Clustering::Client, tags: %w[etcd slow fixed_ports] do
   add_etcd_around_each
 
   it "will failover", tags: "slow" do

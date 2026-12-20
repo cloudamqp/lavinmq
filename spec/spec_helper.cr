@@ -38,7 +38,11 @@ def init_config(config = LavinMQ::Config.instance)
   config
 end
 
-LavinMQ::Config.instance.data_dir = "/tmp/lavinmq-spec"
+# Servers created outside an example (at describe level) use this dir. It's
+# unique per process, as `make test` runs several spec processes in parallel.
+DEFAULT_SPEC_DATA_DIR = File.tempname("lavinmq", "spec")
+at_exit { FileUtils.rm_rf DEFAULT_SPEC_DATA_DIR }
+LavinMQ::Config.instance.data_dir = DEFAULT_SPEC_DATA_DIR
 init_config
 
 # Allow creating custom config objects for specs
@@ -600,6 +604,21 @@ class Spec::RootContext
   def report(status : Status, full_description, file, line, elapsed = nil, ex = nil)
     return if TimedOutExamples.includes?(Fiber.current)
     previous_def
+  end
+end
+
+# The fixed_ports tagged examples start etcd and brokers on fixed ports, so
+# only one process at a time can run them. When `make test` splits the suite
+# over several processes (with SPEC_SPLIT), one of them gets
+# SPEC_FIXED_PORTS=only and the others SPEC_FIXED_PORTS=skip. Applied on top of
+# any --tag given, unlike a second --tag, which would add examples.
+class Spec::RootContext
+  def run_filters(pattern = nil, line = nil, locations = nil, split_filter = nil, focus = nil, tags = nil, anti_tags = nil)
+    previous_def
+    case ENV["SPEC_FIXED_PORTS"]?
+    when "only" then filter_by_tags(Set{"fixed_ports"})
+    when "skip" then filter_by_anti_tags(Set{"fixed_ports"})
+    end
   end
 end
 
