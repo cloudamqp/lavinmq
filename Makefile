@@ -145,7 +145,7 @@ bin/lavinmq-spec: $(SPEC_SOURCES) $(SOURCES) $(VIEW_TARGETS) lib $(LIBGC) | bin
 .PHONY: test
 ifeq ($(SPEC),)
 test: bin/lavinmq-spec
-	spec/run_parallel.sh $(SPEC_JOBS) $< $(if $(TAGS),--tag '$(TAGS)')
+	spec/run_parallel.sh $(SPEC_JOBS) $< --verbose $(if $(TAGS),--tag '$(TAGS)')
 else
 test: lib views $(LIBGC)
 	crystal spec $(SPEC_FLAGS) --order random --verbose $(if $(TAGS),--tag '$(TAGS)') $(SPEC)
