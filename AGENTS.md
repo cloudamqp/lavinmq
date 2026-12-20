@@ -19,7 +19,7 @@ LavinMQ: message queue and streaming server (AMQP 0-9-1, MQTT 3.1.1) in Crystal.
 - New code and refactors must be thread safe: avoid unprotected shared mutable state. Do not copy the single-thread assumptions that some existing code still has.
 
 ## Specs
-- `make test` runs examples in several processes at once: use port 0 and `with_datadir` or the per-example data dir, never fixed ports or paths. Tag what can't avoid fixed ports `fixed_ports`.
+- `make test` runs examples in several processes at once: use port 0 and `with_datadir` or the per-example data dir, never fixed ports or paths. `unused_port` picks one for a process that can't take port 0.
 - Add specs for behavior that could plausibly break (protocol semantics, persistence/recovery, concurrency, edge cases); bug fixes get a regression spec that fails before the fix.
 - Skip trivial code (getters, covered refactors, config plumbing); extend existing spec files rather than adding new ones.
 

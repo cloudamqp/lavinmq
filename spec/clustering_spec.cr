@@ -17,7 +17,7 @@ private def with_clustered_launcher_config(data_dir : String, &)
   config = LavinMQ::Config.new
   config.data_dir = data_dir
   config.clustering = true
-  config.clustering_etcd_endpoints = "localhost:12379"
+  config.clustering_etcd_endpoints = SpecEtcd.endpoint
   config.clustering_advertised_uri = "tcp://localhost:5681"
   config.clustering_port = 0
   config.amqp_port = -1
@@ -135,7 +135,7 @@ end
 private def lease_spec_config(data_dir : String, port : Int32, ttl = 10) : LavinMQ::Config
   config = LavinMQ::Config.new
   config.data_dir = data_dir
-  config.clustering_etcd_endpoints = "localhost:12379"
+  config.clustering_etcd_endpoints = SpecEtcd.endpoint
   config.clustering_advertised_uri = "tcp://localhost:#{port}"
   config.clustering_etcd_lease_ttl = ttl
   config.amqp_port = -1
@@ -153,7 +153,7 @@ private def with_leader_and_candidate(name : String, candidate_ttl = 10, &)
       leader = ExitRecordingController.new(lease_spec_config(leader_dir, 5686))
       candidate = ExitRecordingController.new(lease_spec_config(candidate_dir, 5687, ttl: candidate_ttl))
       begin
-        etcd = LavinMQ::Etcd.new("localhost:12379")
+        etcd = LavinMQ::Etcd.new(SpecEtcd.endpoint)
         spawn(name: "#{name} leader") { leader.run { } }
         wait_for { etcd.get("lavinmq/leader/#{leader.id.to_s(16)}") }
         spawn(name: "#{name} candidate") { candidate.run { } }
@@ -565,31 +565,27 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
   end
 end
 
-describe LavinMQ::Clustering::Client, tags: %w[etcd slow fixed_ports] do
+describe LavinMQ::Clustering::Client, tags: %w[etcd slow] do
   add_etcd_around_each
 
   it "will failover", tags: "slow" do
     config1 = LavinMQ::Config.new
-    config1.data_dir = "/tmp/failover1"
-    config1.clustering_etcd_endpoints = "localhost:12379"
+    config1.data_dir = File.join(LavinMQ::Config.instance.data_dir, "failover1")
+    config1.clustering_etcd_endpoints = SpecEtcd.endpoint
     config1.clustering_advertised_uri = "tcp://localhost:5681"
-    config1.clustering_port = 5681
-    config1.amqp_port = 5671
-    config1.http_port = 15671
+    config1.amqp_port = config1.http_port = config1.mqtt_port = 0
     controller1 = LavinMQ::Clustering::Controller.new(config1)
 
     config2 = LavinMQ::Config.new
-    config2.data_dir = "/tmp/failover2"
-    config2.clustering_etcd_endpoints = "localhost:12379"
+    config2.data_dir = File.join(LavinMQ::Config.instance.data_dir, "failover2")
+    config2.clustering_etcd_endpoints = SpecEtcd.endpoint
     config2.clustering_advertised_uri = "tcp://localhost:5682"
-    config2.clustering_port = 5682
-    config2.amqp_port = 5672
-    config2.http_port = 15672
+    config2.amqp_port = config2.http_port = config2.mqtt_port = 0
     controller2 = LavinMQ::Clustering::Controller.new(config2)
 
     listen = Channel(String?).new
     spawn(name: "etcd elect leader spec") do
-      etcd = LavinMQ::Etcd.new("localhost:12379")
+      etcd = LavinMQ::Etcd.new(SpecEtcd.endpoint)
       etcd.elect_listen("lavinmq/leader") do |value|
         listen.send value
       end
@@ -607,14 +603,14 @@ describe LavinMQ::Clustering::Client, tags: %w[etcd slow fixed_ports] do
     end
     leader = listen.receive
     case leader
-    when /1$/
+    when /:5681\b/
       controller1.stop
-      listen.receive.should match /2$/
+      listen.receive.should match /:5682\b/
       sleep 0.1.seconds
       controller2.stop
-    when /2$/
+    when /:5682\b/
       controller2.stop
-      listen.receive.should match /1$/
+      listen.receive.should match /:5681\b/
       sleep 0.1.seconds
       controller1.stop
     else fail("no leader elected")
@@ -623,25 +619,24 @@ describe LavinMQ::Clustering::Client, tags: %w[etcd slow fixed_ports] do
 
   it "steps down if it wins the election while not in the ISR" do
     config1 = LavinMQ::Config.new
-    config1.data_dir = "/tmp/isr-stepdown1"
-    config1.clustering_etcd_endpoints = "localhost:12379"
+    config1.data_dir = File.join(LavinMQ::Config.instance.data_dir, "isr-stepdown1")
+    config1.clustering_etcd_endpoints = SpecEtcd.endpoint
     config1.clustering_advertised_uri = "tcp://localhost:5683"
-    FileUtils.rm_rf config1.data_dir
+    config1.amqp_port = config1.http_port = config1.mqtt_port = 0
     controller1 = LavinMQ::Clustering::Controller.new(config1)
 
     config2 = LavinMQ::Config.new
-    config2.data_dir = "/tmp/isr-stepdown2"
-    config2.clustering_etcd_endpoints = "localhost:12379"
+    config2.data_dir = File.join(LavinMQ::Config.instance.data_dir, "isr-stepdown2")
+    config2.clustering_etcd_endpoints = SpecEtcd.endpoint
     config2.clustering_advertised_uri = "tcp://localhost:5684"
-    FileUtils.rm_rf config2.data_dir
+    config2.amqp_port = config2.http_port = config2.mqtt_port = 0
     controller2 = LavinMQ::Clustering::Controller.new(config2)
 
-    etcd = LavinMQ::Etcd.new("localhost:12379")
+    etcd = LavinMQ::Etcd.new(SpecEtcd.endpoint)
     leader1 = Channel(Nil).new
     spawn(name: "elect listen spec") do
       etcd.elect_listen("lavinmq/leader") do |value|
-        # The leader appends its client ports to its advertised URI
-        leader1.send nil if value.try &.starts_with?("#{config1.clustering_advertised_uri}?")
+        leader1.send nil if value.try &.matches?(/:5683\b/)
       end
     rescue SpecExit
     end
@@ -675,9 +670,6 @@ describe LavinMQ::Clustering::Client, tags: %w[etcd slow fixed_ports] do
       fail "out-of-ISR election winner did not step down"
     end
     served2.should be_false
-  ensure
-    FileUtils.rm_rf "/tmp/isr-stepdown1"
-    FileUtils.rm_rf "/tmp/isr-stepdown2"
   end
 
   describe "lease loss" do
@@ -728,7 +720,7 @@ describe LavinMQ::Clustering::Client, tags: %w[etcd slow fixed_ports] do
           when timeout(5.seconds)
             fail "controller was not elected leader"
           end
-          LavinMQ::Etcd.new("localhost:12379").lease_revoke(controller.id)
+          LavinMQ::Etcd.new(SpecEtcd.endpoint).lease_revoke(controller.id)
           exit_code(controller, within: 5.seconds).should eq 3
         ensure
           controller.stop rescue nil
@@ -781,7 +773,7 @@ describe LavinMQ::Clustering::Client, tags: %w[etcd slow fixed_ports] do
     with_datadir do |data_dir|
       config = LavinMQ::Config.new
       config.data_dir = data_dir
-      config.clustering_etcd_endpoints = "localhost:12379"
+      config.clustering_etcd_endpoints = SpecEtcd.endpoint
       config.clustering_advertised_uri = "tcp://localhost:5681"
       config.clustering_etcd_lease_ttl = 30
       controller = LavinMQ::Clustering::Controller.new(config)
@@ -852,7 +844,7 @@ describe LavinMQ::Clustering::Client, tags: %w[etcd slow fixed_ports] do
   end
 
   it "will release lease on shutdown", tags: "slow" do
-    with_clustered_launcher_config("/tmp/release-lease") do |config|
+    with_clustered_launcher_config(LavinMQ::Config.instance.data_dir) do |config|
       launcher = LavinMQ::Launcher.new(config)
 
       election_done = Channel(Nil).new

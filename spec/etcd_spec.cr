@@ -486,33 +486,27 @@ describe LavinMQ::Etcd::Lease do
 end
 
 class EtcdCluster
-  @ports : Array(Int32)
+  @client_ports : Array(Int32)
+  @peer_ports : Array(Int32)
 
   def initialize(nodes = 3)
-    # Other spec processes run clusters at the same time
-    @ports = (100..999).to_a.shuffle!.each.select { |p| port_free?(23000 + p) && port_free?(24000 + p) }.first(nodes).to_a
+    @client_ports = Array.new(nodes) { unused_port }
+    @peer_ports = Array.new(nodes) { unused_port }
     @data_dir = File.tempname("etcd", "spec")
   end
 
-  private def port_free?(port) : Bool
-    TCPServer.new("127.0.0.1", port).close
-    true
-  rescue Socket::BindError
-    false
-  end
-
   def endpoints
-    @ports.map { |p| "127.0.0.1:23#{p}" }.join(",")
+    @client_ports.join(",") { |p| "127.0.0.1:#{p}" }
   end
 
   def endpoint(i)
-    "127.0.0.1:23#{@ports[i]}"
+    "127.0.0.1:#{@client_ports[i]}"
   end
 
   # The current etcd leader, as an index into the processes that #run yields
   def leader_index : Int32
-    @ports.each_with_index do |p, i|
-      json = JSON.parse(HTTP::Client.post("http://127.0.0.1:23#{p}/v3/maintenance/status", body: "{}").body)
+    @client_ports.each_with_index do |p, i|
+      json = JSON.parse(HTTP::Client.post("http://127.0.0.1:#{p}/v3/maintenance/status", body: "{}").body)
       return i if json.dig?("header", "member_id") == json["leader"]?
     end
     raise "No etcd leader"
@@ -531,14 +525,14 @@ class EtcdCluster
   def start : Array(Process)
     ensure_etcd_in_path!
     # One member at a time, as a peer that isn't serving yet stalls a starting member's bootstrap check for 1s
-    @ports.map_with_index do |p, i|
-      start_process(p, i).tap { wait_until_serving_peers(p) }
+    Array.new(@peer_ports.size) do |i|
+      start_process(i).tap { wait_until_serving_peers(@peer_ports[i]) }
     end
   end
 
   # The peer port serves once the member has started, the client port only with a quorum
   private def wait_until_serving_peers(port)
-    client = HTTP::Client.new("127.0.0.1", 24000 + port)
+    client = HTTP::Client.new("127.0.0.1", port)
     client.read_timeout = 1.second
     100.times do
       sleep 20.milliseconds
@@ -551,23 +545,25 @@ class EtcdCluster
     client.try &.close
   end
 
-  def start_process(port, node_number)
-    initial_cluster = @ports.map_with_index { |p, i| "l#{i}=http://127.0.0.1:24#{p}" }.join(",")
+  def start_process(node_number)
+    client_port = @client_ports[node_number]
+    peer_port = @peer_ports[node_number]
+    initial_cluster = @peer_ports.map_with_index { |p, i| "l#{i}=http://127.0.0.1:#{p}" }.join(",")
     data_dir = File.join(@data_dir, "l#{node_number}.etcd")
     FileUtils.rm_rf data_dir
     args = [
       "--name=l#{node_number}",
       "--data-dir=#{data_dir}",
-      "--listen-peer-urls=http://127.0.0.1:24#{port}",
-      "--listen-client-urls=http://127.0.0.1:23#{port}",
-      "--advertise-client-urls=http://127.0.0.1:23#{port}",
-      "--initial-advertise-peer-urls=http://127.0.0.1:24#{port}",
+      "--listen-peer-urls=http://127.0.0.1:#{peer_port}",
+      "--listen-client-urls=http://127.0.0.1:#{client_port}",
+      "--advertise-client-urls=http://127.0.0.1:#{client_port}",
+      "--initial-advertise-peer-urls=http://127.0.0.1:#{peer_port}",
       "--initial-cluster", initial_cluster,
       "--logger=zap",
       "--log-level=error",
       "--unsafe-no-fsync=true",
     ]
-    args.concat(ETCD_SPEC_TIMING_FLAGS) if @ports.size == 1
+    args.concat(ETCD_SPEC_TIMING_FLAGS) if @peer_ports.size == 1
     Process.new("etcd", args, output: STDOUT, error: STDERR)
   end
 
@@ -577,9 +573,9 @@ class EtcdCluster
   end
 
   private def wait_until_online(retries = 3)
-    @ports.each_with_index do |port, idx|
+    @client_ports.each_with_index do |port, idx|
       i = 0
-      client = HTTP::Client.new("127.0.0.1", 23000 + port)
+      client = HTTP::Client.new("127.0.0.1", port)
       loop do
         sleep 20.milliseconds
         response = client.get("/version")
@@ -591,9 +587,9 @@ class EtcdCluster
         i += 1
         if i >= 100
           retries -= 1
-          raise "Etcd on port #{23000 + port} not up? (#{e.message})" if retries == 0
+          raise "Etcd on port #{port} not up? (#{e.message})" if retries == 0
 
-          start_process(port, idx)
+          start_process(idx)
           wait_until_online(retries)
         end
         next
