@@ -132,9 +132,10 @@ lint-openapi:
 	npx --yes --package=@stoplight/spectral-cli --package=@stoplight/spectral-rulesets@1.22.2 spectral --ruleset openapi/.spectral.json lint static/docs/openapi.yaml
 
 SPEC_SOURCES := $(shell find spec -name '*.cr' 2> /dev/null)
-# How many processes `make test` splits the suite over, SPEC_JOBS=1 for one. Twice
-# the cores by default, as the specs wait more than they compute.
-SPEC_JOBS ?= $(shell expr $$(getconf _NPROCESSORS_ONLN) \* 2)
+# How many processes `make test` splits the suite over, SPEC_JOBS=1 for one. More
+# than the cores is faster, as the specs mostly wait, but then the specs that
+# depend on timing start to fail.
+SPEC_JOBS ?= $(shell getconf _NPROCESSORS_ONLN)
 
 bin/lavinmq-spec: $(SPEC_SOURCES) $(SOURCES) $(VIEW_TARGETS) lib $(LIBGC) | bin
 	find spec -name '*_spec.cr' | sort | sed 's|.*|require "../&"|' > $@.cr
