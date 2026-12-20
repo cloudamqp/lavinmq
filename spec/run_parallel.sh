@@ -33,12 +33,7 @@ for i in "${!pids[@]}"; do
   else
     failed+=("$i")
     echo "[$i] FAILED"
-    # Only the report, unless the process died before it got to write one
-    if grep -q '^Failures:$' "$log"; then
-      sed -n '/^Failures:$/,$p' "$log"
-    else
-      cat "$log"
-    fi
+    cat "$log"
   fi
 done
 
