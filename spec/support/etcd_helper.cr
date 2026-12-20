@@ -11,24 +11,28 @@ ETCD_SPEC_TIMING_FLAGS = {"--heartbeat-interval=25", "--election-timeout=250"}
 
 # A port nothing listens on, for a process that can't be given port 0, or for a
 # port to bind again after closing it. Picked below the ports the OS gives out
-# for port 0, so that no other spec gets it in between, and never the same
-# port twice.
+# for port 0, so that no other spec gets it in between.
 def unused_port : Int32
   loop do
-    port = rand(10_000..29_999)
-    next unless UnusedPorts.claim(port)
+    port = UnusedPorts.next
     TCPServer.new("127.0.0.1", port).close
     return port
   rescue Socket::BindError
   end
 end
 
+# `make test` gives each of its processes a share of the examples with
+# SPEC_SPLIT=index%count. Each takes the same share of the ports, so that no two
+# of them pick the same port before either has bound it. A process goes through
+# its ports in order, so it doesn't pick one twice either.
 module UnusedPorts
-  @@claimed = Set(Int32).new
-  @@lock = Mutex.new
+  private SPLIT = ENV["SPEC_SPLIT"]?.try(&.match(/^(\d+)%(\d+)$/)).try { |m| {m[1].to_i, m[2].to_i} } || {0, 1}
+  private SIZE  = 20_000 // SPLIT[1]
+  private FIRST = 10_000 + SPLIT[0] * SIZE
+  @@cursor = Atomic(Int32).new(rand(SIZE))
 
-  def self.claim(port : Int32) : Bool
-    @@lock.synchronize { @@claimed.add?(port) }
+  def self.next : Int32
+    FIRST + @@cursor.add(1) % SIZE
   end
 end
 
