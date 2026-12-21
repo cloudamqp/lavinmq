@@ -107,7 +107,7 @@ Every node with `backend = builtin` reports election metrics, even without a lea
 | `clustering_is_leader` | gauge | 1 if this node is the leader |
 | `clustering_term` | gauge | Current election term |
 | `clustering_isr_size` | gauge | Nodes in the committed in-sync replica set |
-| `clustering_peer_connected` | gauge | 1 if this node is connected to the cluster member `peer` (its clustering id) |
+| `clustering_peer_connected` | gauge | 1 if this node is connected to a cluster member (labeled by `id`, its clustering id) |
 
 #### Socket buffer pool
 

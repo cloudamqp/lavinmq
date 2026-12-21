@@ -45,7 +45,7 @@ module LavinMQ
           error = @runner.transfer_leadership(target) do |plan|
             # Complete the response before stopping the broker and this connection.
             context.response.status_code = 202
-            {target: plan.address, node_id: plan.target.to_s(36), term: plan.term}.to_json(context.response)
+            plan.to_json(context.response)
             context.response.close
           end
           conflict(context, error) if error

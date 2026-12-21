@@ -180,7 +180,7 @@ describe Raft::Node do
         body = scrape.call(leader)
         body.includes?("lavinmq_clustering_is_leader 1") &&
           body.includes?("lavinmq_clustering_isr_size 3") &&
-          body.scan(/lavinmq_clustering_peer_connected\{peer="[^"]+"\} 1/).size == 2
+          body.scan(/lavinmq_clustering_peer_connected\{id="[^"]+"\} 1/).size == 2
       end
       leader = leader.should_not(be_nil)
       follower = c.nodes.values.find! { |n| n != leader }
@@ -190,7 +190,7 @@ describe Raft::Node do
       end
       c.stop(c.nodes.key_for(leader))
       wait_for do
-        scrape.call(follower).scan(/lavinmq_clustering_peer_connected\{peer="[^"]+"\} 0/).size == 1
+        scrape.call(follower).scan(/lavinmq_clustering_peer_connected\{id="[^"]+"\} 0/).size == 1
       end
     end
   end
@@ -260,11 +260,14 @@ describe Raft::Node do
       requests = Atomic(Int32).new(0)
       proxy = delay_proxy(c.nodes.key_for(leader), Time::Span.zero, -> { requests.add(1); nil })
       peer = "127.0.0.1:#{proxy.local_address.port}"
-      _, joining = c.start_extra(40)
+      addr, joining = c.start_extra(40)
       error = joining.join_cluster(peer, 1.5.seconds)
       # The admission, and promotion requests until it has the learner entry
       requests.get.should be <= 3
       error.should_not(be_nil).should contain "Not in the in-sync replica set yet"
+      probe = Raft::TCPTransport.new("secret", 40, addr, ->(_e : Raft::TransportEvent) { })
+      probe.request_join(c.nodes.key_for(c.wait_for_leader), Raft::Action::Promote, 2.seconds).result
+        .should eq Raft::JoinResult::WaitForIsr
       done = Channel(String?).new(1)
       spawn(name: "join spec") { done.send joining.join_cluster(peer, 5.seconds) }
       sleep 300.milliseconds
@@ -272,6 +275,7 @@ describe Raft::Node do
       await(done, "The learner wasn't promoted once in the ISR", 2.seconds).should be_nil
       c.wait_for_leader.membership.should_not(be_nil).voters.should contain 40
     ensure
+      probe.try &.close
       proxy.try &.close
     end
   end
@@ -470,7 +474,7 @@ describe Raft::Node do
       leader = c.wait_for_leader
       follower = c.nodes.values.find! { |n| n != leader }
       answer = follower.ask_leader(Raft::Action::Transfer, "2", 5.seconds).as(Raft::JoinResponse)
-      {answer.result, answer.detail}.should eq({Raft::JoinResult::Done, "127.0.0.1:2"})
+      {answer.result, answer.detail}.should eq({Raft::JoinResult::Done, %({"target":"127.0.0.1:2","node_id":"2","term":1})})
       requested.receive.should eq "2"
       follower.ask_leader(Raft::Action::Transfer, "", 5.seconds).as(Raft::JoinResponse).result.done?.should be_true
       requested.receive.should be_nil
@@ -646,6 +650,7 @@ describe Raft::TCPTransport do
     addr = "127.0.0.1:#{rogue.local_address.port}"
     spawn do
       while socket = rogue.accept?
+        socket.write Raft::TCPTransport::MAGIC
         socket.write Bytes.new(Raft::TCPTransport::NONCE_SIZE)
         # MAGIC, nonce, id, address, action, argument, MAC
         socket.read_fully(Bytes.new(Raft::TCPTransport::MAGIC.size + Raft::TCPTransport::NONCE_SIZE + 4))
@@ -662,6 +667,51 @@ describe Raft::TCPTransport do
   ensure
     client.try &.close
     rogue.try &.close
+  end
+
+  it "echoes its protocol header on mismatch for raft and replication" do
+    server = TCPServer.new("127.0.0.1", 0)
+    port = server.local_address.port
+    addr = "127.0.0.1:#{port}"
+    transport = Raft::TCPTransport.new("secret", 1, addr, ->(_e : Raft::TransportEvent) { },
+      on_replication: ->(s : TCPSocket) { s.close })
+    spawn transport.listen(server)
+
+    # A future Raft peer gets MAGIC back and EOF
+    TCPSocket.open("127.0.0.1", port) do |sock|
+      sock.write "LMQRAFT2".to_slice
+      reply = Bytes.new(Raft::TCPTransport::MAGIC.size)
+      sock.read_fully(reply)
+      reply.should eq Raft::TCPTransport::MAGIC
+      sock.read_byte.should be_nil
+    end
+
+    # A future replication peer on the shared port gets StartV3 back and EOF
+    TCPSocket.open("127.0.0.1", port) do |sock|
+      sock.write Bytes['R'.ord, 'E'.ord, 'P'.ord, 'L'.ord, 'I'.ord, 4, 0, 0]
+      reply = Bytes.new(LavinMQ::Clustering::StartV3.size)
+      sock.read_fully(reply)
+      reply.should eq LavinMQ::Clustering::StartV3
+      sock.read_byte.should be_nil
+    end
+
+    # A client rejects a peer that echoes another Raft version
+    other = TCPServer.new("127.0.0.1", 0)
+    spawn do
+      while sock = other.accept?
+        sock.read_fully(Bytes.new(Raft::TCPTransport::MAGIC.size))
+        sock.write "LMQRAFT2".to_slice
+        sock.close
+      end
+    end
+    client = Raft::TCPTransport.new("secret", 2, "client:1", ->(_e : Raft::TransportEvent) { })
+    expect_raises(Raft::TCPTransport::AuthError, /Unsupported raft protocol/) do
+      client.request_join("127.0.0.1:#{other.local_address.port}", Raft::Action::Add, 2.seconds)
+    end
+  ensure
+    client.try &.close
+    other.try &.close
+    transport.try &.close
   end
 
   it "reconnects to a peer that restarted without anything to send" do

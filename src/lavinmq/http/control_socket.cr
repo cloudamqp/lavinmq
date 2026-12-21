@@ -163,7 +163,7 @@ module LavinMQ
             else
               context.response.status_code = 202
               context.response.content_type = "application/json"
-              {target: answer.detail}.to_json(context.response)
+              context.response.print answer.detail
             end
           end
         else

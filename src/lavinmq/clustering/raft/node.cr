@@ -8,7 +8,15 @@ require "../../../stdlib/channel"
 
 module LavinMQ::Clustering::Raft
   # A leadership transfer that was accepted, to `target` in `term`.
-  record Transfer, target : Int32, address : String, term : Int64
+  record Transfer, target : Int32, address : String, term : Int64 do
+    def to_json(json : JSON::Builder) : Nil
+      json.object do
+        json.field "target", @address
+        json.field "node_id", @target.to_s(36)
+        json.field "term", @term
+      end
+    end
+  end
 
   # A snapshot of the cluster as this node sees it, see Node#status. Only
   # the leader knows `match_index`.
@@ -271,8 +279,8 @@ module LavinMQ::Clustering::Raft
 
     # Runs a lavinmqctl command on the leader, for a member that doesn't serve
     # the HTTP API: Remove or Transfer the *target* member, or for a Transfer
-    # an empty target for any. Returns the leader's answer, with the address
-    # it hands over to for a Transfer, or why there's none.
+    # an empty target for any. Returns the leader's answer, with the Transfer
+    # JSON for a Transfer, or why there's none.
     def ask_leader(action : Action, target : String, timeout : Time::Span) : JoinResponse | String
       return "Raft node unavailable" if @stopped.closed?
       transport = @transport || return "Raft transport unavailable"
@@ -308,17 +316,17 @@ module LavinMQ::Clustering::Raft
           redirects += 1
           return "Leader changed repeatedly, #{action.joins? ? "retry join_cluster" : "try again"}" if redirects > 3
           peer = response.detail
-        in .retry?
+        in .retry?, .wait_for_isr?
           waiting_for = response.detail
-          wait_before_retry(action, response.detail, deadline) || return "Raft node stopped"
+          wait_before_retry(response.result, deadline) || return "Raft node stopped"
         end
       end
     rescue ex : TCPTransport::AuthError | IO::Error | Socket::Error | ArgumentError
       action.joins? ? "Cannot join through #{peer}: #{ex.message}" : "Cannot reach the leader at #{peer}: #{ex.message}"
     end
 
-    private def wait_before_retry(action : Action, detail : String, deadline : Time::Instant) : Bool
-      if action.promote? && detail == MembershipError::NotInIsr.message && await_isr(deadline)
+    private def wait_before_retry(result : JoinResult, deadline : Time::Instant) : Bool
+      if result.wait_for_isr? && await_isr(deadline)
         return !@stopped.closed?
       end
       select
@@ -421,7 +429,7 @@ module LavinMQ::Clustering::Raft
         handler = @core_lock.synchronize { @transfer_requested } ||
                   return JoinResponse.new(:refused, "This node can't hand over leadership")
         case plan = handler.call(target.presence)
-        in Transfer then JoinResponse.new(:done, plan.address)
+        in Transfer then JoinResponse.new(:done, plan.to_json)
         in String   then JoinResponse.new(:refused, plan)
         end
       end
@@ -437,7 +445,9 @@ module LavinMQ::Clustering::Raft
       case error
       when nil
         JoinResponse.new(:done)
-      when MembershipError::NotInIsr, MembershipError::NotCaughtUp, MembershipError::Pending, MembershipError::Lost,
+      when MembershipError::NotInIsr
+        JoinResponse.new(:wait_for_isr, error.message)
+      when MembershipError::NotCaughtUp, MembershipError::Pending, MembershipError::Lost,
            MembershipError::NotServing, MembershipError::NotLeader, MembershipError::AlreadyMember
         JoinResponse.new(:retry, error.message)
       else
@@ -516,7 +526,7 @@ module LavinMQ::Clustering::Raft
       unless peers.empty?
         writer.write_header("clustering_peer_connected", "gauge", "Whether this node is connected to a cluster member")
         peers.each do |id, connected|
-          writer.write_value("clustering_peer_connected", connected ? 1 : 0, {"peer" => id.to_s(36)})
+          writer.write_value("clustering_peer_connected", connected ? 1 : 0, {id: id.to_s(36)})
         end
       end
     end
