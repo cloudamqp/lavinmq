@@ -305,7 +305,7 @@ module LavinMQ
             client.try &.flush
             next msg_store.empty.when_false.receive?
           end
-          next @has_client.when_true.receive? if client.nil?
+          next wait_for_client if client.nil?
           unless @has_capacity.value
             client.flush
             next @has_capacity.when_true.receive?
@@ -333,6 +333,15 @@ module LavinMQ
             client.close("Server force closed client")
             detach(client)
           end
+        end
+      end
+
+      # A detach clears @client before @has_client. Yield so it can finish on this thread.
+      private def wait_for_client : Nil
+        if @has_client.value
+          Fiber.yield
+        else
+          @has_client.when_true.receive?
         end
       end
 
