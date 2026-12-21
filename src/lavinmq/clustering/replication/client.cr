@@ -2,6 +2,7 @@ require "crypto/subtle"
 require "../../clustering"
 require "../../rate_limiter"
 require "../../filesystem"
+require "../../file_sync"
 require "./checksums"
 require "lz4"
 require "http/server"
@@ -29,6 +30,10 @@ module LavinMQ
       # drains and coalesces it continuously), so a fixed size is fine; the
       # leader's ack deadline, not this, governs how far a follower may lag.
       ACK_BUFFER_CAPACITY = 8192
+
+      # Requested files synced per ack, so a follower catching up after a
+      # stall acks within the leader's ack deadline
+      MAX_SYNC_BATCH = 256
 
       # Client protocols whose port a leader advertises in its URI's query, e.g.
       # tcp://leader:5679?amqp=5672&http=15672
@@ -98,6 +103,8 @@ module LavinMQ
       # closing @data_dir_fd, since it may sync (syncfs on that fd) before acks
       # it sends — even acks still buffered in @acks after the stream ends.
       @ack_loops = WaitGroup.new
+      # Whether the data dir's disk reports write through
+      @write_through = false
       # Replication protocol version to connect with, the latest unless the
       # leader turned out to be older. Leaders that only speak version 1 don't
       # send fsync requests, so we sync before every ack then.
@@ -119,6 +126,7 @@ module LavinMQ
           h[k] = File.open(path, "a").tap &.sync = true
         end
         Dir.mkdir_p @data_dir
+        @write_through = FileSync.write_through?(@data_dir)
         @data_dir_fd = LibC.open(@data_dir.check_no_null_byte, LibC::O_RDONLY)
         raise IO::Error.from_errno("Failed to open #{@data_dir}") if @data_dir_fd < 0
         backup_dir = File.join(@data_dir, "backups")
@@ -729,28 +737,22 @@ module LavinMQ
       # The leader holds publish confirms until in-sync followers have acked,
       # so the files it requests fsyncs for must be durable here before the
       # acks that follow the requests are sent (unless sync is disabled).
-      # Syncing once per coalesced batch makes batching emerge naturally —
-      # acks and requests accumulate while the blocking syncs run.
+      # Syncing once per coalesced batch (see #take_ack_batch) makes batching
+      # emerge naturally: acks and requests accumulate while the syncs run.
       private def send_ack_loop(acks, socket)
         socket.tcp_nodelay = true
         fsync_paths = Set(String).new
+        syncer = FileSync::Syncer.new
         while item = acks.receive?
-          ack_bytes = 0i64
-          syncfs = @protocol_version < 2
-          loop do
-            case item
-            in Int64  then ack_bytes += item
-            in String then item.empty? ? (syncfs = true) : fsync_paths << item
-            end
-            item = acks.try_receive? || break
-          end
-          if syncfs || fsync_paths.size > @config.syncfs_threshold
+          threshold = FileSync.syncfs_threshold(@config, @write_through)
+          ack_bytes, syncfs = take_ack_batch(item, acks, fsync_paths, threshold)
+          if syncfs
             # The syncfs covers them. Cleared before it, as #make_dirs can run
             # while it blocks.
             @created_dirs.clear
             sync_to_disk
-          else
-            fsync_to_disk(fsync_paths)
+          elsif !fsync_paths.empty?
+            fsync_to_disk(syncer, fsync_paths)
           end
           fsync_paths.clear
           socket.write_bytes ack_bytes, IO::ByteFormat::LittleEndian if ack_bytes > 0
@@ -758,6 +760,32 @@ module LavinMQ
       rescue Channel::ClosedError
       rescue IO::Error
         socket.close rescue nil
+      end
+
+      # Takes *first* and the items queued after it. Returns the bytes to ack
+      # once synced, and whether to sync the whole data dir.
+      private def take_ack_batch(first, acks, fsync_paths, syncfs_threshold) : {Int64, Bool}
+        ack_bytes = 0i64
+        syncfs = @protocol_version < 2
+        item = first
+        loop do
+          case item
+          in Int64
+            ack_bytes += item
+            # Ends at a byte count, so every synced request is acked. A syncfs
+            # takes everything.
+            break if !syncfs && fsync_paths.size >= MAX_SYNC_BATCH
+          in String
+            if item.empty?
+              syncfs = true
+            elsif !syncfs
+              fsync_paths << item
+              syncfs = fsync_paths.size > syncfs_threshold
+            end
+          end
+          item = acks.try_receive? || break
+        end
+        {ack_bytes, syncfs}
       end
 
       # Make all replicated writes durable before acking the leader.
@@ -775,26 +803,13 @@ module LavinMQ
         FileSystem.syncfs(@data_dir_fd)
       end
 
-      private def fsync_to_disk(paths : Set(String)) : Nil
+      private def fsync_to_disk(syncer : FileSync::Syncer, paths : Set(String)) : Nil
         return unless @config.sync?
-        begin
-          paths.each { |path| fsync_path(path) }
-        rescue ex : IO::Error | RuntimeError
-          raise ex unless FileSystem.out_of_file_descriptors?(ex)
-          # Opening a path to fsync it needs a free descriptor, the already
-          # open data dir fd doesn't, so sync everything through it instead
-          Log.warn { "Out of file descriptors, syncing the whole data dir instead: #{ex.message}" }
-          sync_data_dir
-        end
+        # Out of descriptors, the open data dir fd syncs instead
+        syncer.sync(paths) { sync_data_dir }
       rescue ex
         Log.fatal(exception: ex) { "Failed to fsync: #{ex.message}" }
         exit 1
-      end
-
-      # A path deleted since it was requested needs no fsync
-      private def fsync_path(path : String) : Nil
-        File.open(path, &.fsync)
-      rescue File::NotFoundError
       end
 
       # Logs the streamed byte count until #stream_changes closes the done

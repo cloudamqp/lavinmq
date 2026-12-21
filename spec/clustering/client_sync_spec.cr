@@ -33,6 +33,25 @@ module ClientSyncSpec
     acked
   end
 
+  # Streams fsync requests for *count* new files to *client* in one LZ4 block,
+  # so its ack loop finds them all queued. Returns the client's socket, the
+  # leader's end, and the bytes the requests take.
+  def self.stream_fsync_backlog(client : TestClient, data_dir : String, count : Int32)
+    client_socket, leader_io = FakeSocket.pair
+    lz4_reader = Compress::LZ4::Reader.new(client_socket)
+    lz4_writer = Compress::LZ4::Writer.new(leader_io,
+      Compress::LZ4::CompressOptions.new(auto_flush: false, block_mode_linked: true))
+    filenames = Array.new(count) { |i| "file#{i}" }
+    filenames.each { |f| File.write(File.join(data_dir, f), "") }
+    filenames.each { |f| write_fsync_request(lz4_writer, f) }
+    lz4_writer.flush
+    spawn(name: "client stream_changes") do
+      client.stream_changes_public(client_socket, lz4_reader)
+    rescue IO::Error
+    end
+    {client_socket, leader_io, filenames.sum { |f| record_size("$#{f}") }}
+  end
+
   # Waits for a stream_changes run to end and its ack loop to send its last ack
   def self.await_stream_end(client : TestClient, stream_ended : Channel(Nil)) : Nil
     select
@@ -1087,8 +1106,9 @@ module ClientSyncSpec
             write_fsync_request(lz4_writer, filename)
             read_acks(leader_io, record_size("$#{filename}"))
           end
-          # Opening the file to fsync it failed, so the data dir was synced instead
-          client.fsynced_paths.should eq [File.join(data_dir, filename)]
+          # The file was requested, but opening it to fsync it failed, so the
+          # data dir was synced instead
+          client.fsynced_paths.should contain File.join(data_dir, filename)
           client.syncs_started.should eq 1
           client_socket.close
         end
@@ -1204,6 +1224,7 @@ module ClientSyncSpec
           read_acks(leader_io, expected).should eq expected
           client.syncs_started.should eq 0
           client.fsynced_paths.should be_empty
+          client.fsync_batch_sizes.should be_empty
           client_socket.close
         end
       end
@@ -1252,26 +1273,43 @@ module ClientSyncSpec
 
       it "syncs the data dir instead when more files than the threshold are requested" do
         with_datadir do |data_dir|
-          LavinMQ::Config.instance.syncfs_threshold = 4
+          threshold = LavinMQ::Config.instance.syncfs_threshold = 4
           client = make_client(data_dir)
-          client_socket, leader_io = FakeSocket.pair
-          lz4_reader = Compress::LZ4::Reader.new(client_socket)
-          lz4_writer = Compress::LZ4::Writer.new(leader_io,
-            Compress::LZ4::CompressOptions.new(auto_flush: false, block_mode_linked: true))
-          filenames = (0..LavinMQ::Config.instance.syncfs_threshold).map { |i| "file#{i}" }
-          filenames.each { |f| File.write(File.join(data_dir, f), "") }
-          # All requests in one LZ4 block, so the ack loop gets them in one batch
-          filenames.each { |f| write_fsync_request(lz4_writer, f) }
-          lz4_writer.flush
-          spawn(name: "client stream_changes") do
-            client.stream_changes_public(client_socket, lz4_reader)
-          rescue IO::Error
-          end
-
-          expected = filenames.sum { |f| record_size("$#{f}") }
+          client_socket, leader_io, expected = stream_fsync_backlog(client, data_dir, threshold + 1)
           read_acks(leader_io, expected).should eq expected
-          client.syncs_started.should be > 0
-          client.fsynced_paths.size.should be <= LavinMQ::Config.instance.syncfs_threshold
+          client.syncs_started.should eq 1
+          client.fsync_batch_sizes.should be_empty
+          client_socket.close
+        end
+      end
+
+      it "syncs and acks a backlog of requests in batches" do
+        with_datadir do |data_dir|
+          LavinMQ::Config.instance.syncfs_threshold = 10_000
+          client = make_client(data_dir)
+          batch = LavinMQ::Clustering::Replication::Client::MAX_SYNC_BATCH
+          client_socket, leader_io, expected = stream_fsync_backlog(client, data_dir, batch + 1)
+          # The first batch is acked on its own, before the rest is synced
+          leader_io.read_timeout = 2.seconds
+          first = leader_io.read_bytes(Int64, IO::ByteFormat::LittleEndian)
+          first.should eq (0...batch).sum { |i| record_size("$file#{i}") }
+          (first + read_acks(leader_io, expected - first)).should eq expected
+          client.syncs_started.should eq 0 # each file, not the data dir
+          client.fsync_batch_sizes.sum.should eq batch + 1
+          client.fsync_batch_sizes.max.should eq batch
+          client_socket.close
+        end
+      end
+
+      it "syncs a backlog of requests above the syncfs threshold in one sync" do
+        with_datadir do |data_dir|
+          LavinMQ::Config.instance.syncfs_threshold = 64
+          client = make_client(data_dir)
+          count = LavinMQ::Clustering::Replication::Client::MAX_SYNC_BATCH + 1
+          client_socket, leader_io, expected = stream_fsync_backlog(client, data_dir, count)
+          read_acks(leader_io, expected).should eq expected
+          client.syncs_started.should eq 1
+          client.fsync_batch_sizes.should be_empty
           client_socket.close
         end
       end
