@@ -11,9 +11,9 @@ module LavinMQ
   # to that share of the time. The kernel sends at most one event per pressure
   # window (2 s with systemd's default), so small heaps collect on every event.
   # It only collects when `memory_pressure_gc_min_reclaim` bytes are free or
-  # allocated since the last collection. libgc only unmaps blocks that have
-  # been free for more than one collection, so memory comes back by the
-  # second collection.
+  # allocated since the last collection. Both libgc and the collector built
+  # with `make GC=lavinmq` only unmap blocks that have been free for more than
+  # one collection, so memory comes back by the second collection.
   #
   # Only called from the single systemd memory pressure monitor thread, so
   # `@last_collect` and `@last_pause` aren't shared. The settings are read from
@@ -59,7 +59,14 @@ module LavinMQ
     # Returns how long the world was stopped
     protected def collect : Time::Span
       started = Time.instant
-      LibGC.gcollect_and_unmap
+      {% if flag?(:gc_none) %}
+        # Without libgc: the collector built with `make GC=lavinmq` unmaps in
+        # every collection. This also times its sweep, which doesn't stop the
+        # world, so the next collection waits a little longer than it has to.
+        GC.collect
+      {% else %}
+        LibGC.gcollect_and_unmap
+      {% end %}
       started.elapsed
     end
   end
