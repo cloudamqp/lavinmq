@@ -125,11 +125,13 @@ If the broker cannot record a deletion at PUBREC, resuming the session retries t
 
 If a message segment cannot be removed, LavinMQ keeps its acknowledgements for recovery. A failure to remove obsolete metadata is logged and does not disconnect the subscriber.
 
-### Upgrading
+### Upgrading to QoS 2
+
+A message is now delivered at the lower of its publish QoS and the subscription QoS. Older versions delivered at the subscription QoS: a QoS 0 publish to a QoS 1 subscription arrived at QoS 1 and was stored while the session was offline. It now arrives at QoS 0 and is not stored for an offline session. Publish at QoS 1 if offline sessions must get the message.
 
 Retained messages written by older versions have no recorded publish QoS. LavinMQ replays them at QoS 0 until the publisher replaces them. New retained files store the QoS and payload together.
 
-Downgrading a data directory after using this version is unsupported. Older brokers cannot read the new retained files or complete pending QoS 2 exchanges. Reusing an old packet ID during a downgrade can cause a subsequent upgrade to suppress a new publish.
+Downgrading a data directory after using this version is unsupported. Older brokers cannot read the new retained files or complete pending QoS 2 exchanges. Reusing an old packet ID during a downgrade can cause a subsequent upgrade to suppress a new publish. A retained message that an older broker replaces during a downgrade goes back to its earlier value after the next upgrade.
 
 ## Connection Limits
 
