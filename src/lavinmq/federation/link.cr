@@ -212,6 +212,9 @@ module LavinMQ
         getter federated_q
 
         @consumer_available = Channel(Nil).new
+        # Set by #stop. Unlike a state change, a fiber that starts waiting
+        # after the stop sees it too.
+        @stopping = BoolChannel.new(false)
 
         def initialize(@upstream : Upstream, @federated_q : AMQP::Queue, @upstream_q : String)
           super(@upstream)
@@ -277,6 +280,7 @@ module LavinMQ
         end
 
         def stop
+          @stopping.set(true)
           super
           @consumer_available.close
         end
@@ -307,8 +311,14 @@ module LavinMQ
             headers["x-received-from"] = received_from
             msg.properties.headers = headers
 
+            # Checked before publishing: consumers can empty the queue meanwhile
+            was_empty = @federated_q.empty?
             if federate(msg, EXCHANGE, @federated_q.name, immediate: true)
               msg.ack if @upstream.ack_mode != AckMode::NoAck
+            elsif @stopping.value && @upstream.ack_mode != AckMode::NoAck
+              # Hand it back rather than add to the queue for busy consumers.
+              # With no-ack the upstream has let go of it, so it's federated.
+              msg.reject(requeue: true)
             elsif @federated_q.consumers_empty? || @federated_q.closed? || @federated_q.is_a?(AMQP::Stream)
               # A stream keeps what its consumers have read, so it never gets empty to wait for
               @log.info { "Federate failed, no downstream consumer available" }
@@ -318,7 +328,7 @@ module LavinMQ
               # The consumers are busy, e.g. at their prefetch limit, so wait until they take it
               msg.ack if @upstream.ack_mode != AckMode::NoAck
               wait_for_federated_queue_empty
-            elsif @federated_q.empty?
+            elsif was_empty
               # Refused even when empty, e.g. larger than x-max-length-bytes, so waiting can't help
               @log.info { "Federate failed, refused by the downstream queue" }
               queue.unsubscribe(@upstream.consumer_tag, no_wait: false)
@@ -331,11 +341,12 @@ module LavinMQ
         end
 
         # Returns when the federated queue has no ready messages, has lost its
-        # consumers, or the link changes state, e.g. stops
+        # consumers, the link is stopped, or it changes state, e.g. disconnects
         private def wait_for_federated_queue_empty : Nil
           select
           when @federated_q.empty.when_true.receive?
           when @federated_q.consumers_empty.when_true.receive?
+          when @stopping.when_true.receive?
           when @state_changed.receive?
           end
         end
