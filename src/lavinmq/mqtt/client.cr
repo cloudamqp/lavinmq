@@ -250,13 +250,16 @@ module LavinMQ
       # PUBACK is sent by the writer fiber, so the read loop never waits for
       # the disk.
       private def enqueue_puback(packet_id : UInt16) : Nil
-        unless @puback_mailbox
-          mailbox = @puback_mailbox = ::Channel(UInt64).new(1)
-          spawn puback_writer(mailbox), name: "MQTT client #{@client_id} puback writer"
-        end
+        spawn_puback_writer unless @puback_mailbox
         seq = @publish_seq &+= 1
         @pending_pubacks.lock &.push(PendingPubAck.new(seq, packet_id))
         vhost.enqueue_ack(self, seq)
+      end
+
+      # Not inlined: the closure would allocate on every QoS 1 publish
+      private def spawn_puback_writer : Nil
+        mailbox = @puback_mailbox = ::Channel(UInt64).new(1)
+        spawn puback_writer(mailbox), name: "MQTT client #{@client_id} puback writer"
       end
 
       # Non-blocking; if the 1-slot mailbox is full, the stale seq is dropped
