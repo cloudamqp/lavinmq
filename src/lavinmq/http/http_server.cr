@@ -1,8 +1,9 @@
 require "http/server"
+require "../proxy_protocol"
 require "../../stdlib/http_server"
 require "json"
 require "./constants"
-require "./listener"
+require "../accept_loop"
 require "./handler/*"
 require "./controller"
 require "./controller/*"
@@ -18,20 +19,16 @@ module LavinMQ
   module HTTP
     Log = LavinMQ::Log.for "http"
 
-    # The control socket can't be bound, so the broker can't start as leader
-    class ControlSocketError < Exception; end
-
-    class ControlSocketInUseError < ControlSocketError; end
-
     class Server
       Log = LavinMQ::Log.for "http.server"
 
-      # Resolved once and reused for this server's lifetime so a later config
-      # reload (SIGHUP) can't make us delete or authenticate against a path
-      # different from the one we actually bound.
-      @internal_unix_socket_path : String = Config.instance.control_unix_path
+      # The whole API, also served over the lavinmqctl socket, see ControlSocket
+      getter handler : ::HTTP::Handler
 
-      def initialize(@server : LavinMQ::Server, @amqp_server : LavinMQ::AMQP::Server, @mqtt_server : LavinMQ::MQTT::Server)
+      # Authenticate control socket requests as the direct user. The runner
+      # provides metrics and cluster administration.
+      def initialize(@server : LavinMQ::Server, @amqp_server : LavinMQ::AMQP::Server, @mqtt_server : LavinMQ::MQTT::Server,
+                     runner : LavinMQ::Runner, control_path = Config.instance.control_unix_path)
         handlers = [
           (::HTTP::LogHandler.new(log: Log) if Log.level == ::Log::Severity::Debug),
           StrictTransportSecurity.new,
@@ -39,10 +36,10 @@ module LavinMQ
           ViewsController.new,
           StaticController.new,
           OAuthController.new(@server.authenticator),
-          AuthHandler.new(@server.authenticator, @server.users.direct_user, @internal_unix_socket_path),
+          AuthHandler.new(@server.authenticator, @server.users.direct_user, control_path),
           ApiErrorHandler.new,
           RequireUserHandler.new,
-          PrometheusController.new(@server, require_authentication: true),
+          PrometheusController.new(runner, @server, require_authentication: true),
           ApiDefaultsHandler.new,
           MainController.new(@server, @amqp_server, @mqtt_server),
           DefinitionsController.new(@server),
@@ -60,107 +57,57 @@ module LavinMQ
           ParametersController.new(@server),
           ShovelsController.new(@server),
           NodesController.new(@server),
+          ClusterController.new(@server, runner),
           LogsController.new(@server),
         ].select(::HTTP::Handler) # drops nil entries and types the array to Array(::HTTP::Handler)
-        @http = ::HTTP::Server.new(handlers)
+        @handler = ::HTTP::Server.build_middleware(handlers)
+        @processor = ::HTTP::Server::RequestProcessor.new(@handler)
       end
 
-      def bind_tcp(address, port)
-        tcp = HTTP.tcp_listener(address, port) { |socket| @http.bind(socket) }
-        Log.info { "Bound to #{tcp.local_address}" }
-        tcp.local_address
-      end
+      @closed = false
+      # Connections passed to #accept, closed by #close so that an idle
+      # keep-alive connection doesn't outlive the broker it was serving
+      @clients = Set(Socket).new
+      @clients_lock = Mutex.new
 
-      def bind_tls(address, port, ctx)
-        tcp = HTTP.tcp_listener(address, port) do |socket|
-          tls = OpenSSL::SSL::Server.new(socket, ctx)
-          tls.start_immediately = false
-          @http.bind(tls)
+      # A connection accepted on a listener ClientListeners owns, over TLS
+      # with *tls*
+      def accept(client : Socket, tls : OpenSSL::SSL::Context::Server?) : Nil
+        open = @clients_lock.synchronize do
+          @clients << client unless @closed
+          !@closed
         end
-        Log.info { "Bound on #{tcp.local_address}" }
-        tcp.local_address
-      end
-
-      def bind_unix(path)
-        File.delete?(path)
-        addr = @http.bind_unix(path)
-        File.chmod(path, 0o666)
-        Log.info { "Bound to #{addr}" }
-        addr
-      end
-
-      def bind_internal_unix
-        Server.prepare_control_socket(@internal_unix_socket_path)
-        addr = @http.bind_unix(@internal_unix_socket_path)
-        File.chmod(@internal_unix_socket_path, 0o660)
-        Log.info { "Bound to #{addr}" }
-        addr
-      end
-
-      def listen
-        @http.listen
+        return client.close unless open
+        spawn(name: "HTTP client") do
+          client.sync = false
+          io = tls ? AcceptLoop.tls_handshake(client, tls) : client
+          # process(io, io) wraps the IO from Crystal 1.22, losing the remote
+          # address, e.g. for the loopback-only default user
+          {% if compare_versions(Crystal::VERSION, "1.22.0") >= 0 %}
+            @processor.process(io)
+          {% else %}
+            @processor.process(io, io)
+          {% end %}
+        rescue ex : IO::Error | OpenSSL::SSL::Error
+          Log.debug { "HTTP connection error: #{ex.message}" }
+        ensure
+          io.try &.close rescue nil
+          client.close rescue nil
+          @clients_lock.synchronize { @clients.delete(client) }
+        end
       end
 
       def close
-        @http.try &.close
-      end
-
-      # Starts a HTTP server that binds to the internal UNIX socket used by lavinmqctl.
-      # The server returns 503 to signal that the node is a follower and can not handle the request.
-      # If another node on the same machine already serves the socket the server is
-      # skipped and nil is returned, it's only a convenience for lavinmqctl users.
-      def self.follower_internal_socket_http_server : ::HTTP::Server?
-        path = Config.instance.control_unix_path
-        http_server = ::HTTP::Server.new do |context|
-          context.response.status_code = 503
-          context.response.print "This node is a follower and does not handle lavinmqctl commands. \n" \
-                                 "Please connect to the leader node by using the --host option."
+        clients = @clients_lock.synchronize do
+          return if @closed
+          @closed = true
+          @clients.dup.tap { @clients.clear }
         end
-
-        begin
-          prepare_control_socket(path)
-          addr = http_server.bind_unix(path)
-        rescue ex : Socket::BindError
-          Log.warn { "#{ex.message}, not serving lavinmqctl socket on this node" }
-          http_server.close
-          return
-        rescue ex
-          Log.warn { "#{ex.message}, not serving lavinmqctl socket on this node" }
-          http_server.close
-          return
-        end
-
-        File.chmod(path, 0o660)
-        Log.info { "Bound to #{addr}" }
-
-        spawn(name: "HTTP listener") do
-          http_server.listen
-        rescue ex
-          raise ex unless http_server.closed? # closed before listen started
-        end
-        http_server
-      end
-
-      # Verifies that the control socket path is safe to bind to.
-      # Deletes the file if it's a socket no one is listening on,
-      # raises if it's in use, not a socket, or can't be verified.
-      def self.prepare_control_socket(path)
-        return unless info = File.info?(path, follow_symlinks: false)
-
-        unless info.type.socket?
-          raise ControlSocketError.new("Control socket #{path} exists and is not a socket")
-        end
-
-        begin
-          UNIXSocket.open(path) { }
-          raise ControlSocketInUseError.new("Control socket #{path} is already in use")
-        rescue Socket::ConnectError
-          # ECONNREFUSED: socket inode exists, but nobody is listening.
-          File.delete(path)
-        rescue ex : Socket::Error
-          # EACCES or anything ambiguous: fail closed, don't delete.
-          raise ControlSocketError.new("Cannot verify stale control socket #{path}: #{ex.message}")
-        end
+        # Ends busy keep-alive connections after their current request
+        @processor.close
+        # Idle ones would otherwise wait for their next request, and serve it
+        # from the closed broker
+        clients.each { |c| c.close rescue nil }
       end
     end
   end

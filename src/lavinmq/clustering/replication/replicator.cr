@@ -1,7 +1,8 @@
-require "../mfile"
+require "../../clustering"
+require "../../mfile"
 
 module LavinMQ
-  module Clustering
+  module Clustering::Replication
     module Replicator
       abstract def register_file(path : String)
       abstract def register_file(file : File)
@@ -30,14 +31,40 @@ module LavinMQ
       # acknowledged to a client (publish confirms via the Persister,
       # definition changes via the DefinitionsStore).
       abstract def wait_for_followers : Nil
+
+      # Wait for in-sync followers without updating the ISR. Shutdown mustn't
+      # block on the coordinator. Return false on timeout.
+      def wait_for_acks(timeout : Time::Span) : Bool
+        true
+      end
+
       # Ask every in-sync follower to fsync these (absolute) paths, or to sync
       # its whole data dir, before acking past what has been replicated so far.
       # Callers then wait_for_followers.
       abstract def request_fsync(paths : Enumerable(String)) : Nil
       abstract def request_syncfs : Nil
       abstract def all_followers : Array(Follower)
+
+      # Whether a follower that has authenticated is connected from *address*,
+      # registered or not yet. Its PROXY headers are trusted, see ClientListeners.
+      def follower_address?(address : String) : Bool
+        false
+      end
+
       abstract def close
-      abstract def listen(server : TCPServer)
+
+      # Continue replicating shutdown writes, but let them finish locally if
+      # leadership is lost. Only wait_for_followers can acknowledge them and
+      # still raises on loss.
+      def broker_closing : Nil
+      end
+
+      # Fencing is permanent. Local writes can finish, but wait_for_followers
+      # raises Coordinator::StaleLeadership.
+      def fenced? : Bool
+        false
+      end
+
       abstract def clear
       abstract def password : String
     end

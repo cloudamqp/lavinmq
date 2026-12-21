@@ -16,6 +16,8 @@ When no connection flag is given, `lavinmqctl` talks to the server over its loca
 
 Authentication uses `--user` and `--password` flags (default: `guest`/`guest`).
 
+By default `lavinmqctl` waits for an answer as long as it takes. Scripts and monitoring should pass `--timeout=<seconds>` so that a stopped or stuck node fails the command instead of hanging it. For `join_cluster`, `--timeout` is how long the node waits for synchronization instead.
+
 ## Commands
 
 ### User Management
@@ -94,12 +96,28 @@ When the password is left out, `add_user`, `change_password` and `hash_password`
 | `export_definitions` | Export all definitions as JSON |
 | `import_definitions <file>` | Import definitions from a JSON file |
 
+### Cluster (builtin backend)
+
+Run `bootstrap_cluster` and `join_cluster` on the node being configured. Both use the local control socket and reject `--uri` and `--host`. Use `--control-unix-path` to select the socket. Cluster addresses take the form `host[:port]` and default to port `5679`. See [Forming a cluster](clustering.md#forming-a-cluster).
+
+| Command | Description |
+|---------|-------------|
+| `bootstrap_cluster [--use-existing-data]` | Create a cluster on exactly one pending node. Use `--use-existing-data` only when this node holds the authoritative copy of the broker data. |
+| `join_cluster <address> [--timeout=<seconds>]` | Join through an existing member. Joining can overwrite local data. The node joins as a learner and becomes a voter once synchronized. The timeout defaults to 60 seconds. Rerun to resume an interrupted join. |
+
+Membership removals and leadership transfers work on any member's control socket: a follower runs them on the leader. With `--uri`, any node works too, as followers forward management HTTP requests to the leader. See [Changing the cluster membership](clustering.md#changing-the-cluster-membership).
+
+| Command | Description |
+|---------|-------------|
+| `cluster_status` | Show [cluster status](clustering.md#checking-cluster-status). Only the leader reports member progress. With etcd, list followers. |
+| `remove_cluster_member <address\|node_id>` | Remove a node from the cluster |
+| `transfer_leadership [--target=<address\|node_id>]` | Hand over leadership to a caught-up in-sync voter, or any eligible voter when `--target` is omitted. |
+
 ### Server Control
 
 | Command | Description |
 |---------|-------------|
 | `status` | Display server status |
-| `cluster_status` | Display cluster status |
 | `stop_app` | Stop the AMQP broker |
 | `start_app` | Start the AMQP broker |
 | `definitions` | Generate definitions JSON from a data directory (offline, does not use API) |

@@ -273,7 +273,7 @@ module LavinMQ
 
     Log = LavinMQ::Log.for "vhost"
 
-    def initialize(@name : String, @server_data_dir : String, @users : Auth::UserStore, @replicator : Clustering::Replicator?, @persister : Persister, @description = "", @tags = Array(String).new(0), mqtt_default_group = true)
+    def initialize(@name : String, @server_data_dir : String, @users : Auth::UserStore, @replicator : Clustering::Replication::Replicator?, @persister : Persister, @description = "", @tags = Array(String).new(0), mqtt_default_group = true)
       @log = Logger.new(Log, vhost: @name)
       @dir = Digest::SHA1.hexdigest(@name)
       @data_dir = File.join(@server_data_dir, @dir)
@@ -300,7 +300,9 @@ module LavinMQ
         when closed.when_true.receive?
           return
         end
-        each_connection do |c|
+        # A copy, as a timed out channel is closed by writing to its socket,
+        # which can block
+        connections.each do |c|
           c.each_channel do |ch|
             ch.check_consumer_timeout
           end

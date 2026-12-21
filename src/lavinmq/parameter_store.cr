@@ -11,7 +11,7 @@ module LavinMQ
 
     @save_lock = Mutex.new
 
-    def initialize(@data_dir : String, @file_name : String, @replicator : Clustering::Replicator?, vhost : String? = nil)
+    def initialize(@data_dir : String, @file_name : String, @replicator : Clustering::Replication::Replicator?, vhost : String? = nil)
       metadata = vhost ? ::Log::Metadata.build({vhost: vhost}) : ::Log::Metadata.empty
       @log = Logger.new(Log, metadata)
       @parameters = Hash(ParameterId?, T).new

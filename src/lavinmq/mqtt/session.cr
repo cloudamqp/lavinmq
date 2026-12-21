@@ -55,7 +55,7 @@ module LavinMQ
       # Written while an operator has paused the session, and kept over a
       # restart of the broker, like a queue's
       @paused_file : String
-      @replicator : Clustering::Replicator?
+      @replicator : Clustering::Replication::Replicator?
       @has_client = BoolChannel.new(false)
       # True while the deliveries are paused: by an operator, see #pause!, or by
       # a store error, see #pause_on_store_error. Set under @state_lock.
@@ -363,10 +363,11 @@ module LavinMQ
       private def write_metadata_file(username : String?) : Nil
         tmp = "#{@metadata_file}.tmp"
         begin
-          File.write(tmp, {name: @name, client_id: @client_id, username: username}.to_json)
+          File.write(tmp, {name: @name, client_id: @client_id, username: username}.to_json.to_slice)
           File.rename(tmp, @metadata_file)
-        ensure
+        rescue ex
           File.delete?(tmp)
+          raise ex
         end
         return unless durable?
         @replicator.try &.replace_file(@metadata_file)
