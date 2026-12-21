@@ -454,8 +454,7 @@ describe LavinMQ::Federation::Upstream do
           x.publish_confirm "m1", "federation_q1"
           wait_for { msgs.size == 1 }
           # Larger than federation_q2's x-max-length-bytes, and its consumer is
-          # at its prefetch limit. (Regression: the link put it back upstream,
-          # got it redelivered and tried again, in a busy loop.)
+          # at its prefetch limit
           x.publish_confirm "x" * 2000, "federation_q1"
           upstream_q = vhost.queue("federation_q1")
           wait_for { upstream_q.consumers_empty? && upstream_q.message_count == 1 }
@@ -486,9 +485,7 @@ describe LavinMQ::Federation::Upstream do
           x.publish_confirm "m3", "federation_q1"
           # A stream keeps what its consumers have read, so it doesn't get
           # empty when they catch up. The link hands the messages back and
-          # unsubscribes, as when there are no consumers. (Regression: it put
-          # m2 in the stream and waited for the stream to be empty, still
-          # subscribed and holding m3 unacked.)
+          # unsubscribes, as when there are no consumers
           upstream_q = vhost.queue("federation_q1")
           wait_for { upstream_q.consumers_empty? && upstream_q.message_count == 2 }
         end

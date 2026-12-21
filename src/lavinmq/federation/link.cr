@@ -310,32 +310,22 @@ module LavinMQ
             if federate(msg, EXCHANGE, @federated_q.name, immediate: true)
               msg.ack if @upstream.ack_mode != AckMode::NoAck
             elsif @federated_q.consumers_empty? || @federated_q.closed? || @federated_q.is_a?(AMQP::Stream)
-              # A stream isn't waited on below: it keeps what its consumers
-              # have read, so it doesn't get empty when they catch up
+              # A stream keeps what its consumers have read, so it never gets empty to wait for
               @log.info { "Federate failed, no downstream consumer available" }
               queue.unsubscribe(@upstream.consumer_tag, no_wait: false)
               msg.reject(requeue: true)
+            elsif federate(msg, EXCHANGE, @federated_q.name)
+              # The consumers are busy, e.g. at their prefetch limit, so wait until they take it
+              msg.ack if @upstream.ack_mode != AckMode::NoAck
+              wait_for_federated_queue_empty
+            elsif @federated_q.empty?
+              # Refused even when empty, e.g. larger than x-max-length-bytes, so waiting can't help
+              @log.info { "Federate failed, refused by the downstream queue" }
+              queue.unsubscribe(@upstream.consumer_tag, no_wait: false)
+              msg.reject(requeue: true)
             else
-              # The downstream consumers can't take the message now, e.g. they're
-              # at their prefetch limit. Unsubscribing would stop the link until
-              # the queue had lost all its consumers and got one again, so put
-              # the message in the queue for them and wait for them to take
-              # what's there before federating more.
-              @log.debug { "Downstream consumers are busy" }
-              if federate(msg, EXCHANGE, @federated_q.name)
-                msg.ack if @upstream.ack_mode != AckMode::NoAck
-                wait_for_federated_queue_empty
-              elsif !@federated_q.empty?
-                msg.reject(requeue: true) # the queue is full, retried when it has drained
-                wait_for_federated_queue_empty
-              else
-                # Refused by the empty queue, e.g. larger than its
-                # x-max-length-bytes with x-overflow reject-publish, so waiting
-                # for it to drain wouldn't help
-                @log.info { "Federate failed, refused by the downstream queue" }
-                queue.unsubscribe(@upstream.consumer_tag, no_wait: false)
-                msg.reject(requeue: true)
-              end
+              msg.reject(requeue: true) # the queue is full, retried when it has drained
+              wait_for_federated_queue_empty
             end
           end
         end
