@@ -10,4 +10,5 @@ echo "deb [signed-by=/usr/share/keyrings/84codes-crystal.gpg] https://packageclo
 sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "crystal=${CRYSTAL_VER}-*" liblz4-dev etcd-server
 
+make bin/ameba
 make -j deps
