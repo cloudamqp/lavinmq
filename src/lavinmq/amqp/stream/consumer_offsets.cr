@@ -1,7 +1,7 @@
 require "../../filesystem"
 require "amq-protocol"
 require "../../mfile"
-require "../../clustering/replicator"
+require "../../clustering/replication/replicator"
 
 module LavinMQ::AMQP
   # Owns a stream's `consumer_offsets` file: an append-only log of
@@ -22,7 +22,7 @@ module LavinMQ::AMQP
     @positions = Hash(String, Int64).new # consumer_tag => file position of its offset
     @last_cleanup_lowest_offset : Int64? = nil
 
-    def initialize(dir : String, capacity : Int, @replicator : Clustering::Replicator?)
+    def initialize(dir : String, capacity : Int, @replicator : Clustering::Replication::Replicator?)
       @mfile = MFile.new(File.join(dir, "consumer_offsets"), capacity)
       @replicator.try &.register_file @mfile
       restore_positions

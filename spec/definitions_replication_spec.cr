@@ -3,12 +3,12 @@ require "./spec_helper"
 # Verifies, at the moment a definition frame is dispatched to followers, that
 # the bytes are already readable from disk through a separate fd at the
 # dispatched offset. A joining follower's cut and full_sync read the file that
-# way (Clustering::Server#snapshot_sizes / #files_with_hash), while the change
+# way (Clustering::Replication::Server#snapshot_sizes / #files_with_hash), while the change
 # stream skips everything below the cut — so a frame sitting in a user-space
 # write buffer at dispatch time would be permanently missing on a follower
 # that joins in that window, even though it gets marked synced.
 class DiskVisibilitySpyReplicator
-  include LavinMQ::Clustering::Replicator
+  include LavinMQ::Clustering::Replication::Replicator
 
   getter violations = Array(String).new
   getter dispatched_definitions = 0
@@ -57,16 +57,16 @@ class DiskVisibilitySpyReplicator
   def delete_dir(path : String)
   end
 
-  def followers : Array(LavinMQ::Clustering::Follower)
-    Array(LavinMQ::Clustering::Follower).new
+  def followers : Array(LavinMQ::Clustering::Replication::Follower)
+    Array(LavinMQ::Clustering::Replication::Follower).new
   end
 
-  def syncing_followers : Array(LavinMQ::Clustering::Follower)
-    Array(LavinMQ::Clustering::Follower).new
+  def syncing_followers : Array(LavinMQ::Clustering::Replication::Follower)
+    Array(LavinMQ::Clustering::Replication::Follower).new
   end
 
-  def all_followers : Array(LavinMQ::Clustering::Follower)
-    Array(LavinMQ::Clustering::Follower).new
+  def all_followers : Array(LavinMQ::Clustering::Replication::Follower)
+    Array(LavinMQ::Clustering::Replication::Follower).new
   end
 
   def isr_dirty? : Bool
@@ -86,9 +86,6 @@ class DiskVisibilitySpyReplicator
   end
 
   def close
-  end
-
-  def listen(server : TCPServer)
   end
 
   def clear

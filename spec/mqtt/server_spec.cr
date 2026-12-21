@@ -17,14 +17,12 @@ private def connect_mqtt(port : Int32, client_id = "mqtt-server-spec")
 end
 
 describe LavinMQ::MQTT::Server do
-  it "accepts connections on a bound TCP socket" do
+  it "accepts connections on an adopted TCP listener" do
     tcp_server = TCPServer.new("127.0.0.1", 0)
     server = LavinMQ::Server.new(LavinMQ::Config.instance)
     mqtt_server = LavinMQ::MQTT::Server.new(server)
     begin
-      mqtt_server.bind_tcp(tcp_server)
-      spawn(name: "mqtt direct listen spec") { mqtt_server.listen }
-      wait_for { mqtt_server.@listeners.includes?(tcp_server) }
+      mqtt_server.serve_for_specs(tcp_server)
 
       mqtt_socket, mqtt_io = connect_mqtt(tcp_server.local_address.port, "mqtt-direct-listen-spec")
       MQTT::Protocol::Disconnect.new.to_io(mqtt_io)
@@ -41,9 +39,7 @@ describe LavinMQ::MQTT::Server do
     server = LavinMQ::Server.new(LavinMQ::Config.instance)
     mqtt_server = LavinMQ::MQTT::Server.new(server)
     begin
-      mqtt_server.bind_tcp(tcp_server)
-      spawn(name: "mqtt restart listen spec") { mqtt_server.listen }
-      wait_for { mqtt_server.@listeners.includes?(tcp_server) }
+      mqtt_server.serve_for_specs(tcp_server)
 
       mqtt_server.close
       restart_server(server)
@@ -53,9 +49,7 @@ describe LavinMQ::MQTT::Server do
       rescue Socket::BindError
         sleep 10.milliseconds
       end || raise "Address already in use 127.0.0.1:#{port}"
-      mqtt_server.bind_tcp(tcp_server)
-      spawn(name: "mqtt restart replacement listen spec") { mqtt_server.listen }
-      wait_for { mqtt_server.@listeners.includes?(tcp_server) }
+      mqtt_server.serve_for_specs(tcp_server)
 
       mqtt_socket, mqtt_io = connect_mqtt(tcp_server.local_address.port, "mqtt-restart-spec")
       MQTT::Protocol::Disconnect.new.to_io(mqtt_io)

@@ -1,5 +1,6 @@
 require "log"
 require "uri"
+require "socket"
 require "option_parser"
 require "ini"
 require "./version"
@@ -138,6 +139,98 @@ module LavinMQ
         raise Error.new("clustering etcd_lease_ttl must be positive (got #{@clustering_etcd_lease_ttl})")
       end
       validate_sni_tls!
+      validate_builtin_clustering! if @clustering && clustering_backend.builtin?
+    end
+
+    private def validate_builtin_clustering! : Nil
+      load_clustering_password_file
+      if @clustering_secret.empty?
+        raise Error.new("clustering requires a password shared by all nodes, set password or password_file in [clustering]")
+      end
+      if @clustering_secret.bytesize > 255
+        raise Error.new("clustering password can be at most 255 bytes")
+      end
+      unless @clustering_election_timeout.positive? && @clustering_heartbeat_interval.positive?
+        raise Error.new("clustering election_timeout and heartbeat_interval must be positive")
+      end
+      if @clustering_heartbeat_interval * 2 > @clustering_election_timeout
+        raise Error.new("clustering heartbeat_interval must be at most half the election_timeout")
+      end
+      warn_about_election_timeout
+    end
+
+    private def warn_about_election_timeout : Nil
+      timeout = @clustering_election_timeout
+      if timeout < 500
+        @io.puts "WARNING: clustering election_timeout #{timeout} ms is below 500 ms, " \
+                 "short stalls like a slow fsync can start elections"
+      elsif timeout > 30_000
+        @io.puts "WARNING: clustering election_timeout #{timeout} ms is above 30 s, " \
+                 "a failover takes at least that long"
+      end
+    end
+
+    # When joining or adding a cluster member, an
+    # omitted port defaults to 5679, independent of the local bind port
+    def self.normalize_cluster_address(address : String) : String
+      if !address.includes?(':') || address.ends_with?(']')
+        "#{address}:#{DEFAULT_CLUSTERING_PORT}"
+      else
+        address
+      end
+    end
+
+    # Why *address* (see .normalize_cluster_address) isn't a valid cluster address, nil when it is
+    def self.cluster_address_error(address : String) : String?
+      return "must be host:port, without a scheme" if address.includes?("://")
+      host, sep, port = address.rpartition(':')
+      return "must be host:port" if sep.empty? || host.empty? || port.to_u16?.nil?
+      # "::1" would be taken for host ":" and port 1
+      if host.includes?(':') && !(host.starts_with?('[') && host.ends_with?(']'))
+        "looks like an IPv6 address, put it in brackets, e.g. [::1] or [::1]:5679"
+      end
+    end
+
+    private def load_clustering_password_file : Nil
+      path = @clustering_password_file
+      return if path.empty?
+      info = File.info(path)
+      unless info.permissions.value & 0o077 == 0
+        @io.puts "WARNING: clustering password_file #{path} is accessible by group or others " \
+                 "(mode #{info.permissions.value.to_s(8)}), chmod 600 it"
+      end
+      @clustering_secret = File.read(path).strip
+    rescue ex : File::Error
+      raise Error.new("Cannot read clustering password_file: #{ex.message}")
+    end
+
+    # "etcd" or "builtin" when clustering, else nil
+    def clustering_backend_name : String?
+      clustering_backend.to_s.downcase if @clustering
+    end
+
+    # The URI followers replicate from, and forward clients to. Defaults to
+    # the address bound to, or this host's name when bound to all interfaces.
+    def clustering_advertised_uri_or_default : String
+      @clustering_advertised_uri || "tcp://#{bracket_ipv6(default_clustering_host)}:#{@clustering_port}"
+    end
+
+    # Raft and replication use the same advertised endpoint, including port mappings.
+    def clustering_advertised_address : String
+      uri = URI.parse(clustering_advertised_uri_or_default)
+      host = uri.hostname.presence || default_clustering_host
+      "#{bracket_ipv6(host)}:#{uri.port || DEFAULT_CLUSTERING_PORT}"
+    end
+
+    private def default_clustering_host : String
+      case bind = @clustering_bind
+      when "::", "0.0.0.0", "" then System.hostname
+      else                          bind
+      end
+    end
+
+    private def bracket_ipv6(host : String) : String
+      host.includes?(':') && !host.starts_with?('[') ? "[#{host}]" : host
     end
 
     # Builds every SNI host's TLS contexts, so an unreadable certificate or
@@ -409,6 +502,10 @@ module LavinMQ
       @amqp_bind = value
       @http_bind = value
       @mqtt_bind = value
+    end
+
+    private def parse_clustering_backend(value : String) : ClusteringBackend
+      ClusteringBackend.parse?(value) || raise Error.new("clustering backend must be etcd or builtin, got '#{value}'")
     end
 
     # Rebuild the config the way #parse built it, starting from the defaults,

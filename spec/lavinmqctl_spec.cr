@@ -2,7 +2,7 @@ require "./spec_helper"
 require "../src/lavinmqctl/cli"
 
 # Helper to run lavinmqctl commands against test server
-def run_lavinmqctl(http_addr : String, argv : Array(String), stdin : String = "")
+def run_lavinmqctl(http_addr : String, argv : Array(String), stdin : String = "", *, local = false)
   stdout_capture = IO::Memory.new
   stderr_capture = IO::Memory.new
   stderr = ""
@@ -11,7 +11,8 @@ def run_lavinmqctl(http_addr : String, argv : Array(String), stdin : String = ""
   original_argv = ARGV.dup
   begin
     ARGV.clear
-    ARGV.concat(["--uri", "http://#{http_addr}", "--user", "guest", "--password", "guest"]).concat(argv)
+    ARGV.concat(["--uri", "http://#{http_addr}", "--user", "guest", "--password", "guest"]) unless local
+    ARGV.concat(argv)
 
     cli = LavinMQCtl.new(stdout_capture, stderr_capture, IO::Memory.new(stdin))
     cli.run_cmd
@@ -31,6 +32,68 @@ def run_lavinmqctl(http_addr : String, argv : Array(String), stdin : String = ""
 end
 
 describe "LavinMQCtl" do
+  it "bootstraps only over the local control socket with explicit confirmation" do
+    path = File.tempname("bootstrap", ".sock")
+    requests = Channel(String).new(1)
+    server = HTTP::Server.new do |context|
+      requests.send context.request.resource
+      context.response.status_code = 204
+    end
+    server.bind_unix(path)
+    spawn server.listen
+    args = ["--control-unix-path", path, "bootstrap_cluster", "--use-existing-data"]
+    run_lavinmqctl("", args, local: true)[:exit].should eq 0
+    requests.receive.should eq "/api/cluster/bootstrap?use_existing_data=true"
+  ensure
+    server.try &.close
+  end
+
+  it "asks the local broker to join using the cluster address without HTTP credentials" do
+    path = File.tempname("join", ".sock")
+    requests = Channel(String).new(1)
+    socket = HTTP::Server.new do |context|
+      requests.send context.request.resource
+      context.response.status_code = 204
+    end
+    socket.bind_unix(path)
+    spawn socket.listen
+    args = ["--control-unix-path", path, "join_cluster", "[::1]:5681", "--timeout=15"]
+    run_lavinmqctl("", args, local: true)[:exit].should eq 0
+    request = URI.parse(requests.receive)
+    request.path.should eq "/api/cluster/join"
+    request.query_params["address"].should eq "[::1]:5681"
+    request.query_params["timeout"].should eq "15"
+  ensure
+    socket.try &.close
+  end
+
+  it "gives up on a control socket that doesn't answer within --timeout" do
+    path = File.tempname("stuck", ".sock")
+    # Never accepts, like a stopped or stuck node: connections wait in the backlog
+    server = UNIXServer.new(path)
+    started = Time.instant
+    result = run_lavinmqctl("", ["--control-unix-path", path, "--timeout=1", "status"], local: true)
+    result[:exit].should eq 1
+    result[:stderr].should contain "didn't answer within 1s"
+    (Time.instant - started).should be < 5.seconds
+  ensure
+    server.try &.close
+  end
+
+  it "waits for a join answer past --timeout, which the node waits for synchronization" do
+    path = File.tempname("join", ".sock")
+    socket = HTTP::Server.new do |context|
+      sleep 1.5.seconds
+      context.response.status_code = 204
+    end
+    socket.bind_unix(path)
+    spawn socket.listen
+    args = ["--control-unix-path", path, "join_cluster", "node1:5679", "--timeout=1"]
+    run_lavinmqctl("", args, local: true)[:exit].should eq 0
+  ensure
+    socket.try &.close
+  end
+
   describe "with http server" do
     it "should list users" do
       with_http_server do |(http, s)|

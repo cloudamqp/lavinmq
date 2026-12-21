@@ -55,7 +55,7 @@ module LavinMQ
       # Written while an operator has paused the session, and kept over a
       # restart of the broker, like a queue's
       @paused_file : String
-      @replicator : Clustering::Replicator?
+      @replicator : Clustering::Replication::Replicator?
       @has_client = BoolChannel.new(false)
       # True while the deliveries are paused: by an operator, see #pause!, or by
       # a store error, see #pause_on_store_error. Set under @state_lock.

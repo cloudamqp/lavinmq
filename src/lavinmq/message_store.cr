@@ -4,7 +4,7 @@ require "./segment_position"
 require "./rate_limiter"
 require "log"
 require "file_utils"
-require "./clustering/server"
+require "./clustering/replication/server"
 require "./persister"
 require "./bool_channel"
 require "./rough_time"
@@ -39,7 +39,7 @@ module LavinMQ
     getter size = 0u32
     getter empty = BoolChannel.new(true)
 
-    def initialize(@msg_dir : String, replicator : Clustering::Replicator?, durable : Bool = true,
+    def initialize(@msg_dir : String, replicator : Clustering::Replication::Replicator?, durable : Bool = true,
                    metadata : ::Log::Metadata = ::Log::Metadata.empty, persister : Persister? = nil)
       @log = Logger.new(Log, metadata)
       @durable = durable
@@ -452,6 +452,8 @@ module LavinMQ
         replicator.delete_file(meta_file_name(file)) if including_meta
         replicator.delete_file(file.path)
       end
+    ensure
+      # Even if replicating the delete raised, see Persister#delete_file
       File.delete?(meta_file_name(file)) if including_meta
       # A delivery may still be reading from the mapping, see Envelope#lease
       file.close
