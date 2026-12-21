@@ -4,8 +4,8 @@ One leader serves clients and replicates broker data to followers. Clients can c
 
 Choose a backend for leader election and ISR tracking in `[clustering]`.
 
-- **`builtin` (recommended for new clusters)** uses [Raft](https://raft.github.io/) and requires no external service. [Form the cluster](#forming-a-cluster) once after configuring the nodes.
-- **`etcd` (default when omitted)** uses an external [etcd](https://etcd.io/) cluster. Existing clusters can [migrate to the builtin backend](#migrating-from-etcd-to-the-builtin-backend).
+- **`etcd` (default)** uses an external [etcd](https://etcd.io/) cluster. Existing clusters can [migrate to the builtin backend](#migrating-from-etcd-to-the-builtin-backend).
+- **`builtin`** uses [Raft](https://raft.github.io/) and requires no external service. [Form the cluster](#forming-a-cluster) once after configuring the nodes.
 
 ## Enabling clustering
 

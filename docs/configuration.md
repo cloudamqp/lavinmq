@@ -122,7 +122,7 @@ Not every setting takes effect on reload. The log level, TLS certificates, `auth
 | `bind` | `--clustering-bind` | `LAVINMQ_CLUSTERING_BIND` | String | `127.0.0.1` | Clustering bind address |
 | `port` | `--clustering-port` | `LAVINMQ_CLUSTERING_PORT` | Int | `5679` | TCP port for replication and, with the builtin backend, Raft elections and membership changes |
 | `advertised_uri` | `--clustering-advertised-uri` | `LAVINMQ_CLUSTERING_ADVERTISED_URI` | String | `tcp://hostname:port` when bound to all interfaces, else `tcp://bind:port` | Advertised URI for peers. The node adds the client ports it listens on to the query, e.g. `?amqp=5672&http=15672`; ports given here take precedence (see [Clustering](clustering.md)) |
-| `backend` | `--clustering-backend` | `LAVINMQ_CLUSTERING_BACKEND` | String | `etcd` | Leader election backend, `builtin` (recommended for new clusters) or `etcd`. |
+| `backend` | `--clustering-backend` | `LAVINMQ_CLUSTERING_BACKEND` | String | `etcd` | Leader election backend, `etcd` or `builtin`. |
 | `etcd_endpoints` | `--clustering-etcd-endpoints` | `LAVINMQ_CLUSTERING_ETCD_ENDPOINTS` | String | `localhost:2379` | etcd endpoints (comma-separated), etcd backend only |
 | `etcd_prefix` | `--clustering-etcd-prefix` | `LAVINMQ_CLUSTERING_ETCD_PREFIX` | String | `lavinmq` | etcd key prefix, etcd backend only |
 | `password` | `--clustering-password` | `LAVINMQ_CLUSTERING_PASSWORD` | String | (empty) | Shared secret authenticating nodes to each other, at most 255 bytes. Either this or `password_file` is required, builtin backend only |
