@@ -107,6 +107,7 @@ module MqttSpecs
             log_size(log).should eq 0
             expect_no_packet(io)
             step_drain(gate)
+            wait_for { server.persister.last_sync }
             expect_no_packet(io) # the id still needs its confirmation
             routed = server.persister.last_sync.should_not be_nil
             routed.paths.should_not contain log.@path
