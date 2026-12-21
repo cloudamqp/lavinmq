@@ -1,3 +1,4 @@
+require "systemd"
 require "../stdlib/gc"
 require "./logger"
 require "./config"
@@ -26,6 +27,14 @@ module LavinMQ
     @last_pause = Time::Span.zero
 
     def initialize(@config : Config = Config.instance)
+    end
+
+    # Start once at broker startup. The monitor runs for the life of the process.
+    def monitor : Nil
+      # systemd.cr's own startup line is filtered out with its per-event lines
+      watch = ENV["MEMORY_PRESSURE_WATCH"]?
+      Log.info { "Monitoring memory pressure on #{watch}" } if watch && watch != "/dev/null"
+      SystemD::MemoryPressure.monitor { on_pressure }
     end
 
     # Returns true if it collected
