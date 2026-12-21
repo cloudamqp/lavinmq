@@ -312,7 +312,7 @@ module LavinMQ
             headers["x-received-from"] = received_from
             msg.properties.headers = headers
 
-            # Checked before publishing: consumers can empty the queue meanwhile
+            # Checked before publishing too: consumers can empty a full queue meanwhile
             was_empty = @federated_q.empty?
             if federate(msg, EXCHANGE, @federated_q.name, immediate: true)
               msg.ack if @upstream.ack_mode != AckMode::NoAck
@@ -329,7 +329,7 @@ module LavinMQ
               # The consumers are busy, e.g. at their prefetch limit, so wait until they take it
               msg.ack if @upstream.ack_mode != AckMode::NoAck
               wait_for_federated_queue_empty
-            elsif was_empty
+            elsif was_empty && @federated_q.empty?
               # Refused even when empty, e.g. larger than x-max-length-bytes, so waiting can't help
               @log.info { "Federate failed, refused by the downstream queue" }
               queue.unsubscribe(@upstream.consumer_tag, no_wait: false)
