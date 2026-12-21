@@ -70,8 +70,8 @@ describe LavinMQ::AMQP::Server do
   end
 
   it "accepts connections after the server restarts and the frontend is replaced" do
-    tcp_server = TCPServer.new("127.0.0.1", 0)
-    port = tcp_server.local_address.port
+    port = unused_port # bound again after the restart
+    tcp_server = TCPServer.new("127.0.0.1", port)
     server = LavinMQ::Server.new(LavinMQ::Config.instance)
     amqp_server = LavinMQ::AMQP::Server.new(server)
     begin

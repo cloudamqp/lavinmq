@@ -97,8 +97,9 @@ def zero_fill_segments(dir, segs)
   end
 end
 
+# In the example's data dir, where a replicator expects the files it's given
 def mktmpdir(&)
-  path = File.tempname
+  path = File.tempname(dir: LavinMQ::Config.instance.data_dir)
   Dir.mkdir_p(path)
   begin
     yield path

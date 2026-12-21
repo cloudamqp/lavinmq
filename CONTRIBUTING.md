@@ -24,7 +24,7 @@ If you receive a review that requests changes, switch your PR back to `draft` mo
 
 ### Develop
 
-1. Run specs with `make test`
+1. Run specs with `make test`. The suite is compiled once and split over several processes, `SPEC_JOBS=4` sets how many (`SPEC_JOBS=1` for one), `SPEC_SEED=1234` repeats an order
 1. Run a specific spec file with `make test SPEC=spec/storage_spec.cr`
 1. Build locally with `make bin/lavinmq CRYSTAL_FLAGS=`
 1. Compile and run locally with `crystal run src/lavinmq.cr`
