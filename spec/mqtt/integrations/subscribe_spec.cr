@@ -263,6 +263,32 @@ module MqttSpecs
       end
     end
 
+    it "stores unbinds that remove a replaced QoS on a version without QoS 2" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1}))
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2}))
+          unsubscribe(io, topics: ["a/b"])
+          disconnect(io)
+        end
+        bindings = Array(LavinMQ::AMQP::Frame::Queue::Bind).new
+        File.open(File.join(server.vhosts["/"].data_dir, "definitions.amqp")) do |file|
+          LavinMQ::SchemaVersion.verify(file, :definition)
+          stream = AMQ::Protocol::Stream.new(file, format: IO::ByteFormat::SystemEndian)
+          until file.peek.empty?
+            case frame = stream.next_frame
+            when LavinMQ::AMQP::Frame::Queue::Bind
+              bindings << frame
+            when LavinMQ::AMQP::Frame::Queue::Unbind
+              bindings.reject! { |b| b.routing_key == frame.routing_key && b.arguments == frame.arguments }
+            end
+          end
+        end
+        bindings.map(&.routing_key).should_not contain "a/b"
+      end
+    end
+
     it "binds a qos2 subscription as qos2" do
       with_server do |server|
         exchange = server.vhosts["/"].exchange(LavinMQ::MQTT::EXCHANGE).as(LavinMQ::MQTT::Exchange)

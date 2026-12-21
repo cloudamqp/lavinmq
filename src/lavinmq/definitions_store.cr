@@ -293,8 +293,20 @@ module LavinMQ
         x = @exchanges[f.exchange_name]? || return false
         q = @queues[f.queue_name]? || @sessions[f.queue_name]? || return false
         return false unless x.unbind(q, f.routing_key, f.arguments)
-        store_definition(f, dirty: true) if persist_binding?(x, q)
+        if persist_binding?(x, q)
+          store_unbinds_for_other_qos(f) if q.is_a?(MQTT::Session)
+          store_definition(f, dirty: true)
+        end
         true
+      end
+    end
+
+    # A QoS change stores a bind only, and versions without QoS 2 match an unbind on its arguments.
+    private def store_unbinds_for_other_qos(f : AMQP::Frame::Queue::Unbind) : Nil
+      {0u8, 1u8, 2u8}.each do |qos|
+        arguments = MQTT.qos_arguments(qos)
+        next if arguments == f.arguments
+        store_definition(AMQP::Frame::Queue::Unbind.new(0_u16, 0_u16, f.queue_name, f.exchange_name, f.routing_key, arguments), fsync: false)
       end
     end
 
