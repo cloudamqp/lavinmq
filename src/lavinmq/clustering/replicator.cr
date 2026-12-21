@@ -33,6 +33,8 @@ module LavinMQ
       # Ask every in-sync follower to fsync these (absolute) paths, or to sync
       # its whole data dir, before acking past what has been replicated so far.
       # Callers then wait_for_followers.
+      # The persister reuses *paths* for its next drain, so it must not be
+      # kept after the call returns
       abstract def request_fsync(paths : Enumerable(String)) : Nil
       abstract def request_syncfs : Nil
       abstract def all_followers : Array(Follower)
