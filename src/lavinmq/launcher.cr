@@ -9,6 +9,7 @@ require "./pidfile"
 require "./clustering/etcd_runner"
 require "./clustering/raft_runner"
 require "./standalone_runner"
+require "./memory_pressure_reclaimer"
 
 module LavinMQ
   class Launcher
@@ -39,6 +40,7 @@ module LavinMQ
       @runner = build_runner
       @service = BrokerService.new(@config, @runner)
       setup_signal_traps
+      monitor_memory_pressure
       GCPauseRecorder.install
     end
 
@@ -242,6 +244,14 @@ module LavinMQ
     private def log_fibers
       Log.info { "Fibers: " }
       Fiber.list { |f| Log.info { f.inspect } }
+    end
+
+    private def monitor_memory_pressure
+      # systemd.cr's own startup line is filtered out with its per-event lines
+      watch = ENV["MEMORY_PRESSURE_WATCH"]?
+      Log.info { "Monitoring memory pressure on #{watch}" } if watch && watch != "/dev/null"
+      reclaimer = MemoryPressureReclaimer.new(@config)
+      SystemD::MemoryPressure.monitor { reclaimer.on_pressure }
     end
 
     private def setup_signal_traps
