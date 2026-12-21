@@ -319,6 +319,8 @@ module MqttSpecs
       io = nil
       path = ""
       before = ""
+      log_path = ""
+      log = ""
       begin
         with_server(clean_dir: false) do |server|
           offline_subscriber(server)
@@ -332,13 +334,16 @@ module MqttSpecs
           publish(pub_io, topic: "a/b", payload: "target".to_slice, qos: 2u8, packet_id: 7u16, expect_response: false)
           pingpong(pub_io)
           session.message_count.should eq 2
+          log_path = File.join(client_session(server, "pub").@data_dir, "packet_ids.log")
+          log = File.read(log_path)
         end
       ensure
         release_drain(gate)
         io.try &.close
       end
-      # Roll back only the subscriber segment. Preserve the publisher log.
+      # A power loss, not the shutdown: roll back the subscriber segment and keep the publisher log as it was.
       File.write(path, before)
+      File.write(log_path, log)
       with_server do |server|
         server.vhosts["/"].session("mqtt.sub").message_count.should eq 1
         with_client_io(server) do |publisher|
@@ -1222,6 +1227,30 @@ module MqttSpecs
         with_client_io(server) do |io|
           connect(io, client_id: "sub", clean_session: false)
           Array.new(2) { String.new(read_publish(io).payload) }.should eq ["1", "2"]
+          expect_no_packet(io)
+        end
+      end
+    end
+
+    it "records a routed PUBLISH that the shutdown left without a PUBREC" do
+      with_drain_held do
+        with_server(clean_dir: false) do |server|
+          offline_subscriber(server)
+          with_client_io(server) do |io|
+            connect(io, client_id: "pub", clean_session: false)
+            publish(io, expect_response: false, topic: "a/b", qos: 2u8, packet_id: 7u16)
+            pingpong(io)
+          end
+        end
+      end
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub", clean_session: false)
+          publish_qos2(io, 7u16, topic: "a/b", dup: true)
+        end
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          read_publish(io)
           expect_no_packet(io)
         end
       end

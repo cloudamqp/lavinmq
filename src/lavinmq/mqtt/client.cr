@@ -135,6 +135,7 @@ module LavinMQ
         end
         # The session can queue PUBREL before the attach fails.
         stop_ack_writer
+        record_pending_receipts if vhost.closed?
         close_socket
         @log.info { "Connection disconnected for user=#{@user.name} duration=#{duration}" }
         @waitgroup.done
@@ -368,6 +369,14 @@ module LavinMQ
           @read_loop_done.set(true, :release)
           @ack_mailbox.try &.close if pending.none?(&.needs_receipt?)
         end
+      end
+
+      # At shutdown the persister stops before the connections, so no drain would record these.
+      private def record_pending_receipts : Nil
+        receipts = @pending_acks.lock(&.select(&.needs_receipt?))
+        return if receipts.empty?
+        vhost.sync
+        @session.confirm_receipts(receipts)
       end
 
       private def ack_packet(pending : PendingAck) : Protocol::Packet
