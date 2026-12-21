@@ -5,7 +5,7 @@ set -eu
 CRYSTAL_VER=$(sed -n 's|^FROM 84codes/crystal:\([0-9.]*\).*|\1|p' Dockerfile)
 APT_PKGS="liblz4-dev libssl-dev libpcre2-dev libyaml-dev libxml2-dev libgmp-dev zlib1g-dev etcd-server help2man dpkg-dev"
 
-if ! crystal --version 2>/dev/null | grep -qF "Crystal $CRYSTAL_VER" || ! dpkg -s $APT_PKGS >/dev/null 2>&1; then
+if ! crystal v | grep "^Crystal $CRYSTAL_VER"; then
   . /etc/os-release
   curl -fsSL https://packagecloud.io/84codes/crystal/gpgkey | gpg --dearmor \
     | sudo tee /usr/share/keyrings/84codes-crystal.gpg >/dev/null
