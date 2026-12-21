@@ -60,8 +60,13 @@ module LavinMQ
       end
 
       private def unlink_files(segment : MFile, acks : MFile?) : Nil
-        delete_file(segment, including_meta: true)
-        acks.try { |file| delete_file(file) }
+        if (persister = @persister) && acks
+          delete_file(segment)
+          persister.unlink_acks_after_sync(acks, meta_file_name(segment))
+        else
+          delete_file(segment, including_meta: true)
+          acks.try { |file| delete_file(file) }
+        end
       end
     end
   end

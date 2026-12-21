@@ -994,6 +994,47 @@ module MqttSpecs
       LavinMQ::Config.instance.segment_size = segment_size.should_not be_nil
     end
 
+    it "syncs the data dir before the PUBREL when a new segment deleted the PUBREC'd one" do
+      segment_size = LavinMQ::Config.instance.segment_size
+      LavinMQ::Config.instance.segment_size = 128 # two small messages per segment
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2u8}))
+          msg_dir = server.vhosts["/"].session("mqtt.sub").@data_dir
+          acks = File.join(msg_dir, "acks.0000000001")
+          with_client_io(server) do |pub_io|
+            connect(pub_io, client_id: "pub")
+            2.times { |i| publish_qos2(pub_io, (i + 1).to_u16, topic: "a/b") }
+            first = read_publish(io).packet_id.should_not be_nil
+            last = read_publish(io).packet_id.should_not be_nil
+            pubrec(io, first)
+            read_packet(io).should be_a(MQTT::Protocol::PubRel)
+            pubcomp(io, first)
+            pingpong(io)
+            server.persister.sync_marked
+            with_drain_held do |gate|
+              pubrec(io, last)
+              pingpong(io)
+              publish(pub_io, topic: "a/b", qos: 0u8, payload: Bytes.new(100, 65u8))
+              pingpong(pub_io)
+              File.exists?(File.join(msg_dir, "msgs.0000000002")).should be_true
+              File.exists?(acks).should be_true
+              synced = server.persister.syncs.size
+              step_drain(gate)
+              packets = Array(MQTT::Protocol::Packet?).new(2) { read_packet(io) }
+              packets.count(&.is_a?(MQTT::Protocol::PubRel)).should eq 1
+              server.persister.syncs[synced..].any?(&.paths.includes?(msg_dir)).should be_true
+            end
+            server.persister.sync_marked
+            File.exists?(acks).should be_false
+          end
+        end
+      end
+    ensure
+      LavinMQ::Config.instance.segment_size = segment_size.should_not be_nil
+    end
+
     it "holds an already reserved delivery when paused during the sync" do
       with_server do |server|
         with_client_io(server) do |sub|
