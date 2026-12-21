@@ -43,7 +43,7 @@ module LavinMQ::AMQP
       protected def initialize(
         @max_priority : UInt8,
         @msg_dir : String,
-        @replicator : Clustering::Replicator?,
+        @replicator : Clustering::Replication::Replicator?,
         @durable : Bool,
         @metadata : ::Log::Metadata = ::Log::Metadata.empty,
         @persister : Persister? = nil,

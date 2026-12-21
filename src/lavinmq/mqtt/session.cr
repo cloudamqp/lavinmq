@@ -59,7 +59,7 @@ module LavinMQ
       @permission_context : PermissionService::Context
       @metadata_file : String
       @paused_file : String
-      @replicator : Clustering::Replicator?
+      @replicator : Clustering::Replication::Replicator?
       @has_client = BoolChannel.new(false)
       @paused = BoolChannel.new(false)
       # Take @state_lock last. A store error can pause the session under @msg_store_lock.

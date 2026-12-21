@@ -102,8 +102,7 @@ describe "Websocket support" do
       ctx = OpenSSL::SSL::Context::Server.new
       ctx.certificate_chain = "spec/resources/server_certificate.pem"
       ctx.private_key = "spec/resources/server_key.pem"
-      addr = s.http_server.bind_tls("127.0.0.1", 0, ctx)
-      spawn(name: "https listen") { s.http_server.listen }
+      addr = s.http_server.serve_for_specs("127.0.0.1", 0, ctx)
       Fiber.yield
       conn = AMQP::Client.new("wss://#{addr}?verify=none").connect
       wait_for { s.vhosts["/"].connections.any?(LavinMQ::AMQP::Client) }
@@ -120,8 +119,7 @@ describe "Websocket support" do
       ctx = OpenSSL::SSL::Context::Server.new
       ctx.certificate_chain = "spec/resources/server_certificate.pem"
       ctx.private_key = "spec/resources/server_key.pem"
-      addr = s.http_server.bind_tls("127.0.0.1", 0, ctx)
-      spawn(name: "https listen") { s.http_server.listen }
+      addr = s.http_server.serve_for_specs("127.0.0.1", 0, ctx)
       Fiber.yield
       conn = AMQP::Client.new("wss://#{addr}?verify=none").connect
       wait_for { s.vhosts["/"].connections.any?(LavinMQ::AMQP::Client) }

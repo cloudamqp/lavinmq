@@ -49,7 +49,7 @@ module LavinMQ
       # A vhost without mqtt_permissions.json gets the DEFAULT_GROUP unless
       # default_group is false, and the result is saved at once, so the file
       # always holds the groups that are in effect.
-      def initialize(@vhost : String, @data_dir : String, @replicator : Clustering::Replicator?, default_group = true)
+      def initialize(@vhost : String, @data_dir : String, @replicator : Clustering::Replication::Replicator?, default_group = true)
         @groups = Hash(String, PermissionGroup).new
         @compiled = Compiled.new(Hash(String, Array(CompiledRule)).new, Array(CompiledRule).new)
         load!(default_group)

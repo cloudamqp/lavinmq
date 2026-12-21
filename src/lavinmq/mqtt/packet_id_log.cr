@@ -2,7 +2,7 @@ require "../filesystem"
 require "../mfile"
 require "../segment_position"
 require "../persister"
-require "../clustering/replicator"
+require "../clustering/replication/replicator"
 require "../error"
 require "../rough_time"
 
@@ -42,7 +42,7 @@ module LavinMQ
       @compacted_size = 0i64
 
       # With read_file disabled, the first append replaces any existing log.
-      def initialize(@path : String, @replicator : Clustering::Replicator?, @persister : Persister?, read_file = true)
+      def initialize(@path : String, @replicator : Clustering::Replication::Replicator?, @persister : Persister?, read_file = true)
         if read_file && File.exists?(@path)
           load
           # Even a log with no live ids may contain an unsynced release.

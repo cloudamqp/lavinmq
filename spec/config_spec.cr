@@ -11,9 +11,21 @@ class LavinMQ::Launcher
     reload_server
   end
 
-  # `start` creates the server, but also binds listeners
-  def server=(@server : LavinMQ::Server)
+  # Starting the service creates the server, but also binds listeners
+  def server=(server : LavinMQ::Server)
+    @service.server = server
   end
+end
+
+class LavinMQ::BrokerService
+  setter server : LavinMQ::Server?
+end
+
+# Returns the path of a 0600 password file, delete it when done.
+private def clustering_password_file(secret = "secret") : String
+  path = File.tempfile("clustering_password", &.print(secret)).path
+  File.chmod(path, 0o600)
+  path
 end
 
 # Counts the data dir syncs a reload does, see Config#sync_data_dir_after_enabled
@@ -34,6 +46,24 @@ private def fiber_count
 end
 
 describe LavinMQ::Config do
+  describe "clustering advertised addresses" do
+    it "advertises the hostname when bound to all interfaces" do
+      {"::", "0.0.0.0"}.each do |bind|
+        config = LavinMQ::Config.new
+        config.clustering_bind = bind
+        config.clustering_advertised_uri_or_default.should eq "tcp://#{System.hostname}:5679"
+        config.clustering_advertised_address.should eq "#{System.hostname}:5679"
+      end
+    end
+
+    it "brackets an IPv6 bind address" do
+      config = LavinMQ::Config.new
+      config.clustering_bind = "fd00::5"
+      config.clustering_advertised_uri_or_default.should eq "tcp://[fd00::5]:5679"
+      config.clustering_advertised_address.should eq "[fd00::5]:5679"
+    end
+  end
+
   it "should remember the config file path" do
     config_file = File.tempfile do |file|
       file.print <<-CONFIG
@@ -141,6 +171,7 @@ describe LavinMQ::Config do
   end
 
   it "Can parse all INI arguments" do
+    password_file = clustering_password_file("ini-secret")
     config_file = File.tempfile do |file|
       file.print <<-CONFIG
           [main]
@@ -221,8 +252,12 @@ describe LavinMQ::Config do
           enabled = true
           bind = 0.0.0.0
           port = 5680
+          backend = builtin
           etcd_endpoints = localhost:2380,localhost:2381
           etcd_prefix = test-lavinmq
+          election_timeout = 2000
+          heartbeat_interval = 400
+          password_file = #{password_file}
           etcd_lease_ttl = 30
           max_unsynced_actions = 16384
           advertised_uri = lavinmq://localhost:5680
@@ -311,18 +346,25 @@ describe LavinMQ::Config do
     config.clustering?.should be_true
     config.clustering_bind.should eq "0.0.0.0"
     config.clustering_port.should eq 5680
+    config.clustering_backend.should eq LavinMQ::ClusteringBackend::Builtin
     config.clustering_etcd_endpoints.should eq "localhost:2380,localhost:2381"
     config.clustering_etcd_prefix.should eq "test-lavinmq"
+    config.clustering_advertised_address.should eq "localhost:5680"
+    config.clustering_election_timeout.should eq 2000
+    config.clustering_heartbeat_interval.should eq 400
+    config.clustering_secret.should eq "ini-secret"
     config.clustering_etcd_lease_ttl.should eq 30
     config.clustering_advertised_uri.should eq "lavinmq://localhost:5680"
     config.clustering_on_leader_elected.should eq "echo \"Leader elected\""
     config.clustering_on_leader_lost.should eq "echo \"Leader lost\""
   ensure
+    File.delete?(password_file) if password_file
     # Reset log level to default for other specs
     Log.setup(:fatal)
   end
 
   it "can parse all CLI argumetns" do
+    password_file = clustering_password_file
     config = LavinMQ::Config.new
     argv = [
       "-D", "/tmp/lavinmq-cli",
@@ -360,11 +402,15 @@ describe LavinMQ::Config do
       "--raise-gc-warn",
       "--clustering-advertised-uri=lavinmq://test:5679",
       "--clustering-bind=0.0.0.0",
+      "--clustering-backend=builtin",
       "--clustering-etcd-endpoints=etcd1:2379,etcd2:2379",
       "--clustering-etcd-prefix=cli-prefix",
+      "--clustering-election-timeout=3000",
+      "--clustering-heartbeat-interval=300",
       "--clustering-etcd-lease-ttl=20",
       "--clustering-max-unsynced-actions=4096",
       "--clustering-port=5680",
+      "--clustering-password-file=#{password_file}",
     ]
     config.parse(argv)
 
@@ -403,10 +449,72 @@ describe LavinMQ::Config do
     config.raise_gc_warn?.should be_true
     config.clustering_advertised_uri.should eq "lavinmq://test:5679"
     config.clustering_bind.should eq "0.0.0.0"
+    config.clustering_backend.should eq LavinMQ::ClusteringBackend::Builtin
     config.clustering_etcd_endpoints.should eq "etcd1:2379,etcd2:2379"
     config.clustering_etcd_prefix.should eq "cli-prefix"
+    config.clustering_advertised_address.should eq "test:5679"
+    config.clustering_election_timeout.should eq 3000
+    config.clustering_heartbeat_interval.should eq 300
     config.clustering_etcd_lease_ttl.should eq 20
     config.clustering_port.should eq 5680
+    config.clustering_password_file.should eq password_file
+  ensure
+    File.delete?(password_file) if password_file
+  end
+
+  describe "clustering validation" do
+    it "reads the password from password_file" do
+      with_datadir do |dir|
+        path = File.join(dir, "clustering_password")
+        File.write(path, "file-secret\n")
+        File.chmod(path, 0o600)
+        config = LavinMQ::Config.new(IO::Memory.new)
+        config.parse(["--clustering", "--clustering-backend=builtin", "--clustering-bind=0.0.0.0",
+                      "--clustering-advertised-uri=tcp://a:5679", "--clustering-password=file-overrides-this",
+                      "--clustering-password-file=#{path}"])
+        config.clustering_secret.should eq "file-secret"
+      end
+    end
+
+    it "requires a clustering password" do
+      config = LavinMQ::Config.new
+      expect_raises(LavinMQ::Config::Error, /password_file/) do
+        config.parse(["--clustering", "--clustering-backend=builtin", "--clustering-advertised-uri=tcp://a:5679"])
+      end
+    end
+
+    it "warns about an election_timeout outside 500 ms to 30 s" do
+      {"200" => /below 500 ms/, "60000" => /above 30 s/, "1500" => nil}.each do |timeout, warning|
+        io = IO::Memory.new
+        config = LavinMQ::Config.new(io)
+        config.parse(["--clustering", "--clustering-backend=builtin", "--clustering-advertised-uri=tcp://a:5679",
+                      "--clustering-password=secret", "--clustering-heartbeat-interval=50",
+                      "--clustering-election-timeout=#{timeout}"])
+        if warning
+          io.to_s.should match warning
+        else
+          io.to_s.should_not contain "election_timeout"
+        end
+      end
+    end
+
+    it "rejects malformed cluster ports and unbracketed IPv6 addresses" do
+      {"node1:", "node1:abc", "node1:65536", "[::1]:", "::1", "fe80::1:5679"}.each do |address|
+        LavinMQ::Config.cluster_address_error(address).should_not be_nil
+      end
+    end
+
+    it "says a cluster address has no scheme rather than calling it IPv6" do
+      LavinMQ::Config.cluster_address_error("tcp://node1:5679").should eq "must be host:port, without a scheme"
+    end
+
+    it "defaults to the etcd backend" do
+      config = LavinMQ::Config.new
+      config.parse(["--clustering"])
+      config.clustering_backend.should eq LavinMQ::ClusteringBackend::Etcd
+      config.clustering_etcd_endpoints.should eq "localhost:2379"
+      config.clustering_etcd_prefix.should eq "lavinmq"
+    end
   end
 
   it "can parse -d/--debug flag for verbose logging" do
@@ -439,8 +547,10 @@ describe LavinMQ::Config do
     ENV["LAVINMQ_CLUSTERING"] = "true"
     ENV["LAVINMQ_CLUSTERING_ADVERTISED_URI"] = "lavinmq://env:5679"
     ENV["LAVINMQ_CLUSTERING_BIND"] = "10.3.3.3"
+    ENV["LAVINMQ_CLUSTERING_BACKEND"] = "builtin"
     ENV["LAVINMQ_CLUSTERING_ETCD_ENDPOINTS"] = "env-etcd:2379"
     ENV["LAVINMQ_CLUSTERING_ETCD_PREFIX"] = "env-prefix"
+    ENV["LAVINMQ_CLUSTERING_PASSWORD_FILE"] = password_file = clustering_password_file("env-secret")
     ENV["LAVINMQ_CLUSTERING_ETCD_LEASE_TTL"] = "15"
     ENV["LAVINMQ_CLUSTERING_MAX_UNSYNCED_ACTIONS"] = "2048"
     ENV["LAVINMQ_CLUSTERING_PORT"] = "5681"
@@ -467,8 +577,10 @@ describe LavinMQ::Config do
     config.clustering?.should be_true
     config.clustering_advertised_uri.should eq "lavinmq://env:5679"
     config.clustering_bind.should eq "10.3.3.3"
+    config.clustering_backend.should eq LavinMQ::ClusteringBackend::Builtin
     config.clustering_etcd_endpoints.should eq "env-etcd:2379"
     config.clustering_etcd_prefix.should eq "env-prefix"
+    config.clustering_secret.should eq "env-secret"
     config.clustering_etcd_lease_ttl.should eq 15
     config.clustering_port.should eq 5681
     config.control_unix_path.should eq "/tmp/lavinmqctl-env.sock"
@@ -492,8 +604,11 @@ describe LavinMQ::Config do
     ENV.delete("LAVINMQ_CLUSTERING")
     ENV.delete("LAVINMQ_CLUSTERING_ADVERTISED_URI")
     ENV.delete("LAVINMQ_CLUSTERING_BIND")
+    ENV.delete("LAVINMQ_CLUSTERING_BACKEND")
     ENV.delete("LAVINMQ_CLUSTERING_ETCD_ENDPOINTS")
     ENV.delete("LAVINMQ_CLUSTERING_ETCD_PREFIX")
+    ENV.delete("LAVINMQ_CLUSTERING_PASSWORD_FILE")
+    File.delete?(password_file) if password_file
     ENV.delete("LAVINMQ_CLUSTERING_ETCD_LEASE_TTL")
     ENV.delete("LAVINMQ_CLUSTERING_MAX_UNSYNCED_ACTIONS")
     ENV.delete("LAVINMQ_CLUSTERING_PORT")
@@ -1294,8 +1409,8 @@ private def with_launcher(ini : String, &)
   end
 end
 
-# Reload behaviour that lives in the launcher: TLS/SNI changes are applied for
-# the supported cases and warn that a restart is required for the rest.
+# Launcher reloads the config. BrokerService applies supported TLS and SNI
+# changes and warns when a restart is required.
 describe LavinMQ::Launcher do
   describe "config reload" do
     it "serves the configured SNI certificate, and a rotated one after reload" do
@@ -1308,7 +1423,7 @@ describe LavinMQ::Launcher do
         tls_cert = spec/resources/foobar_localhost_certificate.pem
         tls_key = spec/resources/foobar_localhost_key.pem
         INI
-        amqp_ctx = launcher.@amqp_tls_context.not_nil!("AMQP TLS context not set")
+        amqp_ctx = launcher.@service.@amqp_tls_context.not_nil!("AMQP TLS context not set")
         served_cn(amqp_ctx, "foobar.localhost").should eq "foobar.localhost"
         served_cn(amqp_ctx, "other.example.com").should eq "anders" # default cert
 
@@ -1333,7 +1448,7 @@ describe LavinMQ::Launcher do
         tls_cert = spec/resources/server_certificate.pem
         tls_key = spec/resources/server_key.pem
         INI
-        amqp_ctx = launcher.@amqp_tls_context.not_nil!("AMQP TLS context not set")
+        amqp_ctx = launcher.@service.@amqp_tls_context.not_nil!("AMQP TLS context not set")
         served_cn(amqp_ctx, "foobar.localhost").should eq "anders" # default cert, no SNI host yet
 
         # Add an SNI host and reload, as a SIGHUP would.
@@ -1358,7 +1473,7 @@ describe LavinMQ::Launcher do
         tls_key = spec/resources/server_key.pem
         tls_prefer_server_ciphers = true
         INI
-        amqp_ctx = launcher.@amqp_tls_context.not_nil!("AMQP TLS context not set")
+        amqp_ctx = launcher.@service.@amqp_tls_context.not_nil!("AMQP TLS context not set")
         amqp_ctx.options.includes?(OpenSSL::SSL::Options::CIPHER_SERVER_PREFERENCE).should be_true
 
         File.write(config_file.path, <<-INI)
@@ -1380,7 +1495,7 @@ describe LavinMQ::Launcher do
         tls_min_version = 1.3
         tls_ciphersuites = TLS_AES_128_GCM_SHA256
         INI
-        amqp_ctx = launcher.@amqp_tls_context.not_nil!("AMQP TLS context not set")
+        amqp_ctx = launcher.@service.@amqp_tls_context.not_nil!("AMQP TLS context not set")
         negotiated_cipher(amqp_ctx).should eq "TLS_AES_128_GCM_SHA256"
 
         File.write(config_file.path, <<-INI)
@@ -1442,7 +1557,7 @@ describe LavinMQ::Launcher do
         tls_cert = spec/resources/foobar_localhost_certificate.pem
         tls_key = spec/resources/foobar_localhost_key.pem
         INI
-        amqp_ctx = launcher.@amqp_tls_context.not_nil!("AMQP TLS context not set")
+        amqp_ctx = launcher.@service.@amqp_tls_context.not_nil!("AMQP TLS context not set")
         # The host gets its own certificate, the listener's cipher settings
         served_cn(amqp_ctx, "foobar.localhost").should eq "foobar.localhost"
         negotiated_cipher(amqp_ctx, "foobar.localhost").should eq "TLS_AES_256_GCM_SHA384"
@@ -1465,7 +1580,7 @@ describe LavinMQ::Launcher do
         mqtt_tls_key =
         http_tls_key =
         INI
-        amqp_ctx = launcher.@amqp_tls_context.not_nil!("AMQP TLS context not set")
+        amqp_ctx = launcher.@service.@amqp_tls_context.not_nil!("AMQP TLS context not set")
         # The empty overrides keep the host's tls_key out of the contexts, so
         # the key is read from the combined certificate file.
         served_cn(amqp_ctx, "foobar.localhost").should eq "foobar.localhost"
@@ -1497,7 +1612,7 @@ describe LavinMQ::Launcher do
         tls_cert = spec/resources/foobar_localhost_certificate.pem
         tls_key = spec/resources/foobar_localhost_key.pem
         INI
-        amqp_ctx = launcher.@amqp_tls_context.not_nil!("AMQP TLS context not set")
+        amqp_ctx = launcher.@service.@amqp_tls_context.not_nil!("AMQP TLS context not set")
         served_cn(amqp_ctx, "foobar.localhost").should eq "foobar.localhost"
 
         File.write(config_file.path, <<-INI)
@@ -1516,7 +1631,7 @@ describe LavinMQ::Launcher do
 
     it "warns that enabling TLS requires a restart" do
       with_launcher("[main]\nstats_interval = 5000\n") do |launcher, _config, config_file|
-        launcher.@amqp_tls_context.should be_nil
+        launcher.@service.@amqp_tls_context.should be_nil
         File.write(config_file.path, <<-INI)
           [main]
           tls_cert = spec/resources/server_certificate.pem
@@ -1526,7 +1641,7 @@ describe LavinMQ::Launcher do
           launcher.reload!
           logs.check(:warn, /Enabling TLS requires a restart/)
         end
-        launcher.@amqp_tls_context.should be_nil
+        launcher.@service.@amqp_tls_context.should be_nil
       end
     end
 
@@ -1536,7 +1651,7 @@ describe LavinMQ::Launcher do
         tls_cert = spec/resources/server_certificate.pem
         tls_key = spec/resources/server_key.pem
         INI
-        launcher.@amqp_tls_context.should_not be_nil
+        launcher.@service.@amqp_tls_context.should_not be_nil
         File.write(config_file.path, "[main]\ntls_cert =\n")
         Log.capture("lmq.launcher", :warn) do |logs|
           launcher.reload!

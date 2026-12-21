@@ -37,7 +37,7 @@ module LavinMQ
       @mqtt_client_connected.set(true, :relaxed)
     end
 
-    def initialize(@data_dir : String, @users : Auth::UserStore, @replicator : Clustering::Replicator?, @persister : Persister)
+    def initialize(@data_dir : String, @users : Auth::UserStore, @replicator : Clustering::Replication::Replicator?, @persister : Persister)
       @vhosts = Hash(String, VHost).new
       @save_lock = Mutex.new
       load!

@@ -8,6 +8,15 @@ private def last_sync(s : LavinMQ::Server) : LavinMQ::Persister::SyncRecord
   s.persister.last_sync.should_not be_nil
 end
 
+private class RecordingConfirmTarget
+  include LavinMQ::Persister::ConfirmTarget
+  getter acks = Array(UInt64).new
+
+  def enqueue_confirm_ack(msgid : UInt64) : Nil
+    @acks << msgid
+  end
+end
+
 private class ConfirmReceiver
   include LavinMQ::Persister::ConfirmTarget
   getter confirms = Channel(UInt64).new(1)
@@ -69,6 +78,43 @@ describe LavinMQ::Persister do
     LavinMQ::Persister::ConfirmTarget.offer(mailbox, 11u64)
     LavinMQ::Persister::ConfirmTarget.offer(mailbox, 10u64)
     mailbox.receive.should eq 11u64
+  end
+
+  it "neither confirms nor reports a sync as done once leadership is lost" do
+    with_datadir do |data_dir|
+      config = LavinMQ::Config.instance.dup
+      config.data_dir = data_dir
+      # A new replicator's ISR is dirty, so waiting for the followers writes it
+      replicator = LavinMQ::Clustering::Replication::Server.new(config, StaleCoordinator.new, 0)
+      persister = LavinMQ::Persister.new(data_dir, replicator)
+      target = RecordingConfirmTarget.new
+      persister.enqueue_ack(target, 1_u64)
+      result = Channel(Exception?).new(1)
+      spawn do
+        persister.sync
+        result.send nil
+      rescue ex
+        result.send ex
+      end
+      select
+      when ex = result.receive
+        ex.should be_a LavinMQ::Clustering::Coordinator::StaleLeadership
+      when timeout(5.seconds)
+        fail "sync kept waiting for an ISR change that can't happen"
+      end
+      target.acks.should be_empty
+      mfile = MFile.new(File.join(data_dir, "segment"), 4096)
+      mfile.write(Bytes.new(8))
+      persister.mark_dirty(mfile)
+      expect_raises(LavinMQ::Clustering::Coordinator::StaleLeadership) { persister.sync }
+      target.acks.should be_empty
+      # Dropped unsynced, but the next write has to register it again
+      mfile.mark_needs_msync!.should be_false
+    ensure
+      mfile.try &.close
+      persister.try &.close
+      replicator.try &.close
+    end
   end
 
   it "syncs the segments of confirmed publishes, not of other publishes" do
@@ -727,6 +773,55 @@ describe LavinMQ::Persister, "segments the stores have emptied" do
         store.close
         persister.close
       end
+    end
+  end
+
+  it "keeps the handed over segments, and releases #sync_marked, once leadership is lost" do
+    with_datadir do |data_dir|
+      config = LavinMQ::Config.instance.dup
+      config.data_dir = data_dir
+      replicator = LavinMQ::Clustering::Replication::Server.new(config, StaleCoordinator.new, 0)
+      persister = LavinMQ::Persister.new(data_dir, replicator)
+      dir = File.join(data_dir, "q")
+      Dir.mkdir(dir)
+      segment = MFile.new(File.join(dir, "msgs.0000000001"), 4096)
+      segment.write(Bytes.new(8))
+      persister.unlink_after_sync(segment, File.join(dir, "meta.0000000001"), nil)
+      done = Channel(Nil).new(1)
+      spawn do
+        persister.sync_marked
+        persister.flush_unlinks(dir)
+        done.send nil
+      end
+      select
+      when done.receive
+      when timeout(5.seconds)
+        fail "waited for an unlink that a lost leadership leaves to the full sync"
+      end
+      # What it was emptied into may not have reached the new leader
+      File.exists?(segment.path).should be_true
+    ensure
+      persister.try &.close
+      replicator.try &.close
+    end
+  end
+
+  it "unmaps an unlinked segment and deletes its meta file even if replicating the delete fails" do
+    with_datadir do |data_dir|
+      persister = LavinMQ::Persister.new(data_dir, StaleDeleteReplicator.new)
+      dir = File.join(data_dir, "q")
+      Dir.mkdir(dir)
+      segment = MFile.new(File.join(dir, "msgs.0000000001"), 4096)
+      segment.write(Bytes.new(8))
+      meta = File.join(dir, "meta.0000000001")
+      File.write(meta, "1")
+      persister.unlink_after_sync(segment, meta, nil)
+      persister.sync_marked
+      # Left mapped, the deleted segment would keep its disk blocks allocated
+      segment.closed?.should be_true
+      File.exists?(meta).should be_false
+    ensure
+      persister.try &.close
     end
   end
 
