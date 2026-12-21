@@ -29,22 +29,31 @@ module MqttSpecs
     end
 
     {"PUBLISH", "SUBSCRIBE", "UNSUBSCRIBE"}.each do |kind|
-      it "rejects #{kind} reusing an inbound QoS 2 id until PUBREL" do
+      it "rejects #{kind} on a held QoS 2 id and deduplicates the retry after reconnect" do
         with_server do |server|
-          with_client_io(server) do |io|
-            connect(io)
-            publish(io, topic: "a", qos: 2u8, packet_id: 7u16)
-            case kind
-            when "PUBLISH"     then publish(io, topic: "b", qos: 1u8, packet_id: 7u16, expect_response: false)
-            when "SUBSCRIBE"   then subscribe(io, topic_filters: mk_topic_filters({"b", 1u8}), packet_id: 7u16, expect_response: false)
-            when "UNSUBSCRIBE" then unsubscribe(io, ["b"], packet_id: 7u16, expect_response: false)
+          with_client_io(server) do |sub|
+            connect(sub, client_id: "subscriber")
+            subscribe(sub, topic_filters: mk_topic_filters({"a", 0u8}, {"b", 0u8}))
+
+            with_client_io(server) do |io|
+              connect(io)
+              publish(io, topic: "a", qos: 2u8, packet_id: 7u16)
+              case kind
+              when "PUBLISH"     then publish(io, topic: "b", qos: 1u8, packet_id: 7u16, expect_response: false)
+              when "SUBSCRIBE"   then subscribe(io, topic_filters: mk_topic_filters({"b", 1u8}), packet_id: 7u16, expect_response: false)
+              when "UNSUBSCRIBE" then unsubscribe(io, ["b"], packet_id: 7u16, expect_response: false)
+              end
+              io.should be_closed
             end
-            io.should be_closed
-          end
-          with_client_io(server) do |io|
-            connect(io)
-            publish_qos2(io, 7u16, topic: "a", dup: true)
-            publish(io, topic: "b", qos: 1u8, packet_id: 7u16)
+
+            with_client_io(server) do |io|
+              connect(io).as(MQTT::Protocol::Connack).session_present?.should be_true
+              publish_qos2(io, 7u16, topic: "a", dup: true)
+              publish(io, topic: "b", qos: 1u8, packet_id: 7u16)
+            end
+
+            read_publish(sub).topic.should eq "a"
+            read_publish(sub).topic.should eq "b"
           end
         end
       end

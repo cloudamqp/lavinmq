@@ -34,7 +34,7 @@ A message is delivered at the lower of the QoS it was published with and the QoS
 
 LavinMQ tracks packet IDs separately for each direction of a QoS 2 exchange. A client with overlapping subscriptions gets one copy per matching subscription, as MQTT 3.1.1 allows.
 
-When a client publishes at QoS 2, LavinMQ reserves the packet ID in memory before routing the message. PUBACKs and PUBRECs are sent in the order the publishes arrived. A re-sent PUBLISH carrying an ID that is still recorded is answered with another PUBREC and is not routed a second time, which is what makes the delivery exactly-once. Reusing a held ID for a QoS 1 PUBLISH, SUBSCRIBE or UNSUBSCRIBE closes the connection. The client's PUBREL releases the ID and is answered with PUBCOMP. A PUBREL for an ID LavinMQ is not holding is answered with PUBCOMP as well, so a client whose PUBCOMP was lost can always complete the exchange.
+When a client publishes at QoS 2, LavinMQ reserves the packet ID in memory before it routes the message. LavinMQ sends PUBACKs and PUBRECs in publish order. Until PUBREL arrives, LavinMQ answers a repeated QoS 2 PUBLISH with another PUBREC without routing the message again [MQTT-4.3.3-2]. LavinMQ answers PUBREL with PUBCOMP even for an unknown ID, so a client can recover from a lost PUBCOMP.
 
 When LavinMQ delivers at QoS 2, the packet ID stays outstanding across both round trips. The message itself is released at PUBREC, since the subscriber owns it from that point and it must never be sent again; the ID alone is held until PUBCOMP. `max_inflight_messages` therefore bounds outstanding *packet IDs* rather than outstanding messages, and a QoS 2 subscriber reaches that bound at a lower message rate than a QoS 1 one.
 
@@ -48,9 +48,18 @@ If the broker crashes or leadership changes after routing a message but before t
 
 With `sync=false`, LavinMQ still writes the packet ID log and can resume exchanges after an orderly restart. It skips local disk synchronization. A power loss can lose messages or leave stale packet IDs. An in-sync follower uses its own sync setting.
 
-A client with `clean_session=false` must keep its QoS 2 state across reconnects. If it loses it between PUBREC and PUBREL, for example on a reboot, its next PUBLISH under that packet ID is taken for a re-send and not routed, as [MQTT-4.3.3-2] requires. Clients that cannot keep their state should use `clean_session=true` or QoS 1.
-
 A publisher may hold at most `max_awaiting_pubrel` QoS 2 packet IDs between PUBLISH and PUBREL. The default, 65535, is every packet ID, so a compliant client never reaches it. A lower value bounds that; going over it closes the connection. Set it no lower than the number of QoS 2 messages your clients keep in flight: a client re-sends its whole window on reconnect before it can send a PUBREL, so one with a larger window goes over the cap again on every reconnect and never gets back in.
+
+### Recovering from lost client state
+
+A client with `clean_session=false` must keep its QoS 2 state across reconnects. LavinMQ keeps the packet ID until it receives PUBREL, even across a broker restart.
+
+- A QoS 1 PUBLISH, SUBSCRIBE or UNSUBSCRIBE with that ID causes a disconnect on every attempt. LavinMQ also publishes the client's Will, if configured.
+- LavinMQ treats a new QoS 2 PUBLISH with that ID as a retry and skips delivery.
+
+If the client still has its state, resume the session with `clean_session=false`. If PUBREC never arrived, resend the original PUBLISH with the same ID and `DUP=1`. After PUBREC, send or resend PUBREL. Wait for PUBCOMP before reusing the ID.
+
+If the client lost its state, reconnect with the same client ID and `clean_session=true`. **This deletes the old session, including its subscriptions and queued messages.** To restore persistence, disconnect, reconnect with `clean_session=false` and subscribe again.
 
 ### Acknowledging with the wrong packet type
 
