@@ -40,7 +40,7 @@ module LavinMQ
         client, session_present = add_client(io, connection_info, user, packet)
         begin
           yield session_present
-          # Do not yield until Client#run sets @started.
+          # Client#run also refuses to start once a takeover has closed the client.
           if client.closed? || client.session.closed?
             client.log.info { "Taken over or session closed before attaching, closing" }
             client.force_close

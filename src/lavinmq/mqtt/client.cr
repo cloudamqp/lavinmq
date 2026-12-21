@@ -67,6 +67,8 @@ module LavinMQ
 
       getter log, name, user, client_id, socket, connection_info, session
       @connected_at = RoughTime.unix_ms
+      # Guards @started and @closed, so a takeover either waits for the read fiber or stops it from starting.
+      @state_lock = Mutex.new
       @started = false
       getter? closed = false
       @channels = Hash(UInt16, Client::Channel).new
@@ -120,7 +122,10 @@ module LavinMQ
 
       def run : Nil
         # A takeover must wait for this fiber even if the session attach blocks.
-        @started = true
+        @state_lock.synchronize do
+          return if @closed
+          @started = true
+        end
         case user = @user
         when Auth::OAuthUser
           user.on_expiration do
@@ -531,12 +536,17 @@ module LavinMQ
 
       # A takeover must wait for the read fiber even if the socket has already closed.
       def close(reason = "")
-        unless @closed
-          @log.info { "Closing connection: #{reason}" }
+        first = false
+        started = @state_lock.synchronize do
+          first = !@closed
           @closed = true
+          @started
+        end
+        if first
+          @log.info { "Closing connection: #{reason}" }
           close_socket
         end
-        @waitgroup.wait if @started
+        @waitgroup.wait if started
       end
 
       def state
@@ -548,7 +558,7 @@ module LavinMQ
       end
 
       private def disconnect : Nil
-        @closed = true
+        @state_lock.synchronize { @closed = true }
         close_socket
       end
 

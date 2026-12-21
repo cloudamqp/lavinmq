@@ -75,6 +75,26 @@ module MqttSpecs
       end
     end
 
+    it "does not attach a client that a takeover closed before it started" do
+      with_server do |server|
+        broker = server.mqtt_server.broker("/")
+        reader, writer = IO.pipe
+        attached = nil
+        broker.run_client(MQTT::Protocol::IO.new(reader), LavinMQ::ConnectionInfo.local,
+          server.users["guest"], connect_packet("a", clean_session: false)) do
+          client = broker.@clients.lock(&.["a"])
+          # The takeover's close lands between the CONNACK and Client#run
+          client.close("taken over")
+          client.run
+          attached = client.session.client
+        end
+        attached.should be_nil
+      ensure
+        reader.try &.close
+        writer.try &.close
+      end
+    end
+
     it "takes over a persistent connection that is still sending its CONNACK [MQTT-3.1.4-2]" do
       with_server do |server|
         vhost = server.vhosts["/"]
