@@ -4,13 +4,15 @@ require "./topic_tree"
 require "./protocol"
 require "../persister"
 require "digest/md5"
+require "digest/sha1"
 
 module LavinMQ
   module MQTT
     class RetainStore
       Log = LavinMQ::Log.for("retainstore")
 
-      # Only .msg2 prefixes the payload with a QoS byte.
+      # Only .msg2 prefixes the payload with a QoS byte. .msg2 files are
+      # named by the SHA1 of their topic, legacy .msg files by its MD5.
       LEGACY_FILE_SUFFIX  = ".msg"
       MESSAGE_FILE_SUFFIX = ".msg2"
       INDEX_FILE_NAME     = "index"
@@ -59,10 +61,7 @@ module LavinMQ
             next
           end
           next if @index[topic]?
-          msg_file_name = make_file_name(topic)
-          # A crash during the first replacement can leave both versions.
-          msg_file_name = make_file_name(topic, LEGACY_FILE_SUFFIX) unless files.includes?(msg_file_name)
-          unless files.delete(msg_file_name)
+          unless msg_file_name = take_msg_file(topic, files)
             Log.warn { "msg file for topic #{topic} missing, dropping from index" }
             next
           end
@@ -162,13 +161,27 @@ module LavinMQ
         end
       end
 
-      @hasher = Digest::MD5.new
+      # Not MD5, which OpenSSL doesn't offer in FIPS mode
+      @hasher = Digest::SHA1.new
 
-      private def make_file_name(topic : String, suffix = MESSAGE_FILE_SUFFIX) : String
+      private def make_file_name(topic : String) : String
         @hasher.update topic.to_slice
-        "#{@hasher.hexfinal}#{suffix}"
+        "#{@hasher.hexfinal}#{MESSAGE_FILE_SUFFIX}"
       ensure
         @hasher.reset
+      end
+
+      # Removes the topic's msg file from files and returns its name. A crash
+      # during the first replacement can leave both versions, so .msg2 wins.
+      # MD5 is only needed for a legacy file, so a node with OpenSSL in FIPS
+      # mode starts, but drops retained messages it can't find without MD5.
+      private def take_msg_file(topic : String, files : Set(String)) : String?
+        name = make_file_name(topic)
+        return name if files.delete(name)
+        legacy_name = "#{Digest::MD5.hexdigest(topic)}#{LEGACY_FILE_SUFFIX}"
+        legacy_name if files.delete(legacy_name)
+      rescue OpenSSL::Digest::Error
+        nil
       end
     end
   end
