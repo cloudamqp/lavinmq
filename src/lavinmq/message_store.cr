@@ -304,8 +304,6 @@ module LavinMQ
       end
     end
 
-    # Called after shifting a ready message for removal. MQTT sessions
-    # restore it on failure so a pending delivery keeps its packet id.
     protected def delete_ready(env : Envelope) : Nil
       delete(env.segment_position)
     end
@@ -1098,8 +1096,7 @@ module LavinMQ
       end
     end
 
-    # Replication or cleanup failed after the ack was appended. Retrying
-    # would count the message twice when deciding to unlink its segment.
+    # The store already wrote the ack. A retry would count the deletion twice.
     class PartialDeleteError < Error; end
 
     # From a store with data it can't read, which stays failed until it's deleted

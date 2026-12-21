@@ -48,14 +48,12 @@ module MqttSpecs
         end
         session = server.vhosts["/"].session("mqtt.deleted")
         wait_for { session.client.nil? }
-        # Held as by a purge yielding under it, so the attach parks on it
         lock = session.@msg_store_lock
         lock.lock
         locked = true
         begin
           with_client_io(server) do |io|
             connect(io, client_id: "deleted", clean_session: false)
-            # Parked on the lock: the mutex has a waiter
             wait_for { lock.@mu.@word.get & Sync::MU::WAITING != 0 }
             spawn { server.vhosts["/"].delete_queue("mqtt.deleted") }
             wait_for { session.closed? }

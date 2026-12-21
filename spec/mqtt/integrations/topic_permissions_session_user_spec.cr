@@ -105,7 +105,6 @@ module MqttSpecs
           subscribe(io, topic_filters: mk_topic_filters({"chat/#", 1}))
           disconnect(io)
         end
-        # Without a SUBSCRIBE of its own
         with_client_io(server) do |io|
           connect(io, client_id: "dev", clean_session: false, username: "bob", password: "bob".to_slice)
           pingpong(io)
@@ -119,7 +118,6 @@ module MqttSpecs
           publish(pub_io, topic: "chat/a", payload: "after-restart".to_slice, qos: 1u8, packet_id: 1u16)
           pingpong(pub_io)
         end
-        # bob is not a member, so the session took nothing in
         server.vhosts["/"].session("mqtt.dev").message_count.should eq 0
       end
     end
@@ -138,13 +136,12 @@ module MqttSpecs
 
         with_client_io(server) do |io|
           connect(io, client_id: "dev", clean_session: false, username: "alice", password: "alice".to_slice)
-          # Makes the durable session a queue without a subscription
+          # Register the session without a subscription.
           publish(io, topic: "dev/x", qos: 2u8, packet_id: 1u16)
           pubrel(io, 1u16)
           read_packet(io).should be_a(MQTT::Protocol::PubComp)
           disconnect(io)
         end
-        # As the HTTP API or a definitions import would
         server.vhosts["/"].bind_queue("mqtt.dev", LavinMQ::MQTT::EXCHANGE, "chat/#", LavinMQ::MQTT.qos_arguments(1u8))
 
         restart_server(server)

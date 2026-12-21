@@ -23,8 +23,6 @@ module MqttSpecs
       with_server do |server|
         with_client_io(server) do |io|
           connect(io)
-          # A qos 0 subscription pins every delivery to qos 0, whatever it was
-          # published at.
           topic_filters = mk_topic_filters({"a/b", 0u8})
           subscribe(io, topic_filters: topic_filters)
 
@@ -59,10 +57,6 @@ module MqttSpecs
             disconnect(publisher_io)
           end
 
-          # `read_publish` is what gives this teeth: it asserts the packet id is
-          # absent at qos 0 and present above it, so an upgrade to qos 1 fails
-          # here rather than silently delivering an acknowledgeable message the
-          # publisher never asked to have acknowledged.
           pub = read_publish(io)
           pub.qos.should eq 0u8
 
@@ -83,7 +77,6 @@ module MqttSpecs
         with_client_io(server) do |publisher_io|
           connect(publisher_io, client_id: "publisher")
           100.times do
-            # QoS 1: delivery is at the lower of the publish and subscription QoS
             publish(publisher_io, topic: "a/b", qos: 1u8)
           end
           disconnect(publisher_io)
@@ -237,7 +230,6 @@ module MqttSpecs
             number_of_messages.times do |i|
               data = Bytes.new(sizeof(UInt16))
               IO::ByteFormat::SystemEndian.encode(i, data)
-              # QoS 1: delivery is at the lower of the publish and subscription QoS
               publish(publisher_io, topic: "a/b", payload: data, qos: 1u8)
             end
             disconnect(publisher_io)
@@ -446,9 +438,7 @@ module MqttSpecs
           connect(io, client_id: "subscriber")
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
           session = server.vhosts["/"].session("mqtt.subscriber")
-          # Every id but the last one handed out is held, one short of the
-          # default window of 65535. Booked directly, as a delivery that wrongly
-          # finds no id spins the deliver loop and hangs the spec.
+          # Reserve directly so a failed allocation cannot stall the delivery loop.
           ids = session.@packet_ids
           free = 100u16
           pointerof(ids.@last_id).value = free

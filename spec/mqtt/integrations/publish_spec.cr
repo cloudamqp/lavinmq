@@ -142,8 +142,6 @@ module MqttSpecs
           segment = store.@segments.last_value
           # Shifted, and the send is blocked as the subscriber doesn't read
           wait_for { session.message_count.zero? }
-          # Closing the session closes its client, which must end the send
-          # before the segment it reads from is unmapped
           session.close
           sub.should be_closed
           wait_for { segment.closed? }

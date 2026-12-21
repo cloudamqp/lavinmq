@@ -1,6 +1,5 @@
 require "../spec_helper"
 
-# Reads from the socket, fails every write
 private class WriteFailingIO < IO
   def initialize(@io : IO)
   end
@@ -45,7 +44,7 @@ module MqttSpecs
             {1u8, 1u8, 2u8, 2u8}.each_with_index do |qos, i|
               publish(io, topic: "a/b", qos: qos, packet_id: (i + 1).to_u16, expect_response: false)
             end
-            pingpong(io) # All four publishes are waiting on the same drain.
+            pingpong(io)
             socket = client.@io.io
             counter = FlushCountingIO.new(socket, socket, sync_close: true)
             pointerof(client.@io).value = MQTT::Protocol::IO.new(counter)
@@ -70,7 +69,6 @@ module MqttSpecs
             ready = Channel(Nil).new(2)
             WaitGroup.wait do |group|
               client.@pending_acks.lock do
-                # Both producers must wait to start the writer and take a sequence.
                 {1u16, 2u16}.each do |id|
                   group.spawn do
                     ready.send(nil)
@@ -126,7 +124,6 @@ module MqttSpecs
           client = session.client.should_not be_nil
           pointerof(client.@io).value = MQTT::Protocol::IO.new(WriteFailingIO.new(client.@io.io))
           publish(io, topic: "a/b", payload: "a".to_slice, qos: 1u8, packet_id: 1u16, expect_response: false)
-          # Nothing more may follow a packet that may be half written
           io.should be_closed
         end
       end
@@ -179,7 +176,6 @@ module MqttSpecs
       with_server do |server|
         with_client_io(server) do |io|
           connect(io, client_id: "client1", clean_session: false)
-          # A session creates its directory and .metadata at its first subscription
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
           publish(io, topic: "c/d", payload: "a".to_slice, qos: 1u8)
           data_dir = server.vhosts["/"].data_dir
@@ -218,7 +214,7 @@ module MqttSpecs
             publish(io, topic: "a/b", payload: "a".to_slice, qos: 2u8, packet_id: 1u16, expect_response: false)
             ping(io)
             read_packet(io).should be_a(MQTT::Protocol::PingResp)
-            expect_no_packet(io) # no PUBREC while the drain is held
+            expect_no_packet(io)
             release_drain(gate)
             read_packet(io).as(MQTT::Protocol::PubRec).packet_id.should eq 1u16
           end
@@ -235,7 +231,7 @@ module MqttSpecs
             pubrel(io, 1u16)
             ping(io)
             read_packet(io).should be_a(MQTT::Protocol::PingResp)
-            expect_no_packet(io) # no PUBCOMP while the drain is held
+            expect_no_packet(io)
             release_drain(gate)
             read_packet(io).as(MQTT::Protocol::PubComp).packet_id.should eq 1u16
           end
@@ -310,8 +306,6 @@ module MqttSpecs
       end
     end
 
-    # The exchange marks QoS 2 publishes for syncing, but only a queued
-    # acknowledgement makes the persister sync them
     it "syncs the session segment a QoS 2 publish is written to" do
       with_server do |server|
         with_client_io(server) do |sub_io|
@@ -319,7 +313,6 @@ module MqttSpecs
           subscribe(sub_io, topic_filters: mk_topic_filters({"a/b", 2}))
           with_client_io(server) do |pub_io|
             connect(pub_io, client_id: "pub")
-            # The PUBREC waits for the drain that syncs the segment
             with_drain_held do |gate|
               publish(pub_io, topic: "a/b", payload: "a".to_slice, qos: 2u8, packet_id: 1u16, expect_response: false)
               step_drain(gate)

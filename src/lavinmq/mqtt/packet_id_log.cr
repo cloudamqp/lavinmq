@@ -8,35 +8,26 @@ require "../rough_time"
 
 module LavinMQ
   module MQTT
-    # A durable session logs QoS 2 packet ids in both directions. Each
-    # record names the packet that changed the state. Compaction rewrites
-    # only the ids still waiting for PUBREL or PUBCOMP.
     class PacketIdLog
       Log = LavinMQ::Log.for("packetidlog")
 
-      # Not an IO::Error, so a disk failure is not mistaken for a socket one
+      # IO::Error would make the client treat a disk failure as a socket failure.
       class Error < LavinMQ::Error; end
 
       SCHEMA_VERSION = 1u32
       HEADER_SIZE    =    4
-      # Each record ends in a check byte, never zero, so a record torn at a
-      # page boundary (its tail still the zeros of a sparse file) is not read
-      # as a valid one with a truncated id
+      # A nonzero check byte detects a zero-filled tail after a partial write.
       RECORD_SIZE       =  4
       PUBLISH_SENT_SIZE = 12
-      # Capacity of a new file, and the floor of a compacted one. A page
-      # multiple, and room for a few thousand records between compactions.
+
       MIN_CAPACITY = 16 * 1024
       MAX_CAPACITY = 1024 * 1024
-      # A compacted log is sized to fill in about this long at the rate the
-      # old one filled, so the compactions' fsyncs scale with the rate summed
-      # over all sessions, not with the number of sessions
+      # Size the log for this interval at the last measured write rate.
       COMPACTION_INTERVAL = 60.seconds
 
       enum State : UInt8
-        PublishReceived = 1 # inbound, held until PUBREL
+        PublishReceived = 1
         PubrelReceived  = 2
-        # Written before the send: the subscriber may hold the id from here
         PublishSent     = 3
         PubcompReceived = 4
       end
@@ -44,21 +35,17 @@ module LavinMQ
       getter awaiting_pubrel = Set(UInt16).new
       getter publish_sent = Hash(UInt16, SegmentPosition).new
       @lock = Mutex.new
-      # Mapped on the first append: most durable sessions never use QoS 2,
-      # and should cost neither the fsyncs of creating the file nor a mapping.
       @mfile : MFile? = nil
       @closed = false
       @capacity = MIN_CAPACITY
       @compacted_at : Time::Instant? = nil
       @compacted_size = 0i64
 
-      # Without `read_file`, a file at `path` is not read, and the first append
-      # replaces it with the empty live view
+      # With read_file disabled, the first append replaces any existing log.
       def initialize(@path : String, @replicator : Clustering::Replicator?, @persister : Persister?, read_file = true)
         if read_file && File.exists?(@path)
           load
-          # A duplicate PUBLISH can depend on any of the previous process's
-          # destination files. A log with no live ids may have an unsynced release.
+          # Even a log with no live ids may contain an unsynced release.
           @persister.try &.mark_recovered
           release_mapping
         end
@@ -80,17 +67,13 @@ module LavinMQ
         append(State::PubcompReceived, id) { @publish_sent.delete(id) }
       end
 
-      # Offline sessions keep their live ids and the logical file size. A
-      # pending MFile#fsync can sync by path, and full sync reads by path too.
+      # Pending syncs can use the path after the mapping closes.
       def release_mapping : Nil
         @lock.synchronize { @mfile.try &.close }
       rescue ex : IO::Error | RuntimeError
         Log.warn(exception: ex) { "Could not release mapping for #{@path}" }
       end
 
-      # Compaction runs inside append, under the lock, and never calls close,
-      # so taking the lock here cannot deadlock. MFile#close truncates the
-      # file to its logical size.
       def close : Nil
         @lock.synchronize do
           @closed = true
@@ -110,8 +93,7 @@ module LavinMQ
         @replicator.try &.delete_file(@path)
       end
 
-      # The live view changes under the lock, after the write, so memory and
-      # disk cannot disagree and compaction never iterates a changing collection.
+      # Update the live ids only after the write succeeds and before compaction can run.
       private def append(state : State, id : UInt16, sp : SegmentPosition? = nil, & : ->) : Nil
         @lock.synchronize do
           buf = uninitialized UInt8[PUBLISH_SENT_SIZE]
@@ -133,10 +115,8 @@ module LavinMQ
         raise Error.new("#{@path}: #{ex.message}", cause: ex)
       end
 
-      # MFile#close truncates to the logical end. Reopening must preserve that
-      # offset and register the new mapping before replicating another append.
       private def reopen(previous : MFile) : MFile
-        # A writable MFile would create a missing file and grow a short one.
+        # A writable mapping would hide a missing or truncated log.
         raise IO::Error.new("packet id log changed size while idle") if File.size(@path) != previous.size
         mfile = map(@path, previous.capacity)
         begin
@@ -167,15 +147,10 @@ module LavinMQ
         0x80u8 | (x & 0x7Fu8)
       end
 
-      # Write the live ids to a temporary file and sync it before replacing
-      # the log. A crash leaves either the old or the new file intact.
-      # This also creates the first log and repairs a torn tail on recovery.
-      # The fsyncs block the scheduler thread during compaction. Using the
-      # persister here would require waiting for a confirm before the rename.
+      # Sync the live ids before the rename so a crash leaves one complete log.
       private def compact : MFile
         live = HEADER_SIZE + @awaiting_pubrel.size * RECORD_SIZE + @publish_sent.size * PUBLISH_SENT_SIZE
         tmp_path = "#{@path}.tmp"
-        # The session's directory is created when it first needs a file
         FileSystem.mkdir_p(File.dirname(@path)) unless @mfile
         File.delete?(tmp_path)
         now = RoughTime.instant
@@ -191,8 +166,7 @@ module LavinMQ
           FileSystem.durable_rename(mfile, @path)
         rescue ex
           if mfile.path == @path
-            # Only the directory fsync failed: the old file is unlinked, so
-            # appending to it would lose records on restart
+            # The rename succeeded. The old log no longer has a path.
             adopt(mfile)
           else
             mfile.close(truncate_to_size: false)
@@ -203,7 +177,6 @@ module LavinMQ
         adopt(mfile)
       end
 
-      # Power of two, so a steady rate settles on one capacity
       def self.next_capacity(appended : Int, elapsed : Time::Span) : Int32
         return MAX_CAPACITY if elapsed <= Time::Span.zero
         wanted = appended * (COMPACTION_INTERVAL / elapsed)
@@ -212,9 +185,8 @@ module LavinMQ
       end
 
       private def adopt(mfile : MFile) : MFile
-        # Also registers it, and the follower appends after this content
         @replicator.try &.replace_file(mfile)
-        # Not truncated: the path is the new file's now
+        # The path now belongs to the new log.
         @mfile.try &.close(truncate_to_size: false)
         @mfile = mfile
       end
@@ -227,16 +199,14 @@ module LavinMQ
         @publish_sent.each { |id, sp| mfile.write encode(buf.to_slice, State::PublishSent, id, sp) }
       end
 
-      # Use page-sized folios so syncing a small append doesn't rewrite a
-      # large folio. See MessageStore#open_ack_file.
+      # Page-sized folios limit the cost of a small sync.
       private def map(path : String, capacity : Int) : MFile
         mfile = MFile.new(path, capacity)
         mfile.advise(MFile::Advice::Random)
         mfile
       end
 
-      # Stop at the first incomplete or invalid record. After a crash the
-      # file can still contain zeroes up to its mapped capacity.
+      # A crash can leave zeroes up to the mapped capacity.
       private def load : Nil
         check_schema_version
         mfile = map(@path, MIN_CAPACITY)
@@ -244,17 +214,14 @@ module LavinMQ
         valid = scan(mfile.to_slice)
         if valid && mfile.to_slice[valid..].all?(&.zero?)
           mfile.resize(valid)
-          # Connected followers get the valid content only this way
           @replicator.try &.replace_file(mfile)
         else
-          # An unusable header, or a torn record that an append would only
-          # partly overwrite and a later load would read on from
+          # Remove the torn tail so a later append cannot expose stale records.
           compact
         end
       end
 
-      # An unknown version may contain live ids. Fail the session before
-      # mapping the file so a downgrade leaves the log untouched.
+      # Check before mapping so an unknown version stays intact.
       private def check_schema_version : Nil
         version = File.open(@path) do |f|
           f.read_bytes(UInt32, IO::ByteFormat::LittleEndian) rescue 0u32
@@ -265,11 +232,9 @@ module LavinMQ
         raise Error.new("#{@path}: #{ex.message}", cause: ex)
       end
 
-      # Returns the end of the last whole record, or nil for an unusable header
       private def scan(bytes : Bytes) : Int32?
         return if bytes.size < HEADER_SIZE
         version = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[0, HEADER_SIZE])
-        # Zero: a file whose header never became durable
         return unless version == SCHEMA_VERSION
         pos = HEADER_SIZE
         while pos < bytes.size
@@ -278,7 +243,6 @@ module LavinMQ
           break if pos + len > bytes.size
           break unless bytes[pos + len - 1] == check_byte(bytes[pos, len - 1])
           id = IO::ByteFormat::LittleEndian.decode(UInt16, bytes[pos + 1, 2])
-          # Never written [MQTT-2.3.1-1]: a torn record with a zeroed id
           break if id.zero?
           case state
           in .publish_received? then @awaiting_pubrel << id

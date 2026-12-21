@@ -3,10 +3,8 @@ require "./mqtt_client_spec"
 require "../../spec_helper"
 
 module MqttHelpers
-  # From 1: a QoS 1 or 2 PUBLISH with id 0 is a protocol violation [MQTT-2.3.1-1]
   GENERATOR = (1u16..).each
 
-  # The session of a connected client, also one that is not a queue yet
   def client_session(server, client_id, vhost = "/") : LavinMQ::MQTT::Session
     server.mqtt_server.broker(vhost).@clients.lock(&.[client_id]).session
   end
@@ -126,8 +124,6 @@ module MqttHelpers
     packet = publish_packet(**args)
     packet.to_io(io)
     return unless expect_response
-    # QoS 2 is answered with PUBREC, not PUBACK, so decoding blindly as a
-    # PubAck would fail on the flags rather than on the assertion.
     case packet.qos
     when 1u8 then read_packet(io).should be_a(MQTT::Protocol::PubAck)
     when 2u8 then read_packet(io).should be_a(MQTT::Protocol::PubRec)
@@ -159,9 +155,6 @@ module MqttHelpers
     MQTT::Protocol::PubComp.new(packet_id).to_io(io)
   end
 
-  # The receiver half of the QoS 2 flow: PUBLISH, PUBREC, PUBREL, PUBCOMP.
-  #
-  # Takes an explicit `packet_id`, so the spec can re-send or release it.
   def publish_qos2(io, packet_id : UInt16, **args)
     publish(io, **{packet_id: packet_id, qos: 2u8}.merge(args))
     pubrel(io, packet_id)
@@ -196,18 +189,11 @@ module MqttHelpers
     socket.try &.read_timeout = timeout
   end
 
-  # Reads the next packet as a PUBLISH, asserting it carries a packet id when the
-  # QoS needs one and none at QoS 0 [MQTT-2.3.1-1] [MQTT-2.3.1-5]. Use this
-  # instead of casting `read_packet` when comparing packet ids: `packet_id` is
-  # nilable, so a pair of nils would otherwise satisfy an equality assertion.
+  # Two missing ids would pass an equality check.
   def read_publish(io) : MQTT::Protocol::Publish
-    # `should be_a` rather than `as`: on a read timeout `read_packet` returns nil,
-    # and a cast would report "cast from Nil" instead of naming the PUBLISH that
-    # never arrived.
     pub = read_packet(io).should be_a(MQTT::Protocol::Publish)
     if pub.qos.positive?
       pub.packet_id.should_not be_nil
-      # [MQTT-2.3.1-1]. Free teeth for every delivery spec in the suite.
       pub.packet_id.should_not eq 0u16
     else
       pub.packet_id.should be_nil
@@ -215,8 +201,6 @@ module MqttHelpers
     pub
   end
 
-  # Returns the PUBLISH `io` was delivered, unacknowledged, so the session still
-  # owes it.
   def deliver_qos2(server, io, payload = "1", topic = "a/b")
     subscribe(io, topic_filters: mk_topic_filters({topic, 2u8}))
     with_client_io(server) do |pub_io|

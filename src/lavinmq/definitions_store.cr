@@ -142,21 +142,16 @@ module LavinMQ
 
     # Session accessors
 
-    # Declares a session that already exists in memory, see
-    # `MQTT::Sessions#register`. False if the name is taken.
     def register_session(session : MQTT::Session, fsync = true) : Bool
       @definitions_lock.synchronize do
         name = session.name
         return false if @queues.has_key?(name) || @sessions.has_key?(name)
-        # Under the lock: a registration waiting for the followers below is
-        # not counted until it inserts, so a check before the lock lets every
-        # concurrent one through
+        # Registrations can wait for replication before they count toward the limit.
         if @vhost.queue_limit_reached?
           raise MQTT::Sessions::LimitReached.new("queue limit (#{@vhost.max_queues}) reached in vhost \"#{@vhost.name}\"")
         end
-        # Before the insert, so a failed write leaves no session behind
+        # Persist the definition first so a failed write leaves no session in memory.
         if session.durable?
-          # Left by a delete that crashed before its rm_rf, as for a declare
           remove_leftover_queue_dir(name)
           store_definition(AMQP::Frame::Queue::Declare.new(0_u16, 0_u16, name, false, true, false,
             session.auto_delete?, false, MQTT::Session::ARGUMENTS), fsync: fsync)
@@ -413,8 +408,7 @@ module LavinMQ
             queue_bindings[f.queue_name] << f
             queues_bound_from[f.exchange_name] << f.queue_name
           when AMQP::Frame::Queue::Unbind
-            # For MQTT the QoS is mutable and older brokers can clamp it.
-            # Unsubscribing removes all earlier grants for this filter.
+            # MQTT subscriptions match by filter even when the granted QoS changes.
             queue_bindings[f.queue_name].reject! do |b|
               b.exchange_name == f.exchange_name &&
                 b.routing_key == f.routing_key &&
@@ -425,8 +419,7 @@ module LavinMQ
             raise "Cannot apply frame #{f.class} in vhost #{@vhost.name}"
           end
         rescue IO::EOFError
-          # A partial final frame must be removed before appending again.
-          # Otherwise the next successful bind would complete a corrupt frame.
+          # An append could complete a torn frame with unrelated bytes.
           should_compact = true
           break
         end
@@ -546,8 +539,7 @@ module LavinMQ
       # Segments the deleted queue emptied can still be about to be unlinked,
       # by their paths
       @vhost.persister.flush_unlinks(dir)
-      # Raises, unlike `rm_rf`: a declare that removed nothing would load the
-      # deleted queue's messages
+      # rm_rf hides errors that could restore messages from a deleted queue.
       FileUtils.rm_r dir
     end
 

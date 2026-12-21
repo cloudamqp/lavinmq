@@ -8,9 +8,7 @@ module LavinMQ
 
     SESSION_PREFIX = "mqtt."
 
-    # Topics become routing keys and topic filters binding keys, both stored as
-    # AMQP short strings, so longer ones can't be written to a queue. MQTT itself
-    # allows topics up to 65535 bytes.
+    # Topics and filters must fit in AMQP short strings.
     MAX_TOPIC_BYTESIZE = UInt8::MAX
 
     # Session names are queue names, which are AMQP short strings
@@ -22,10 +20,7 @@ module LavinMQ
     QOS1_ARGUMENTS = AMQP::Table.new({QOS_HEADER => 1u8})
     QOS2_ARGUMENTS = AMQP::Table.new({QOS_HEADER => 2u8})
 
-    # The binding arguments that carry the given QoS, as one of the three shared,
-    # treat-as-read-only constants above, so no table is allocated per
-    # subscription. Callers clamp to 0..2 first, so the `else` arm is only ever
-    # reached with 2.
+    # Callers must treat the shared tables as read-only.
     def self.qos_arguments(qos : UInt8) : AMQP::Table
       case qos
       when 0u8 then QOS0_ARGUMENTS
@@ -34,12 +29,7 @@ module LavinMQ
       end
     end
 
-    # The QoS carried in binding arguments, the inverse of `qos_arguments`.
-    #
-    # Any integer type is accepted: bindings made over the HTTP API or imported
-    # from a definitions file don't go through the MQTT protocol parser, so the
-    # header isn't necessarily a `UInt8`. Anything above 2 is granted as QoS 2,
-    # the ceiling MQTT 3.1.1 defines; a missing or non-integer value as QoS 0.
+    # HTTP and imported bindings can use any integer type for QoS.
     def self.qos(arguments : AMQP::Table?) : UInt8
       qos = arguments.try { |args| args[QOS_HEADER]?.as?(Int) } || 0
       qos.clamp(0, 2).to_u8

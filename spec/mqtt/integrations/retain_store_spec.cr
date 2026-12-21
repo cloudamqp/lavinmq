@@ -1,6 +1,5 @@
 require "../spec_helper"
 
-# Counts this process's open file descriptors that point at a retained message file in dir
 def open_msg_fds(dir : String) : Int32
   path = File.realpath(dir)
   {% if flag?(:linux) %}
@@ -115,7 +114,7 @@ module MqttSpecs
         Dir.delete(path)
         File.rename(path + ".saved", path)
         store.retain(clear)
-        store.@index_file.close # A crash before compaction must not restore the message.
+        store.@index_file.close
         store = LavinMQ::MQTT::RetainStore.new(dir, nil)
         store.each("a") { fail "cleared message returned after restart" }
         File.exists?(path).should be_false

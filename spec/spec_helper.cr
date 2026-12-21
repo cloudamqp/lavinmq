@@ -157,8 +157,7 @@ def with_drain_held(&)
   end
 end
 
-# Lets exactly one drain held by `with_drain_held` run. The drain is on its
-# own thread, so callers wait for its effect rather than for this to return.
+# This releases one drain. The persister can finish it after step_drain returns.
 def step_drain(gate : ::Channel(Nil)) : Nil
   gate.send(nil)
 end

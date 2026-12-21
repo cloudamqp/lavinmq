@@ -252,8 +252,7 @@ module LavinMQ
       client.force_close if closed?
     end
 
-    # Ticks only when something was removed: MQTT removes a taken-over client
-    # twice, in the takeover and when its own fiber exits.
+    # A takeover and the old client's exit can both remove the same connection.
     def rm_connection(client : Client)
       event_tick(EventType::ConnectionClosed) if @connections.delete client
     end

@@ -26,8 +26,8 @@ describe LavinMQ::MQTT::OutboundPacketIds do
 
   it "never hands out an id that is held in any state [MQTT-4.4.0-1]" do
     ids = PacketIds.new
-    ids.reserve(sp(1), 1u8, 10) # 1: re-sent below
-    ids.reserve(sp(2), 2u8, 10) # 2: awaiting PUBCOMP below
+    ids.reserve(sp(1), 1u8, 10)
+    ids.reserve(sp(2), 2u8, 10)
     ids.requeue_all { }
     ids.reserve(sp(2), 2u8, 10)
     ids.pubrec_done(2u16)
@@ -50,7 +50,7 @@ describe LavinMQ::MQTT::OutboundPacketIds do
     ids.reserve(sp(2), 1u8, 2)
     ids.in_window.should eq 2
     ids.reserve(sp(3), 1u8, 2).should be_nil
-    ids.pubrec_done(1u16) # still in the window until PUBCOMP
+    ids.pubrec_done(1u16)
     ids.in_window.should eq 2
     ids.delete(1u16)
     ids.in_window.should eq 1
@@ -88,7 +88,7 @@ describe LavinMQ::MQTT::OutboundPacketIds do
   it "rolls back only a delivery that is still reserved" do
     ids = PacketIds.new
     ids.reserve(sp(1), 1u8, 10)
-    ids.requeue_all { } # a reattach got there first
+    ids.requeue_all { }
     ids.rollback_delivery(1u16, sp(1)).should be_false
     ids.reserve(sp(1), 1u8, 10)
     ids.rollback_delivery(1u16, sp(1)).should be_true

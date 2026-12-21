@@ -10,41 +10,15 @@ require "sync/exclusive"
 
 module LavinMQ
   module MQTT
-    # Raised for a topic that cannot become an AMQP routing key, so the
-    # packet can never be processed, which the client read loop and the
-    # connection factory handle like a packet that can't be decoded
     class TopicTooLong < ::MQTT::Protocol::Error::PacketDecode; end
 
     class Broker
       getter vhost
       private getter sessions
 
-      # The `Broker` class acts as an intermediary between the `Server` and MQTT connections.
-      # It is initialized by the `Server` and manages client connections, sessions, and message exchange.
-      # Responsibilities include:
-      # - Handling client connections and disconnections
-      # - Managing client sessions (clean and persistent)
-      # - Publishing messages to the exchange
-      # - Subscribing and unsubscribing clients to/from topics
-      # - Handling the retain store
-      # - Interfacing with the virtual host (vhost) and the exchange to route messages
-      # The `Broker` class helps keep the MQTT client concise and focused on the protocol.
-      #
-      # Connection lifecycle rules, which the takeover [MQTT-3.1.4-2] relies on:
-      # 1. Registering, taking over and removing a client, and creating or
-      #    deleting its session for it, happen under its client_id's lock.
-      # 2. A registered client always reaches `run_client`'s `ensure`.
-      # 3. `Client#close` waits for the read fiber once `Client#run` began, also
-      #    when the client is already closing.
-      # 4. A client lock is never taken while holding the definitions lock.
-      # 5. Only the registered client detaches its session.
-      # 6. Making a session a queue takes the definitions lock, never a client
-      #    lock. A takeover then finds it a queue: `Client#close` waits for the
-      #    read fiber that registers it.
       def initialize(@vhost : VHost)
         @sessions = Sessions.new(@vhost)
-        # Different client ids can connect in parallel. Hold the registry
-        # lock only for hash operations, never while closing or detaching.
+        # Release the registry lock before closing a client or detaching its session.
         @clients = Sync::Exclusive(Hash(String, Client)).new(Hash(String, Client).new, :unchecked)
         @client_locks = Sync::Exclusive(Hash(String, ClientLock)).new(Hash(String, ClientLock).new, :unchecked)
         store = RetainStore.new(File.join(@vhost.data_dir, "mqtt_retained_store"), @vhost.replicator, persister: @vhost.persister)
@@ -56,21 +30,17 @@ module LavinMQ
         @vhost.mqtt_permission_service
       end
 
-      # A reconnecting client_id displaces the existing connection in
-      # `add_client`, so the connection count doesn't grow
       def connection_limit_reached?(client_id : String) : Bool
         return false if @clients.lock(&.has_key?(client_id))
         @vhost.connection_limit_reached?
       end
 
-      # Yields `session_present` for the caller to send CONNACK. The client is
-      # registered before that, so a later CONNECT takes it over even
-      # mid-CONNACK; it attaches to its session only in `Client#run`.
+      # Another CONNECT can take over while the broker sends CONNACK.
       def run_client(io, connection_info, user, packet, & : Bool ->) : Client
         client, session_present = add_client(io, connection_info, user, packet)
         begin
           yield session_present
-          # No yield between this check and `Client#run` setting `@started`.
+          # Do not yield until Client#run sets @started.
           if client.closed? || client.session.closed?
             client.log.info { "Taken over or session closed before attaching, closing" }
             client.force_close
@@ -83,10 +53,6 @@ module LavinMQ
         client
       end
 
-      # Every connection gets a session, which holds its inbound QoS 2 state.
-      # It becomes a queue only once it needs one, see `#register_session`, so
-      # only such a session is present for a returning client [MQTT-3.2.2-2].
-      # Raises before anything is sent, so the CONNECT can still be refused.
       private def add_client(io, connection_info, user, packet) : {Client, Bool}
         with_client_lock(packet.client_id) { add_client_locked(io, connection_info, user, packet) }
       end
@@ -100,19 +66,14 @@ module LavinMQ
           remove_client_locked(prev_client)
         end
         existing = sessions[client_id]?
-        # A clean session starts with no state at all [MQTT-3.1.2-6], and a
-        # clean session's state lasts only as long as its connection.
         if existing && (packet.clean_session? || existing.clean_session?)
           existing.delete
           existing = nil
         end
-        # A session that failed to load, or closed on a store error, has no
-        # state to resume. A clean CONNECT replaces it above.
         if existing && existing.closed?
           raise Protocol::Error::ServerUnavailable.new("session \"#{existing.name}\" in vhost \"#{@vhost.name}\" is closed")
         end
         if sessions.name_taken?(client_id)
-          # Retrying cannot help until an operator removes that queue.
           raise Protocol::Error::IdentifierRejected.new(
             "queue \"#{SESSION_PREFIX}#{client_id}\" in vhost \"#{@vhost.name}\" is not an MQTT session")
         end
@@ -131,14 +92,10 @@ module LavinMQ
         {client, !existing.nil?}
       end
 
-      # One entry per client_id being connected or removed, so the map is empty
-      # in between. `users` counts the holder and its waiters, a
-      # record so the entry costs no allocation besides the `Mutex`. A `Hash`
-      # never shrinks, so the map keeps the capacity of its largest burst.
+      # Count waiters too so they all get the same mutex.
       private record ClientLock, mutex : Mutex, users : Int32
 
-      # The map is only held to look up and count, never while waiting for
-      # a client's lock
+      # Never take a client lock under the definitions lock.
       private def with_client_lock(client_id : String, &)
         lock = @client_locks.lock do |locks|
           existing = locks[client_id]?
@@ -148,7 +105,7 @@ module LavinMQ
           lock.mutex.synchronize { yield }
         ensure
           @client_locks.lock do |locks|
-            # Re-read: waiters that arrived meanwhile have raised the count.
+            # New waiters may have incremented users.
             current = locks[client_id]
             if current.users > 1
               locks[client_id] = current.copy_with(users: current.users - 1)
@@ -163,9 +120,7 @@ module LavinMQ
         with_client_lock(client.client_id) { remove_client_locked(client) }
       end
 
-      # Only the registered client detaches the session. A taken-over one was
-      # removed by the takeover, and removing it again could detach its
-      # successor: `Session#client=` can park before it assigns.
+      # A displaced client must never detach its successor.
       private def remove_client_locked(client) : Nil
         client_id = client.client_id
         removed = @clients.lock do |clients|
@@ -175,12 +130,10 @@ module LavinMQ
           session = client.session
           if session.client.nil? || (session.client == client)
             session.client = nil
-            # One that is not a queue holds no state, and nothing else has it
             session.delete if session.clean_session? || !session.registered?
           end
         end
       ensure
-        # Also when detaching raises, e.g. on a store closed meanwhile
         @vhost.rm_connection(client)
       end
 
@@ -190,8 +143,7 @@ module LavinMQ
           raise TopicTooLong.new("topic is #{packet.topic.bytesize} bytes, max #{MAX_TOPIC_BYTESIZE}")
         end
         return false unless @vhost.flow?
-        # Take the snapshot under the same lock as retained replay so a new
-        # subscriber gets the update either live or on replay. Deliver unlocked.
+        # Share the lock with retained replay to avoid duplicate live delivery.
         if packet.retain?
           @retain_store.lock do |store|
             store.retain(packet)
@@ -217,8 +169,6 @@ module LavinMQ
         topics.map { |tf| grant(session, tf) }
       end
 
-      # Makes the session a queue, at its first SUBSCRIBE or a durable
-      # session's first QoS 2 PUBLISH. Raises a `Sessions` error if it can't.
       def register_session(session : Session) : Nil
         return if session.registered?
         if Config.instance.mqtt_permission_check_enabled?
@@ -231,7 +181,6 @@ module LavinMQ
       end
 
       def grant(session : Session, tf) : Protocol::SubAck::ReturnCode
-        # `Subscribe.from_io` has already rejected anything above 2.
         qos = tf.qos
         return Protocol::SubAck::ReturnCode::Failure if tf.topic.bytesize > MAX_TOPIC_BYTESIZE
         @retain_store.lock do |store|

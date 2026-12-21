@@ -147,17 +147,12 @@ module MqttSpecs
         with_client_io(server) do |io|
           connect(io)
 
-          # The SubAck return code must show the granted maximum qos.
           topic_filters = mk_topic_filters({"a/b", 2})
           suback = subscribe(io, topic_filters: topic_filters)
           suback.should be_a(MQTT::Protocol::SubAck)
           suback = suback.as(MQTT::Protocol::SubAck)
           suback.return_codes.should eq([MQTT::Protocol::SubAck::ReturnCode::QoS2])
 
-          # Published at qos 2 from a second connection, so that the grant is
-          # what decides the delivery qos rather than the publish capping it
-          # [MQTT-3.8.4-6], and so the publisher's PUBREC does not interleave
-          # with the delivery on this socket.
           with_client_io(server) do |pub_io|
             connect(pub_io, client_id: "publisher")
             publish(pub_io, topic: "a/b", payload: "a".to_slice, qos: 2u8, packet_id: 1u16)
@@ -166,7 +161,6 @@ module MqttSpecs
             disconnect(pub_io)
           end
 
-          # The grant is real and not just reported in the SubAck.
           packet = read_publish(io)
           packet.qos.should eq(2u8)
           id = packet.packet_id.should_not be_nil
@@ -250,9 +244,6 @@ module MqttSpecs
           session.@subscriptions.should eq({"a/b" => 1u8, "c/#" => 1u8})
           exchange.bindings_details.find!(&.binding_key.routing_key.==("a/b")).binding_key.qos.should eq 1u8
 
-          # The unbind-and-rebind path. Unreachable for 1 -> 2 until QoS 2
-          # stopped collapsing onto QOS1_ARGUMENTS, which made the arguments
-          # compare equal and take the early return instead.
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 2}))
           exchange.bindings_details.size.should eq 2
           exchange.bindings_details.find!(&.binding_key.routing_key.==("a/b")).binding_key.qos.should eq 2u8
@@ -261,7 +252,6 @@ module MqttSpecs
             .sort!.should eq [{"a/b", 2u8}, {"c/#", 1u8}]
           exchange.binding_count.should eq 2
 
-          # And back down again.
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 1}))
           exchange.bindings_details.size.should eq 2
           exchange.bindings_details.find!(&.binding_key.routing_key.==("a/b")).binding_key.qos.should eq 1u8
@@ -300,7 +290,6 @@ module MqttSpecs
     it "grants Failure and keeps the connection when the session store cannot be created" do
       with_server do |server|
         vhost = server.vhosts["/"]
-        # A file where the session's directory goes makes creating it fail
         File.write(File.join(vhost.data_dir, Digest::SHA1.hexdigest("mqtt.sub")), "")
         with_client_io(server) do |io|
           connect(io, client_id: "sub", clean_session: false)

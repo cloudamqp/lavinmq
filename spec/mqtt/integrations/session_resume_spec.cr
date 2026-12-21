@@ -96,7 +96,7 @@ module MqttSpecs
         session = vhost.session("mqtt.sub")
         wait_for { session.message_count == 1 }
         dir = session.@data_dir
-        # As after a crash between the delete's definition write and its rm_rf
+        # Simulate a crash after the definition disappears but before directory cleanup.
         leftover = "#{dir}.leftover"
         FileUtils.cp_r(dir, leftover)
         vhost.delete_queue("mqtt.sub")

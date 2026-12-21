@@ -318,8 +318,7 @@ module LavinMQ
       @[IniOpt(section: "mqtt")]
       property max_inflight_messages : UInt16 = UInt16::MAX # outstanding mqtt packet ids per session
 
-      # QoS 2 packet ids a publisher may hold between PUBLISH and PUBREL. The
-      # default is every id, so it never disconnects a compliant client.
+      # The inbound limit covers QoS 2 ids until PUBREL.
       @[IniOpt(section: "mqtt")]
       property max_awaiting_pubrel : UInt16 = UInt16::MAX
 

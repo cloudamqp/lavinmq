@@ -5,8 +5,7 @@ module LavinMQ::MQTT::Protocol
   include ::MQTT::Protocol
 end
 
-# The pinned shard accepts legacy 0x72 PUBCOMP and skips the length check
-# on the other acknowledgements. Reject both before reading any packet id.
+# The shard accepts 0x72 for PUBCOMP and skips some length checks.
 module MQTT::Protocol
   {% for packet in %w[PubRec PubRel PubComp] %}
     struct {{ packet.id }}

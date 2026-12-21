@@ -2,7 +2,6 @@ require "../spec_helper"
 
 alias PacketIdLog = LavinMQ::MQTT::PacketIdLog
 
-# Lets a spec fail the directory fsync that follows a rename
 module LavinMQ::FileSystem
   class_property? fail_fsync_dir = false
 
@@ -88,7 +87,7 @@ describe LavinMQ::MQTT::PacketIdLog do
     end
   end
 
-  # Torn inside the packet id, and inside a PublishSent's segment position
+  # Truncate inside the packet id and the segment position.
   {Bytes[PacketIdLog::State::PublishSent.value, 2u8],
    Bytes[PacketIdLog::State::PublishSent.value, 2u8, 0u8, 3u8, 0u8]}.each do |tail|
     it "loads up to a torn tail of #{tail.size} bytes and truncates it" do
@@ -107,8 +106,7 @@ describe LavinMQ::MQTT::PacketIdLog do
     end
   end
 
-  # After a crash the file is capacity-sized, so a record whose state byte
-  # survived but not the rest reads as a whole record of zeros
+  # After a crash, the mapped region can contain zeroes past the last write.
   {PacketIdLog::State::PublishReceived, PacketIdLog::State::PublishSent}.each do |state|
     it "drops a torn #{state} record that a capacity-sized file pads with zeros" do
       with_log_path do |path|
@@ -133,7 +131,7 @@ describe LavinMQ::MQTT::PacketIdLog do
       File.open(path, "a") { |f| f.write Bytes[0u8, 0u8, 0u8, 1u8, 2u8, 0u8] }
       log = PacketIdLog.new(path, nil, nil)
       log.awaiting_pubrel.should eq Set{1u16}
-      log.publish_received(3u16) # still appendable after the truncate
+      log.publish_received(3u16)
       log.close
       PacketIdLog.new(path, nil, nil).awaiting_pubrel.should eq Set{1u16, 3u16}
     end
@@ -153,7 +151,7 @@ describe LavinMQ::MQTT::PacketIdLog do
   it "writes the documented little-endian layout" do
     with_log_path do |path|
       log = PacketIdLog.new(path, nil, nil)
-      File.exists?(path).should be_false # created by the first record
+      File.exists?(path).should be_false
       log.publish_received(9u16)
       log.publish_sent(5u16, LavinMQ::SegmentPosition.new(3u32, 40u32, 0u32))
       log.close
@@ -166,14 +164,12 @@ describe LavinMQ::MQTT::PacketIdLog do
       log = PacketIdLog.new(path, nil, nil)
       log.publish_received(7u16)
       log.publish_sent(8u16, LavinMQ::SegmentPosition.new(6u32, 123u32, 0u32))
-      # Twice what fits, so it compacts more than once
       (PacketIdLog::MIN_CAPACITY // (2 * PacketIdLog::RECORD_SIZE) * 2).times do |i|
         id = (100 + i % 50).to_u16
         log.publish_received(id)
         log.pubrel_received(id)
       end
       log.close
-      # Less than was appended, so compaction dropped the released ids
       File.size(path).should be < PacketIdLog::MIN_CAPACITY * 2
       log = PacketIdLog.new(path, nil, nil)
       log.awaiting_pubrel.should eq Set{7u16}
@@ -187,7 +183,6 @@ describe LavinMQ::MQTT::PacketIdLog do
     with_log_path do |path|
       log = PacketIdLog.new(path, nil, nil)
       capacities = [] of Int64
-      # Fast enough to grow to MAX_CAPACITY, and enough records to fill it twice
       (PacketIdLog::MAX_CAPACITY // PacketIdLog::RECORD_SIZE * 2).times do |i|
         id = (1 + i % 50).to_u16
         i.even? ? log.publish_received(id) : log.pubrel_received(id)
@@ -210,7 +205,6 @@ describe LavinMQ::MQTT::PacketIdLog do
       PacketIdLog.next_capacity(min, interval * 2).should eq min
     end
 
-    # 1600 bytes/s, which the old one-second doubling never grew
     it "grows a moderate-rate log to fill in about COMPACTION_INTERVAL" do
       capacity = PacketIdLog.next_capacity(min, (min // 1600).seconds)
       capacity.should be >= 1600 * interval.total_seconds
@@ -227,8 +221,6 @@ describe LavinMQ::MQTT::PacketIdLog do
     end
   end
 
-  # Invariant guard: the renamed file replaces the full old one even though the
-  # directory fsync failed, so appends never go to the unlinked file.
   it "appends to the file at its path after a compaction fails past the rename" do
     with_log_path do |path|
       log = PacketIdLog.new(path, nil, nil)
@@ -254,7 +246,7 @@ describe LavinMQ::MQTT::PacketIdLog do
       log = PacketIdLog.new(path, nil, nil)
       log.publish_received(1u16)
       crashed = File.join(File.dirname(path), "crashed.log")
-      # Not closed, so not truncated: the shape a crash leaves
+      # Copy before close truncates the log.
       File.copy(path, crashed)
       log.close
       File.size(crashed).should eq PacketIdLog::MIN_CAPACITY
@@ -273,7 +265,7 @@ describe LavinMQ::MQTT::PacketIdLog do
       crashed = File.join(File.dirname(path), "crashed.log")
       File.copy(path, crashed)
       log.close
-      # A record whose last bytes were on a page that never reached the disk
+      # Simulate a page that never reached disk.
       File.open(crashed, "r+") do |f|
         f.pos = PacketIdLog::HEADER_SIZE + PacketIdLog::RECORD_SIZE
         f.write Bytes[PacketIdLog::State::PublishReceived.value, 0x34u8]

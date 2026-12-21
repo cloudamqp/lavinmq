@@ -27,8 +27,6 @@ private class RecordingTarget
   end
 end
 
-# Observe the order that a replica sees, including the point at which its
-# directory sync is confirmed. Drains and unlinks run on different threads.
 private class SegmentReplica < NoOpReplicator
   getter events = Sync::Exclusive(Array(Symbol)).new([] of Symbol, :unchecked)
 
@@ -67,8 +65,6 @@ describe LavinMQ::Persister do
   end
 
   it "keeps the highest id in a full confirm mailbox when a lower id is offered" do
-    # Batches can confirm ids out of order, when one fiber parks between
-    # taking its id and enqueueing it
     mailbox = Channel(UInt64).new(1)
     LavinMQ::Persister::ConfirmTarget.offer(mailbox, 11u64)
     LavinMQ::Persister::ConfirmTarget.offer(mailbox, 10u64)
@@ -698,7 +694,6 @@ describe LavinMQ::Persister, "segments the stores have emptied" do
         persister.last_sync.should_not(be_nil).paths.should contain dir
         persister.syncs.any?(&.syncfs).should be_false
 
-        # A moved AMQP message can still depend on a previous process's writes.
         segment = MFile.new(File.join(dir, "source"), 4096)
         persister.unlink_after_sync(segment, File.join(dir, "source.meta"), nil)
         wait_for { !File.exists?(segment.path) }

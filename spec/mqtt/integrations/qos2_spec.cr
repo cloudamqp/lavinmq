@@ -4,8 +4,6 @@ module MqttSpecs
   extend MqttHelpers
   extend MqttMatchers
 
-  # Publishes two QoS 2 messages through the full receiver-side handshake from a
-  # throwaway connection, so the client under test is only ever the subscriber.
   def self.publish_two_qos2(server, topic)
     with_client_io(server) do |pub_io|
       connect(pub_io, client_id: "publisher")
@@ -71,12 +69,10 @@ module MqttSpecs
       with_server do |server|
         with_client_io(server) do |sub_io|
           connect(sub_io, client_id: "subscriber")
-          # QoS 0 subscription, so the outbound handshake plays no part here.
           subscribe(sub_io, topic_filters: mk_topic_filters({"a/b", 0u8}))
 
           with_client_io(server) do |io|
             connect(io, client_id: "publisher")
-            # Same id twice, never released: both get a PUBREC, one is routed.
             publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16)
             publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16, dup: true)
             disconnect(io)
@@ -99,8 +95,6 @@ module MqttSpecs
           with_client_io(server) do |io|
             connect(io, client_id: "publisher")
             publish_qos2(io, 7u16, topic: "a/b", payload: "1".to_slice)
-            # The PUBREL above released id 7, so it is free to name a second
-            # message rather than being deduped against the first.
             publish_qos2(io, 7u16, topic: "a/b", payload: "2".to_slice)
             disconnect(io)
           end
@@ -120,7 +114,6 @@ module MqttSpecs
 
           pubrel(io, 99u16)
           read_packet(io).should be_a(MQTT::Protocol::PubComp)
-          # The client can keep using the connection after an unknown PUBREL.
           io.should be_drained
 
           disconnect(io)
@@ -143,7 +136,6 @@ module MqttSpecs
             end
           end
 
-          # Neither was routed.
           expect_no_packet(sub_io)
 
           disconnect(sub_io)
@@ -168,8 +160,6 @@ module MqttSpecs
     end
 
     it "lets a publisher pipeline more QoS 2 publishes than the outbound window" do
-      # `max_inflight_messages` is the server's outbound window and says nothing
-      # about how many ids a publisher may hold.
       LavinMQ::Config.instance.max_inflight_messages = 1u16
       with_server do |server|
         with_client_io(server) do |sub_io|
@@ -178,7 +168,6 @@ module MqttSpecs
 
           with_client_io(server) do |io|
             connect(io, client_id: "publisher")
-            # Three unreleased ids at once, three times the window.
             3.times do |i|
               publish(io, topic: "a/b", payload: i.to_s.to_slice, qos: 2u8,
                 packet_id: (i + 1).to_u16, expect_response: false)
@@ -204,11 +193,9 @@ module MqttSpecs
           connect(sub_io, client_id: "subscriber")
           subscribe(sub_io, topic_filters: mk_topic_filters({"a/b", 0u8}))
 
-          # Publish-only: the session comes from CONNECT, not from a SUBSCRIBE.
           with_client_io(server) do |io|
             connect(io, client_id: "publisher", clean_session: false)
             publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16)
-            # Gone without releasing the id.
           end
 
           with_client_io(server) do |io|
@@ -233,7 +220,7 @@ module MqttSpecs
           connect(sub_io, client_id: "subscriber")
           subscribe(sub_io, topic_filters: mk_topic_filters({"a/b", 0u8}))
 
-          # Keeps the stats loop from starting flow again
+          # Keep the stats loop from restoring flow.
           LavinMQ::Config.instance.free_disk_min = Int64::MAX
           server.flow(false)
           with_client_io(server) do |io|
@@ -244,7 +231,6 @@ module MqttSpecs
           LavinMQ::Config.instance.free_disk_min = 0
           server.flow(true)
 
-          # Had the refused publish kept id 7, this would be deduped and lost
           with_client_io(server) do |io|
             connect(io, client_id: "publisher", clean_session: false)
             publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16, dup: true)
@@ -274,8 +260,6 @@ module MqttSpecs
             publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16)
           end
 
-          # A clean CONNECT discards the held id, so the re-send is routed
-          # again. The mirror of the spec above.
           with_client_io(server) do |io|
             connect(io, client_id: "publisher", clean_session: true)
             publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16, dup: true)
@@ -298,7 +282,6 @@ module MqttSpecs
         with_client_io(server) do |io|
           connect(io, client_id: "publisher")
           publish(io, topic: "a/b", qos: 2u8, packet_id: 1u16)
-          # A held id is not a new one, so its re-send is answered with PUBREC
           publish(io, topic: "a/b", qos: 2u8, packet_id: 1u16, dup: true)
           publish(io, topic: "a/b", qos: 2u8, packet_id: 2u16, expect_response: false)
           io.should be_closed
@@ -311,7 +294,7 @@ module MqttSpecs
     it "routes once to earlier subscribers when a later one closes mid fan-out" do
       with_server do |server|
         with_client_io(server) do |early|
-          # Subscribed first, so the fan-out reaches it before the closing one
+          # Subscription order determines which session gets the message first.
           connect(early, client_id: "early", clean_session: false)
           subscribe(early, topic_filters: mk_topic_filters({"a/b", 2u8}))
           with_client_io(server) do |closing_io|
@@ -324,8 +307,6 @@ module MqttSpecs
               lock.lock
               publish(pub, topic: "a/b", qos: 2u8, packet_id: 1u16, expect_response: false)
               sleep 100.milliseconds # the publisher is parked on the store lock
-              # As a clean disconnect does: detach under the lock, release it,
-              # then close without yielding
               closing.client = nil
               lock.unlock
               closing.close
@@ -333,8 +314,6 @@ module MqttSpecs
               pubrec(early, id)
               read_packet(early).should be_a(MQTT::Protocol::PubRel)
               pubcomp(early, id)
-              # A failed fan-out would close the publisher, whose re-send is
-              # then routed again
               read_packet(pub).should be_a(MQTT::Protocol::PubRec)
               pubrel(pub, 1u16)
               read_packet(pub).should be_a(MQTT::Protocol::PubComp)
@@ -371,8 +350,6 @@ module MqttSpecs
 
           pubrec(io, id)
           read_packet(io).should be_a(MQTT::Protocol::PubRel)
-          # The window is still full: the id is owed even though the message is
-          # gone, so the second message must not be delivered yet.
           expect_no_packet(io)
 
           pubcomp(io, id)
@@ -391,7 +368,6 @@ module MqttSpecs
           connect(io, client_id: "subscriber")
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
           session = server.vhosts["/"].session("mqtt.subscriber")
-          # Owed to messages that are not in the store, so none of them is sent
           (1u16..UInt16::MAX).each do |id|
             session.@packet_ids.restore(id, LavinMQ::SegmentPosition.new(99u32, id.to_u32, 1u32))
           end
@@ -402,8 +378,6 @@ module MqttSpecs
             disconnect(pub_io)
           end
 
-          # The window has room but no id is free: nothing is sent, and the
-          # broker still answers
           wait_for { !session.@has_capacity.value }
           ping(io)
           read_packet(io).should be_a(MQTT::Protocol::PingResp)
@@ -419,9 +393,7 @@ module MqttSpecs
           publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16)
           pubrel(io, 7u16)
 
-          # Read as bytes, not as a packet: only PUBREL, SUBSCRIBE and
-          # UNSUBSCRIBE carry 0b0010. [MQTT-2.2.2-2] requires a receiver to
-          # close on bad reserved bits, though mosquitto does not enforce it.
+          # Check the wire flags independently of the shard's decoder.
           io.read_byte.should eq 0x70u8
           io.read_byte.should eq 2u8
           io.read_int.should eq 7u16
@@ -463,8 +435,7 @@ module MqttSpecs
           pubrec(io, id)
           read_packet(io).as(MQTT::Protocol::PubRel).packet_id.should eq id
 
-          # Hand-built, not via `pubcomp`: this must assert on the bytes a real
-          # client sends, not on whatever the shard encodes.
+          # Bypass the shard's encoder to test the exact wire flags.
           io.write_bytes_raw(Bytes[0x70u8, 0x02u8, (id >> 8).to_u8, (id & 0xff).to_u8])
           io.should be_drained
 
@@ -477,9 +448,6 @@ module MqttSpecs
     end
 
     it "closes a subscriber that acknowledges a QoS 2 delivery with PUBACK, publishing its will [MQTT-4.8.0-1] [MQTT-3.1.2-8]" do
-      # A QoS 2 delivery is settled by PUBREC [MQTT-4.3.3-1], so a PUBACK is a
-      # protocol violation. 3.1.2.5 lists a close on a protocol error among the
-      # situations in which the Will is published.
       with_server do |server|
         with_client_io(server) do |watcher|
           connect(watcher, client_id: "will-watcher")
@@ -512,8 +480,6 @@ module MqttSpecs
           store = session.@msg_store.should_not be_nil
           store.raise_store_error_on_delete = true
           pubrec(io, packet_id)
-          # A PUBREL would let the client release the id while the message is
-          # still stored, to be re-sent under it after a restart
           expect_no_packet(io)
           pingpong(io)
           session.state.should eq LavinMQ::QueueState::Paused
@@ -586,7 +552,7 @@ module MqttSpecs
             first = read_publish(io).packet_id.should_not be_nil
             read_publish(io)
             session = client_session(server, "sub")
-            # Fail only the metadata unlink, after the first ack was written.
+            # Fail only the metadata unlink after the first ack.
             path = File.join(session.@data_dir, "meta.0000000001")
             File.delete(path)
             Dir.mkdir(path)
@@ -645,7 +611,6 @@ module MqttSpecs
         session = server.vhosts["/"].session("mqtt.sub")
         wait_for { session.client.nil? }
         store = session.@msg_store.should_not be_nil
-        # Requeued on detach, owing a re-send under its original id
         session.@packet_ids[packet_id].should_not(be_nil).state.resend_qos2?.should be_true
         store.raise_store_error_on_delete = true
         bytes = store.bytesize
@@ -727,7 +692,6 @@ module MqttSpecs
     end
 
     it "closes a subscriber that answers a QoS 1 delivery with PUBREC [MQTT-4.8.0-1]" do
-      # The mirror of the PUBACK case: a QoS 1 delivery is settled by PUBACK.
       with_server do |server|
         with_client_io(server) do |io|
           connect(io, client_id: "subscriber")
@@ -751,7 +715,6 @@ module MqttSpecs
           connect(io, client_id: "subscriber")
           pub = deliver_qos2(server, io)
 
-          # The broker must receive PUBREC before PUBCOMP.
           pubcomp(io, pub.packet_id.should_not be_nil)
           io.should be_closed
         end
@@ -759,16 +722,11 @@ module MqttSpecs
     end
 
     it "does not close on an acknowledgement for an id it never issued" do
-      # The window does not survive a broker restart, so a resuming client
-      # legitimately arrives with ids we have never seen. Unlike the wrong-type
-      # case above, that is our limitation rather than the client's error.
       with_server do |server|
         with_client_io(server) do |io|
           connect(io, client_id: "subscriber")
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 2u8}))
 
-          # PUBREL is the only answer that lets the client release the id, as
-          # PUBCOMP is for an unknown PUBREL.
           pubrec(io, 4242u16)
           read_packet(io).as(MQTT::Protocol::PubRel).packet_id.should eq 4242u16
           pubcomp(io, 4243u16)
@@ -780,10 +738,7 @@ module MqttSpecs
     end
 
     it "does not reuse an unknown PUBREC's id before the client's PUBCOMP" do
-      # A new session starts its ids at 1, the ones a client from before a
-      # restart still holds. Our PUBREL waits for a drain, and arriving after
-      # a new PUBLISH under the same id it would release that one instead.
-      # Clean, so the PUBLISH itself does not wait for the drain.
+      # A clean session lets PUBLISH overtake the delayed PUBREL.
       with_server do |server|
         with_client_io(server) do |io|
           connect(io, client_id: "subscriber", clean_session: true)
@@ -813,7 +768,6 @@ module MqttSpecs
     end
 
     it "does not count an unknown PUBREC's id against max_inflight_messages" do
-      # A client that never answers our PUBREL must not stall its deliveries.
       LavinMQ::Config.instance.max_inflight_messages = 1u16
       with_server do |server|
         with_client_io(server) do |io|
@@ -848,7 +802,6 @@ module MqttSpecs
           owed = pub.packet_id.should_not be_nil
           pubrec(io, owed)
           read_packet(io).should be_a(MQTT::Protocol::PubRel)
-          # Gone without a PUBCOMP, so the exchange is still open.
           disconnect(io)
         end
 
@@ -856,7 +809,6 @@ module MqttSpecs
           connect(io, client_id: "resumer", clean_session: false)
           rel = read_packet(io).should be_a(MQTT::Protocol::PubRel)
           rel.packet_id.should eq owed
-          # The message went at PUBREC, so a PUBLISH must not follow.
           expect_no_packet(io)
 
           pubcomp(io, owed)
@@ -866,9 +818,6 @@ module MqttSpecs
     end
 
     it "does not answer a PUBREC for an id owed to a requeued message" do
-      # The id is not in flight, but the requeued message will be re-sent under
-      # it [MQTT-4.4.0-1]. A PUBREL now would release the id at the client,
-      # which would then take that re-send for a new message.
       LavinMQ::Config.instance.max_inflight_messages = 2u16
       with_server do |server|
         rel_id = owed = 0u16
@@ -883,8 +832,7 @@ module MqttSpecs
           disconnect(io)
         end
 
-        # The id awaiting PUBCOMP fills the window on reconnect, so the
-        # requeued message waits under its remembered id.
+        # Keep the second message queued until PUBCOMP frees the only slot.
         LavinMQ::Config.instance.max_inflight_messages = 1u16
         with_client_io(server) do |io|
           connect(io, client_id: "resumer", clean_session: false)
@@ -921,7 +869,6 @@ module MqttSpecs
         session = server.vhosts["/"].session("mqtt.resumer")
         wait_for { session.client.nil? }
 
-        # PUBREC releases the message. The id still counts towards the window until PUBCOMP.
         session.ack_count.should eq 1
         session.@packet_ids.in_window.should eq 1
         session.@packet_ids.@entries.values.first.state.awaiting_pub_comp?.should be_true
@@ -943,7 +890,6 @@ module MqttSpecs
         end
         session = server.vhosts["/"].session("mqtt.resumer")
         wait_for { session.client.nil? }
-        # Both requeued with their original ids; drop the oldest.
         server.vhosts["/"].add_policy("ml", "^mqtt\\.resumer$", "queues", {"max-length" => JSON::Any.new(1)}, 0i8)
         wait_for { session.message_count == 1 }
 

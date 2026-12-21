@@ -518,11 +518,10 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
       log = LavinMQ::MQTT::PacketIdLog.new(path, replicator, nil)
       log.publish_received(1u16)
       log.publish_sent(2u16, LavinMQ::SegmentPosition.new(1u32, 4u32, 0u32))
-      # Before any compaction resends the file: the follower must have got the
-      # header from the log's creation, not from a later replace
+      # Check the header before compaction can replace the follower's copy.
       wait_for { replicator.followers.first?.try &.lag_in_bytes == 0 }
       follower_path = File.join(cluster.follower_config.data_dir, "packet_ids.log")
-      # The leader's file is capacity-sized while open, so its logical content
+      # The open log extends past its logical end.
       mfile = log.@mfile.should_not be_nil
       File.read(follower_path).to_slice.should eq mfile.to_slice
       log.release_mapping
@@ -535,16 +534,15 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
       wait_for { replicator.followers.first?.try &.lag_in_bytes == 0 }
       File.read(follower_path).to_slice.should eq log.@mfile.should_not(be_nil).to_slice
       log.pubrel_received(5u16)
-      # Past what fits, so it compacts
       (LavinMQ::MQTT::PacketIdLog::MIN_CAPACITY // (2 * LavinMQ::MQTT::PacketIdLog::RECORD_SIZE) + 1).times do
         log.publish_received(3u16)
         log.pubrel_received(3u16)
       end
-      log.publish_received(4u16) # appended after the compaction
+      log.publish_received(4u16)
       wait_for { replicator.followers.first?.try &.lag_in_bytes == 0 }
       cluster.stop
       log.close
-      File.size(path).should be < 4 + 4 * 100 # compacted
+      File.size(path).should be < 4 + 4 * 100
       File.read(follower_path).should eq File.read(path)
       follower = LavinMQ::MQTT::PacketIdLog.new(follower_path, nil, nil)
       follower.awaiting_pubrel.should eq Set{1u16, 4u16}

@@ -22,7 +22,6 @@ module MqttSpecs
           with_client_io(server) do |io|
             connect(io, client_id: "p", clean_session: false, username: "pub_only", password: "pass".to_slice)
             publish(io, topic: "a/b", qos: 1u8).should be_a(MQTT::Protocol::PubAck)
-            # Its held ids would need the session queue
             publish(io, topic: "a/b", qos: 2u8, packet_id: 2u16, expect_response: false)
             io.should be_closed
           end

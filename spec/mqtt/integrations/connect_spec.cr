@@ -165,14 +165,11 @@ module MqttSpecs
               disconnect(io)
             end
             with_client_io(server) do |io|
-              # It held no state, and like on main its session never became a queue
               connect(io, clean_session: false).as(MQTT::Protocol::Connack).session_present?.should be_false
             end
           end
         end
 
-        # A CONNECT can run while a delete of its session waits for the
-        # followers, before the directory is removed
         it "does not resume a session from the files of a deleted one" do
           with_server do |server|
             vhost = server.vhosts["/"]
@@ -194,11 +191,9 @@ module MqttSpecs
             with_client_io(server) do |io|
               connect(io, client_id: "a", clean_session: false).as(MQTT::Protocol::Connack).session_present?.should be_false
               expect_no_packet(io)
-              # The delete finishes, as it does before a SUBSCRIBE can register
               FileUtils.rm_rf(data_dir)
               subscribe(io, topic_filters: mk_topic_filters({"a/c", 1u8}))
               expect_no_packet(io)
-              # Packet id 7 is not held, so this is a new message
               publish(io, topic: "a/c", qos: 2u8, packet_id: 7u16, expect_response: false)
               packets = Array.new(2) { read_packet(io) }
               packets.count(&.is_a?(MQTT::Protocol::Publish)).should eq 1
@@ -215,7 +210,6 @@ module MqttSpecs
             end
             with_client_io(server) do |io|
               connect(io, clean_session: false).as(MQTT::Protocol::Connack).session_present?.should be_true
-              # Still held, so a re-send is answered without routing it again
               publish(io, topic: "a/b", qos: 2u8, packet_id: 7u16, dup: true)
               pubrel(io, 7u16)
               read_packet(io).should be_a(MQTT::Protocol::PubComp)
@@ -229,7 +223,6 @@ module MqttSpecs
             with_client_io(server) do |io|
               connect(io, client_id: "a", clean_session: false)
               subscribe(io, topic_filters: mk_topic_filters({"a/b", 0u8}))
-              # A deliberate delete, so the read fiber must not log an error.
               Log.capture("lmq.mqtt.client", :error) do |logs|
                 vhost.delete_queue("mqtt.a")
                 io.should be_closed
@@ -251,15 +244,11 @@ module MqttSpecs
             with_client_io(server) do |io|
               connect(io, client_id: "a", clean_session: false)
               subscribe(io, topic_filters: mk_topic_filters({"a/b", 0u8}))
-              # Simulate a session closing while its client is still attached.
               vhost.session("mqtt.a").close
-              # Its QoS 2 ids are no longer recorded
               io.should be_closed
             end
             wait_for { vhost.connections_size.zero? }
 
-            # A closed session has no state to resume, and attaching to it
-            # would get no deliveries
             with_client_io(server) do |io|
               connack = connect(io, client_id: "a", clean_session: false).as(MQTT::Protocol::Connack)
               connack.return_code.should eq MQTT::Protocol::Connack::ReturnCode::ServerUnavailable
@@ -394,8 +383,7 @@ module MqttSpecs
 
         it "for a client id whose session name is taken by an AMQP queue" do
           with_server do |server|
-            # What a definitions import of a plain `mqtt.a` queue creates; AMQP
-            # and the HTTP API refuse the prefix.
+            # A definitions import can bypass the MQTT prefix check.
             server.vhosts["/"].declare_queue("mqtt.a", true, false)
             with_client_io(server) do |io|
               connack = connect(io, client_id: "a")
@@ -571,7 +559,6 @@ module MqttSpecs
             connect(io, client_id: "pub", clean_session: clean_session)
             publish(io, topic: "a/b", qos: 1u8, packet_id: 1u16)
             publish(io, topic: "a/b", qos: 0u8)
-            # A clean session's QoS 2 state is in memory, so it needs no queue either
             publish(io, topic: "a/b", qos: 2u8, packet_id: 2u16) if clean_session
             pingpong(io)
             vhost.session?("mqtt.pub").should be_nil
@@ -617,7 +604,6 @@ module MqttSpecs
         end
         with_client_io(server) do |pub|
           connect(pub, client_id: "pub")
-          # Dropped while offline, so it must not start the deliver loop
           publish(pub, topic: "q0", qos: 0u8)
           pingpong(pub)
           server.vhosts["/"].session("mqtt.sub").message_count.should eq 0

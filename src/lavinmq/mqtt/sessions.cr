@@ -6,19 +6,15 @@ module LavinMQ
     class Sessions
       class LimitReached < MQTT::Error; end
 
-      # A queue that is not a session already has the session's name. AMQP and
-      # the HTTP API refuse the prefix, but a definitions import does not.
+      # A definitions import can create a regular queue with the MQTT prefix.
       class NameTaken < MQTT::Error; end
 
-      # With `permission_check_enabled`, the user may not write to the queue
       class NotPermitted < MQTT::Error; end
 
       def initialize(@vhost : VHost)
       end
 
-      # A session stays in the vhost until its delete finishes, which can wait
-      # for the definitions lock, so a reconnecting client waits it out rather
-      # than getting the dying session
+      # The vhost can still return a session while deletion waits for the definitions lock.
       def []?(client_id : String) : Session?
         name = "#{SESSION_PREFIX}#{client_id}"
         session = @vhost.session?(name) || return
@@ -27,20 +23,14 @@ module LavinMQ
         @vhost.session?(name).try { |s| s unless s.deleting? }
       end
 
-      # Create the session in memory. Register it as a queue on the first
-      # subscription or, for a durable session, the first QoS 2 publish.
       def build(client_id : String, clean_session : Bool) : Session
         Session.new(@vhost, "#{SESSION_PREFIX}#{client_id}", clean_session, registered: false)
       end
 
-      # A queue that is not a session has the session's name
       def name_taken?(client_id : String) : Bool
         !@vhost.queue?("#{SESSION_PREFIX}#{client_id}").nil?
       end
 
-      # Makes `session` a queue. Raises rather than returning false, so a
-      # caller can tell the failures apart. A new durable session fsyncs the
-      # definitions file, once: a reconnect finds it registered.
       def register(session : Session) : Nil
         return if session.registered?
         unless @vhost.register_session(session)

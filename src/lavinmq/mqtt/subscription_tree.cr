@@ -4,8 +4,6 @@ require "./bytes_token_iterator"
 
 module LavinMQ
   module MQTT
-    # Shared by MQTT sessions and x-mqtt-topic exchanges. Keep the lock local
-    # to the tree. Routing never needs to wait for a definitions file write.
     class Subscriptions
       @tree = Sync::Exclusive(SubscriptionTree(Subscriber)).new(SubscriptionTree(Subscriber).new, :unchecked)
 
@@ -21,8 +19,7 @@ module LavinMQ
         @tree.lock(&.empty?)
       end
 
-      # Never deliver under the tree lock. A subscriber can yield and
-      # another connection can add or remove a binding in the meantime.
+      # Release the tree lock before delivery can block on a subscriber.
       def snapshot(topic : String, ctx : PublishContext) : Nil
         @tree.lock(&.each_entry(topic, &->ctx.add_match(Subscriber, UInt8, String)))
       end
@@ -42,14 +39,10 @@ module LavinMQ
       @plus : SubscriptionTree(T)?
       @leafs = Hash(T, UInt8).new
       @leaf_filter : String?
-      # Non wildcards may be an unnecessary "optimization". We store all subscriptions without
-      # wildcard in the first level. No need to make a tree out of them.
       @non_wildcards = Hash(String, Hash(T, UInt8)).new do |h, k|
         h[k] = Hash(T, UInt8).new.compare_by_identity
       end
-      # Keyed by owned Bytes copies of each level. Bytes hash and compare by
-      # content, so matching can look up with zero-allocation views into the
-      # published topic.
+      # Store owned keys so lookups can use slices of the published topic.
       @sublevels = Hash(Bytes, SubscriptionTree(T)).new
 
       def initialize

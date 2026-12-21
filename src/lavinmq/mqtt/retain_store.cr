@@ -10,8 +10,7 @@ module LavinMQ
     class RetainStore
       Log = LavinMQ::Log.for("retainstore")
 
-      # Released brokers kept only the payload. New files prefix it with one
-      # QoS byte so a single rename replaces both, even for identical bodies.
+      # Only .msg2 prefixes the payload with a QoS byte.
       LEGACY_FILE_SUFFIX  = ".msg"
       MESSAGE_FILE_SUFFIX = ".msg2"
       INDEX_FILE_NAME     = "index"
@@ -23,8 +22,6 @@ module LavinMQ
         @index_file_name = File.join(@dir, INDEX_FILE_NAME)
         @index_file = File.new(@index_file_name, "a+")
         @replicator.try &.register_file(@index_file)
-        # Set when the index file has lines the index doesn't, by
-        # #restore_index or a delete, so it is compacted (see #write_index)
         @dirty = false
         if @index.empty?
           restore_index
@@ -37,9 +34,7 @@ module LavinMQ
         @index_file.close
       end
 
-      # Marks the index file dirty when it needs compacting: lines it has that
-      # weren't restored (dropped topics, repeated topics), or a last line a
-      # crash left without its newline, which the next append would join
+      # A missing newline would join the last topic to the next append.
       private def restore_index : Nil
         Log.debug { "restoring index" }
         dir = @dir
@@ -105,7 +100,7 @@ module LavinMQ
           @persister.try &.mark_dirty(path) if packet.qos > 0
           if previous.nil?
             add_to_index(topic, name)
-            # Even a QoS 0 addition can be replaced at QoS 2 before a drain.
+            # A QoS 2 update can replace a new QoS 0 entry before the next drain.
             @persister.try &.mark_dirty(@index_file_name)
           elsif previous != name
             @index.insert(topic, name)
@@ -115,9 +110,6 @@ module LavinMQ
         @persister.try &.mark_dirty(@dir) if packet.qos > 0
       end
 
-      # Closes current index file, writes the inmemory index to a tmp file
-      # renames the file back to the correct name and replaces it on followers,
-      # sets @index_file to the new compacted index file
       private def write_index
         @index_file.close
         f = File.new("#{@index_file_name}.tmp", "w")
@@ -131,7 +123,7 @@ module LavinMQ
       end
 
       private def add_to_index(topic : String, file_name : String) : Nil
-        # A failed append must leave the topic new for a publisher retry.
+        # A failed append must leave the topic new for a retry.
         line = "#{topic}\n".to_slice
         offset = @index_file.size.to_i64
         @index_file.write line

@@ -28,16 +28,11 @@ module LavinMQ
   class Persister
     Log = LavinMQ::Log.for "persister"
 
-    # Receives publish confirms once the confirmed data is durable. Ids are
-    # cumulative per target and only grow: confirming id N confirms every id
-    # up to N, and `enqueue_ack` keeps the highest id queued in a batch.
+    # A confirm covers all lower ids for the same target.
     module ConfirmTarget
       abstract def enqueue_confirm_ack(msgid : UInt64) : Nil
 
-      # Non-blocking for an `enqueue_confirm_ack` that hands ids to a writer
-      # fiber: when the 1-slot mailbox is full the lower id is dropped, as
-      # confirms are cumulative. Ids can arrive out of order: a fiber can park
-      # between taking its id and enqueueing it, while a later one is drained.
+      # Confirms can arrive out of order. Keep the highest id.
       def self.offer(mailbox : ::Channel(UInt64)?, msgid : UInt64) : Nil
         mailbox = mailbox || return
         loop do
@@ -88,8 +83,6 @@ module LavinMQ
       end
     end
 
-    # An emptied segment and its ack file, or only the ack file if the
-    # caller has already unlinked the segment.
     record Unlink, file : MFile, meta_path : String, acks : MFile?
     # What a synced batch leaves for the unlink loop
     private record Synced, unlinks : Array(Unlink), waiters : Array(::Channel(Nil))
@@ -109,9 +102,7 @@ module LavinMQ
       end
     {% end %}
 
-    # The files written before this process started, or while sync was
-    # disabled, aren't marked dirty. Sync the filesystem before relying on
-    # those writes to confirm recovered work or unlink a moved message.
+    # Writes from a prior process or with sync disabled have no dirty markers.
     @unmarked_writes = true
     # The directories with files, or that are themselves, still to be
     # unlinked, with how many, see #flush_unlinks
@@ -137,15 +128,7 @@ module LavinMQ
       spawn(name: "Persister unlink loop") { unlink_loop }
     end
 
-    # Every confirm — sync, no-sync, and clustered alike — is routed through the
-    # publish confirm loop so each target has exactly one producer of ack
-    # frames. `sync` is a runtime-mutable INI option (SIGHUP reloads it); taking
-    # a shortcut here when it is disabled would let a later direct ack overtake
-    # an earlier batched one after a mid-stream flip, sending cumulative
-    # Basic.Ack frames out of delivery-tag order (see #2078). The loop skips the
-    # actual sync while sync is disabled (see drain), so no-sync only pays a
-    # single hop to the loop, not a disk flush.
-    # Returns false when the loop has stopped, so nothing will confirm the id.
+    # A separate path for sync=false could reorder confirms when sync changes at runtime.
     def enqueue_ack(target : ConfirmTarget, id : UInt64) : Bool
       @pending.lock do |batch|
         batch.acks[target] = Math.max(id, batch.acks[target]? || 0u64)
@@ -171,8 +154,7 @@ module LavinMQ
       @pending.lock &.add_path(path)
     end
 
-    # A recovered acknowledgement may depend on files written by the previous
-    # process. The first drain covers them all, even if the retry writes nothing.
+    # The first drain must cover prior writes even when a retry writes nothing.
     def mark_recovered : Nil
       @pending.lock &.depends_on_unmarked=(true)
     end
@@ -224,8 +206,7 @@ module LavinMQ
       enqueue_unlink(Unlink.new(segment, meta_path, acks), moved_messages: true)
     end
 
-    # MQTT sessions never move messages. The segment is already gone, so
-    # only its directory entry needs to be durable before removing the acks.
+    # The segment is already gone. Sync its directory before removing the acks.
     def unlink_acks_after_sync(acks : MFile, meta_path : String) : Nil
       enqueue_unlink(Unlink.new(acks, meta_path, nil), moved_messages: false)
     end

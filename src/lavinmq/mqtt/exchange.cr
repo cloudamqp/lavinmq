@@ -34,7 +34,6 @@ module LavinMQ
         msg.needs_sync = packet.qos > 0
         count = 0u32
         ctx.matches.each do |subscriber, qos, filter|
-          # The lower of the publish and the subscription QoS [MQTT-3.8.4-6].
           msg.properties.delivery_mode = Math.min(packet.qos, qos)
           if subscriber.deliver(msg, filter, ctx)
             count += 1
@@ -75,7 +74,6 @@ module LavinMQ
 
       def bind(destination : MQTT::Session, routing_key : String, arguments = nil) : Bool
         qos = MQTT.qos(arguments)
-        # Before routing to it, so the session's storage is ready
         return false unless destination.subscription_bound(routing_key, qos)
         @tree.subscribe(routing_key, destination, qos)
         true

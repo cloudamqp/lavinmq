@@ -4,7 +4,6 @@ module MqttSpecs
   extend MqttHelpers
   extend MqttMatchers
 
-  # Pause live delivery after an exact match, before wildcard matches.
   private class RetainedDeliveryGate
     include LavinMQ::MQTT::Subscriber
     getter waiting = Channel(Nil).new

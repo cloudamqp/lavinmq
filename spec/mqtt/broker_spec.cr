@@ -21,7 +21,6 @@ module MqttSpecs
         broker = server.mqtt_server.broker("/")
         entered = Channel(String).new(2)
         finish = Channel(Nil).new
-        # Both ids can hold their own lock while waiting for the registry.
         broker.@clients.lock do |clients|
           {"a", "b"}.each do |id|
             spawn do
@@ -51,7 +50,6 @@ module MqttSpecs
       with_server do |server|
         vhost = server.vhosts["/"]
         broker = server.mqtt_server.broker("/")
-        # A session that is a queue, so it can be deleted
         with_client_io(server) do |io|
           connect(io, client_id: "a", clean_session: false)
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 0u8}))
@@ -61,8 +59,6 @@ module MqttSpecs
         reader, writer = IO.pipe
         done = Channel(Nil).new
         spawn do
-          # Stands in for an API delete of the session while this client is
-          # still writing its CONNACK.
           broker.run_client(MQTT::Protocol::IO.new(reader), LavinMQ::ConnectionInfo.local,
             server.users["guest"], connect_packet("a", clean_session: false)) { vhost.delete_queue("mqtt.a") }
           done.send nil
@@ -91,7 +87,6 @@ module MqttSpecs
         spawn do
           broker.run_client(MQTT::Protocol::IO.new(a_reader), LavinMQ::ConnectionInfo.local,
             user, connect_packet("a", clean_session: false)) do
-            # B connects in full while A is still writing its CONNACK.
             spawn do
               broker.run_client(MQTT::Protocol::IO.new(b_reader), LavinMQ::ConnectionInfo.local,
                 user, connect_packet("a", clean_session: false)) { }
@@ -121,14 +116,12 @@ module MqttSpecs
         lock = definitions.@definitions_lock
         with_client_io(server) do |io|
           connect(io, client_id: "a", clean_session: false)
-          # Parks the read fiber in `Sessions#register`, on the definitions lock
           lock.lock
           subscribe(io, expect_response: false, topic_filters: mk_topic_filters({"a/b", 0u8}))
           sleep 50.milliseconds # the read fiber parks on the lock
           broker.@clients.lock(&.["a"]).session.registered?.should be_false
           connack = Channel(MQTT::Protocol::Connack).new(1)
           with_client_io(server) do |io2|
-            # The takeover waits for the parked read fiber, see Broker rule 6
             spawn { connack.send connect(io2, client_id: "a", clean_session: false).as(MQTT::Protocol::Connack) }
             sleep 50.milliseconds
             lock.unlock
@@ -149,11 +142,9 @@ module MqttSpecs
         lock = definitions.@definitions_lock
         with_client_io(server) do |io|
           connect(io, client_id: "a", clean_session: true)
-          # A session that is a queue, so its delete takes the definitions lock
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 0u8}))
           old_session = vhost.session("mqtt.a")
-          # Parks the old connection's `Session#delete` in `@vhost.delete_queue`,
-          # after it has marked the session deleted.
+          # Block queue removal after the session marks itself deleted.
           lock.lock
           with_client_io(server) do |io2|
             connack = Channel(MQTT::Protocol::Connack).new(1)
@@ -164,9 +155,7 @@ module MqttSpecs
             n_client = broker.@clients.lock(&.["a"])
             wait_for(1.second) { n_client.session.client == n_client }
             n_client.session.should_not be old_session
-            # The new connection was not closed after CONNACK
             pingpong(io2).should be_a(MQTT::Protocol::PingResp)
-            # The old connection's `remove_client` may still be waiting to run.
             wait_for(1.second) { broker.@client_locks.lock(&.empty?) }
             disconnect(io2)
           end
@@ -221,14 +210,12 @@ module MqttSpecs
         lock = definitions.@definitions_lock
         with_client_io(server) do |io|
           connect(io, client_id: "a")
-          # A session that is a queue, so the delete below reaches it
           subscribe(io, topic_filters: mk_topic_filters({"x", 0}))
           client = server.mqtt_server.broker("/").@clients.lock(&.["a"])
           holding = Channel(Nil).new
           go = Channel(Nil).new
           deleted = Channel(Nil).new
-          # An HTTP API queue delete: `DefinitionsStore#apply` calls
-          # `Session#delete` with the lock held.
+          # An API delete holds the definitions lock.
           spawn do
             lock.synchronize do
               holding.send nil
@@ -238,7 +225,6 @@ module MqttSpecs
             deleted.send nil
           end
           holding.receive
-          # Parks the client's read fiber on the lock, in `bind_queue`.
           subscribe(io, expect_response: false, topic_filters: mk_topic_filters({"a/b", 0}))
           sleep 50.milliseconds
           go.send nil
