@@ -20,6 +20,26 @@ module MqttSpecs
   extend MqttHelpers
   alias IndexTree = LavinMQ::MQTT::TopicTree(String)
 
+  private class IndexRecordingReplicator < NoOpReplicator
+    getter appends = Array(Tuple(Bytes, Int64)).new
+    getter replaced = Array(String).new
+    getter events = Array(Tuple(Symbol, Bytes, Int64)).new
+
+    def append_bytes(path : String, bytes : Bytes, offset : Int64)
+      if path.ends_with?("/index")
+        @appends << {bytes.dup, offset}
+        @events << {:append, bytes.dup, offset}
+      end
+    end
+
+    def replace_file(path : String)
+      if path.ends_with?("/index")
+        @replaced << path
+        @events << {:replace, File.read(path).to_slice, 0_i64}
+      end
+    end
+  end
+
   context "retain_store" do
     after_each do
       # Clear out the retain_store directory
@@ -52,6 +72,233 @@ module MqttSpecs
         store.retain(publish_packet(topic: "a", payload: Bytes.empty, retain: true))
         index.size.should eq(0)
         File.exists?(File.join("tmp/retain_store", entry)).should be_false
+      ensure
+        store.try &.close
+      end
+    end
+
+    describe "index compaction" do
+      it "starts and stops with the index as it is when it can't be written, as on a full disk" do
+        store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil, IndexTree.new)
+        store.retain(publish_packet(topic: "a", payload: "body".to_slice, retain: true))
+        store.retain(publish_packet(topic: "b", payload: "body".to_slice, retain: true))
+        # Clearing a topic leaves its line in the index, so closing and starting compact it
+        store.retain(publish_packet(topic: "b", payload: Bytes.empty, retain: true))
+        # The compacted index can't be created
+        Dir.mkdir("tmp/retain_store/index.tmp")
+        store.close
+
+        index = IndexTree.new
+        store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil, index)
+        index["a"]?.should be_a String
+        index["b"]?.should be_nil
+        store.retain(publish_packet(topic: "c", payload: "body".to_slice, retain: true))
+        store.close
+
+        Dir.delete("tmp/retain_store/index.tmp")
+        index = IndexTree.new
+        store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil, index)
+        index.size.should eq 2
+      ensure
+        store.try &.close
+      end
+
+      it "ends a torn last line when the index can't be compacted" do
+        store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil, IndexTree.new)
+        store.retain(publish_packet(topic: "a", payload: "body".to_slice, retain: true))
+        store.close
+        # A crash left the last line without its newline
+        File.write("tmp/retain_store/index", "a")
+        Dir.mkdir("tmp/retain_store/index.tmp")
+
+        replicator = IndexRecordingReplicator.new
+
+        store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", replicator, IndexTree.new)
+        # While the disk is full, retaining fails without poisoning the write
+        # buffer or clearing the torn state
+        if File.exists?("/dev/full")
+          File.open("/dev/full", "w") { |full| store.@index_file.reopen(full) }
+          expect_raises(IO::Error) do
+            store.retain(publish_packet(topic: "b", payload: "body".to_slice, retain: true))
+          end
+          File.open("tmp/retain_store/index", "a+") { |real| store.@index_file.reopen(real) }
+        end
+
+        store.retain(publish_packet(topic: "c", payload: "body".to_slice, retain: true))
+        store.retain(publish_packet(topic: "d", payload: "body".to_slice, retain: true))
+        store.close
+
+        # Replicated appends must match what's on disk byte-for-byte
+        replicated = IO::Memory.new
+        replicated.write "a".to_slice
+        replicator.appends.each do |bytes, offset|
+          offset.should eq replicated.size
+          replicated.write bytes
+        end
+        replicated.to_s.should eq File.read("tmp/retain_store/index")
+
+        Dir.delete("tmp/retain_store/index.tmp")
+        index = IndexTree.new
+        store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil, index)
+        index["a"]?.should be_a String
+        index["b"]?.should be_nil
+        index["c"]?.should be_a String
+        index["d"]?.should be_a String
+      ensure
+        store.try &.close
+      end
+
+      it "closes cleanly after an index write fails on a full disk" do
+        pending! "needs /dev/full" unless File.exists?("/dev/full")
+        # Exercise both the initial index file and one replaced by compaction
+        {false, true}.each do |compacted|
+          FileUtils.rm_rf("tmp/retain_store")
+          replicator = IndexRecordingReplicator.new
+
+          store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", replicator, IndexTree.new)
+          store.retain(publish_packet(topic: "a", payload: "body".to_slice, retain: true))
+          store.retain(publish_packet(topic: "b", payload: "body".to_slice, retain: true))
+          store.retain(publish_packet(topic: "b", payload: Bytes.empty, retain: true))
+          if compacted
+            # Simulate a crash with a dirty index so startup compacts and
+            # replaces @index_file with the compacted handle
+            store.@index_file.close
+            store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", replicator, IndexTree.new)
+            replicator.replaced.size.should eq 1
+            replicator.replaced.clear
+            store.retain(publish_packet(topic: "b", payload: "body".to_slice, retain: true))
+            store.retain(publish_packet(topic: "b", payload: Bytes.empty, retain: true))
+          end
+
+          File.open("/dev/full", "w") { |full| store.@index_file.reopen(full) }
+          expect_raises(IO::Error) do
+            store.retain(publish_packet(topic: "c", payload: "body".to_slice, retain: true))
+          end
+
+          # Compaction succeeds and replaces the index even though the old handle
+          # points at /dev/full; close must not fail re-flushing the old buffer
+          store.close
+          replicator.replaced.size.should eq 1
+
+          # Also verify close when compaction itself can't run after a failed write
+          store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil, IndexTree.new)
+          Dir.mkdir("tmp/retain_store/index.tmp")
+          File.open("/dev/full", "w") { |full| store.@index_file.reopen(full) }
+          expect_raises(IO::Error) do
+            store.retain(publish_packet(topic: "d", payload: "body".to_slice, retain: true))
+          end
+          store.close
+        ensure
+          store.try &.close
+        end
+      end
+
+      it "rolls back a partial index write so the next retained topic isn't lost" do
+        rlimit_fsize = 1 # RLIMIT_FSIZE on Linux/BSD/macOS
+        # Exercise both the initial index file ("a+") and a compacted one ("w")
+        {false, true}.each do |compacted|
+          FileUtils.rm_rf("tmp/retain_store")
+          replicator = IndexRecordingReplicator.new
+
+          store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", replicator, IndexTree.new)
+          store.retain(publish_packet(topic: "a", payload: "body".to_slice, retain: true))
+          if compacted
+            store.retain(publish_packet(topic: "x", payload: "body".to_slice, retain: true))
+            store.retain(publish_packet(topic: "x", payload: Bytes.empty, retain: true))
+            store.@index_file.close
+            store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", replicator, IndexTree.new)
+            replicator.replaced.size.should eq 1
+            replicator.replaced.clear
+            replicator.appends.clear
+          end
+
+          # Lower RLIMIT_FSIZE to 3 bytes so writing "b\n" after "a\n" writes "b" then fails with EFBIG
+          replicator.events.clear
+          rlimit = uninitialized LibC::Rlimit
+          raise RuntimeError.from_errno("getrlimit") unless LibC.getrlimit(rlimit_fsize, pointerof(rlimit)) == 0
+          original_limit = rlimit.rlim_cur
+          Signal::XFSZ.ignore
+          rlimit.rlim_cur = typeof(original_limit).new(3)
+          raise RuntimeError.from_errno("setrlimit") unless LibC.setrlimit(rlimit_fsize, pointerof(rlimit)) == 0
+          begin
+            expect_raises(IO::Error) do
+              store.retain(publish_packet(topic: "b", payload: "body".to_slice, retain: true))
+            end
+          ensure
+            rlimit.rlim_cur = original_limit
+            LibC.setrlimit(rlimit_fsize, pointerof(rlimit))
+            Signal::XFSZ.reset
+          end
+
+          File.read("tmp/retain_store/index").should eq "a\n"
+
+          store.retain(publish_packet(topic: "c", payload: "body".to_slice, retain: true))
+          store.close
+
+          File.read("tmp/retain_store/index").should eq "a\nc\n"
+          replicated = IO::Memory.new
+          replicated.write "a\n".to_slice if compacted
+          replicator.appends.each do |bytes, offset|
+            offset.should eq replicated.size
+            replicated.write bytes
+          end
+          replicated.to_s.should eq "a\nc\n"
+
+          # A follower that joined between the partial write ("a\nb") and its
+          # rollback has a stale baseline at offset 3; replace_file must reset it
+          follower_buf = IO::Memory.new
+          follower_buf.write("a\nb".to_slice)
+          baseline : Int64? = 3_i64
+          replicator.events.each do |kind, bytes, offset|
+            case kind
+            when :replace
+              follower_buf.clear
+              follower_buf.write(bytes)
+              baseline = nil
+            when :append
+              skip = if b = baseline
+                       if offset + bytes.size <= b
+                         bytes.size.to_i64
+                       elsif offset < b
+                         b - offset
+                       else
+                         baseline = nil
+                         0_i64
+                       end
+                     else
+                       0_i64
+                     end
+              follower_buf.write(bytes[skip..]) if skip < bytes.size
+            end
+          end
+          replicator.replaced.size.should eq 1
+          follower_buf.to_s.should eq "a\nc\n"
+
+          index = IndexTree.new
+          store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil, index)
+          index["a"]?.should be_a String
+          index["b"]?.should be_nil
+          index["c"]?.should be_a String
+        ensure
+          store.try &.close
+        end
+      end
+
+      it "removes the compacted index it couldn't write, as on a full disk" do
+        pending! "needs /dev/full" unless File.exists?("/dev/full")
+        store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil, IndexTree.new)
+        store.retain(publish_packet(topic: "a", payload: "body".to_slice, retain: true))
+        store.retain(publish_packet(topic: "b", payload: "body".to_slice, retain: true))
+        store.retain(publish_packet(topic: "a", payload: Bytes.empty, retain: true))
+        # Writing the compacted index fails with ENOSPC when it's flushed
+        File.symlink("/dev/full", "tmp/retain_store/index.tmp")
+        store.close
+        File.symlink?("tmp/retain_store/index.tmp").should be_false
+
+        index = IndexTree.new
+        store = LavinMQ::MQTT::RetainStore.new("tmp/retain_store", nil, index)
+        index["a"]?.should be_nil
+        index["b"]?.should be_a String
       ensure
         store.try &.close
       end
