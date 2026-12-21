@@ -26,7 +26,60 @@ private class ConfirmReceiver
   end
 end
 
+private class RecordingTarget
+  include LavinMQ::Persister::ConfirmTarget
+
+  getter confirmed = Channel(UInt64).new(8)
+
+  def enqueue_confirm_ack(msgid : UInt64) : Nil
+    @confirmed.send msgid
+  end
+end
+
+private class SegmentReplica < NoOpReplicator
+  getter events = Sync::Exclusive(Array(Symbol)).new([] of Symbol, :unchecked)
+
+  def initialize(@dir : String)
+  end
+
+  def delete_file(path : String)
+    @events.lock do |events|
+      events << :segment if path.ends_with?("/msgs.0000000001")
+      events << :acks if path.ends_with?("/acks.0000000001")
+    end
+  end
+
+  def request_fsync(paths : Enumerable(String)) : Nil
+    @events.lock do |events|
+      events << :sync if events.last? == :segment && paths.includes?(@dir)
+    end
+  end
+
+  def wait_for_followers : Nil
+    @events.lock { |events| events << :confirmed if events.last? == :sync }
+  end
+end
+
 describe LavinMQ::Persister do
+  it "confirms the highest id queued for a target in a batch" do
+    with_amqp_server do |s|
+      target = RecordingTarget.new
+      with_drain_held do |gate|
+        s.persister.enqueue_ack(target, 2u64).should be_true
+        s.persister.enqueue_ack(target, 1u64).should be_true
+        release_drain(gate)
+        target.confirmed.receive.should eq 2u64
+      end
+    end
+  end
+
+  it "keeps the highest id in a full confirm mailbox when a lower id is offered" do
+    mailbox = Channel(UInt64).new(1)
+    LavinMQ::Persister::ConfirmTarget.offer(mailbox, 11u64)
+    LavinMQ::Persister::ConfirmTarget.offer(mailbox, 10u64)
+    mailbox.receive.should eq 11u64
+  end
+
   it "neither confirms nor reports a sync as done once leadership is lost" do
     with_datadir do |data_dir|
       config = LavinMQ::Config.instance.dup
@@ -100,23 +153,6 @@ describe LavinMQ::Persister do
         last_sync(s).paths.count(s.vhosts["/"].data_dir).should eq 1
         ch.queue("declared0").publish_confirm "second"
         last_sync(s).paths.should_not contain s.vhosts["/"].data_dir
-      end
-    end
-  end
-
-  it "fsyncs the directory entries and .metadata of a new durable MQTT session with the next confirm" do
-    with_amqp_server do |s|
-      with_channel(s) do |ch|
-        q = ch.queue("confirmed")
-        q.publish_confirm "first" # syncs what earlier declares marked
-        session_name = "#{LavinMQ::MQTT::SESSION_PREFIX}client1"
-        s.vhosts["/"].declare_queue(session_name, true, false,
-          LavinMQ::AMQP::Table.new({"x-queue-type": "mqtt"}))
-        q.publish_confirm "second"
-        paths = last_sync(s).paths
-        paths.should contain s.vhosts["/"].data_dir
-        paths.should contain queue_dir(s, session_name)
-        paths.should contain File.join(queue_dir(s, session_name), ".metadata")
       end
     end
   end
@@ -689,6 +725,54 @@ describe LavinMQ::Persister, "segments the stores have emptied" do
       end
     ensure
       LavinMQ::Config.instance.sync = true
+    end
+  end
+
+  it "retires an MQTT segment without syncing unrelated files or skipping the next AMQP sync" do
+    with_datadir do |dir|
+      persister = LavinMQ::Persister.new(dir)
+      store = LavinMQ::MQTT::SessionMessageStore.new(dir, nil, persister: persister)
+      begin
+        store.push(LavinMQ::Message.new("mqtt", "a", "first"))
+        store.push(LavinMQ::Message.new("mqtt", "a", "x" * LavinMQ::Config.instance.segment_size))
+        store.delete(store.shift?.should_not(be_nil).segment_position)
+        wait_for { !File.exists?(File.join(dir, "acks.0000000001")) }
+        persister.last_sync.should_not(be_nil).paths.should contain dir
+        persister.syncs.any?(&.syncfs).should be_false
+
+        segment = MFile.new(File.join(dir, "source"), 4096)
+        persister.unlink_after_sync(segment, File.join(dir, "source.meta"), nil)
+        wait_for { !File.exists?(segment.path) }
+        persister.last_sync.should_not(be_nil).syncfs.should be_true
+      ensure
+        store.close
+        persister.close
+      end
+    end
+  end
+
+  it "keeps the QoS 2 ack until replicas have synced the segment deletion triggered by QoS 1" do
+    with_datadir do |dir|
+      replica = SegmentReplica.new(dir)
+      persister = LavinMQ::Persister.new(dir, replica)
+      store = LavinMQ::MQTT::SessionMessageStore.new(dir, replica, persister: persister)
+      begin
+        first = store.push(LavinMQ::Message.new("mqtt", "a", "first", AMQ::Protocol::Properties.new(delivery_mode: 2u8)))
+        second = store.push(LavinMQ::Message.new("mqtt", "a", "second", AMQ::Protocol::Properties.new(delivery_mode: 1u8)))
+        last = store.push(LavinMQ::Message.new("mqtt", "a", "x" * LavinMQ::Config.instance.segment_size))
+        first.segment.should eq second.segment
+        last.segment.should_not eq first.segment
+        2.times { store.shift?.should_not be_nil }
+        store.delete(first)
+        store.mark_delete_dirty(first)
+        persister.sync
+        store.delete(second)
+        persister.sync_marked
+        replica.events.lock(&.dup).should eq [:segment, :sync, :confirmed, :acks]
+      ensure
+        store.close
+        persister.close
+      end
     end
   end
 

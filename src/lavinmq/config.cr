@@ -138,6 +138,9 @@ module LavinMQ
       unless @clustering_etcd_lease_ttl.positive?
         raise Error.new("clustering etcd_lease_ttl must be positive (got #{@clustering_etcd_lease_ttl})")
       end
+      unless @max_awaiting_pubrel.positive?
+        raise Error.new("max_awaiting_pubrel must be positive (got #{@max_awaiting_pubrel})")
+      end
       unless 0 <= @memory_pressure_gc_max_pause <= 100
         raise Error.new("memory_pressure_gc_max_pause must be between 0 and 100 (got #{@memory_pressure_gc_max_pause})")
       end

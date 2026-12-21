@@ -6,12 +6,12 @@ def open_msg_fds(dir : String) : Int32
   {% if flag?(:linux) %}
     Dir.children("/proc/self/fd").count do |fd|
       target = File.readlink(File.join("/proc/self/fd", fd)) rescue nil
-      !target.nil? && target.starts_with?(path) && target.ends_with?(".msg")
+      !target.nil? && target.starts_with?(path) && target.ends_with?(LavinMQ::MQTT::RetainStore::MESSAGE_FILE_SUFFIX)
     end
   {% else %}
     output = `lsof -nP -p #{Process.pid}`
     output.lines.count do |line|
-      line.includes?(path) && line.ends_with?(".msg")
+      line.includes?(path) && line.ends_with?(LavinMQ::MQTT::RetainStore::MESSAGE_FILE_SUFFIX)
     end
   {% end %}
 end
@@ -36,6 +36,88 @@ module MqttSpecs
 
         entry = index["a"]?.should be_a String
         File.exists?(File.join(retain_dir, entry)).should be_true
+      ensure
+        store.try &.close
+      end
+
+      it "preserves the payload and QoS together when replacing a legacy message" do
+        dir = retain_dir
+        Dir.mkdir_p(dir)
+        File.write(File.join(dir, "index"), "a\n")
+        payload = Bytes[2, 0, 255, 10, 0]
+        File.write(File.join(dir, Digest::MD5.hexdigest("a") + ".msg"), payload)
+        store = LavinMQ::MQTT::RetainStore.new(dir, nil)
+        {nil, 2u8, 1u8, 0u8, 2u8}.each do |qos|
+          if qos
+            store.retain(publish_packet(topic: "a", payload: payload, retain: true, qos: qos))
+            store.close
+            store = LavinMQ::MQTT::RetainStore.new(dir, nil)
+          end
+          seen = [] of Tuple(Bytes, UInt8)
+          store.each("a") { |_, io, size, level| seen << {io.read_string(size).to_slice, level} }
+          seen.should eq [{payload, qos || 0u8}]
+        end
+        store.retain(publish_packet(topic: "a", payload: Bytes.empty, retain: true, qos: 2u8))
+        Dir.children(dir).should eq ["index"]
+      ensure
+        store.try &.close
+      end
+
+      it "recovers the committed replacement if cleanup was interrupted" do
+        dir = retain_dir
+        store = LavinMQ::MQTT::RetainStore.new(dir, nil)
+        store.retain(publish_packet(topic: "a", payload: "new".to_slice, retain: true, qos: 2u8))
+        store.close
+        prefix = File.join(dir, Digest::MD5.hexdigest("a"))
+        File.write(prefix + ".msg", "old")
+        File.write(prefix + ".msg2.tmp", "incomplete")
+        File.open(File.join(dir, "index"), "a", &.puts("a"))
+        store = LavinMQ::MQTT::RetainStore.new(dir, nil)
+        seen = [] of Tuple(String, UInt8)
+        store.each("a") { |_, io, size, qos| seen << {io.read_string(size), qos} }
+        seen.should eq [{"new", 2u8}]
+        File.exists?(prefix + ".msg").should be_false
+        File.exists?(prefix + ".msg2.tmp").should be_false
+      ensure
+        store.try &.close
+      end
+
+      it "allows a retry after the first QoS 2 index append fails" do
+        dir = retain_dir
+        index = IndexTree.new
+        store = LavinMQ::MQTT::RetainStore.new(dir, nil, index)
+        packet = publish_packet(topic: "a", payload: "value".to_slice, qos: 2u8, retain: true)
+        store.@index_file.close
+        expect_raises(IO::Error) { store.retain(packet) }
+        index.empty?.should be_true
+        pointerof(store.@index_file).value = File.new(File.join(dir, "index"), "a+")
+        store.retain(packet)
+        store.close
+        store = LavinMQ::MQTT::RetainStore.new(dir, nil)
+        seen = [] of Tuple(String, UInt8)
+        store.each("a") { |_, io, size, qos| seen << {io.read_string(size), qos} }
+        seen.should eq [{"value", 2u8}]
+      ensure
+        store.try &.close
+      end
+
+      it "can retry a failed retained QoS 2 clear without resurrecting the message" do
+        dir = retain_dir
+        index = IndexTree.new
+        store = LavinMQ::MQTT::RetainStore.new(dir, nil, index)
+        store.retain(publish_packet(topic: "a", payload: "old".to_slice, retain: true, qos: 2u8))
+        path = File.join(dir, index["a"]?.should be_a String)
+        File.rename(path, path + ".saved")
+        Dir.mkdir(path)
+        clear = publish_packet(topic: "a", payload: Bytes.empty, retain: true, qos: 2u8)
+        expect_raises(IO::Error) { store.retain(clear) }
+        Dir.delete(path)
+        File.rename(path + ".saved", path)
+        store.retain(clear)
+        store.@index_file.close
+        store = LavinMQ::MQTT::RetainStore.new(dir, nil)
+        store.each("a") { fail "cleared message returned after restart" }
+        File.exists?(path).should be_false
       ensure
         store.try &.close
       end

@@ -86,6 +86,29 @@ module MqttSpecs
       end
     end
 
+    it "keeps a denied QoS 2 publish dropped if permission changes before the retry" do
+      with_server do |server|
+        with_client_io(server) do |sub|
+          connect(sub, client_id: "sub")
+          subscribe(sub, topic_filters: mk_topic_filters({"a", 0}))
+          permissions = server.vhosts["/"].mqtt_permission_service
+          group = permissions.delete("default").should_not be_nil
+          with_client_io(server) do |pub|
+            connect(pub, client_id: "pub")
+            publish(pub, topic: "a", qos: 2u8, packet_id: 7u16)
+            disconnect(pub)
+          end
+          permissions.put(group)
+          with_client_io(server) do |pub|
+            connect(pub, client_id: "pub")
+            publish_qos2(pub, 7u16, topic: "a", dup: true)
+            publish_qos2(pub, 7u16, topic: "a", payload: "new".to_slice)
+          end
+          read_publish(sub).payload.should eq "new".to_slice
+        end
+      end
+    end
+
     it "acks a denied qos>0 publish but does not deliver it, keeping connection open" do
       with_server do |server|
         server.users.create("alice", "alice")

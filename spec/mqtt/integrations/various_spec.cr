@@ -15,7 +15,7 @@ module MqttSpecs
 
         with_client_io(server) do |io|
           connect(io, clean_session: false, client_id: "pub")
-          publish(io, topic: "a/b/c", qos: 0u8)
+          publish(io, topic: "a/b/c", qos: 1u8)
         end
 
         with_client_io(server) do |io|
@@ -35,6 +35,34 @@ module MqttSpecs
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
           server.vhosts["/"].delete_queue("mqtt.deleted")
           io.should be_closed
+        end
+      end
+    end
+
+    it "disconnects a client that attaches while its session is being deleted" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "deleted", clean_session: false)
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
+          disconnect(io)
+        end
+        session = server.vhosts["/"].session("mqtt.deleted")
+        wait_for { session.client.nil? }
+        lock = session.@msg_store_lock
+        lock.lock
+        locked = true
+        begin
+          with_client_io(server) do |io|
+            connect(io, client_id: "deleted", clean_session: false)
+            wait_for { lock.@mu.@word.get & Sync::MU::WAITING != 0 }
+            spawn { server.vhosts["/"].delete_queue("mqtt.deleted") }
+            wait_for { session.closed? }
+            lock.unlock
+            locked = false
+            io.should be_closed
+          end
+        ensure
+          lock.unlock if locked
         end
       end
     end

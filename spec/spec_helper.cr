@@ -210,6 +210,11 @@ def with_drain_held(&)
   end
 end
 
+# This releases one drain. The persister can finish it after step_drain returns.
+def step_drain(gate : ::Channel(Nil)) : Nil
+  gate.send(nil)
+end
+
 # A timed out example releases its gate when it ends, and must not release
 # the gate a later example holds
 def release_drain(gate : ::Channel(Nil)) : Nil
