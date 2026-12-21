@@ -59,6 +59,11 @@ module LavinMQ
       def ensure_deliver_loop
         return if @closed
         return if @deliver_loop_running.swap(true, :acquire_release)
+        spawn_deliver_loop
+      end
+
+      # Not inlined: the closure would allocate on every call, even on the early returns
+      private def spawn_deliver_loop : Nil
         fiber_name = "Consumer vhost=#{@queue.vhost.name} queue=#{@queue.name}"
         @queue.deliver_loop_wg.spawn(name: fiber_name) { deliver_loop }
       end
