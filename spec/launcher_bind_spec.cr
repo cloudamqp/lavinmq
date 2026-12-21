@@ -1,3 +1,4 @@
+require "log/spec"
 require "./spec_helper"
 require "../src/lavinmq/launcher"
 
@@ -107,6 +108,20 @@ private class EarlyReturnRunner < LavinMQ::Runner
 end
 
 describe LavinMQ::Launcher do
+  it "leaves process-wide memory pressure monitoring to the broker entry point" do
+    with_datadir do |data_dir|
+      previous = ENV["MEMORY_PRESSURE_WATCH"]?
+      # On /dev/null systemd.cr logs synchronously without starting a thread.
+      ENV["MEMORY_PRESSURE_WATCH"] = "/dev/null"
+      Log.capture("systemd.memory_pressure", :info) do |logs|
+        LavinMQ::Launcher.new(standalone_config(data_dir))
+        logs.empty
+      end
+    ensure
+      ENV["MEMORY_PRESSURE_WATCH"] = previous
+    end
+  end
+
   it "doesn't start serving once stopped" do
     with_datadir do |data_dir|
       config = standalone_config(data_dir)
