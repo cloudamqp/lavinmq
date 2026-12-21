@@ -17,6 +17,12 @@ describe LavinMQ::Auth::User do
     end
   end
 
+  it "prints its name, and inspects with its tags but without the password" do
+    u = LavinMQ::Auth::User.create("username", "password", "sha256", [LavinMQ::Tag::Monitoring])
+    u.to_s.should eq "username"
+    u.inspect.should eq %(#<LavinMQ::Auth::User: @name="username", @tags=[Monitoring]>)
+  end
+
   describe "Permission cache" do
     it "should have initial revision of 0" do
       cache = LavinMQ::Auth::PermissionCache.new
@@ -248,8 +254,7 @@ end
 describe LavinMQ::Auth::UserStore do
   describe "#delete" do
     it "should clear permissions cache when deleting a user" do
-      Dir.mkdir_p "/tmp/lavinmq-spec"
-      user_store = LavinMQ::Auth::UserStore.new("/tmp/lavinmq-spec", nil)
+      user_store = LavinMQ::Auth::UserStore.new(LavinMQ::Config.instance.data_dir, nil)
 
       # Create a user and add permissions
       user_store.create("testuser", "password")
@@ -269,13 +274,10 @@ describe LavinMQ::Auth::UserStore do
       # Verify the revision was incremented (cache was cleared)
       final_revision = user.@permission_revision.get
       final_revision.should eq(initial_revision + 1)
-    ensure
-      FileUtils.rm_rf "/tmp/lavinmq-spec"
     end
 
     it "should invalidate existing permission caches on delete" do
-      Dir.mkdir_p "/tmp/lavinmq-spec"
-      user_store = LavinMQ::Auth::UserStore.new("/tmp/lavinmq-spec", nil)
+      user_store = LavinMQ::Auth::UserStore.new(LavinMQ::Config.instance.data_dir, nil)
 
       # Create user with permissions
       user_store.create("testuser", "password")
@@ -295,13 +297,10 @@ describe LavinMQ::Auth::UserStore do
       # (if we could still access the deleted user)
       # The important thing is the user's revision was incremented
       user.@permission_revision.get.should eq(cache_revision_before + 1)
-    ensure
-      FileUtils.rm_rf "/tmp/lavinmq-spec"
     end
 
     it "should not clear cache when deleting non-existent user" do
-      Dir.mkdir_p "/tmp/lavinmq-spec"
-      user_store = LavinMQ::Auth::UserStore.new("/tmp/lavinmq-spec", nil)
+      user_store = LavinMQ::Auth::UserStore.new(LavinMQ::Config.instance.data_dir, nil)
 
       # Create a user
       user_store.create("testuser", "password")
@@ -314,8 +313,6 @@ describe LavinMQ::Auth::UserStore do
 
       # Original user's cache should not be affected
       user.@permission_revision.get.should eq(initial_revision)
-    ensure
-      FileUtils.rm_rf "/tmp/lavinmq-spec"
     end
   end
 end
@@ -374,9 +371,44 @@ describe LavinMQ::Server do
       s.vhosts.create("v1")
       s.users.add_permission("guest", "v1", /^$/, /^$/, /^$/)
       Fiber.yield
-      expect_raises(AMQP::Client::Channel::ClosedException, /403/) do
+      expect_raises(AMQP::Client::Channel::ClosedException, /configure permissions to queue 'q1'/) do
         with_channel(s, vhost: "v1") do |ch|
           ch.queue("q1")
+        end
+      end
+    end
+  end
+
+  it "allows declaring a queue with a DLX with read access only to that queue" do
+    with_amqp_server do |s|
+      s.vhosts.create("v1")
+      s.users.add_permission("guest", "v1", /.*/, /^q1$/, /.*/)
+      with_channel(s, vhost: "v1") do |ch|
+        ch.queue("q1", args: {"x-dead-letter-exchange": "amq.topic"})
+      end
+      s.vhosts["v1"].queue?("q1").should_not be_nil
+    end
+  end
+
+  it "prohibits declaring a queue with a DLX without read access to the queue" do
+    with_amqp_server do |s|
+      s.vhosts.create("v1")
+      s.users.add_permission("guest", "v1", /.*/, /^$/, /.*/)
+      expect_raises(AMQP::Client::Channel::ClosedException, /read permissions to queue 'q1'/) do
+        with_channel(s, vhost: "v1") do |ch|
+          ch.queue("q1", args: {"x-dead-letter-exchange": "amq.topic"})
+        end
+      end
+    end
+  end
+
+  it "prohibits declaring a queue with a DLX without write access to the DLX" do
+    with_amqp_server do |s|
+      s.vhosts.create("v1")
+      s.users.add_permission("guest", "v1", /.*/, /.*/, /^q1$/)
+      expect_raises(AMQP::Client::Channel::ClosedException, /write permissions to exchange 'amq.topic'/) do
+        with_channel(s, vhost: "v1") do |ch|
+          ch.queue("q1", args: {"x-dead-letter-exchange": "amq.topic"})
         end
       end
     end

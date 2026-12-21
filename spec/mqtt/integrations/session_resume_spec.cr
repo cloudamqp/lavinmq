@@ -1,4 +1,5 @@
 require "../spec_helper.cr"
+require "log/spec"
 
 # A connection replaced mid-delivery: its send swaps the session over to the
 # replacement, as a takeover does, then fails like the replaced socket.
@@ -23,6 +24,19 @@ private class ReplacedClient < LavinMQ::MQTT::Client
   end
 end
 
+class LavinMQ::MQTT::SessionMessageStore
+  class_property? fail_next_delete = false
+
+  # As a delete whose write to the ack file fails
+  def delete(sp) : Nil
+    if LavinMQ::MQTT::SessionMessageStore.fail_next_delete?
+      LavinMQ::MQTT::SessionMessageStore.fail_next_delete = false
+      raise Error.new(@wfile)
+    end
+    previous_def
+  end
+end
+
 module SessionResumeHelpers
   include MqttHelpers
 
@@ -34,6 +48,14 @@ module SessionResumeHelpers
       payloads.each { |payload| publish(io, topic: topic, payload: payload.to_slice, qos: qos) }
       disconnect(io)
     end
+  end
+
+  # Owed messages are requeued once a ping is answered, so a new message first means none were owed
+  def expect_nothing_owed(server, io, topic = "a/b")
+    ping(io)
+    read_packet(io).should be_a(MQTT::Protocol::PingResp)
+    publish_from(server, topic, ["new"])
+    String.new(read_publish(io).payload).should eq "new"
   end
 
   def read_publishes(io, count : Int) : Array(MQTT::Protocol::Publish)
@@ -166,7 +188,9 @@ module MqttSpecs
           resent = read_publish(io)
           resent.packet_id.should eq second.try &.packet_id
           String.new(resent.payload).should eq "1"
-          read_packet(io).should be_nil
+          # Anything else owed was requeued with it, so before a new message
+          publish_from(server, "a/b", ["new"])
+          String.new(read_publish(io).payload).should eq "new"
 
           disconnect(io)
         end
@@ -186,7 +210,7 @@ module MqttSpecs
 
         with_client_io(server) do |io|
           connect(io, client_id: "resumer")
-          read_packet(io).should be_nil
+          expect_nothing_owed(server, io)
           disconnect(io)
         end
       end
@@ -235,7 +259,7 @@ module MqttSpecs
         with_client_io(server) do |io|
           connect(io, client_id: "cleaner", clean_session: true)
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
-          read_packet(io).should be_nil
+          expect_nothing_owed(server, io)
           disconnect(io)
         end
       end
@@ -280,7 +304,236 @@ module MqttSpecs
 
         with_client_io(server) do |io|
           connect(io, client_id: "resumer")
-          read_packet(io).should be_nil
+          expect_nothing_owed(server, io)
+          disconnect(io)
+        end
+      end
+    end
+
+    it "delivers nothing from a session with a message that can't be read, until it's deleted" do
+      with_server do |server|
+        deliver_unacked(server, ["1"])
+
+        session = server.vhosts["/"].session("mqtt.resumer")
+        wait_for { session.client.nil? }
+        store = session.@msg_store
+        sp = store.@packet_ids.keys.first
+        # The body size of the owed message, which is the last thing before its body
+        File.open(store.@segments[sp.segment].path, "r+") do |f|
+          f.seek(sp.position + sp.bytesize - "1".bytesize - sizeof(UInt64))
+          f.write_bytes(UInt64::MAX)
+        end
+
+        # The client isn't disconnected, it would only reconnect to the same message
+        with_client_io(server) do |io|
+          connect(io, client_id: "resumer")
+          wait_for { session.@paused.value }
+          # A limit can't drop the message either
+          defs = {"max-length" => JSON::Any.new(1_i64)} of String => JSON::Any
+          server.vhosts["/"].add_policy("ml", "^mqtt\\.", "queues", defs, 10_i8, apply: false)
+          server.vhosts["/"].apply_policies
+          # Not stored, it would be lost with the rest when the session is deleted
+          count = session.message_count
+          publish_from(server, "a/b", ["2"])
+          expect_no_packet(io)
+          session.client.should_not be_nil
+          session.closed?.should be_false
+          session.message_count.should eq count
+          # Shown as paused, so it doesn't look like a running session that is stuck
+          session.state.should eq LavinMQ::QueueState::Failed
+          session.state_match?([LavinMQ::QueueState::Failed]).should be_true
+          session.state.should eq LavinMQ::QueueState::Failed
+          # Resuming is refused, the message still can't be read
+          expect_raises(LavinMQ::Error::PreconditionFailed, /can't be resumed/) { session.resume! }
+          session.state.should eq LavinMQ::QueueState::Failed
+          expect_no_packet(io)
+
+          expect_raises(LavinMQ::Error::PreconditionFailed, /can't be read/) { session.purge }
+          session.state.should eq LavinMQ::QueueState::Failed
+          disconnect(io)
+        end
+
+        # Deleted, the client starts over with a new session
+        session.delete
+        with_client_io(server) do |io|
+          connack = connect(io, client_id: "resumer")
+          connack.as(MQTT::Protocol::Connack).session_present?.should be_false
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
+          publish_from(server, "a/b", ["3"])
+          read_publish(io).payload.should eq "3".to_slice
+          disconnect(io)
+        end
+      end
+    end
+
+    it "stores a publish whose max-length drop is the first to reach a message that can't be read" do
+      with_server do |server|
+        deliver_unacked(server, ["1"])
+        session = server.vhosts["/"].session("mqtt.resumer")
+        wait_for { session.client.nil? }
+        store = session.@msg_store
+        sp = store.@packet_ids.keys.first
+        File.open(store.@segments[sp.segment].path, "r+") do |f|
+          f.seek(sp.position + sp.bytesize - "1".bytesize - sizeof(UInt64))
+          f.write_bytes(UInt64::MAX)
+        end
+        defs = {"max-length" => JSON::Any.new(1_i64)} of String => JSON::Any
+        server.vhosts["/"].add_policy("ml", "^mqtt\\.", "queues", defs, 10_i8, apply: false)
+        server.vhosts["/"].apply_policies
+
+        # The publisher gets its PUBACK, and isn't disconnected
+        publish_from(server, "a/b", ["2"])
+        session.closed?.should be_false
+        session.state.should eq LavinMQ::QueueState::Failed
+        session.message_count.should be > 0
+      end
+    end
+
+    it "pauses on a store error, without disconnecting the client, until it's resumed" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "resumer")
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
+          session = server.vhosts["/"].session("mqtt.resumer")
+          publish_from(server, "a/b", ["1"])
+          first = read_publish(io)
+          LavinMQ::MQTT::SessionMessageStore.fail_next_delete = true
+          puback(io, first.packet_id)
+          wait_for { session.state.paused? }
+          session.paused_reason.should eq "store_error"
+          session.closed?.should be_false
+          session.client.should_not be_nil
+
+          publish_from(server, "a/b", ["2"])
+          expect_no_packet(io)
+          session.message_count.should eq 1
+
+          session.resume!
+          session.state.should eq LavinMQ::QueueState::Running
+          second = read_publish(io)
+          second.payload.should eq "2".to_slice
+          puback(io, second.packet_id)
+          wait_for { session.message_count == 0 && session.unacked_count == 0 }
+          disconnect(io)
+        end
+      end
+    ensure
+      LavinMQ::MQTT::SessionMessageStore.fail_next_delete = false
+    end
+
+    it "pauses on an ack whose ack file can't be opened, without disconnecting the client" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "resumer")
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
+          session = server.vhosts["/"].session("mqtt.resumer")
+          publish_from(server, "a/b", ["1"])
+          first = read_publish(io)
+          # As when the broker is out of file descriptors
+          acks = File.join(session.@msg_store.@msg_dir, "acks.0000000001")
+          Dir.mkdir(acks)
+          puback(io, first.packet_id)
+          wait_for { session.state.paused? }
+          session.paused_reason.should eq "store_error"
+          session.client.should_not be_nil
+          Dir.delete(acks)
+          session.resume!
+          publish_from(server, "a/b", ["2"])
+          read_publish(io).payload.should eq "2".to_slice
+          disconnect(io)
+        end
+      end
+    end
+
+    it "logs one error, not one per ack, also while paused by an operator" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "resumer")
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
+          session = server.vhosts["/"].session("mqtt.resumer")
+          publish_from(server, "a/b", ["1", "2", "3"])
+          pubs = Array.new(3) { read_publish(io) }
+          session.pause!
+          Dir.mkdir(File.join(session.@msg_store.@msg_dir, "acks.0000000001"))
+          Log.capture("lmq.mqtt.session", :error) do |logs|
+            pubs.each { |pub| puback(io, pub.packet_id) }
+            wait_for { session.unacked_count == 0 }
+            session.state.paused?.should be_true
+            logs.next(:error, /Paused due to a temporary message store error/).empty
+          end
+          disconnect(io)
+        end
+      end
+    end
+
+    it "enforces max-length before it resumes, and logs and stays paused if that fails again" do
+      with_server do |server|
+        deliver_unacked(server, [] of String)
+        session = server.vhosts["/"].session("mqtt.resumer")
+        publish_from(server, "a/b", ["1", "2", "3", "4"])
+        LavinMQ::MQTT::SessionMessageStore.fail_next_delete = true
+        defs = {"max-length" => JSON::Any.new(1_i64)} of String => JSON::Any
+        server.vhosts["/"].add_policy("ml", "^mqtt\\.", "queues", defs, 10_i8, apply: false)
+        server.vhosts["/"].apply_policies
+        session.paused_reason.should eq "store_error"
+        session.message_count.should be > 1
+
+        # The limit fails again: still paused, nothing is delivered that it would drop
+        LavinMQ::MQTT::SessionMessageStore.fail_next_delete = true
+        Log.capture("lmq.mqtt.session", :error) do |logs|
+          session.resume!
+          logs.next(:error, /Paused due to a temporary message store error/).empty
+        end
+        session.paused_reason.should eq "store_error"
+        session.message_count.should be > 1
+
+        session.resume!
+        session.state.should eq LavinMQ::QueueState::Running
+        session.message_count.should eq 1
+      end
+    ensure
+      LavinMQ::MQTT::SessionMessageStore.fail_next_delete = false
+    end
+
+    it "applies max-length while paused by an operator" do
+      with_server do |server|
+        deliver_unacked(server, [] of String)
+        session = server.vhosts["/"].session("mqtt.resumer")
+        session.pause!
+        defs = {"max-length" => JSON::Any.new(1_i64)} of String => JSON::Any
+        server.vhosts["/"].add_policy("ml", "^mqtt\\.", "queues", defs, 10_i8, apply: false)
+        server.vhosts["/"].apply_policies
+        publish_from(server, "a/b", ["1", "2", "3"])
+        session.message_count.should eq 1
+      end
+    end
+
+    it "keeps a pause by an operator over a restart of the broker" do
+      with_server(clean_dir: false) do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "resumer")
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
+          session = server.vhosts["/"].session("mqtt.resumer")
+          session.pause!
+          session.state.should eq LavinMQ::QueueState::Paused
+          session.paused_reason.should eq "operator"
+          publish_from(server, "a/b", ["1"])
+          expect_no_packet(io)
+          session.message_count.should eq 1
+          disconnect(io)
+        end
+      end
+      with_server do |server|
+        session = server.vhosts["/"].session("mqtt.resumer")
+        session.state.should eq LavinMQ::QueueState::Paused
+        with_client_io(server) do |io|
+          connect(io, client_id: "resumer")
+          expect_no_packet(io)
+          session.resume!
+          session.state.should eq LavinMQ::QueueState::Running
+          session.paused_reason.should be_nil
+          File.exists?(session.@paused_file).should be_false
+          read_publish(io).payload.should eq "1".to_slice
           disconnect(io)
         end
       end
@@ -304,16 +557,16 @@ module MqttSpecs
       end
     end
 
-    it "does not resend under packet id 0 [MQTT-2.3.1-5]" do
+    it "does not resend under packet id 0 [MQTT-2.3.1-1]" do
       with_server do |server|
         deliver_unacked(server, ["1"])
 
         session = server.vhosts["/"].session("mqtt.resumer")
         wait_for { session.client.nil? }
 
-        # `next_id` hands out 0 once the sequence wraps, so a real session can put
-        # one in here. Reissued from memory, the client rejects the illegal id and
-        # gets it again on every reconnect.
+        # Planted, as `next_id` never hands out 0. Guards the zero check in
+        # `delivery_id`: reissued from memory, the client would reject the
+        # illegal id and get it again on every reconnect.
         sp = session.@msg_store.@packet_ids.keys.first
         session.@msg_store.@packet_ids[sp] = 0u16
 
@@ -413,7 +666,7 @@ module MqttSpecs
           publish_from(server, "a/b", ["0", "1", "2", "3"])
 
           sent = read_publishes(io, 3).map &.packet_id
-          read_packet(io).should be_nil
+          expect_no_packet(io)
           disconnect(io)
         end
 
@@ -424,7 +677,7 @@ module MqttSpecs
           resent.each &.dup?.should be_true
           resent.map(&.packet_id).should eq sent
           # The window is still full, so the fourth message stays in the store.
-          read_packet(io).should be_nil
+          expect_no_packet(io)
 
           # Acking one frees a slot, and the fourth is delivered with a fresh id.
           puback(io, resent.first.packet_id)

@@ -223,6 +223,45 @@ describe LavinMQ::AMQP::Stream do
         end
       end
     end
+    it "adds the x-stream-offset header to filtered messages" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          ch.prefetch 1
+          q = ch.queue("stream_filter_offset", args: LavinMQ::AMQP::Table.new({"x-queue-type": "stream"}))
+          q.publish("skipped")
+          hdrs = AMQP::Client::Arguments.new({"x-sentinel" => "yes"})
+          q.publish("matched", props: AMQP::Client::Properties.new(headers: hdrs))
+
+          msgs = Channel(AMQP::Client::DeliverMessage).new
+          q.subscribe(no_ack: false, args: AMQP::Client::Arguments.new({
+            "x-stream-offset": "first",
+            "x-stream-filter": {"x-sentinel" => "yes"},
+          })) do |msg|
+            msgs.send msg
+            msg.ack
+          end
+
+          msg = msgs.receive
+          msg.body_io.to_s.should eq "matched"
+          msg.properties.headers.try(&.["x-stream-offset"]).should eq 2
+        end
+      end
+    end
+
+    it "rejects consumers filtering on the broker-added x-stream-offset header" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("stream_filter_offset", args: LavinMQ::AMQP::Table.new({"x-queue-type": "stream"}))
+          q.publish("msg")
+          expect_raises(AMQP::Client::Channel::ClosedException, /PRECONDITION_FAILED.*x-stream-offset/) do
+            q.subscribe(no_ack: false, args: AMQP::Client::Arguments.new({
+              "x-stream-offset": "first",
+              "x-stream-filter": {"x-stream-offset" => "1"},
+            })) { }
+          end
+        end
+      end
+    end
   end
 end
 
@@ -241,5 +280,26 @@ module PublishHelper
     q.publish("msg with filter: foo,bar,xyz", props: AMQP::Client::Properties.new(headers: hdrs))
     q.publish("msg without filter")
     q
+  end
+end
+
+private def consumer_filter(args = NamedTuple.new)
+  LavinMQ::AMQP::ConsumerFilter.from_arguments(AMQ::Protocol::Table.new(args))
+end
+
+describe LavinMQ::AMQP::ConsumerFilter do
+  it "rejects invalid arguments" do
+    expect_raises(LavinMQ::Error::PreconditionFailed, /x-filter-match-type/) do
+      consumer_filter({"x-filter-match-type": "some"})
+    end
+    expect_raises(LavinMQ::Error::PreconditionFailed, /x-stream-match-unfiltered/) do
+      consumer_filter({"x-stream-match-unfiltered": "yes"})
+    end
+    expect_raises(LavinMQ::Error::PreconditionFailed, /x-stream-filter/) do
+      consumer_filter({"x-stream-filter": 1})
+    end
+    expect_raises(LavinMQ::Error::PreconditionFailed, /x-stream-offset/) do
+      consumer_filter({"x-stream-filter": AMQ::Protocol::Table.new({"x-stream-offset" => "1"})})
+    end
   end
 end

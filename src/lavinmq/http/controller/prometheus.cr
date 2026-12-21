@@ -327,6 +327,7 @@ module LavinMQ
           bad_request(context, "Prefix too long (max 20 characters)") if prefix.bytesize > 20
           families = context.request.query_params.fetch_all("family")
           vhosts = target_vhosts(context)
+          connections = nil # copied once, on first use, for all families
           report(context.response.output, prefix) do |writer|
             families.each do |family|
               case family
@@ -337,9 +338,11 @@ module LavinMQ
               when "queue_consumer_count"
                 detailed_queue_consumer_count(vhosts, writer)
               when "connection_coarse_metrics", "connection_metrics"
-                detailed_connection_coarse_metrics(vhosts, writer)
+                connections ||= connections_by_vhost(vhosts)
+                detailed_connection_coarse_metrics(connections, writer)
               when "channel_metrics"
-                detailed_channel_metrics(vhosts, writer)
+                connections ||= connections_by_vhost(vhosts)
+                detailed_channel_metrics(connections, writer)
               when "exchange_metrics"
                 detailed_exchange_metrics(vhosts, writer)
               when "vhost_message_stats"
@@ -415,6 +418,11 @@ module LavinMQ
       private def global_metrics(writer)
         deleted_stats = @server.vhosts.deleted_stats
         message_stats = @server.vhosts.map { |_, v| v.message_details[:message_stats] }
+        writer.write({name:  "global_messages_published_total",
+                      value: deleted_stats.publish +
+                             message_stats.sum { |ms| ms[:publish] },
+                      type: "counter",
+                      help: "Total number of messages published by clients"})
         writer.write({name:  "global_messages_delivered_total",
                       value: deleted_stats.deliver_get +
                              message_stats.sum { |ms| ms[:deliver_get] },
@@ -782,12 +790,18 @@ module LavinMQ
         end
       end
 
-      private def detailed_connection_coarse_metrics(vhosts, writer)
+      # A copy of each vhost's connections, as writing a metric can block on
+      # the response socket, which must not hold up connections opening or closing
+      private def connections_by_vhost(vhosts)
+        vhosts.map { |vhost| {vhost, vhost.connections} }
+      end
+
+      private def detailed_connection_coarse_metrics(connections, writer)
         # Group TYPE, HELP and values together for each metric
         writer.write_header("detailed_connection_incoming_bytes_total", "counter",
           "Total number of bytes received on a connection")
-        vhosts.each do |vhost|
-          vhost.each_connection do |conn|
+        connections.each do |_, conns|
+          conns.each do |conn|
             labels = {channel: conn.name}
             writer.write_value("detailed_connection_incoming_bytes_total", conn.recv_oct_count, labels)
           end
@@ -795,8 +809,8 @@ module LavinMQ
 
         writer.write_header("detailed_connection_outgoing_bytes_total", "counter",
           "Total number of bytes sent on a connection")
-        vhosts.each do |vhost|
-          vhost.each_connection do |conn|
+        connections.each do |_, conns|
+          conns.each do |conn|
             labels = {channel: conn.name}
             writer.write_value("detailed_connection_outgoing_bytes_total", conn.send_oct_count, labels)
           end
@@ -804,19 +818,19 @@ module LavinMQ
 
         writer.write_header("detailed_connection_channels", "counter",
           "Channels on a connection")
-        vhosts.each do |vhost|
-          vhost.each_connection do |conn|
+        connections.each do |_, conns|
+          conns.each do |conn|
             labels = {channel: conn.name}
             writer.write_value("detailed_connection_channels", conn.channel_count, labels)
           end
         end
       end
 
-      private def detailed_channel_metrics(vhosts, writer)
+      private def detailed_channel_metrics(connections, writer)
         # Group TYPE, HELP and values together for each metric
         writer.write_header("detailed_channel_consumers", "gauge", "Consumers on a channel")
-        vhosts.each do |vhost|
-          vhost.each_connection do |conn|
+        connections.each do |vhost, conns|
+          conns.each do |conn|
             conn.each_channel do |ch|
               labels = {channel: ch.name, vhost: vhost.name, connection: conn.name}
               writer.write_value("detailed_channel_consumers", ch.details_tuple[:consumer_count], labels)
@@ -826,8 +840,8 @@ module LavinMQ
 
         writer.write_header("detailed_messages_unacked", "gauge",
           "Delivered but not yet acknowledged messages")
-        vhosts.each do |vhost|
-          vhost.each_connection do |conn|
+        connections.each do |vhost, conns|
+          conns.each do |conn|
             conn.each_channel do |ch|
               labels = {channel: ch.name, vhost: vhost.name, connection: conn.name}
               writer.write_value("detailed_messages_unacked", ch.details_tuple[:messages_unacknowledged], labels)
@@ -837,8 +851,8 @@ module LavinMQ
 
         writer.write_header("detailed_channel_prefetch", "gauge",
           "Total limit of unacknowledged messages for all consumers on a channel")
-        vhosts.each do |vhost|
-          vhost.each_connection do |conn|
+        connections.each do |vhost, conns|
+          conns.each do |conn|
             conn.each_channel do |ch|
               labels = {channel: ch.name, vhost: vhost.name, connection: conn.name}
               writer.write_value("detailed_channel_prefetch", ch.details_tuple[:prefetch_count], labels)

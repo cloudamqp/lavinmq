@@ -904,17 +904,42 @@ describe LavinMQ::Config do
       end
     end
 
+    it "keeps startup-only settings that the config file changes or removes" do
+      config_file = File.tempfile("lavinmq-config", ".ini")
+      begin
+        File.write(config_file.path, "[amqp]\nport = 5673\n[clustering]\netcd_prefix = prod-a\n")
+        config = LavinMQ::Config.new
+        config.parse(["-c", config_file.path])
+        Log.capture("lmq", :warn) do |logs|
+          config.reload
+          logs.empty
+        end
+
+        File.write(config_file.path, "[amqp]\n[clustering]\netcd_prefix = prod-b\n")
+        Log.capture("lmq", :warn) do |logs|
+          config.reload
+          logs.check(:warn, "A restart is required to change 'port' in section [amqp]")
+          logs.check(:warn, "A restart is required to change 'etcd_prefix' in section [clustering]")
+        end
+        config.amqp_port.should eq 5673
+        config.clustering_etcd_prefix.should eq "prod-a"
+      ensure
+        File.delete?(config_file.path)
+        Log.setup(:fatal)
+      end
+    end
+
     it "keeps command line values over the config file" do
       config_file = File.tempfile("lavinmq-config", ".ini")
       begin
-        File.write(config_file.path, "[amqp]\nbind = 127.0.0.2\n")
+        File.write(config_file.path, "[main]\ndefault_consumer_prefetch = 10\n")
         config = LavinMQ::Config.new
-        config.parse(["-c", config_file.path, "--amqp-bind=127.0.0.3"])
-        config.amqp_bind.should eq "127.0.0.3"
+        config.parse(["-c", config_file.path, "--default-consumer-prefetch=20"])
+        config.default_consumer_prefetch.should eq 20
 
-        File.write(config_file.path, "[amqp]\nbind = 127.0.0.4\n")
+        File.write(config_file.path, "[main]\ndefault_consumer_prefetch = 30\n")
         config.reload
-        config.amqp_bind.should eq "127.0.0.3"
+        config.default_consumer_prefetch.should eq 20
       ensure
         File.delete?(config_file.path)
         Log.setup(:fatal)
@@ -924,17 +949,17 @@ describe LavinMQ::Config do
     it "keeps environment values over the config file" do
       config_file = File.tempfile("lavinmq-config", ".ini")
       begin
-        ENV["LAVINMQ_AMQP_BIND"] = "127.0.0.3"
-        File.write(config_file.path, "[amqp]\nbind = 127.0.0.2\n")
+        ENV["LAVINMQ_DEFAULT_CONSUMER_PREFETCH"] = "20"
+        File.write(config_file.path, "[main]\ndefault_consumer_prefetch = 10\n")
         config = LavinMQ::Config.new
         config.parse(["-c", config_file.path])
-        config.amqp_bind.should eq "127.0.0.3"
+        config.default_consumer_prefetch.should eq 20
 
-        File.write(config_file.path, "[amqp]\nbind = 127.0.0.4\n")
+        File.write(config_file.path, "[main]\ndefault_consumer_prefetch = 30\n")
         config.reload
-        config.amqp_bind.should eq "127.0.0.3"
+        config.default_consumer_prefetch.should eq 20
       ensure
-        ENV.delete("LAVINMQ_AMQP_BIND")
+        ENV.delete("LAVINMQ_DEFAULT_CONSUMER_PREFETCH")
         File.delete?(config_file.path)
         Log.setup(:fatal)
       end
@@ -1099,6 +1124,98 @@ describe LavinMQ::Config do
         end
       end
     {% end %}
+  end
+
+  # A typo like `yse` used to read as false, so the setting looked enabled
+  # in the config while it was off.
+  describe "invalid boolean values" do
+    it "raises in [main]" do
+      config_file = File.tempfile do |file|
+        file.print <<-CONFIG
+          [main]
+          tls_prefer_server_ciphers = yse
+          CONFIG
+      end
+      config = LavinMQ::Config.new(IO::Memory.new)
+      expect_raises(LavinMQ::Config::Error, "Invalid boolean value 'yse' for 'tls_prefer_server_ciphers' in section [main]. Accepted values are 1/true/yes/on/y and 0/false/no/off/n") do
+        config.parse(["-c", config_file.path])
+      end
+    ensure
+      File.delete?(config_file.path) if config_file
+    end
+
+    it "raises in [sni:]" do
+      config_file = File.tempfile do |file|
+        file.print <<-CONFIG
+          [sni:foobar.localhost]
+          tls_cert = spec/resources/foobar_localhost_certificate.pem
+          tls_key = spec/resources/foobar_localhost_key.pem
+          mqtt_tls_verify_peer = oui
+          CONFIG
+      end
+      config = LavinMQ::Config.new(IO::Memory.new)
+      expect_raises(LavinMQ::Config::Error, "Invalid boolean value 'oui' for 'mqtt_tls_verify_peer' in section [sni:foobar.localhost]") do
+        config.parse(["-c", config_file.path])
+      end
+    ensure
+      File.delete?(config_file.path) if config_file
+    end
+
+    it "raises in environment variables" do
+      config_file = File.tempfile(&.print(""))
+      ENV["LAVINMQ_SYNC"] = "ture"
+      config = LavinMQ::Config.new(IO::Memory.new)
+      expect_raises(LavinMQ::Config::Error, "Invalid boolean value 'ture' for 'LAVINMQ_SYNC'") do
+        config.parse(["-c", config_file.path])
+      end
+    ensure
+      ENV.delete("LAVINMQ_SYNC")
+      File.delete?(config_file.path) if config_file
+    end
+
+    it "raises on the command line" do
+      config_file = File.tempfile(&.print(""))
+      config = LavinMQ::Config.new(IO::Memory.new)
+      expect_raises(LavinMQ::Config::Error, "Invalid boolean value 'nope' for '--default-user-only-loopback'") do
+        config.parse(["-c", config_file.path, "--default-user-only-loopback=nope"])
+      end
+    ensure
+      File.delete?(config_file.path) if config_file
+    end
+
+    it "raises on reload and keeps the running config" do
+      config_file = File.tempfile do |file|
+        file.print <<-CONFIG
+          [main]
+          tcp_nodelay = false
+          CONFIG
+      end
+      config = LavinMQ::Config.new(IO::Memory.new)
+      config.parse(["-c", config_file.path])
+      File.write(config_file.path, "[main]\ntcp_nodelay = garbage\n")
+      expect_raises(LavinMQ::Config::Error, "Invalid boolean value 'garbage' for 'tcp_nodelay' in section [main]") do
+        config.reload
+      end
+      config.tcp_nodelay?.should be_false
+    ensure
+      File.delete?(config_file.path) if config_file
+    end
+
+    it "accepts the documented spellings in any case" do
+      config_file = File.tempfile do |file|
+        file.print <<-CONFIG
+          [main]
+          data_dir_lock = Off
+          tls_prefer_server_ciphers = YES
+          CONFIG
+      end
+      config = LavinMQ::Config.new(IO::Memory.new)
+      config.parse(["-c", config_file.path])
+      config.data_dir_lock?.should be_false
+      config.tls_prefer_server_ciphers?.should be_true
+    ensure
+      File.delete?(config_file.path) if config_file
+    end
   end
 end
 

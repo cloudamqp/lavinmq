@@ -25,6 +25,8 @@ Each consumer can specify where to start reading from using the `x-stream-offset
 | (integer) | Start from a specific offset number |
 | (negative integer) | Start `N` messages before the end of the stream (e.g. `-100` reads the last 100 messages). Clamped to the oldest available message when fewer than `N` are stored. `0` retains its meaning of "start from the beginning". |
 
+The management UI and the HTTP API (`POST /api/queues/{vhost}/{name}/stream`, `offset` field) accept the same values; integers can be given as JSON numbers or strings, and timestamps as ISO 8601 strings (e.g. `2026-11-17T15:04:38Z`).
+
 Delivered messages include an `x-stream-offset` header with the current offset position.
 
 When no `x-stream-offset` is specified, the consumer resumes from its last tracked offset (or starts from the beginning if no offset has been stored). If the consumer tag is not auto-generated (does not start with `amq.ctag-`), future acks also persist new offset positions.
@@ -38,6 +40,10 @@ Automatic offset tracking persists the consumer's offset position on the server.
 
 On reconnect, the consumer resumes from where it left off without needing to specify the offset manually.
 
+An ack stores the offset of the last message delivered to the consumer, not the offset of the acked message. For example, a consumer with a prefetch of 10 receives offsets 1 to 10, acks offset 1 and reconnects. It resumes at offset 11, and offsets 2 to 10 are not delivered again.
+
+Use a prefetch of 1 with automatic offset tracking, and ack each message after it is processed. A channel that does not set a prefetch uses `default_consumer_prefetch`, which is 65535 by default. For a higher prefetch, turn off automatic offset tracking, track the offsets in the client and give the next offset in `x-stream-offset` when the consumer starts.
+
 ## Stream Filtering
 
 Consumers can filter messages based on headers, avoiding unnecessary delivery of unwanted messages.
@@ -48,7 +54,7 @@ Publish messages with the `x-stream-filter-value` header set to a string value, 
 
 ### Key-Value Filtering
 
-Filter on arbitrary message header key-value pairs. Set `x-stream-filter` to a table of key-value pairs. Only messages whose headers contain all (or any, depending on match type) of the specified pairs are delivered.
+Filter on arbitrary message header key-value pairs. Set `x-stream-filter` to a table of key-value pairs. Only messages whose headers contain all (or any, depending on match type) of the specified pairs are delivered. The broker adds the `x-stream-offset` header at delivery, after filtering, so it can't be used as a filter key: a consumer that filters on it is rejected with `PRECONDITION_FAILED`.
 
 ### GIS Filtering
 

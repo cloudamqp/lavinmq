@@ -23,8 +23,19 @@ function refreshLegend (handle) {
   updateLegend(handle, handle.uplot ? handle.uplot.legend.idx : null)
 }
 
+const COLLECTING_INTERVALS = 3
+
+function refreshCollecting (handle) {
+  if (!handle.collectingEl) return
+  handle.collectingEl.hidden = Poller.isPaused() || handle.samples >= 2 ||
+    Date.now() - handle.renderedAt >= COLLECTING_INTERVALS * statsInterval()
+}
+
 Poller.events.addEventListener('change', () => {
-  for (const h of handles) refreshLegend(h)
+  for (const h of handles) {
+    refreshLegend(h)
+    refreshCollecting(h)
+  }
 })
 
 // On an uncached load the legends can be measured before Inter has loaded.
@@ -237,7 +248,20 @@ function xAxisValues (u, vals) {
 
 function initChart (handle) {
   const { el, config, seriesKeys, data } = handle
-  const width = el.clientWidth || 400
+  // The plot gets its own element so the legend can sit beside it (see
+  // .chart-legend-right) and the plot is sized from its own width.
+  const plotEl = document.createElement('div')
+  plotEl.classList.add('graph-plot')
+  el.append(plotEl)
+  handle.plotEl = plotEl
+  // The legend goes in before the plot is measured, so a legend beside the
+  // plot has already taken its width.
+  buildLegend(handle)
+  for (let i = 1; i <= seriesKeys.length; i++) {
+    addLegendItem(handle, i, seriesColor(i))
+  }
+  el.append(handle.legendEl)
+  const width = plotEl.clientWidth || 400
   const height = chartHeight(width)
 
   const series = [{}]
@@ -297,22 +321,20 @@ function initChart (handle) {
     }
   }
 
-  buildLegend(handle)
-  for (let i = 1; i <= seriesKeys.length; i++) {
-    addLegendItem(handle, i, seriesColor(i))
-  }
-
-  handle.uplot = new UPlot(opts, data, el)
-  el.append(handle.legendEl)
-  // uPlot's first legend update ran before the legend was in the page,
-  // too early to measure the value column.
+  handle.uplot = new UPlot(opts, data, plotEl)
+  handle.collectingEl = document.createElement('div')
+  handle.collectingEl.className = 'chart-collecting'
+  handle.collectingEl.textContent = 'Collecting data'
+  handle.uplot.over.append(handle.collectingEl)
+  // uPlot's first legend update ran before the plot existed, too early to
+  // measure the value column.
   updateLegend(handle, null)
   alignLegend(handle)
   initChartObservers(handle)
 }
 
 function initChartObservers (handle) {
-  const el = handle.el
+  const el = handle.plotEl
   let lastWidth = el.clientWidth
   const ro = new ResizeObserver(() => {
     const newWidth = el.clientWidth
@@ -342,6 +364,7 @@ function render (id, unit, fill = false) {
     scaleMax: 0,
     shrinkCount: 0,
     poll: 0,
+    renderedAt: Date.now(),
     config: { unit, fill }
   }
   handles.add(handle)
@@ -359,7 +382,8 @@ function rebuildFromLogs (handle, specs) {
   const now = Date.now() / 1000
   const byKey = new Map(specs.map(spec => [spec.key, spec]))
   const logs = handle.seriesKeys.map(key => (byKey.get(key) || {}).log || [])
-  const maxLen = Math.max(1, ...logs.map(log => log.length))
+  handle.samples = Math.max(0, ...logs.map(log => log.length))
+  const maxLen = Math.max(1, handle.samples)
 
   const timestamps = []
   for (let i = 0; i < maxLen; i++) {
@@ -400,6 +424,7 @@ function update (handle, data) {
     }
   }
   handle.uplot.setData(handle.data)
+  refreshCollecting(handle)
   refreshLegend(handle)
 }
 

@@ -1,5 +1,6 @@
 require "openssl"
 require "socket"
+require "sync/exclusive"
 require "./channel"
 require "../client"
 require "../error"
@@ -18,7 +19,6 @@ module LavinMQ
   module AMQP
     class Client < LavinMQ::Client
       include Stats
-      include SortableJSON
       getter vhost, log, name
       getter user
       getter max_frame_size : UInt32
@@ -31,14 +31,13 @@ module LavinMQ
       @connected_at = RoughTime.unix_ms
       @channels = Hash(UInt16, Client::Channel).new
       @actual_channel_max : UInt16
-      @exclusive_queues = Array(Queue).new
+      @exclusive_queues = Sync::Exclusive(Set(Queue)).new(Set(Queue).new, :unchecked)
       @heartbeat_interval_ms : Int64?
       @running = true
       @last_recv_frame = RoughTime.instant
       @last_sent_frame = RoughTime.instant
       rate_stats({"send_oct", "recv_oct"})
-      DEFAULT_EX = "amq.default"
-      Log        = LavinMQ::Log.for "amqp.client"
+      Log = LavinMQ::Log.for "amqp.client"
 
       # Channel accessors
 
@@ -172,6 +171,7 @@ module LavinMQ
             case frame
             when AMQP::Frame::Connection::Close
               @log.debug { "Client disconnected: #{frame.reply_text}" } unless frame.reply_text.empty?
+              close_channels
               send AMQP::Frame::Connection::CloseOk.new
               @running = false
               next
@@ -261,7 +261,7 @@ module LavinMQ
 
       private def send_heartbeat
         now = RoughTime.instant
-        if @last_recv_frame + (@heartbeat_timeout + 5).seconds < now
+        if @last_recv_frame + @heartbeat_timeout.seconds + Config.instance.heartbeat_timeout_grace < now
           @log.info { "Heartbeat timeout (#{@heartbeat_timeout}), last seen frame #{(now - @last_recv_frame).total_seconds} s ago, sent frame #{(now - @last_sent_frame).total_seconds} s ago" }
           false
         else
@@ -461,6 +461,15 @@ module LavinMQ
         channel
       end
 
+      private def close_channels : Nil
+        i = 0u32
+        @channels.values.each do |ch|
+          close_channel(ch)
+          Fiber.yield if (i &+= 1) % 512 == 0
+        end
+        @channels.clear
+      end
+
       # Stays registered until Channel::CloseOk, so in-flight frames are discarded.
       protected def close_channel(channel : Client::Channel?) : Nil
         return unless channel
@@ -553,16 +562,11 @@ module LavinMQ
 
       private def cleanup
         @running = false
-        i = 0u32
-        @channels.values.each do |ch|
-          close_channel(ch)
-          Fiber.yield if (i &+= 1) % 512 == 0
-        end
-        @channels.clear
+        close_channels
         # Iterate a snapshot because Queue#close deletes exclusive queues,
         # which calls back into #exclusive_queue_deleted.
-        @exclusive_queues.dup.each(&.close)
-        @exclusive_queues.clear
+        @exclusive_queues.lock(&.to_a).each(&.close)
+        @exclusive_queues.lock &.clear
         case user = @user
         when Auth::OAuthUser
           user.cleanup
@@ -685,13 +689,17 @@ module LavinMQ
         send_channel_close(frame, ChannelReplyCode::RESOURCE_LOCKED, text)
       end
 
+      def send_not_allowed(frame, text)
+        send_connection_close(frame, ConnectionReplyCode::NOT_ALLOWED, text)
+      end
+
       def send_precondition_failed(frame, text)
         @log.warn { "Precondition failed channel=#{frame.channel} reason=\"#{text}\"" }
         send_channel_close(frame, ChannelReplyCode::PRECONDITION_FAILED, text)
       end
 
       def send_not_implemented(frame, text = nil)
-        @log.error { "#{frame.inspect}, not implemented reason=\"#{text}\"" }
+        @log.error { "Not implemented frame=#{frame.class} channel=#{frame.channel} reason=\"#{text}\"" }
         send_channel_close(frame, ChannelReplyCode::NOT_IMPLEMENTED, text)
       end
 
@@ -748,7 +756,7 @@ module LavinMQ
           return
         end
         begin
-          @vhost.apply(frame)
+          @vhost.declare_exchange(frame)
         rescue e : LavinMQ::Error::ExchangeTypeError
           send_precondition_failed(frame, e.message)
         end
@@ -780,7 +788,7 @@ module LavinMQ
         elsif frame.if_unused && @vhost.exchange(frame.exchange_name).in_use?
           send_precondition_failed(frame, "Exchange '#{frame.exchange_name}' in use")
         else
-          @vhost.apply(frame)
+          @vhost.delete_exchange(frame)
           send AMQP::Frame::Exchange::DeleteOk.new(frame.channel) unless frame.no_wait
         end
       end
@@ -809,19 +817,19 @@ module LavinMQ
           send_access_refused(frame, "User '#{@user.name}' doesn't have permissions to delete queue '#{q.name}'")
         else
           size = q.message_count
-          @vhost.apply(frame)
-          @exclusive_queues.delete(q) if q.exclusive?
+          @vhost.delete_queue(frame)
+          exclusive_queue_deleted(q) if q.exclusive?
           send AMQP::Frame::Queue::DeleteOk.new(frame.channel, size) unless frame.no_wait
         end
       end
 
       def queue_exclusive_to_other_client?(q)
-        q.exclusive? && !@exclusive_queues.includes?(q)
+        q.exclusive? && !@exclusive_queues.lock(&.includes?(q))
       end
 
       # Called by Queue#delete on the queue's exclusive owner
       def exclusive_queue_deleted(q : Queue) : Nil
-        @exclusive_queues.delete(q)
+        @exclusive_queues.lock &.delete(q)
       end
 
       private def declare_queue(frame)
@@ -877,29 +885,38 @@ module LavinMQ
       @last_queue_name : String?
 
       private def declare_new_queue(frame)
-        unless @vhost.flow?
-          send_precondition_failed(frame, "Server low on disk space, can not create queue")
-          return
-        end
         if frame.queue_name.empty?
           frame.queue_name = AMQP::Queue.generate_name
         end
-        dlx = frame.arguments["x-dead-letter-exchange"]?.try &.as?(String)
-        dlx_ok = dlx.nil? || (@user.can_write?(@vhost.name, dlx) && @user.can_read?(@vhost.name, name))
-        unless dlx_ok && @user.can_config?(@vhost.name, frame.queue_name)
-          send_access_refused(frame, "User '#{@user.name}' doesn't have permissions to queue '#{frame.queue_name}'")
-          return
-        end
-        @vhost.apply(frame)
+        return unless queue_declare_allowed?(frame)
+        @vhost.declare_queue(frame)
         @last_queue_name = frame.queue_name
         if frame.exclusive
           q = @vhost.queue(frame.queue_name)
-          @exclusive_queues << q
+          @exclusive_queues.lock &.add(q)
           q.exclusive_owner = self
         end
         unless frame.no_wait
           send AMQP::Frame::Queue::DeclareOk.new(frame.channel, frame.queue_name, 0_u32, 0_u32)
         end
+      end
+
+      private def queue_declare_allowed?(frame) : Bool
+        queue = frame.queue_name
+        # Dead lettering reads from the queue and publishes to the DLX
+        dlx = frame.arguments["x-dead-letter-exchange"]?.try &.as?(String)
+        if !@vhost.flow?
+          send_precondition_failed(frame, "Server low on disk space, can not create queue")
+        elsif !@user.can_config?(@vhost.name, queue)
+          send_access_refused(frame, "User '#{@user.name}' doesn't have configure permissions to queue '#{queue}'")
+        elsif dlx && !@user.can_read?(@vhost.name, queue)
+          send_access_refused(frame, "User '#{@user.name}' doesn't have read permissions to queue '#{queue}'")
+        elsif dlx && !@user.can_write?(@vhost.name, dlx)
+          send_access_refused(frame, "User '#{@user.name}' doesn't have write permissions to exchange '#{dlx}'")
+        else
+          return true
+        end
+        false
       end
 
       private def bind_queue(frame)
@@ -921,7 +938,7 @@ module LavinMQ
         elsif queue_exclusive_to_other_client?(q)
           send_resource_locked(frame, "Exclusive queue")
         else
-          @vhost.apply(frame)
+          @vhost.bind_queue(frame)
           send AMQP::Frame::Queue::BindOk.new(frame.channel) unless frame.no_wait
         end
       end
@@ -962,7 +979,7 @@ module LavinMQ
         elsif queue_exclusive_to_other_client?(q)
           send_resource_locked(frame, "Exclusive queue")
         else
-          @vhost.apply(frame)
+          @vhost.unbind_queue(frame)
           send AMQP::Frame::Queue::UnbindOk.new(frame.channel)
         end
       end
@@ -989,10 +1006,10 @@ module LavinMQ
           send_access_refused(frame, "User '#{@user.name}' doesn't have read permissions to exchange '#{frame.source}'")
         elsif !@user.can_write?(@vhost.name, frame.destination)
           send_access_refused(frame, "User '#{@user.name}' doesn't have write permissions to exchange '#{frame.destination}'")
-        elsif frame.source.empty? || frame.destination.empty?
+        elsif source.default_exchange? || destination.default_exchange?
           send_access_refused(frame, "Not allowed to bind to the default exchange")
         else
-          @vhost.apply(frame)
+          @vhost.bind_exchange(frame)
           send AMQP::Frame::Exchange::BindOk.new(frame.channel) unless frame.no_wait
         end
       end
@@ -1010,10 +1027,10 @@ module LavinMQ
           send_access_refused(frame, "User '#{@user.name}' doesn't have read permissions to exchange '#{frame.source}'")
         elsif !@user.can_write?(@vhost.name, frame.destination)
           send_access_refused(frame, "User '#{@user.name}' doesn't have write permissions to exchange '#{frame.destination}'")
-        elsif frame.source.empty? || frame.destination.empty? || frame.source == DEFAULT_EX || frame.destination == DEFAULT_EX
+        elsif source.default_exchange? || destination.default_exchange?
           send_access_refused(frame, "Not allowed to unbind from the default exchange")
         else
-          @vhost.apply(frame)
+          @vhost.unbind_exchange(frame)
           send AMQP::Frame::Exchange::UnbindOk.new(frame.channel) unless frame.no_wait
         end
       end

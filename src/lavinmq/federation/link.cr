@@ -19,6 +19,8 @@ module LavinMQ
         @upstream_channel : ::AMQP::Client::Channel?
         @metadata : ::Log::Metadata
         @state_changed = Channel(State?).new
+        @state_lock = Mutex.new
+        @run_loop_done : Channel(Nil)?
 
         def initialize(@upstream : Upstream)
           @metadata = ::Log::Metadata.new(nil, {vhost: @upstream.vhost.name, upstream: @upstream.name})
@@ -52,15 +54,26 @@ module LavinMQ
 
         def run
           @log.info { "Starting" }
+          @run_loop_done = Channel(Nil).new
           spawn(run_loop, name: "Federation link #{@upstream.vhost.name}/#{name}")
           Fiber.yield
         end
 
+        def wait_stopped : Nil
+          @run_loop_done.try &.receive?
+        end
+
         private def state(state)
           @log.debug { "state change from=#{@state} to=#{state}" }
+          changed = @state_lock.synchronize do
+            next false if @state == state
+            next false if @state.terminated?
+            next false if stop_link? && !stop_link?(state)
+            @state = state
+            true
+          end
+          return unless changed
           @last_changed = RoughTime.unix_ms
-          return if @state == state
-          @state = state
           loop { @state_changed.try_send?(state) || break }
         end
 
@@ -68,7 +81,6 @@ module LavinMQ
         # Use on broker shutdown — the upstream queue/exchange must survive a
         # restart so buffered messages aren't lost.
         def stop
-          return if @state.terminated?
           state(State::Terminating)
           @upstream_connection.try &.close
         end
@@ -103,6 +115,7 @@ module LavinMQ
         ensure
           state(State::Terminated)
           @state_changed.close
+          @run_loop_done.try &.close
           @log.info { "Terminated" }
         end
 
@@ -339,15 +352,15 @@ module LavinMQ
           setup_connection do |upstream_connection|
             upstream_channel, q = setup_queue(upstream_connection)
             @upstream_channel = upstream_channel
-            # A stop during setup must not be undone by going Running
-            return if stop_link?
             upstream_channel.prefetch(count: @upstream.prefetch)
             no_ack = @upstream.ack_mode.no_ack?
             state(State::Running)
+            return if stop_link?
             loop do
               @log.debug { "Waiting for consumers" }
               select
               when @consumer_available.receive?
+                return if stop_link?
                 consume_upstream_and_federate(q, no_ack)
               when @state_changed.receive?
                 return if @state_changed.closed?
@@ -489,11 +502,10 @@ module LavinMQ
           @upstream.vhost.upstreams.await_pending_deletes(@upstream.uri, @upstream_q)
           setup_connection do |upstream_connection|
             upstream_channel, upstream_q = setup(upstream_connection)
-            # A stop during setup must not be undone by going Running
-            return if stop_link?
             upstream_channel.prefetch(count: @upstream.prefetch)
             no_ack = @upstream.ack_mode.no_ack?
             state(State::Running)
+            return if stop_link?
             upstream_q.subscribe(no_ack: no_ack, tag: @upstream.consumer_tag, block: true) do |msg|
               if should_forward?(msg.properties.headers)
                 federate_to_downstream_exchange(msg)

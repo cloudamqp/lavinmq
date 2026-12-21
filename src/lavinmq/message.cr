@@ -25,6 +25,21 @@ module LavinMQ
                    @bodysize : UInt64, @body : Bytes)
     end
 
+    def to_s(io : IO) : Nil
+      io << "exchange=" << @exchange_name << " routing_key=" << @routing_key << " bodysize=" << @bodysize
+    end
+
+    # Leaves out the body
+    def inspect(io : IO) : Nil
+      io << self.class << "(@timestamp=" << @timestamp << ", @exchange_name="
+      @exchange_name.inspect(io)
+      io << ", @routing_key="
+      @routing_key.inspect(io)
+      io << ", @properties="
+      @properties.inspect(io)
+      io << ", @bodysize=" << @bodysize << ")"
+    end
+
     def bytesize
       sizeof(Int64) + 1 + @exchange_name.bytesize + 1 + @routing_key.bytesize +
         @properties.bytesize + sizeof(UInt64) + @bodysize
@@ -120,6 +135,21 @@ module LavinMQ
       copy = new(timestamp, exchange_name, routing_key, properties, msg.bodysize, IO::Memory.new(msg.body))
       copy.moved = true
       copy
+    end
+
+    def to_s(io : IO) : Nil
+      io << "exchange=" << @exchange_name << " routing_key=" << @routing_key << " bodysize=" << @bodysize
+    end
+
+    # Leaves out the body
+    def inspect(io : IO) : Nil
+      io << self.class << "(@timestamp=" << @timestamp << ", @exchange_name="
+      @exchange_name.inspect(io)
+      io << ", @routing_key="
+      @routing_key.inspect(io)
+      io << ", @properties="
+      @properties.inspect(io)
+      io << ", @bodysize=" << @bodysize << ")"
     end
 
     def bytesize

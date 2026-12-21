@@ -2,6 +2,52 @@ require "./spec_helper"
 require "./../src/lavinmq/amqp/queue"
 
 describe LavinMQ::Client::Channel::Consumer do
+  it "rejects a consumer tag already in use on the same channel" do
+    with_amqp_server do |s|
+      with_channel(s) do |ch|
+        first = ch.queue("first")
+        second = ch.queue("second")
+        first.subscribe("tag") { }
+        expect_raises(AMQP::Client::Connection::ClosedException, /NOT_ALLOWED.*530/) do
+          second.subscribe("tag") { }
+        end
+      end
+    end
+  end
+
+  it "allows the same consumer tag on two channels of one connection" do
+    with_amqp_server do |s|
+      with_channel(s) do |ch|
+        q = ch.queue("shared-tag")
+        q.subscribe("tag") { }
+        ch.@connection.channel do |other|
+          delivered = Channel(String).new(1)
+          other.basic_consume(q.name, "tag") { |msg| delivered.send(msg.body_io.to_s) }
+          ch.basic_cancel("tag")
+          q.publish("other channel")
+          delivered.receive.should eq "other channel"
+        end
+      end
+    end
+  end
+
+  it "keeps a replacement consumer when a stale cancellation uses its tag" do
+    with_amqp_server do |s|
+      with_channel(s) do |ch|
+        q = ch.queue("reuse-tag")
+        q.subscribe("tag") { }
+        queue = s.vhosts["/"].queue(q.name)
+        old = queue.consumers.first
+        ch.basic_cancel("tag")
+        delivered = Channel(String).new(1)
+        q.subscribe("tag") { |msg| delivered.send(msg.body_io.to_s) }
+        old.cancel
+        q.publish("replacement")
+        delivered.receive.should eq "replacement"
+      end
+    end
+  end
+
   describe "without x-priority" do
     it "should round-robin" do
       with_amqp_server do |s|
@@ -58,9 +104,61 @@ describe LavinMQ::Client::Channel::Consumer do
         end
       end
     end
+
+    it "should not stall other consumers when one consumer's client stops reading" do
+      LavinMQ::Config.instance.tcp_send_timeout = 30
+      LavinMQ::Config.instance.tcp_send_buffer_size = 4096
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("stalled-reader")
+          queue = s.vhosts["/"].queue(q.name)
+          # A no-ack consumer that never reads, with small buffers so they fill fast
+          with_raw_amqp_connection(s) do |io, stream|
+            io.recv_buffer_size = 4096
+            io.write_bytes AMQ::Protocol::Frame::Channel::Open.new(1_u16), IO::ByteFormat::NetworkEndian
+            io.flush
+            stream.next_frame.as(AMQ::Protocol::Frame::Channel::OpenOk)
+            io.write_bytes AMQ::Protocol::Frame::Basic::Consume.new(1_u16, 0_u16, q.name, "", false, true, false, false,
+              AMQ::Protocol::Table.new), IO::ByteFormat::NetworkEndian
+            io.flush
+            stream.next_frame.as(AMQ::Protocol::Frame::Basic::ConsumeOk)
+            with_channel(s) do |ch2|
+              ch2.prefetch 10
+              ch2.basic_consume(q.name, no_ack: false, &.ack)
+              body = Bytes.new(8 * 1024)
+              # One message at a time, so the queue is empty whenever the
+              # stuck consumer flushes, and its flush blocks once its socket
+              # is full. The other consumer must still get every message.
+              200.times do
+                q.publish_confirm body
+                wait_for(3.seconds) { queue.message_count.zero? }
+              end
+            end
+          end
+        end
+      end
+    end
   end
 
   describe "with x-priority" do
+    it "tracks nonzero priorities until the last such consumer is removed" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("priority-count")
+          queue = s.vhosts["/"].queue(q.name)
+          q.subscribe("normal") { }
+          q.subscribe("low", args: AMQP::Client::Arguments.new({"x-priority": -1})) { }
+          q.subscribe("high", args: AMQP::Client::Arguments.new({"x-priority": 1})) { }
+          ch.basic_cancel("high")
+          wait_for { queue.consumers_size == 2 }
+          queue.has_priority_consumers?.should be_true
+          ch.basic_cancel("low")
+          wait_for { queue.consumers_size == 1 }
+          queue.has_priority_consumers?.should be_false
+        end
+      end
+    end
+
     it "should respect priority" do
       with_amqp_server do |s|
         with_channel(s) do |ch|
@@ -357,7 +455,8 @@ describe LavinMQ::Client::Channel::Consumer do
           msgs.receive.should eq "first"
 
           # Wait for deliver_loop to idle out
-          sleep 300.milliseconds
+          consumer = s.vhosts["/"].queue("idle-respawn").consumers.first.as(LavinMQ::AMQP::Consumer)
+          wait_for { !consumer.@deliver_loop_running.get(:acquire) }
 
           q.publish "after-idle"
           select

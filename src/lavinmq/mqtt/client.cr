@@ -32,7 +32,6 @@ module LavinMQ
 
     class Client < LavinMQ::Client
       include Stats
-      include SortableJSON
       include Persister::ConfirmTarget
 
       # A QoS 1 publish waiting for its PUBACK, which is sent once the
@@ -163,6 +162,15 @@ module LavinMQ
         @log.trace { "Received packet:  #{packet.inspect}" }
         @recv_oct_count.add(packet.bytesize, :relaxed)
         vhost.add_recv_bytes(packet.bytesize.to_u64)
+
+        # Packet id 0 is illegal [MQTT-2.3.1-1]. Handled like a packet that
+        # can't be decoded, as there is nothing valid to acknowledge.
+        case packet
+        when Protocol::Publish, Protocol::Subscribe, Protocol::Unsubscribe
+          if packet.packet_id == 0
+            raise Protocol::Error::PacketDecode.new("#{packet.class.name} with packet id 0")
+          end
+        end
 
         case packet
         when Protocol::Publish     then recieve_publish(packet)

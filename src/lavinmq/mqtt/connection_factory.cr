@@ -96,6 +96,10 @@ module LavinMQ
       end
 
       private def validate_client_id!(client_id : String, username : String) : Nil
+        if client_id.bytesize > MAX_CLIENT_ID_BYTESIZE
+          raise Protocol::Error::IdentifierRejected.new(
+            "client_id rejected: it is #{client_id.bytesize} bytes, max #{MAX_CLIENT_ID_BYTESIZE}")
+        end
         case @config.mqtt_client_id_validation
         in .none?
           return
