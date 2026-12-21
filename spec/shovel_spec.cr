@@ -355,8 +355,8 @@ describe LavinMQ::Shovel do
           wg = WaitGroup.new(1)
           spawn { source.each { |m| source.ack(m.delivery_tag); wg.done } }
           wg.wait
-          sleep 1.millisecond
-          s.vhosts["/"].queue("source").unacked_count.should eq 0
+          # The ack timeout loop sends the ack, and the broker settles it, after #ack returns
+          should_eventually(eq 0) { s.vhosts["/"].queue("source").unacked_count }
           source.stop
         end
       end
