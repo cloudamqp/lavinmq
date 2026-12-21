@@ -307,12 +307,12 @@ module LavinMQ
           return false
         end
         true
-      rescue ex : IO::Error | OpenSSL::SSL::Error
-        @log.debug { "Lost connection, while sending (#{ex.inspect})" } unless closed?
-        close_socket
-        false
       rescue ex : IO::TimeoutError
         @log.info { "Timeout while sending (#{ex.inspect})" }
+        close_socket
+        false
+      rescue ex : IO::Error | OpenSSL::SSL::Error
+        @log.debug { "Lost connection, while sending (#{ex.inspect})" } unless closed?
         close_socket
         false
       rescue ex
@@ -381,6 +381,10 @@ module LavinMQ
           @last_sent_frame = RoughTime.instant if flush || websocket
         end
         true
+      rescue ex : IO::TimeoutError
+        @log.info { "Timeout while sending (#{ex.inspect})" }
+        close_socket
+        false
       rescue ex : IO::Error | OpenSSL::SSL::Error
         @log.debug { "Lost connection, while sending message (#{ex.inspect})" } unless closed?
         close_socket
@@ -388,10 +392,6 @@ module LavinMQ
         false
       rescue ex : AMQ::Protocol::Error::FrameEncode
         @log.warn { "Error encoding frame (#{ex.inspect})" }
-        close_socket
-        false
-      rescue ex : IO::TimeoutError
-        @log.info { "Timeout while sending (#{ex.inspect})" }
         close_socket
         false
       rescue ex
@@ -1101,11 +1101,19 @@ module LavinMQ
         with_channel frame, &.basic_get(frame)
       end
 
+      # A consumer flushes before it waits, so a client that stops reading can
+      # time out here rather than in #deliver
       def flush
         @write_lock.synchronize do
           @socket.flush
         end
         @last_sent_frame = RoughTime.instant
+      rescue ex : IO::TimeoutError
+        @log.info { "Timeout while sending (#{ex.inspect})" }
+        close_socket
+      rescue ex : IO::Error | OpenSSL::SSL::Error
+        @log.debug { "Lost connection, while flushing (#{ex.inspect})" } unless closed?
+        close_socket
       end
     end
   end

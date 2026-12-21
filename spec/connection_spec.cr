@@ -504,6 +504,45 @@ describe LavinMQ::Server do
       end
     end
 
+    it "disconnects a consumer that stops reading while the queue is empty" do
+      LavinMQ::Config.instance.tcp_send_timeout = 1
+      # Small socket buffers, so they fill after a few messages
+      LavinMQ::Config.instance.tcp_send_buffer_size = 4096
+      with_amqp_server do |s|
+        with_raw_amqp_connection(s) do |io, stream|
+          io.recv_buffer_size = 4096
+          io.write_bytes AMQ::Protocol::Frame::Channel::Open.new(1_u16), IO::ByteFormat::NetworkEndian
+          io.flush
+          stream.next_frame.as(AMQ::Protocol::Frame::Channel::OpenOk)
+          with_channel(s) do |ch|
+            q = ch.queue("tcp_send_timeout_flush")
+            io.write_bytes AMQ::Protocol::Frame::Basic::Consume.new(1_u16, 0_u16, q.name, "", false, true, false, false,
+              AMQ::Protocol::Table.new), IO::ByteFormat::NetworkEndian
+            io.flush
+            stream.next_frame.as(AMQ::Protocol::Frame::Basic::ConsumeOk)
+            client = s.connections.find! do |c|
+              c.as(LavinMQ::AMQP::Client).connection_info.remote_address.port == io.local_address.port
+            end.as(LavinMQ::AMQP::Client)
+            queue = s.vhosts["/"].queue(q.name)
+            # One message at a time, each smaller than the server's write
+            # buffer: #deliver only buffers it, and the flush before the
+            # consumer waits on the empty queue writes it to the socket. Once
+            # the socket is full, that flush is what times out.
+            body = Bytes.new(4096)
+            100.times do
+              q.publish body
+              wait_for(5.seconds) { client.closed? || queue.message_count.zero? }
+              break if client.closed?
+            end
+            client.closed?.should be_true
+            # Torn down, not only the socket closed
+            wait_for { queue.consumer_count.zero? }
+            wait_for { s.connections.none? &.same?(client) }
+          end
+        end
+      end
+    end
+
     it "doesn't resend buffered data when disconnecting a consumer that doesn't read" do
       LavinMQ::Config.instance.tcp_send_timeout = 1
       with_amqp_server do |s|
