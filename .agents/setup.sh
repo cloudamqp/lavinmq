@@ -1,6 +1,5 @@
 #!/bin/sh -eu
 
-# Install Crystal (matching Dockerfile) and system dependencies
 CRYSTAL_VER=$(sed -n 's|^FROM 84codes/crystal:\([0-9.]*\).*|\1|p' Dockerfile)
 
 . /etc/os-release
