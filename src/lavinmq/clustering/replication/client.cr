@@ -742,6 +742,7 @@ module LavinMQ
       private def send_ack_loop(acks, socket)
         socket.tcp_nodelay = true
         fsync_paths = Set(String).new
+        syncer = FileSync::Syncer.new
         while item = acks.receive?
           threshold = FileSync.syncfs_threshold(@config, @write_through)
           ack_bytes, syncfs = take_ack_batch(item, acks, fsync_paths, threshold)
@@ -751,7 +752,7 @@ module LavinMQ
             @created_dirs.clear
             sync_to_disk
           elsif !fsync_paths.empty?
-            fsync_to_disk(fsync_paths)
+            fsync_to_disk(syncer, fsync_paths)
           end
           fsync_paths.clear
           socket.write_bytes ack_bytes, IO::ByteFormat::LittleEndian if ack_bytes > 0
@@ -802,10 +803,10 @@ module LavinMQ
         FileSystem.syncfs(@data_dir_fd)
       end
 
-      private def fsync_to_disk(paths : Set(String)) : Nil
+      private def fsync_to_disk(syncer : FileSync::Syncer, paths : Set(String)) : Nil
         return unless @config.sync?
         # Out of descriptors, the open data dir fd syncs instead
-        FileSync.sync(paths) { sync_data_dir }
+        syncer.sync(paths) { sync_data_dir }
       rescue ex
         Log.fatal(exception: ex) { "Failed to fsync: #{ex.message}" }
         exit 1

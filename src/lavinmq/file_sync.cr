@@ -48,61 +48,88 @@ module LavinMQ
     # Bounds the descriptors a large sync holds open
     SYNC_CHUNK = 64
 
-    # Syncs *paths*, skipping missing ones. Out of file descriptors it yields
-    # for the caller to sync the whole filesystem instead and returns true.
-    def self.sync(paths : Enumerable(String), &) : Bool
-      return false if paths.empty?
-      files = Array(File).new
-      begin
-        paths.each do |path|
-          begin
-            files << File.open(path)
-          rescue File::NotFoundError
+    # Syncs many files through raw descriptors, reusing its buffers between
+    # calls. Not thread safe: each caller owns one.
+    class Syncer
+      @fds = Array(Int32).new(SYNC_CHUNK)
+      @dirs = Array(Bool).new(SYNC_CHUNK)
+      @paths = Array(String).new(SYNC_CHUNK)
+
+      # Syncs *paths*, skipping missing ones. Out of file descriptors it
+      # yields for the caller to sync the whole filesystem instead and
+      # returns true.
+      def sync(paths : Enumerable(String), &) : Bool
+        return false if paths.empty?
+        begin
+          paths.each do |path|
+            fd = LibC.open(path.check_no_null_byte, LibC::O_RDONLY | LibC::O_CLOEXEC)
+            if fd < 0
+              errno = Errno.value
+              next if errno.enoent?
+              if errno.emfile? || errno.enfile?
+                Log.warn { "Out of file descriptors, syncing the whole data dir instead: #{errno.message}" }
+                close_all
+                yield
+                return true
+              end
+              raise IO::Error.from_os_error("open", errno, target: path)
+            end
+            @fds << fd
+            @paths << path
+            @dirs << directory?(fd, path)
+            sync_chunk if @fds.size >= SYNC_CHUNK
           end
-          sync_chunk(files) if files.size >= SYNC_CHUNK
+          sync_chunk
+        ensure
+          close_all
         end
-        sync_chunk(files)
+        false
+      end
+
+      private def directory?(fd : Int32, path : String) : Bool
+        raise IO::Error.from_errno("fstat", target: path) unless LibC.fstat(fd, out st) == 0
+        st.st_mode & LibC::S_IFMT == LibC::S_IFDIR
+      end
+
+      private def sync_chunk : Nil
+        return if @fds.empty?
+        # In Fiber.syscall like FileSystem.syncfs, so other fibers of the
+        # default context keep running while the syncs block
+        failed, errno, op = Fiber.syscall { sync_fds }
+        raise IO::Error.from_os_error(op, errno, target: @paths[failed]) if failed
       ensure
-        files.each { |f| f.close rescue nil }
+        close_all
       end
-      false
-    rescue ex : IO::Error | RuntimeError
-      raise ex unless FileSystem.out_of_file_descriptors?(ex)
-      Log.warn { "Out of file descriptors, syncing the whole data dir instead: #{ex.message}" }
-      yield
-      true
-    end
 
-    private def self.sync_chunk(files : Array(File)) : Nil
-      return if files.empty?
-      dirs = files.map(&.info.directory?)
-      # In Fiber.syscall like FileSystem.syncfs, so other fibers of the
-      # default context keep running while the syncs block
-      failed, errno, op = Fiber.syscall { sync_fds(files, dirs) }
-      raise IO::Error.from_os_error(op, errno, target: failed) if failed
-    ensure
-      files.each { |f| f.close rescue nil }
-      files.clear
-    end
-
-    # Raw syscalls only, as it runs in Fiber.syscall. Returns the file that
-    # failed, if any.
-    private def self.sync_fds(files : Array(File), dirs : Array(Bool)) : {File?, Errno, String}
-      {% if flag?(:linux) %}
-        files.each do |f|
-          next if LibC.sync_file_range(f.fd, 0, 0, LibC::SYNC_FILE_RANGE_WRITE) == 0
-          # Only write errors count: if it's unsupported or blocked, the sync
-          # below still works
-          errno = Errno.value
-          return {f, errno, "sync_file_range"} if errno.eio? || errno.enospc? || errno.edquot?
+      # Raw syscalls only, as it runs in Fiber.syscall. Returns the index of
+      # the descriptor that failed, if any.
+      private def sync_fds : {Int32?, Errno, String}
+        {% if flag?(:linux) %}
+          # A single file has no writeback to overlap with
+          if @fds.size > 1
+            @fds.each_with_index do |fd, i|
+              next if LibC.sync_file_range(fd, 0, 0, LibC::SYNC_FILE_RANGE_WRITE) == 0
+              # Only write errors count: if it's unsupported or blocked, the
+              # sync below still works
+              errno = Errno.value
+              return {i, errno, "sync_file_range"} if errno.eio? || errno.enospc? || errno.edquot?
+            end
+          end
+        {% end %}
+        @fds.each_with_index do |fd, i|
+          # A directory's entries are metadata
+          ret = @dirs[i] ? LibC.fsync(fd) : LibC.fdatasync(fd)
+          return {i, Errno.value, @dirs[i] ? "fsync" : "fdatasync"} unless ret == 0
         end
-      {% end %}
-      files.each_with_index do |f, i|
-        # A directory's entries are metadata
-        ret = dirs[i] ? LibC.fsync(f.fd) : LibC.fdatasync(f.fd)
-        return {f, Errno.value, dirs[i] ? "fsync" : "fdatasync"} unless ret == 0
+        {nil, Errno::NONE, ""}
       end
-      {nil, Errno::NONE, ""}
+
+      private def close_all : Nil
+        @fds.each { |fd| LibC.close(fd) }
+        @fds.clear
+        @dirs.clear
+        @paths.clear
+      end
     end
   end
 end

@@ -865,7 +865,7 @@ describe LavinMQ::FileSync do
         begin
           # A pipe can't be fsynced
           expect_raises(IO::Error) do
-            LavinMQ::FileSync.sync([fifo, file, dir]) { fail "fell back to syncfs" }
+            LavinMQ::FileSync::Syncer.new.sync([fifo, file, dir]) { fail "fell back to syncfs" }
           end
         ensure
           LibC.close(held)
@@ -892,7 +892,7 @@ describe LavinMQ::FileSync do
         rlimit.rlim_cur = typeof(original).new(open_fds + chunk * 2)
         LibC.setrlimit(LibC::RLIMIT_NOFILE, pointerof(rlimit)).should eq 0
         begin
-          LavinMQ::FileSync.sync(files) { fail "ran out of file descriptors" }.should be_false
+          LavinMQ::FileSync::Syncer.new.sync(files) { fail "ran out of file descriptors" }.should be_false
         ensure
           rlimit.rlim_cur = original
           LibC.setrlimit(LibC::RLIMIT_NOFILE, pointerof(rlimit))
@@ -906,7 +906,7 @@ describe LavinMQ::FileSync do
       file = File.join(dir, "file")
       File.write(file, "x")
       paths = {file, File.join(dir, "gone"), File.join(dir, "gone/dir"), dir}
-      LavinMQ::FileSync.sync(paths) { fail "fell back to syncfs" }.should be_false
+      LavinMQ::FileSync::Syncer.new.sync(paths) { fail "fell back to syncfs" }.should be_false
     end
   end
 end

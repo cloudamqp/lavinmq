@@ -114,6 +114,8 @@ module LavinMQ
 
     # Whether the data dir's disk reports write through, read once
     @write_through = false
+    # Only #drain uses it, on the persister's own thread
+    @syncer = FileSync::Syncer.new
 
     def initialize(@data_dir : String, @replicator : Clustering::Replication::Replicator? = nil)
       @write_through = FileSync.write_through?(data_dir)
@@ -373,9 +375,7 @@ module LavinMQ
       begin
         if Config.instance.sync?
           if paths
-            # Own thread, so it may block. Out of descriptors, the data dir fd
-            # syncs instead.
-            syncfs = FileSync.sync(paths) { syncfs_data_dir }
+            syncfs = sync_paths(batch, dirs, paths)
           else
             syncfs_data_dir
           end
@@ -436,6 +436,16 @@ module LavinMQ
         unlinked(File.dirname(unlink.segment.path))
       end
       batch.unlink_waiters.each &.close
+    end
+
+    # Own thread, so it may block. Out of descriptors, the data dir fd syncs
+    # instead. Off write-through disks the open mappings msync, which needs no
+    # descriptor; their writeback only overlaps through #sync_file_range.
+    private def sync_paths(batch, dirs, paths) : Bool
+      return @syncer.sync(paths) { syncfs_data_dir } if @write_through
+      batch.files.each &.fsync
+      @syncer.sync(batch.paths) { syncfs_data_dir } ||
+        @syncer.sync(dirs) { syncfs_data_dir }
     end
 
     private def syncfs_data_dir : Nil
