@@ -691,8 +691,9 @@ describe LavinMQ::Federation::Upstream do
         us_queue.consumers_empty.when_true.should be_receiving nil
         ds_queue.consumers_empty.when_true.should be_receiving nil
 
-        ds_queue.empty.should be_true
-        ds_queue.message_count.should eq 0
+        # msg1 is still upstream, or waits downstream if the link forwarded it
+        # while the consumer was busy with msg0
+        (us_queue.message_count + ds_queue.message_count).should eq 1
 
         # resume consuming on downstream, federation should start again
         with_channel(s, vhost: ds_vhost.name) do |downstream_ch|
