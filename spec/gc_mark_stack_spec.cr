@@ -397,6 +397,16 @@ describe "GC" do
       GCSpec::LargeFinalized.count.should eq before
     end
 
+    it "doesn't count memory returned to the OS as free in GC.stats" do
+      GCSpec.large_garbage
+      GCSpec.collect # returned by the second collection that finds it free
+      stats = GC.stats
+      stats.unmapped_bytes.should be >= 32_u64 << 20
+      # prof_stats counts it, as libgc does
+      GC.prof_stats.free_bytes.should be >= stats.free_bytes + (32_u64 << 20)
+      GC.prof_stats.heap_size.should be >= stats.heap_size + (32_u64 << 20)
+    end
+
     it "has no stale pointers in a large object that grew in place" do
       junk = Array.new(50) { Pointer(Void*).malloc(1536) } # four blocks each
       junk.each { |ptr| 1536.times { |i| ptr[i] = Pointer(Void).new(0xDEADBEEF_u64) } }
@@ -505,6 +515,11 @@ module GCSpec
     address = LargeFinalized.new.as(Void*)
     GC.free(address)
     GC.malloc(8192) == address
+  end
+
+  @[NoInline]
+  def self.large_garbage : Nil
+    Array.new(64) { Bytes.new(1 << 20, 1_u8) }
   end
 
   # Not inlined, so that the objects aren't referenced from the caller's stack frame

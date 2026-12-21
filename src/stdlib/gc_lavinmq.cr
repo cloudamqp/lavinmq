@@ -1982,12 +1982,15 @@ module LavinGC
     unlock
   end
 
+  # As with libgc, the heap and free sizes here are without the memory that
+  # was returned to the OS, and those of `prof_stats` are with it
   def self.stats : GC::Stats
     lock
+    unmapped = Math.min(@@clean_blocks, @@free_blocks)
     stats = GC::Stats.new(
-      heap_size: @@frontier << BLOCK_SHIFT,
-      free_bytes: @@free_blocks << BLOCK_SHIFT,
-      unmapped_bytes: @@clean_blocks << BLOCK_SHIFT,
+      heap_size: (@@frontier &- unmapped) << BLOCK_SHIFT,
+      free_bytes: (@@free_blocks &- unmapped) << BLOCK_SHIFT,
+      unmapped_bytes: unmapped << BLOCK_SHIFT,
       bytes_since_gc: @@since_gc.get(:relaxed),
       total_bytes: @@total)
     unlock
