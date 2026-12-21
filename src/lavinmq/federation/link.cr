@@ -237,6 +237,8 @@ module LavinMQ
                 when state = @state_changed.receive?
                   return if stop_link?(state)
                   return if @state_changed.closed? # closed == stop
+                  # The link has reconnected, signal again so it subscribes
+                  notify_consumer_available if state.try &.running?
                 end
               end
               @log.info { "Lost consumers, cancel upstream subscriber" }
@@ -311,7 +313,7 @@ module LavinMQ
               # A stream isn't waited on below: it keeps what its consumers
               # have read, so it doesn't get empty when they catch up
               @log.info { "Federate failed, no downstream consumer available" }
-              queue.unsubscribe(@upstream.consumer_tag)
+              queue.unsubscribe(@upstream.consumer_tag, no_wait: false)
               msg.reject(requeue: true)
             else
               # The downstream consumers can't take the message now, e.g. they're
@@ -331,7 +333,7 @@ module LavinMQ
                 # x-max-length-bytes with x-overflow reject-publish, so waiting
                 # for it to drain wouldn't help
                 @log.info { "Federate failed, refused by the downstream queue" }
-                queue.unsubscribe(@upstream.consumer_tag)
+                queue.unsubscribe(@upstream.consumer_tag, no_wait: false)
                 msg.reject(requeue: true)
               end
             end
