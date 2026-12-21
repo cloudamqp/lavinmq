@@ -67,7 +67,7 @@ end
 private def lease_spec_config(data_dir : String, port : Int32, ttl = 10) : LavinMQ::Config
   config = LavinMQ::Config.new
   config.data_dir = data_dir
-  config.clustering_etcd_endpoints = "localhost:12379"
+  config.clustering_etcd_endpoints = SpecEtcd.endpoint
   config.clustering_advertised_uri = "tcp://localhost:#{port}"
   config.clustering_etcd_lease_ttl = ttl
   config.amqp_bind = config.http_bind = config.mqtt_bind = "127.0.0.1"
@@ -85,7 +85,7 @@ private def with_leader_and_candidate(name : String, candidate_ttl = 10, &)
       leader = ExitRecordingRunner.new(lease_spec_config(leader_dir, 5686))
       candidate = ExitRecordingRunner.new(lease_spec_config(candidate_dir, 5687, ttl: candidate_ttl))
       begin
-        etcd = LavinMQ::Etcd.new("localhost:12379")
+        etcd = LavinMQ::Etcd.new(SpecEtcd.endpoint)
         leader.bind
         spawn(name: "#{name} leader") { leader.run(leader.service) }
         wait_for { etcd.get("lavinmq/leader/#{leader.id.to_s(16)}") }
@@ -113,43 +113,42 @@ private def with_clustered_launcher_config(data_dir : String, &)
   config = LavinMQ::Config.new
   config.data_dir = data_dir
   config.clustering = true
-  config.clustering_etcd_endpoints = "localhost:12379"
+  config.clustering_etcd_endpoints = SpecEtcd.endpoint
   config.clustering_advertised_uri = "tcp://localhost:5681"
   config.clustering_port = 0
   config.amqp_port = -1
   config.mqtt_port = -1
   config.http_port = -1
   config.metrics_http_port = 0
-  control_unix_path = LavinMQ::Config.instance.control_unix_path
-  LavinMQ::Config.instance.control_unix_path = File.join(data_dir, "control.sock")
+  config.control_unix_path = File.join(data_dir, "control.sock")
   yield config
-ensure
-  LavinMQ::Config.instance.control_unix_path = control_unix_path if control_unix_path
 end
 
 describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
   add_etcd_around_each
 
   it "will failover", tags: "slow" do
+    port1 = unused_port
+    port2 = unused_port
     config1 = LavinMQ::Config.new
-    config1.data_dir = "/tmp/failover1"
-    config1.clustering_etcd_endpoints = "localhost:12379"
-    config1.clustering_advertised_uri = "tcp://localhost:5681"
-    config1.clustering_port = 5681
+    config1.data_dir = File.join(LavinMQ::Config.instance.data_dir, "failover1")
+    config1.clustering_etcd_endpoints = SpecEtcd.endpoint
+    config1.clustering_advertised_uri = "tcp://localhost:#{port1}"
+    config1.clustering_port = port1
     config1.amqp_port = config1.mqtt_port = config1.http_port = 0
     runner1 = LavinMQ::Clustering::EtcdRunner.new(config1)
 
     config2 = LavinMQ::Config.new
-    config2.data_dir = "/tmp/failover2"
-    config2.clustering_etcd_endpoints = "localhost:12379"
-    config2.clustering_advertised_uri = "tcp://localhost:5682"
-    config2.clustering_port = 5682
+    config2.data_dir = File.join(LavinMQ::Config.instance.data_dir, "failover2")
+    config2.clustering_etcd_endpoints = SpecEtcd.endpoint
+    config2.clustering_advertised_uri = "tcp://localhost:#{port2}"
+    config2.clustering_port = port2
     config2.amqp_port = config2.mqtt_port = config2.http_port = 0
     runner2 = LavinMQ::Clustering::EtcdRunner.new(config2)
 
     listen = Channel(String?).new
     spawn(name: "etcd elect leader spec") do
-      etcd = LavinMQ::Etcd.new("localhost:12379")
+      etcd = LavinMQ::Etcd.new(SpecEtcd.endpoint)
       etcd.elect_listen("lavinmq/leader") do |value|
         listen.send value
       end
@@ -190,24 +189,22 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
 
   it "steps down if it wins the election while not in the ISR" do
     config1 = LavinMQ::Config.new
-    config1.data_dir = "/tmp/isr-stepdown1"
-    config1.clustering_etcd_endpoints = "localhost:12379"
+    config1.data_dir = File.join(LavinMQ::Config.instance.data_dir, "isr-stepdown1")
+    config1.clustering_etcd_endpoints = SpecEtcd.endpoint
     config1.clustering_advertised_uri = "tcp://localhost:5683"
     config1.clustering_port = 0
     config1.amqp_port = config1.mqtt_port = config1.http_port = 0
-    FileUtils.rm_rf config1.data_dir
     runner1 = LavinMQ::Clustering::EtcdRunner.new(config1)
 
     config2 = LavinMQ::Config.new
-    config2.data_dir = "/tmp/isr-stepdown2"
-    config2.clustering_etcd_endpoints = "localhost:12379"
+    config2.data_dir = File.join(LavinMQ::Config.instance.data_dir, "isr-stepdown2")
+    config2.clustering_etcd_endpoints = SpecEtcd.endpoint
     config2.clustering_advertised_uri = "tcp://localhost:5684"
     config2.clustering_port = 0
     config2.amqp_port = config2.mqtt_port = config2.http_port = 0
-    FileUtils.rm_rf config2.data_dir
     runner2 = LavinMQ::Clustering::EtcdRunner.new(config2)
 
-    etcd = LavinMQ::Etcd.new("localhost:12379")
+    etcd = LavinMQ::Etcd.new(SpecEtcd.endpoint)
     leader1 = Channel(Nil).new
     spawn(name: "elect listen spec") do
       etcd.elect_listen("lavinmq/leader") do |value|
@@ -247,8 +244,6 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     served2.should be_false
   ensure
     (runner2.shutdown(service2) if runner2 && service2) rescue nil # closes the replication client, its lease is gone
-    FileUtils.rm_rf "/tmp/isr-stepdown1"
-    FileUtils.rm_rf "/tmp/isr-stepdown2"
   end
 
   it "fences replication and exits when its lease expires while leading" do
@@ -260,7 +255,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
       spawn(name: "lease expiry runner") { runner.run(service) }
       begin
         replicator = await(served, "wasn't elected", 10.seconds).should_not be_nil
-        LavinMQ::Etcd.new("localhost:12379").lease_revoke(runner.id)
+        LavinMQ::Etcd.new(SpecEtcd.endpoint).lease_revoke(runner.id)
         receive_within(runner.exit_codes, 5.seconds).should eq 3
         replicator.fenced?.should be_true
         wait_for { runner.leader_lost_hook_ran? }
@@ -314,7 +309,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
   # after the leader wrote it would wait forever
   it "writes the clustering secret before it campaigns" do
     with_datadir do |data_dir|
-      etcd = LavinMQ::Etcd.new("localhost:12379")
+      etcd = LavinMQ::Etcd.new(SpecEtcd.endpoint)
       # Another node leads, so this one's campaign blocks
       leader_lease = etcd.lease_grant(ttl: 10)
       etcd.election_campaign("lavinmq/leader", "tcp://localhost:5699", leader_lease.id)
@@ -425,7 +420,7 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         end
         begin
           replicator = await(started, "runner was not elected leader").should_not be_nil
-          LavinMQ::Etcd.new("localhost:12379").lease_revoke(runner.id)
+          LavinMQ::Etcd.new(SpecEtcd.endpoint).lease_revoke(runner.id)
           receive_within(runner.exit_codes, 5.seconds).should eq 3
           replicator.fenced?.should be_true
           expect_raises(LavinMQ::Clustering::Coordinator::StaleLeadership) { replicator.wait_for_followers }

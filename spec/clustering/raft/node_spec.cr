@@ -55,7 +55,7 @@ private class TCPRaftCluster
 
   def initialize(size : Int32, @password = "secret", @election_timeout : Time::Span = 100.milliseconds,
                  @heartbeat : Time::Span = 20.milliseconds)
-    size.times { @servers["x#{@servers.size}"] = TCPServer.new("127.0.0.1", 0) }
+    size.times { @servers["x#{@servers.size}"] = TCPServer.new("127.0.0.1", unused_port) }
     listeners = @servers.values
     @servers.clear
     @addrs = listeners.map { |s| "127.0.0.1:#{s.local_address.port}" }
@@ -332,7 +332,7 @@ describe Raft::Node do
       old_addr = c.nodes.key_for(c.nodes.values.find! { |n| n != leader })
       index = (0..2).find! { |i| c.address(i) == old_addr }
       c.stop(old_addr)
-      port = TCPServer.open("127.0.0.1", 0, &.local_address.port)
+      port = unused_port
       moved = c.start("127.0.0.1:#{port}", index, index + 1, c.dirs[index])
       moved.join_cluster(c.nodes.key_for(c.wait_for_leader), 2.seconds)
         .should_not(be_nil).should contain "another address"
@@ -715,8 +715,8 @@ describe Raft::TCPTransport do
   end
 
   it "reconnects to a peer that restarted without anything to send" do
-    server = TCPServer.new("127.0.0.1", 0)
-    port = server.local_address.port
+    port = unused_port
+    server = TCPServer.new("127.0.0.1", port)
     addr = "127.0.0.1:#{port}"
     events = Channel(Raft::TransportEvent).new(16)
     handler = ->(e : Raft::TransportEvent) { events.send e }

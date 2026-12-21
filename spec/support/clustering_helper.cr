@@ -21,23 +21,6 @@ class LavinMQ::Clustering::Raft::Node
   end
 end
 
-FREE_PORTS_HANDED_OUT = Set(Int32).new
-FREE_PORTS_LOCK       = Mutex.new
-
-# Pick below the ephemeral range so outgoing connections and port 0 listeners
-# won't take the port before the test binds it.
-def free_port : Int32
-  loop do
-    port = Random.rand(2000..9999)
-    next unless FREE_PORTS_LOCK.synchronize { FREE_PORTS_HANDED_OUT.add?(port) }
-    begin
-      TCPServer.new("127.0.0.1", port).close
-      return port
-    rescue Socket::BindError
-    end
-  end
-end
-
 # Shared by the clustering client specs; `extend` it in the spec module.
 module ClusteringSpecHelper
   class TestClient < LavinMQ::Clustering::Replication::Client

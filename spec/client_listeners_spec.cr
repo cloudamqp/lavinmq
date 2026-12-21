@@ -34,8 +34,8 @@ end
 private def listener_config : LavinMQ::Config
   config = LavinMQ::Config.new
   config.amqp_bind = "127.0.0.1"
-  config.amqp_port = free_port
-  config.amqps_port = free_port
+  config.amqp_port = unused_port
+  config.amqps_port = unused_port
   config.mqtt_port = config.mqtts_port = config.http_port = config.https_port = -1
   config.unix_path = config.mqtt_unix_path = config.http_unix_path = ""
   config
@@ -226,7 +226,7 @@ describe LavinMQ::ClientListeners do
       config = listener_config
       config.amqp_port = config.amqps_port = -1
       config.http_bind = "127.0.0.1"
-      config.http_port = free_port
+      config.http_port = unused_port
       listeners = LavinMQ::ClientListeners.new(config)
       listeners.bind(nil, nil, nil)
       listeners.serve(s.amqp_server, s.mqtt_server, s.http_server)

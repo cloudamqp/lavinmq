@@ -77,7 +77,7 @@ module ClientReconnectSpec
 
   # A port that nothing listens on, so connecting to it is refused
   def self.closed_port : Int32
-    TCPServer.open("127.0.0.1", 0, &.local_address.port)
+    unused_port
   end
 
   def self.framing(filename) : Int64

@@ -173,15 +173,12 @@ private class RunnerCluster
   getter demotions = Channel(RunnerDemotion).new(8)
   getter dirs = Array(String).new
   getter configs = Array(LavinMQ::Config).new
-  @reserved_ports = Hash(Int32, TCPServer).new
   @closed = Channel(Nil).new
 
   # Start election tests from an existing membership. Bootstrap and
   # migration tests start with no Raft log.
   def initialize(size : Int32, data = [0], @election_timeout = 300, pending = false)
-    ports = Array.new(size) { reserve_port }
-    # Another process can take a reserved port between its release and the
-    # node binding it, so don't let a node join someone else's cluster
+    ports = Array.new(size) { unused_port }
     @password = Random::Secure.hex(16)
     unless pending
       addresses = ports.map_with_index { |port, i| {i + 1, "127.0.0.1:#{port}"} }.to_h
@@ -192,12 +189,8 @@ private class RunnerCluster
     end
   end
 
-  # A free port, kept bound until a node using it as its cluster port starts
   def reserve_port : Int32
-    listener = TCPServer.new("127.0.0.1", 0)
-    port = listener.local_address.port
-    @reserved_ports[port] = listener
-    port
+    unused_port
   end
 
   # A node that isn't started yet, with broker data if `data`
@@ -249,8 +242,6 @@ private class RunnerCluster
 
   # *startup* runs as the leader's startup, after it's reported as serving.
   def start(runner, startup : Proc(Nil) = -> { })
-    config = @configs[@runners.index!(runner)]
-    @reserved_ports.delete(config.clustering_port).try &.close
     runner.bind
     service = runner.service
     service.on_start = ->(_replicator : LavinMQ::Clustering::Replication::Replicator?) do
@@ -298,7 +289,6 @@ private class RunnerCluster
 
   def close
     @closed.close
-    @reserved_ports.each_value &.close
     @runners.each &.shutdown
     # The role loop stores follower checksums before returning.
     @runners.each &.running.wait

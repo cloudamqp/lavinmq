@@ -5,7 +5,7 @@ require "../../src/lavinmq/clustering/raft/transport"
 # A single node raft cluster behind the HTTP API
 private def with_cluster_api(&)
   with_datadir do |dir|
-    port = free_port
+    port = unused_port
     config = LavinMQ::Config.new
     config.data_dir = dir
     config.clustering = true

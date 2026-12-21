@@ -39,7 +39,11 @@ def init_config(config = LavinMQ::Config.instance)
   config
 end
 
-LavinMQ::Config.instance.data_dir = "/tmp/lavinmq-spec"
+# Servers created outside an example (at describe level) use this dir. It's
+# unique per process, as `make test` runs several spec processes in parallel.
+DEFAULT_SPEC_DATA_DIR = File.tempname("lavinmq", "spec")
+at_exit { FileUtils.rm_rf DEFAULT_SPEC_DATA_DIR }
+LavinMQ::Config.instance.data_dir = DEFAULT_SPEC_DATA_DIR
 init_config
 
 # Allow creating custom config objects for specs
