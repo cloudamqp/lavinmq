@@ -1,7 +1,7 @@
 LavinMQ: message queue and streaming server (AMQP 0-9-1, MQTT 3.1.1) in Crystal.
 
 ## Commands
-- `make test SPEC=spec/foo_spec.cr` — one spec (iterate with this); `make test` — full suite, once at the end
+- `make test SPEC=spec/foo_spec.cr` — one spec (iterate with this); `make test` — full suite in parallel processes, once at the end
 - `make lint`; `crystal tool format`
 - `make bin/lavinmq CRYSTAL_FLAGS=` — debug build; `bin/lavinmq --data-dir ./tmp/data --debug` — run
 - Frontend (views/, static/js/): `make views`, then `make test-frontend [SPEC=spec/frontend/foo.spec.js]` against a running server
@@ -24,6 +24,7 @@ LavinMQ: message queue and streaming server (AMQP 0-9-1, MQTT 3.1.1) in Crystal.
 - When a hook is unavoidable (C/GC/signal callbacks, where there is no owner to pass), register it with a block, like `ctx.on_server_name { |hostname| ... }` (`src/stdlib/openssl_on_server_name.cr`), not a proc setter like `ctx.on_server_name = ->(hostname : String) { ... }`. If only the function pointer is kept, raise when `block.closure?` is true.
 
 ## Specs
+- `make test` runs examples in several processes at once: use port 0 and `with_datadir` or the per-example data dir, never fixed ports or paths. `unused_port` picks one for a process that can't take port 0.
 - Bug fixes get a regression spec that fails before the fix. New behavior gets specs only where it could plausibly break (protocol semantics, persistence/recovery, concurrency).
 - Prefer one spec that walks through a scenario and asserts along the way over many specs that each repeat the setup to check one thing; each server start costs time. Extend existing spec files rather than adding new ones.
 - To record calls or inject failures, subclass the real class in the spec, override the method and have the spec create or pass in that instance (see `FailingDropQueue` in `spec/queue_policy_churn_spec.cr`). If the code creates the object itself, reopen the class and wrap the method with `previous_def` instead, with any injected failure behind a class-level flag that the spec resets in an `ensure` (see `fail_next_create` in `spec/api/queues_spec.cr`). Don't add an abstract class, interface or injection point to `src/` only for a spec.
