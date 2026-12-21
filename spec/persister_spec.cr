@@ -714,4 +714,91 @@ describe LavinMQ::Persister, "segments the stores have emptied" do
       end
     end
   end
+
+  it "carries nothing from one drain over to the next, which reuses its batch" do
+    LavinMQ::Config.instance.syncfs_threshold = 2
+    with_datadir do |data_dir|
+      persister = LavinMQ::Persister.new(data_dir)
+      Dir.mkdir(File.join(data_dir, "q"))
+      store = LavinMQ::MessageStore.new(File.join(data_dir, "q"), nil, persister: persister)
+      first = ConfirmReceiver.new
+      second = ConfirmReceiver.new
+      paths = (1..4).map { |i| File.join(data_dir, "file#{i}").tap { |p| File.touch(p) } }
+      begin
+        with_drain_held do |gate|
+          # The first drain: an unlink and its waiter, an ack, and more paths
+          # than the threshold, so the batch is flagged to sync the filesystem
+          msg_size = LavinMQ::Config.instance.segment_size.to_u64 // 2 + 1
+          msg = LavinMQ::Message.new(RoughTime.unix_ms, "e", "k",
+            AMQ::Protocol::Properties.new, msg_size, IO::Memory.new("a" * msg_size))
+          3.times { store.push(msg) }
+          env = store.shift?.should_not be_nil
+          store.delete(env.segment_position)
+          persister.mark_dirty(store.@wfile)
+          paths.first(3).each { |p| persister.mark_dirty(p) }
+          persister.enqueue_ack(first, 1u64)
+          unlinked = Channel(Nil).new
+          spawn { persister.sync_marked; unlinked.close }
+          wait_for { persister.@pending.lock(&.unlink_waiters.size) == 1 }
+          gate.send nil
+          first.confirms.receive.should eq 1u64
+          select
+          when unlinked.receive?
+          when timeout(5.seconds) then fail "the first drain's unlinks weren't performed"
+          end
+          File.exists?(File.join(data_dir, "q", "msgs.0000000001")).should be_false
+          sync = persister.last_sync.should_not be_nil
+          sync.syncfs.should be_true
+
+          # The batches are double-buffered: the second drain takes the
+          # spare, the third the batch the first drain left
+          2u64.upto(3u64) do |id|
+            persister.mark_dirty(paths.last)
+            persister.enqueue_ack(second, id)
+            gate.send nil
+            second.confirms.receive.should eq id
+            sync = persister.last_sync.should_not be_nil
+            sync.syncfs.should be_false
+            sync.paths.should eq [paths.last]
+          end
+          select
+          when id = first.confirms.receive
+            fail "the first drain's ack was sent again: #{id}"
+          when timeout(50.milliseconds)
+          end
+        end
+      ensure
+        store.close
+        persister.close
+      end
+    end
+  end
+
+  it "replaces a batch's collections that grew large instead of reusing them" do
+    LavinMQ::Config.instance.syncfs_threshold = 1000
+    with_datadir do |data_dir|
+      persister = LavinMQ::Persister.new(data_dir)
+      begin
+        with_drain_held do |gate|
+          {1, 100}.each do |n|
+            receivers = Array.new(n) { ConfirmReceiver.new }
+            n.times { |i| persister.mark_dirty(File.join(data_dir, "file#{i}")) }
+            receivers.each { |r| persister.enqueue_ack(r, 1u64) }
+            batch, acks, paths = persister.@pending.lock { |b| {b, b.acks, b.paths} }
+            gate.send nil
+            receivers.each(&.confirms.receive)
+            # The drained batch becomes the next spare after its acks are
+            # sent, so wait for that
+            wait_for { persister.@spare.same?(batch) }
+            batch.acks.same?(acks).should eq(n == 1)
+            batch.paths.same?(paths).should eq(n == 1)
+            batch.acks.should be_empty
+            batch.paths.should be_empty
+          end
+        end
+      ensure
+        persister.close
+      end
+    end
+  end
 end

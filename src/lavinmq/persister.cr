@@ -58,6 +58,40 @@ module LavinMQ
         !unlinks.empty? || !unlink_waiters.empty?
       end
 
+      # Collections that held more entries than this are replaced rather than
+      # cleared: Hash#clear zeroes the whole capacity, which never shrinks, so
+      # after a burst every later drain would pay for it. A drain that large
+      # allocates little per confirm anyway.
+      REUSE_MAX_SIZE = 64
+
+      # Empties the batch for reuse by a later drain, keeping the buffers of
+      # its collections unless they grew large. The unlinks and their waiters
+      # were handed to the unlink loop, so they're replaced rather than
+      # cleared.
+      def clear : Nil
+        if acks.size > REUSE_MAX_SIZE
+          @acks = Hash(ConfirmTarget, UInt64).new
+        else
+          acks.clear
+        end
+        if files.size > REUSE_MAX_SIZE
+          @files = Array(MFile).new
+        else
+          files.clear
+        end
+        if paths.size > REUSE_MAX_SIZE
+          @paths = Set(String).new
+        else
+          paths.clear
+        end
+        waiters.clear
+        @syncfs = false
+        unless unlinks.empty? && unlink_waiters.empty?
+          @unlinks = Array(Unlink).new
+          @unlink_waiters = Array(::Channel(Nil)).new
+        end
+      end
+
       # Past the syncfs threshold a drain syncs the whole filesystem and
       # doesn't look at the paths, so they stop being collected there, which
       # bounds them on a server that rarely confirms
@@ -106,6 +140,13 @@ module LavinMQ
     # Acks, dirty files and sync waiters share one lock, so a drain swaps out
     # every file marked before the acks it confirms
     @pending = Sync::Exclusive(Batch).new(Batch.new, :unchecked)
+    # Reused by every drain, so a publisher that waits for each confirm
+    # doesn't allocate a batch per message. Only the drain touches them: the
+    # spare is swapped in for the pending batch, and the drained batch,
+    # cleared, becomes the next spare.
+    @spare = Batch.new
+    @dirs = Set(String).new
+    @paths = Array(String).new
 
     def initialize(@data_dir : String, @replicator : Clustering::Replicator? = nil)
       @data_dir_fd = LibC.open(data_dir.check_no_null_byte, LibC::O_RDONLY)
@@ -306,10 +347,11 @@ module LavinMQ
 
     private def drain : Nil
       batch = nil
+      spare = @spare
       @pending.replace do |current|
         if current.drainable?
           batch = current
-          Batch.new
+          spare
         else
           current
         end
@@ -319,12 +361,17 @@ module LavinMQ
       # Clear the flags before syncing: a write after this re-registers the
       # file for the next drain, instead of being missed by this one
       batch.files.each &.clear_needs_msync!
-      dirs = Set(String).new
+      @dirs = Set(String).new if @dirs.size > Batch::REUSE_MAX_SIZE # see Batch#clear
+      dirs = @dirs.clear
       batch.files.each { |f| dirs << File.dirname(f.path) if f.take_created! }
       syncfs = batch.syncfs? || !batch.waiters.empty? ||
                (@unmarked_writes && batch.after_sync?) ||
                batch.files.size + batch.paths.size + dirs.size > Config.instance.syncfs_threshold
-      paths = batch.files.map(&.path).concat(batch.paths).concat(dirs) unless syncfs
+      unless syncfs
+        paths = @paths.clear
+        batch.files.each { |f| paths << f.path }
+        paths.concat(batch.paths).concat(dirs)
+      end
       replicator = @replicator
       if replicator
         # Requested before our own sync so the followers persist and ack
@@ -355,7 +402,7 @@ module LavinMQ
         exit 1
       end
       {% unless flag?(:release) %}
-        record = SyncRecord.new(syncfs, paths || Array(String).new)
+        record = SyncRecord.new(syncfs, paths.try(&.dup) || Array(String).new) # paths is reused
         @syncs_lock.synchronize do
           @syncs.shift if @syncs.size >= 1024 # debug builds run for long
           @syncs << record
@@ -382,6 +429,8 @@ module LavinMQ
         target.enqueue_confirm_ack(id)
       end
       batch.waiters.each &.close
+      batch.clear
+      @spare = batch
     end
 
     # Returns whether it fell back to syncing the whole filesystem
