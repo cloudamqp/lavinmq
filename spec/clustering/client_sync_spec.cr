@@ -1125,44 +1125,6 @@ module ClientSyncSpec
         end
       end
 
-      it "refuses to serve after an interrupted second sync until a fresh sync completes" do
-        with_datadir do |dir|
-          client = make_client(dir)
-          config = LavinMQ::Config.instance.dup
-          config.data_dir = dir
-          {2, 1, 2}.each do |rounds|
-            leader, peer = UNIXSocket.pair
-            done = Channel(Nil).new
-            spawn do
-              data = rounds == 1 ? "receipt" : "baseline"
-              simulate_leader(leader, {"pub/packet_ids.log" => data}, rounds: rounds)
-            ensure
-              leader.close
-              done.close
-            end
-            begin
-              reader = Compress::LZ4::Reader.new(peer)
-              if rounds == 1
-                expect_raises(IO::Error) { client.full_sync_public(peer, reader) }
-                File.read(File.join(dir, "pub/packet_ids.log")).should eq "receipt"
-                expect_raises(IO::Error, /incomplete replica/) { LavinMQ::Server.new(config).close }
-              else
-                client.full_sync_public(peer, reader)
-                File.exists?(File.join(dir, ".replica-syncing")).should be_false
-                File.read(File.join(dir, "pub/packet_ids.log")).should eq "baseline"
-                File.exists?(File.join(dir, "stale")).should be_false
-                File.write(File.join(dir, "stale"), "old")
-              end
-            ensure
-              peer.close
-              done.receive?
-            end
-          end
-        ensure
-          client.try &.close
-        end
-      end
-
       it "doesn't fsync the directories a full sync created" do
         with_datadir do |data_dir|
           client = make_client(data_dir)

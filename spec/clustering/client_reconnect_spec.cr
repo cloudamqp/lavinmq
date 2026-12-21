@@ -87,18 +87,13 @@ module ClientReconnectSpec
     property? hold_before_bind = true
 
     private def follow_loop(leader : LavinMQ::Clustering::Client::Leader)
-      pause_follow if hold_before_bind?
+      @gate.receive if hold_before_bind?
       super
     end
 
     private def hash_local_files : Nil
-      pause_follow unless hold_before_bind?
+      @gate.receive unless hold_before_bind?
       super
-    end
-
-    private def pause_follow : Nil
-      @gate.send nil
-      @gate.receive
     end
   end
 
@@ -112,11 +107,7 @@ module ClientReconnectSpec
     client = GatedClient.new(config, 1, "password", proxy: false)
     client.hold_before_bind = hold_before_bind
     spawn { client.follow("192.0.2.1", closed_port) }
-    # Resolving the leader can yield before the control socket is bound.
-    select
-    when client.gate.receive
-    when timeout(5.seconds) then fail "follow loop didn't reach the gate"
-    end
+    Fiber.yield # the loop runs up to the gate
     File.exists?(socket_path).should eq !hold_before_bind
     closed = Channel(Exception?).new
     spawn do
@@ -125,10 +116,7 @@ module ClientReconnectSpec
     rescue ex
       closed.send ex
     end
-    select
-    when client.@closing.receive?
-    when timeout(5.seconds) then fail "close didn't reach the follow loop"
-    end
+    Fiber.yield # close waits for the loop
     client.gate.send nil
     select
     when ex = closed.receive then raise ex if ex

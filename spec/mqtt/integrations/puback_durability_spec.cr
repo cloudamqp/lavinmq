@@ -170,9 +170,7 @@ module MqttSpecs
           sync = server.persister.last_sync.should_not be_nil
           paths = sync.paths
           paths.should contain dir
-          path = File.join(dir, Digest::MD5.hexdigest("r/t") + ".msg")
-          paths.should contain path
-          paths.should contain "#{path}.qos.msg"
+          paths.any? { |p| File.dirname(p) == dir && p.ends_with?(LavinMQ::MQTT::RetainStore::MESSAGE_FILE_SUFFIX) }.should be_true
         end
       end
     end

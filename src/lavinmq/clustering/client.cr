@@ -263,8 +263,7 @@ module LavinMQ
       private def full_sync(socket, lz4)
         reset_file_state
         full_sync_time = Time.measure do
-          marker = File.join(@data_dir, SYNC_MARKER)
-          bulk_time = Time.measure { sync_files(socket, lz4, marker) }
+          bulk_time = Time.measure { sync_files(socket, lz4) }
           Log.info { "Bulk synchronised in #{bulk_time.total_seconds} seconds" }
           rest_time = Time.measure { sync_files(socket, lz4) }
           Log.info { "Changes since bulk synchronized in #{rest_time.total_seconds} seconds" }
@@ -272,8 +271,6 @@ module LavinMQ
           # everything received so far durable before acking anything
           sync_to_disk
           @created_dirs.clear
-          File.delete(marker)
-          FileSystem.fsync_dir(@data_dir)
         end
         Log.info { "Fully synchronised in #{full_sync_time.total_seconds} seconds" }
       end
@@ -310,7 +307,7 @@ module LavinMQ
         @config.apply_tcp_keepalive(socket)
       end
 
-      private def sync_files(socket, lz4, marker = nil)
+      private def sync_files(socket, lz4)
         Log.info { "Waiting for list of files" }
         hash_size = Digest::SHA1.new.digest_size
 
@@ -330,9 +327,6 @@ module LavinMQ
         end
         Log.info { "Received list of #{remote_files.size} files" }
 
-        # A failed connection before the first list leaves our files intact.
-        FileSystem.replace(marker) { |file| file << "incomplete" } if marker
-
         # Now compare against local files, with the socket already drained.
         files_to_delete, dirs_to_delete = ls_r(@data_dir)
         requested_files = compare_files(remote_files, files_to_delete, dirs_to_delete)
@@ -343,12 +337,12 @@ module LavinMQ
         Log.info { "Deleting #{files_to_delete.size} files not on leader" } unless files_to_delete.empty?
         files_to_delete.each do |path|
           Log.debug { "File not on leader: #{path}" }
-          # A stale receipt can suppress a retry. Abort the join on any
-          # deletion failure other than the file already being absent.
-          File.delete?(path)
+          File.delete path
           # It got a checksum from #hash_local_files; drop it or the checksum map
           # accumulates dead paths.
           @checksums.delete(relative_path(path))
+        rescue ex : File::Error
+          Log.warn(exception: ex) { "Failed to delete #{path}" }
         end
         # Clean up any local empty directory
         # Sort and reverse to cleanup longer paths first

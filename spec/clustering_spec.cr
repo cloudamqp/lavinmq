@@ -497,14 +497,13 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
     dir = File.join(LavinMQ::Config.instance.data_dir, "retain_store")
     store = LavinMQ::MQTT::RetainStore.new(dir, nil)
     store.retain(MQTT::Protocol::Publish.new(topic: "topic1", payload: "body1".to_slice,
-      packet_id: 1u16, dup: false, qos: 2u8, retain: true))
+      packet_id: nil, dup: false, qos: 0u8, retain: true))
     store.close
-    msg_file = Digest::MD5.hexdigest("topic1") + ".msg"
+    msg_file = Dir.children(dir).find!(&.ends_with?(LavinMQ::MQTT::RetainStore::MESSAGE_FILE_SUFFIX))
     with_clustering do |cluster|
       store = LavinMQ::MQTT::RetainStore.new(dir, cluster.replicator)
       files = cluster.replicator.@file_index.shared { |f, _| f.keys }
       files.should contain "retain_store/#{msg_file}"
-      files.should contain "retain_store/#{msg_file}.qos.msg"
     ensure
       store.try &.close
     end
@@ -569,27 +568,22 @@ describe LavinMQ::Clustering::Client, tags: "slow" do
       # the lag_size has changed.
       wait_for { replicator.followers.first?.try &.lag_in_bytes == 0 }
 
-      pub1 = MQTT::Protocol::Publish.new(topic: "topic1", payload: "old".to_slice,
-        packet_id: 1u16, dup: false, qos: 1u8, retain: true)
+      pub1 = MQTT::Protocol::Publish.new(topic: "topic1", payload: "body1".to_slice,
+        packet_id: nil, dup: false, qos: 0u8, retain: true)
       pub2 = MQTT::Protocol::Publish.new(topic: "topic2", payload: "body2".to_slice,
-        packet_id: 2u16, dup: false, qos: 1u8, retain: true)
+        packet_id: 7u16, dup: false, qos: 2u8, retain: true)
       retain_store.retain(pub1)
       retain_store.retain(pub2)
-      wait_for { replicator.followers.first?.try &.lag_in_bytes == 0 }
-      retain_store.retain(MQTT::Protocol::Publish.new(topic: "topic1", payload: "body1".to_slice,
-        packet_id: 3u16, dup: false, qos: 2u8, retain: true))
-      retain_store.retain(MQTT::Protocol::Publish.new(topic: "topic2", payload: pub2.payload,
-        packet_id: nil, dup: false, qos: 0u8, retain: true))
 
       wait_for { replicator.followers.first?.try &.lag_in_bytes == 0 }
       cluster.stop
 
       follower_retain_store = LavinMQ::MQTT::RetainStore.new("#{cluster.follower_config.data_dir}/retain_store", nil)
-      messages = Hash(String, Tuple(String, UInt8)).new
-      follower_retain_store.each("#") do |topic, body_io, body_bytesize, qos|
-        messages[topic] = {body_io.read_string(body_bytesize), qos}
+      messages = [] of Tuple(String, String, UInt8)
+      follower_retain_store.each("#") do |topic, io, size, qos|
+        messages << {topic, io.read_string(size), qos}
       end
-      messages.should eq({"topic1" => {"body1", 2u8}, "topic2" => {"body2", 0u8}})
+      messages.sort!.should eq [{"topic1", "body1", 0u8}, {"topic2", "body2", 2u8}]
       follower_retain_store.@index.size.should eq(2)
     ensure
       follower_retain_store.try &.close
@@ -737,19 +731,6 @@ describe LavinMQ::Clustering::Client, tags: %w[etcd slow] do
         # lease is gone while the node follows as if nothing happened
         etcd.lease_revoke(candidate.id)
         exit_code(candidate, within: 5.seconds).should eq 3
-      end
-    end
-
-    it "releases leadership if an incomplete replica is still listed in the ISR" do
-      with_leader_and_candidate("lease-incomplete") do |leader, candidate, etcd|
-        etcd.put("lavinmq/isr", "#{leader.id.to_s(36)},#{candidate.id.to_s(36)}")
-        path = File.join(candidate.@config.data_dir, ".replica-syncing")
-        File.write(path, "incomplete")
-        leader.stop
-        exit_code(candidate, within: 3.seconds).should eq 3
-        etcd.get("lavinmq/leader/#{candidate.id.to_s(16)}").should be_nil
-        File.exists?(path).should be_true
-        candidate.leader_lost_hook_ran?.should be_false
       end
     end
 

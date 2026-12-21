@@ -53,38 +53,7 @@ private class SegmentReplica < NoOpReplicator
   end
 end
 
-module LavinMQ
-  class SyncFailurePersister < Persister
-    def fail_sync(target)
-      @pending.lock { |batch| batch.acks[target] = 1u64 }
-      mark_dirty(@data_dir)
-      drain
-    end
-
-    private def fsync_paths(files, paths, dirs) : Bool
-      raise IO::Error.new("simulated writeback error")
-    end
-
-    private def exit(status) : NoReturn
-      raise IO::Error.new("fatal exit #{status}")
-    end
-  end
-end
-
 describe LavinMQ::Persister do
-  it "does not confirm a publish when a destination sync fails" do
-    with_datadir do |dir|
-      persister = LavinMQ::SyncFailurePersister.new(dir)
-      begin
-        target = RecordingTarget.new
-        expect_raises(IO::Error, /fatal exit 1/) { persister.fail_sync(target) }
-        target.confirmed.try_receive?.should be_nil
-      ensure
-        persister.close
-      end
-    end
-  end
-
   it "confirms the highest id queued for a target in a batch" do
     with_amqp_server do |s|
       target = RecordingTarget.new
@@ -725,7 +694,8 @@ describe LavinMQ::Persister, "segments the stores have emptied" do
         store.push(LavinMQ::Message.new("mqtt", "a", "first"))
         store.push(LavinMQ::Message.new("mqtt", "a", "x" * LavinMQ::Config.instance.segment_size))
         store.delete(store.shift?.should_not(be_nil).segment_position)
-        wait_for { !File.exists?(File.join(dir, "msgs.0000000001")) }
+        wait_for { !File.exists?(File.join(dir, "acks.0000000001")) }
+        persister.last_sync.should_not(be_nil).paths.should contain dir
         persister.syncs.any?(&.syncfs).should be_false
 
         # A moved AMQP message can still depend on a previous process's writes.
@@ -744,7 +714,7 @@ describe LavinMQ::Persister, "segments the stores have emptied" do
     with_datadir do |dir|
       replica = SegmentReplica.new(dir)
       persister = LavinMQ::Persister.new(dir, replica)
-      store = LavinMQ::MQTT::SessionMessageStore.new(dir, replica, persister: persister, durable_acks: true)
+      store = LavinMQ::MQTT::SessionMessageStore.new(dir, replica, persister: persister)
       begin
         first = store.push(LavinMQ::Message.new("mqtt", "a", "first", AMQ::Protocol::Properties.new(delivery_mode: 2u8)))
         second = store.push(LavinMQ::Message.new("mqtt", "a", "second", AMQ::Protocol::Properties.new(delivery_mode: 1u8)))
@@ -754,7 +724,7 @@ describe LavinMQ::Persister, "segments the stores have emptied" do
         2.times { store.shift?.should_not be_nil }
         store.delete(first)
         store.mark_delete_dirty(first)
-        persister.sync_marked
+        persister.sync
         store.delete(second)
         persister.sync_marked
         replica.events.lock(&.dup).should eq [:segment, :sync, :confirmed, :acks]
@@ -762,30 +732,6 @@ describe LavinMQ::Persister, "segments the stores have emptied" do
         store.close
         persister.close
       end
-    end
-  end
-
-  it "keeps the ack file and releases mappings after a failed segment cleanup" do
-    with_datadir do |dir|
-      persister = LavinMQ::Persister.new(dir)
-      segment = MFile.new(File.join(dir, "msgs"), 4096)
-      acks = MFile.new(File.join(dir, "acks"), 4096)
-      acks.write_bytes(4u32)
-      metadata = File.join(dir, "meta")
-      Dir.mkdir(metadata)
-      segment.lease
-      begin
-        persister.unlink_after_sync(segment, metadata, acks, dependency: :acknowledgements)
-        persister.sync_marked
-        File.exists?(segment.path).should be_false
-        File.exists?(acks.path).should be_true
-        acks.closed?.should be_true
-        segment.closed?.should be_false
-      ensure
-        segment.release_lease
-        persister.close
-      end
-      segment.closed?.should be_true
     end
   end
 

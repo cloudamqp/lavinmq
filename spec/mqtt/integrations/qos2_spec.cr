@@ -20,7 +20,7 @@ module MqttSpecs
   end
 
   describe "qos2 as receiver" do
-    {0x40, 0x50, 0x62, 0x70}.each do |header|
+    {0x50, 0x62, 0x70}.each do |header|
       it "rejects invalid flags and lengths on acknowledgement #{header.to_s(16)}" do
         {Bytes[header ^ 2, 2, 0, 1], Bytes[header, 1, 0, 1], Bytes[header, 3, 0, 1, 0]}.each do |frame|
           expect_raises(MQTT::Protocol::Error::PacketDecode) do

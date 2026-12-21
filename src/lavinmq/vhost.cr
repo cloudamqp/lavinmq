@@ -83,7 +83,7 @@ module LavinMQ
     getter mqtt_permission_service : MQTT::PermissionService
     # Routing index for MQTT publishes. Owned by the vhost so that it exists
     # before definitions replay; entries are sessions and x-mqtt-topic exchanges.
-    getter mqtt_subscription_tree = MQTT::SubscriptionTree(MQTT::Subscriber).new
+    getter mqtt_subscription_tree = MQTT::Subscriptions.new
     getter closed = BoolChannel.new(true)
     getter max_connections : Int32?
     getter max_queues : Int32?
@@ -199,10 +199,6 @@ module LavinMQ
 
     def session?(name : String) : MQTT::Session?
       definitions.session?(name)
-    end
-
-    def connect_empty_session(name : String, clean : Bool) : Bool
-      definitions.connect_empty_session(name, clean)
     end
 
     def register_session(session : MQTT::Session) : Bool

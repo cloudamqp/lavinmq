@@ -34,7 +34,7 @@ module LavinMQ::AMQP
 
     class PriorityMessageStore < MessageStore
       # These are just to make the compiler happy. They are never used.
-      @acks = uninitialized Hash(UInt32, AckFile)
+      @acks = uninitialized Hash(UInt32, MFile)
       @wfile = uninitialized MFile
       @rfile = uninitialized MFile
       @wfile_id = 0

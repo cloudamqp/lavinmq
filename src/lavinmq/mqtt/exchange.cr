@@ -9,7 +9,7 @@ require "./publish_context"
 module LavinMQ
   module MQTT
     class Exchange < AMQP::Exchange
-      @tree : MQTT::SubscriptionTree(MQTT::Subscriber)
+      @tree : Subscriptions
 
       def type : String
         "mqtt"
@@ -20,13 +20,7 @@ module LavinMQ
         super(vhost, name, false, false, true)
       end
 
-      # Never walk the live tree while delivering. A subscriber can yield
-      # and another connection can add or remove a binding in the meantime.
-      def snapshot(topic : String, ctx : PublishContext) : Nil
-        @vhost.synchronize_definitions do
-          @tree.each_entry(topic, &->ctx.add_match(Subscriber, UInt8, String))
-        end
-      end
+      delegate snapshot, to: @tree
 
       def deliver_to_matches(packet : Protocol::Publish, ctx : PublishContext) : UInt32
         @publish_in_count.add(1, :relaxed)

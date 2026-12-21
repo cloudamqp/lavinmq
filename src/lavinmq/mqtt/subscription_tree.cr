@@ -1,8 +1,37 @@
+require "sync/exclusive"
 require "./session"
 require "./bytes_token_iterator"
 
 module LavinMQ
   module MQTT
+    # Shared by MQTT sessions and x-mqtt-topic exchanges. Keep the lock local
+    # to the tree. Routing never needs to wait for a definitions file write.
+    class Subscriptions
+      @tree = Sync::Exclusive(SubscriptionTree(Subscriber)).new(SubscriptionTree(Subscriber).new, :unchecked)
+
+      def subscribe(filter : String, subscriber : Subscriber, qos : UInt8)
+        @tree.lock(&.subscribe(filter, subscriber, qos))
+      end
+
+      def unsubscribe(filter : String, subscriber : Subscriber)
+        @tree.lock(&.unsubscribe(filter, subscriber))
+      end
+
+      def empty?
+        @tree.lock(&.empty?)
+      end
+
+      # Never deliver under the tree lock. A subscriber can yield and
+      # another connection can add or remove a binding in the meantime.
+      def snapshot(topic : String, ctx : PublishContext) : Nil
+        @tree.lock(&.each_entry(topic, &->ctx.add_match(Subscriber, UInt8, String)))
+      end
+
+      def each_entry(&block : Subscriber, UInt8, String -> _)
+        @tree.lock(&.each_entry(&block))
+      end
+    end
+
     class SubscriptionTree(T)
       # MQTT wildcard markers, compared by content against the Bytes tokens.
       HASH = "#".to_slice

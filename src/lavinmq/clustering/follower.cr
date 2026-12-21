@@ -81,22 +81,6 @@ module LavinMQ
         send_requested_files(caps: caps)
       end
 
-      # A v2 follower starts reading stream records only after both passes
-      # have reached disk. Its first ack must cover exactly this directory
-      # sync. No new wire format or extra full-filesystem flush is needed.
-      def confirm_full_sync(timeout : Time::Span) : Nil
-        return if @protocol_version < 2
-        @socket.read_timeout = @socket.write_timeout = timeout
-        request_fsync({"."})
-        @write_lock.synchronize do
-          write_pending_fsyncs
-          @lz4.flush
-        end
-        acked = @socket.read_bytes(Int64, IO::ByteFormat::LittleEndian)
-        raise IO::Error.new("Invalid full sync acknowledgement") unless acked == lag_in_bytes
-        @acked_bytes.add(acked)
-      end
-
       def ack_loop(ack_timeout : Time::Span = ACK_TIMEOUT, fallback_flush_interval : Time::Span = 100.milliseconds)
         @running.add
         @running.spawn(name: "Clustering follower flush loop") { flush_loop }

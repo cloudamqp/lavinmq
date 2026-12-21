@@ -101,9 +101,9 @@ describe LavinMQ::MQTT::OutboundPacketIds do
     ids.reserve(sp(2), 2u8, 10)
     ids.requeue_all { }
 
-    ids.dropped(sp(1)).should eq({1u16, false})
+    ids.dropped(sp(1)).should be_nil
     ids[1u16].should be_nil
-    ids.dropped(sp(2)).should eq({2u16, true})
+    ids.dropped(sp(2)).should eq 2u16
     state(ids, 2u16).awaiting_pub_comp?.should be_true
     ids.in_window.should eq 1
     ids.dropped(sp(3)).should be_nil

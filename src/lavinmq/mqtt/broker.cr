@@ -84,8 +84,8 @@ module LavinMQ
       end
 
       # Every connection gets a session, which holds its inbound QoS 2 state.
-      # Persistent sessions are present even before the first subscription
-      # or QoS 2 publish makes them a queue. [MQTT-3.2.2-2]
+      # It becomes a queue only once it needs one, see `#register_session`, so
+      # only such a session is present for a returning client [MQTT-3.2.2-2].
       # Raises before anything is sent, so the CONNECT can still be refused.
       private def add_client(io, connection_info, user, packet) : {Client, Bool}
         with_client_lock(packet.client_id) { add_client_locked(io, connection_info, user, packet) }
@@ -117,7 +117,6 @@ module LavinMQ
             "queue \"#{SESSION_PREFIX}#{client_id}\" in vhost \"#{@vhost.name}\" is not an MQTT session")
         end
         session = existing || sessions.build(client_id, packet.clean_session?)
-        present = !existing.nil? || @vhost.connect_empty_session(session.name, packet.clean_session?)
         client = MQTT::Client.new(io,
           connection_info,
           user,
@@ -129,7 +128,7 @@ module LavinMQ
           packet.will)
         @clients.lock { |clients| clients[client_id] = client }
         @vhost.add_connection client
-        {client, present}
+        {client, !existing.nil?}
       end
 
       # One entry per client_id being connected or removed, so the map is empty

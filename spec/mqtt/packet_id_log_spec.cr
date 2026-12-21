@@ -68,7 +68,7 @@ describe LavinMQ::MQTT::PacketIdLog do
       log = PacketIdLog.new(path, nil, nil)
       log.awaiting_pubrel.should eq Set{2u16}
       log.publish_sent.keys.should eq [1u16]
-      sp = log.publish_sent[1u16].sp
+      sp = log.publish_sent[1u16]
       {sp.segment, sp.position}.should eq({3u32, 40u32})
       log.close
     end
@@ -125,24 +125,17 @@ describe LavinMQ::MQTT::PacketIdLog do
     end
   end
 
-  {"missing header", "missing record", "invalid state", "bad checksum", "bad final checksum"}.each do |fault|
-    it "preserves a damaged log (#{fault}) for inspection" do
-      with_log_path do |path|
-        log = PacketIdLog.new(path, nil, nil)
-        3.times { |i| log.publish_received((i + 1).to_u16) }
-        log.close
-        bytes = File.read(path).to_slice.dup
-        case fault
-        when "missing header"     then bytes[0, 4].fill(0u8)
-        when "missing record"     then bytes[8, 4].fill(0u8)
-        when "invalid state"      then bytes[8] = 0xffu8
-        when "bad checksum"       then bytes[11] ^= 1u8
-        when "bad final checksum" then bytes[15] ^= 1u8
-        end
-        File.write(path, bytes)
-        expect_raises(PacketIdLog::Error) { PacketIdLog.new(path, nil, nil) }
-        File.read(path).to_slice.should eq bytes
-      end
+  it "stops at a zeroed or unknown state byte mid-file" do
+    with_log_path do |path|
+      log = PacketIdLog.new(path, nil, nil)
+      log.publish_received(1u16)
+      log.close
+      File.open(path, "a") { |f| f.write Bytes[0u8, 0u8, 0u8, 1u8, 2u8, 0u8] }
+      log = PacketIdLog.new(path, nil, nil)
+      log.awaiting_pubrel.should eq Set{1u16}
+      log.publish_received(3u16) # still appendable after the truncate
+      log.close
+      PacketIdLog.new(path, nil, nil).awaiting_pubrel.should eq Set{1u16, 3u16}
     end
   end
 
@@ -164,43 +157,7 @@ describe LavinMQ::MQTT::PacketIdLog do
       log.publish_received(9u16)
       log.publish_sent(5u16, LavinMQ::SegmentPosition.new(3u32, 40u32, 0u32))
       log.close
-      File.read(path).to_slice.should eq Bytes[3, 0, 0, 0, 5, 9, 0, 140, 3, 5, 0, 3, 0, 0, 0, 40, 0, 0, 0, 173]
-    end
-  end
-
-  it "upgrades a version 1 log without trusting unproven receipts" do
-    with_log_path do |path|
-      File.write(path, Bytes[1, 0, 0, 0, 1, 9, 0, 136, 3, 5, 0, 3, 0, 0, 0, 40, 0, 0, 0, 173])
-      log = PacketIdLog.new(path, nil, nil)
-      log.awaiting_pubrel.should be_empty
-      log.publish_received(7u16)
-      log.close
-      log = PacketIdLog.new(path, nil, nil)
-      log.awaiting_pubrel.should eq Set{7u16}
-      log.publish_sent.keys.should eq [5u16]
-      log.close
-    end
-  end
-
-  it "preserves version 2 receipts and outbound ids when adding a QoS 1 batch" do
-    with_log_path do |path|
-      File.write(path, Bytes[2, 0, 0, 0, 5, 9, 0, 140, 3, 5, 0, 3, 0, 0, 0, 40, 0, 0, 0, 173])
-      log = PacketIdLog.new(path, nil, nil)
-      # Force a compaction in front of the batch.
-      1900.times do
-        log.publish_received(1u16)
-        log.pubrel_received(1u16)
-      end
-      log.publish_sent(128) do |i|
-        {(i + 10).to_u16, LavinMQ::SegmentPosition.new(4u32, i.to_u32, 0u32), 1u8}
-      end
-      log.close
-      log = PacketIdLog.new(path, nil, nil)
-      log.awaiting_pubrel.should eq Set{9u16}
-      log.publish_sent.size.should eq 129
-      log.publish_sent[5u16].state.publish_sent?.should be_true
-      log.publish_sent[137u16].state.publish_sent_qos1?.should be_true
-      log.close
+      File.read(path).to_slice.should eq Bytes[1, 0, 0, 0, 1, 9, 0, 136, 3, 5, 0, 3, 0, 0, 0, 40, 0, 0, 0, 173]
     end
   end
 
@@ -209,7 +166,6 @@ describe LavinMQ::MQTT::PacketIdLog do
       log = PacketIdLog.new(path, nil, nil)
       log.publish_received(7u16)
       log.publish_sent(8u16, LavinMQ::SegmentPosition.new(6u32, 123u32, 0u32))
-      log.publish_sent(9u16, LavinMQ::SegmentPosition.new(6u32, 222u32, 0u32), 1u8)
       # Twice what fits, so it compacts more than once
       (PacketIdLog::MIN_CAPACITY // (2 * PacketIdLog::RECORD_SIZE) * 2).times do |i|
         id = (100 + i % 50).to_u16
@@ -221,8 +177,7 @@ describe LavinMQ::MQTT::PacketIdLog do
       File.size(path).should be < PacketIdLog::MIN_CAPACITY * 2
       log = PacketIdLog.new(path, nil, nil)
       log.awaiting_pubrel.should eq Set{7u16}
-      log.publish_sent[9u16].state.publish_sent_qos1?.should be_true
-      sp = log.publish_sent[8u16].sp
+      sp = log.publish_sent[8u16]
       {sp.segment, sp.position}.should eq({6u32, 123u32})
       log.close
     end
@@ -307,7 +262,7 @@ describe LavinMQ::MQTT::PacketIdLog do
       log.awaiting_pubrel.should eq Set{1u16}
       log.publish_received(2u16)
       log.close
-      File.read(crashed).to_slice.should eq Bytes[3, 0, 0, 0, 5, 1, 0, 132, 5, 2, 0, 135]
+      File.read(crashed).to_slice.should eq Bytes[1, 0, 0, 0, 1, 1, 0, 128, 1, 2, 0, 131]
     end
   end
 

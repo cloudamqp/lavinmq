@@ -156,50 +156,7 @@ module MqttSpecs
           end
         end
 
-        it "remembers an empty session across restart and forgets it on a clean CONNECT [MQTT-3.2.2-2]" do
-          [false, true, false].each_with_index do |present, i|
-            with_server(clean_dir: i == 2) do |server|
-              with_client_io(server) do |io|
-                connect(io, client_id: "empty", clean_session: false).as(MQTT::Protocol::Connack).session_present?.should eq present
-                disconnect(io)
-              end
-              server.vhosts["/"].session?("mqtt.empty").should be_nil
-              if i == 1
-                with_client_io(server) do |io|
-                  connect(io, client_id: "empty", clean_session: true).as(MQTT::Protocol::Connack).session_present?.should be_false
-                end
-              end
-            end
-          end
-        end
-
-        it "preserves the empty session through definitions compaction without creating a queue" do
-          config = LavinMQ::Config.instance
-          previous = config.max_deleted_definitions
-          config.max_deleted_definitions = 1
-          with_server(clean_dir: false) do |server|
-            with_client_io(server) do |io|
-              connect(io, client_id: "empty")
-              disconnect(io)
-            end
-            with_client_io(server) do |io|
-              connect(io, client_id: "other")
-              subscribe(io, topic_filters: mk_topic_filters({"a/b", 1}))
-              unsubscribe(io, topics: ["a/b"])
-              disconnect(io)
-            end
-          end
-          with_server do |server|
-            server.vhosts["/"].session?("mqtt.empty").should be_nil
-            with_client_io(server) do |io|
-              connect(io, client_id: "empty").as(MQTT::Protocol::Connack).session_present?.should be_true
-            end
-          end
-        ensure
-          config.max_deleted_definitions = previous if config && previous
-        end
-
-        it "session present for a persistent client that only published at QoS 0 or 1" do
+        it "no session present for a persistent client that only published at QoS 0 or 1" do
           with_server do |server|
             with_client_io(server) do |io|
               connect(io, clean_session: false)
@@ -208,7 +165,8 @@ module MqttSpecs
               disconnect(io)
             end
             with_client_io(server) do |io|
-              connect(io, clean_session: false).as(MQTT::Protocol::Connack).session_present?.should be_true
+              # It held no state, and like on main its session never became a queue
+              connect(io, clean_session: false).as(MQTT::Protocol::Connack).session_present?.should be_false
             end
           end
         end
@@ -678,7 +636,7 @@ module MqttSpecs
     end
 
     describe "across a restart" do
-      it "keeps only a name for a persistent publish-only client until it subscribes" do
+      it "leaves nothing for a persistent publish-only client, until it subscribes" do
         with_server(clean_dir: false) do |server|
           with_client_io(server) do |sub|
             connect(sub, client_id: "sub")
@@ -690,7 +648,7 @@ module MqttSpecs
           Dir.exists?(session_dir.call(server, "sub")).should be_false
           server.vhosts["/"].session?("mqtt.sub").should be_nil
           with_client_io(server) do |sub|
-            connect(sub, client_id: "sub").as(MQTT::Protocol::Connack).session_present?.should be_true
+            connect(sub, client_id: "sub").as(MQTT::Protocol::Connack).session_present?.should be_false
             subscribe(sub, topic_filters: mk_topic_filters({"a/b", 1u8}))
             session_files.call(server, "sub").should eq ["msgs.0000000001"]
             with_client_io(server) do |pub|

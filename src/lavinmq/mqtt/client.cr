@@ -60,20 +60,15 @@ module LavinMQ
         @done = ::Channel(Nil).new(1)
 
         def sync(vhost : VHost) : Bool
-          return false unless vhost.persister.enqueue_ack(self, 0u64, receipt: true)
+          return false unless vhost.enqueue_ack(self, 0u64)
           @done.receive
           true
-        rescue ::Channel::ClosedError
-          false
         end
 
         def enqueue_confirm_ack(msgid : UInt64) : Nil
           @done.try_send(nil)
-        rescue ::Channel::ClosedError
         end
       end
-
-      @last_synced_ack = Atomic(UInt64).new(0u64)
 
       getter log, name, user, client_id, socket, connection_info, session
       @connected_at = RoughTime.unix_ms
@@ -330,9 +325,8 @@ module LavinMQ
           end
           seq = @ack_seq &+= 1
           pending.push(PendingAck.new(seq, type, packet_id, generation))
-          # A stopped persister never confirms, so the writer would wait forever.
-          receipt = type.pub_rec? && @session.durable?
-          @ack_mailbox.try &.close unless vhost.persister.enqueue_ack(self, seq, receipt: receipt)
+          # A stopped persister cannot confirm another packet.
+          @ack_mailbox.try &.close unless vhost.enqueue_ack(self, seq)
         end
       end
 
@@ -340,25 +334,18 @@ module LavinMQ
         Persister::ConfirmTarget.offer(@ack_mailbox, msgid)
       end
 
-      def enqueue_confirm_ack(msgid : UInt64, synced : Bool) : Nil
-        @last_synced_ack.set(msgid, :release) if synced
-        enqueue_confirm_ack(msgid)
-      end
-
       # Copy only the confirmed prefix. The delivery loop can queue a
       # PUBREL under the session lock, so drop the ack lock before logging.
       private def confirm_receipts(batch : ReceiptBatch, first : PendingAck, seq : UInt64) : Bool
-        # A later no-sync drain can replace a synced one in the mailbox.
-        synced = Math.min(seq, @last_synced_ack.get(:acquire))
-        return true if first.seq > synced
         batch.receipts.clear
         batch.receipts << first
         @pending_acks.lock do |pending|
           pending.each do |ack|
-            break if ack.seq > synced
+            break if ack.seq > seq
             batch.receipts << ack if ack.needs_receipt?
           end
         end
+        # A no-sync drain still records the receipt for orderly restarts.
         @session.confirm_receipts(batch.receipts)
         # Another connection may have written these receipts after our
         # first drain. Even in that case we must wait for the second.

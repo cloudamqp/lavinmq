@@ -47,7 +47,6 @@ module LavinMQ
 
       @data_dir = @config.data_dir
       FileSystem.mkdir_p @data_dir
-      Clustering.ensure_complete!(@data_dir)
       Schema.verify(@data_dir, @replicator)
       @persister = Persister.new(@data_dir, @replicator)
       @users = Auth::UserStore.new(@data_dir, @replicator)

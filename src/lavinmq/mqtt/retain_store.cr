@@ -4,25 +4,17 @@ require "./topic_tree"
 require "./protocol"
 require "../persister"
 require "digest/md5"
-require "digest/sha256"
 
 module LavinMQ
   module MQTT
-    # The broker owns the lock so it can also serialize binding and replay.
     class RetainStore
       Log = LavinMQ::Log.for("retainstore")
 
-      MESSAGE_FILE_SUFFIX = ".msg"
+      # Released brokers kept only the payload. New files prefix it with one
+      # QoS byte so a single rename replaces both, even for identical bodies.
+      LEGACY_FILE_SUFFIX  = ".msg"
+      MESSAGE_FILE_SUFFIX = ".msg2"
       INDEX_FILE_NAME     = "index"
-
-      # Older brokers read the raw .msg directly. Bind the level to the
-      # matching payload so a torn replacement cannot upgrade other bytes.
-      # The .msg suffix lets an older broker discard unsupported records
-      # as unindexed files. Otherwise it can replace identical payload bytes
-      # at a different QoS and leave a valid but stale checksum behind.
-      private QOS_SUFFIX      = ".qos.msg"
-      private QOS_RECORD_SIZE = 1 + 32
-      @checksum = Digest::SHA256.new
 
       alias IndexTree = TopicTree(String)
 
@@ -55,11 +47,10 @@ module LavinMQ
         lines = 0
         files = Set(String).new
         Dir.each_child(dir) do |name|
-          case name
-          when .ends_with?(".msg")
+          if name.ends_with?(MESSAGE_FILE_SUFFIX) || name.ends_with?(LEGACY_FILE_SUFFIX)
             files << name
-          when .ends_with?(".msg.tmp")
-            discard_staged(File.join(dir, name))
+          elsif name.ends_with?("#{MESSAGE_FILE_SUFFIX}.tmp")
+            File.delete? File.join(dir, name)
           end
         end
 
@@ -72,15 +63,16 @@ module LavinMQ
             Log.warn { "dropping retained message, topic is #{topic.bytesize} bytes, max #{MAX_TOPIC_BYTESIZE}" }
             next
           end
+          next if @index[topic]?
           msg_file_name = make_file_name(topic)
+          # A crash during the first replacement can leave both versions.
+          msg_file_name = make_file_name(topic, LEGACY_FILE_SUFFIX) unless files.includes?(msg_file_name)
           unless files.delete(msg_file_name)
             Log.warn { "msg file for topic #{topic} missing, dropping from index" }
             next
           end
           @index.insert(topic, msg_file_name)
           @replicator.try &.register_file(File.join(dir, msg_file_name))
-          meta = msg_file_name + QOS_SUFFIX
-          @replicator.try &.register_file(File.join(dir, meta)) if files.delete(meta)
           Log.debug { "restored #{topic}" }
           msg_count += 1
         end
@@ -101,95 +93,26 @@ module LavinMQ
           delete_from_index(topic)
         else
           previous = @index[topic]?
-          name = previous || make_file_name(topic)
-          replace(File.join(@dir, name), packet)
-          unless previous
+          name = previous && previous.ends_with?(MESSAGE_FILE_SUFFIX) ? previous : make_file_name(topic)
+          path = File.join(@dir, name)
+          File.open("#{path}.tmp", "w") do |file|
+            file.sync = true
+            file.write_byte(packet.qos)
+            file.write(packet.payload)
+            file.rename(path)
+          end
+          @replicator.try &.replace_file(path)
+          @persister.try &.mark_dirty(path) if packet.qos > 0
+          if previous.nil?
             add_to_index(topic, name)
-            # A later QoS 1 or 2 replacement may rely on a QoS 0 addition.
+            # Even a QoS 0 addition can be replaced at QoS 2 before a drain.
             @persister.try &.mark_dirty(@index_file_name)
+          elsif previous != name
+            @index.insert(topic, name)
+            remove_file(previous)
           end
         end
         @persister.try &.mark_dirty(@dir) if packet.qos > 0
-      end
-
-      private def replace(path : String, packet : Protocol::Publish) : Nil
-        tmp = "#{path}.tmp"
-        meta = path + QOS_SUFFIX
-        File.open(tmp, "w") do |file|
-          file.sync = true
-          file.write(packet.payload)
-          if packet.qos.zero?
-            delete_metadata(meta)
-            file.rename(path)
-          else
-            replace_with_qos(file, path, meta, packet)
-          end
-        end
-        @replicator.try &.replace_file(path)
-        return if packet.qos.zero?
-        @replicator.try &.replace_file(meta)
-        @persister.try &.mark_dirty(path)
-        @persister.try &.mark_dirty(meta)
-      rescue ex
-        discard_staged(tmp)
-        raise ex
-      end
-
-      # Reserve space for a new record before publishing the payload. On
-      # overwrite, reuse the fixed-size file. A torn write fails the checksum.
-      private def replace_with_qos(file, path, meta, packet) : Nil
-        record = uninitialized UInt8[QOS_RECORD_SIZE]
-        record[0] = packet.qos
-        checksum(record.to_slice, packet.payload)
-        if File.info?(meta, follow_symlinks: false).try(&.size) == record.size
-          File.open(meta, "r+") do |qos|
-            qos.sync = true
-            file.rename(path)
-            qos.write(record.to_slice)
-          end
-        else
-          tmp = "#{meta}.tmp"
-          File.write(tmp, record.to_slice)
-          file.rename(path)
-          File.rename(tmp, meta)
-        end
-      rescue ex
-        discard_staged(tmp)
-        raise ex
-      end
-
-      private def discard_staged(path : String?) : Nil
-        File.delete?(path) if path && File.file?(path)
-      end
-
-      private def delete_metadata(path : String) : Nil
-        @replicator.try &.delete_file(path) if File.delete?(path)
-      end
-
-      private def checksum(record : Bytes, payload) : Nil
-        @checksum.update(record[0, 1]).update(payload).final(record[1..])
-      ensure
-        @checksum.reset
-      end
-
-      # Missing (including legacy), corrupt or stale metadata cannot
-      # establish a nonzero QoS. Never infer one from the subscription.
-      private def retained_qos(path : String, payload : File) : UInt8
-        meta = path + QOS_SUFFIX
-        return 0u8 unless File.file?(meta)
-        record = uninitialized UInt8[QOS_RECORD_SIZE]
-        File.open(meta) do |file|
-          return 0u8 unless file.size == record.size
-          file.read_buffering = false
-          file.read_fully(record.to_slice)
-        end
-        qos = record[0]
-        return 0u8 unless qos == 1 || qos == 2
-        expected = uninitialized UInt8[QOS_RECORD_SIZE]
-        expected[0] = qos
-        checksum(expected.to_slice, payload)
-        payload.rewind
-        expected == record ? qos : 0u8
       end
 
       # Closes current index file, writes the inmemory index to a tmp file
@@ -208,39 +131,50 @@ module LavinMQ
       end
 
       private def add_to_index(topic : String, file_name : String) : Nil
+        # A failed append must leave the topic new for a publisher retry.
         line = "#{topic}\n".to_slice
         offset = @index_file.size.to_i64
         @index_file.write line
         @index_file.flush
-        @index.insert topic, file_name
         @replicator.try &.append_bytes(@index_file_name, line, offset)
+        @index.insert topic, file_name
       end
 
       private def delete_from_index(topic : String) : Nil
-        return unless file_name = @index[topic]?
-        path = File.join(@dir, file_name)
-        File.delete?(path)
-        @index.delete(topic)
-        @dirty = true
+        if file_name = @index[topic]?
+          remove_file(file_name)
+          @index.delete(topic)
+          @dirty = true
+        end
+      end
+
+      private def remove_file(name : String) : Nil
+        path = File.join(@dir, name)
+        File.delete? path
         @replicator.try &.delete_file(path)
-        delete_metadata(path + QOS_SUFFIX)
       end
 
       def each(subscription : String, &block : String, ::IO, UInt64, UInt8 -> Nil) : Nil
-        @index.each(subscription) do |topic, file_name|
-          path = File.join(@dir, file_name)
-          File.open(path) do |file|
+        @index.each(subscription) do |topic, name|
+          File.open(File.join(@dir, name)) do |file|
             file.read_buffering = false
-            block.call(topic, file, file.size.to_u64, retained_qos(path, file))
+            size = file.size
+            if name.ends_with?(LEGACY_FILE_SUFFIX)
+              block.call(topic, file, size.to_u64, 0u8)
+            elsif (qos = file.read_byte) && qos <= 2 && size > 1
+              block.call(topic, file, (size - 1).to_u64, qos)
+            else
+              Log.warn { "Skipping invalid retained message for #{topic}" }
+            end
           end
         end
       end
 
       @hasher = Digest::MD5.new
 
-      private def make_file_name(topic : String) : String
+      private def make_file_name(topic : String, suffix = MESSAGE_FILE_SUFFIX) : String
         @hasher.update topic.to_slice
-        "#{@hasher.hexfinal}#{MESSAGE_FILE_SUFFIX}"
+        "#{@hasher.hexfinal}#{suffix}"
       ensure
         @hasher.reset
       end
