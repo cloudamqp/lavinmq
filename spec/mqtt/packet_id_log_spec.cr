@@ -53,6 +53,23 @@ describe LavinMQ::MQTT::PacketIdLog do
     end
   end
 
+  it "appends to a log that a failed release left at its mapped capacity" do
+    with_log_path do |path|
+      log = PacketIdLog.new(path, nil, nil)
+      log.publish_received(7u16)
+      log.release_mapping
+      File.open(path, "r+", &.truncate(PacketIdLog::MIN_CAPACITY))
+      log.pubrel_received(7u16)
+      log.publish_received(8u16)
+      log.close
+      recovered = PacketIdLog.new(path, nil, nil)
+      recovered.awaiting_pubrel.should eq Set{8u16}
+    ensure
+      recovered.try &.close
+      log.try &.close
+    end
+  end
+
   it "reloads held ids in both directions" do
     with_log_path do |path|
       log = PacketIdLog.new(path, nil, nil)

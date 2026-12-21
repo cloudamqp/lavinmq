@@ -116,8 +116,14 @@ module LavinMQ
       end
 
       private def reopen(previous : MFile) : MFile
+        size = File.size(@path)
+        # A release that could not truncate leaves the log at its mapped capacity.
+        if size == previous.capacity && size > previous.size
+          File.open(@path, "r+", &.truncate(previous.size))
+          size = previous.size
+        end
         # A writable mapping would hide a missing or truncated log.
-        raise IO::Error.new("packet id log changed size while idle") if File.size(@path) != previous.size
+        raise IO::Error.new("packet id log changed size while idle") if size != previous.size
         mfile = map(@path, previous.capacity)
         begin
           @replicator.try &.register_file(mfile)
