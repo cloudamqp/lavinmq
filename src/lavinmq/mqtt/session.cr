@@ -305,7 +305,7 @@ module LavinMQ
             client.try &.flush
             next msg_store.empty.when_false.receive?
           end
-          next wait_for_client if client.nil?
+          next @has_client.when_true.receive? if client.nil?
           unless @has_capacity.value
             client.flush
             next @has_capacity.when_true.receive?
@@ -333,15 +333,6 @@ module LavinMQ
             client.close("Server force closed client")
             detach(client)
           end
-        end
-      end
-
-      # A detach clears @client before @has_client. Yield so it can finish on this thread.
-      private def wait_for_client : Nil
-        if @has_client.value
-          Fiber.yield
-        else
-          @has_client.when_true.receive?
         end
       end
 
@@ -413,7 +404,10 @@ module LavinMQ
           @unacked_bytesize.set(0, :release)
           refresh_capacity
           # Collect PUBRELs under the same lock so drops target the right client.
+          # The deliver loop must never see no client while @has_client is true.
+          @has_client.set(false) unless client
           @client = client
+          @has_client.set(true) if client
           @packet_ids.each_pubrel { |id| pubrels << id } if client
           @packet_id_log.try &.release_mapping unless client
         end
@@ -421,7 +415,6 @@ module LavinMQ
           @log.info { "resending #{pubrels.size} PUBREL" }
           pubrels.each { |id| client.queue_ack(Client::PendingAck::PacketType::PubRel, id) }
         end
-        @has_client.set(!client.nil?)
         if client && (username = client.user.name) != @permission_context.username
           @permission_context = PermissionService::Context.new(username, @client_id)
         end
