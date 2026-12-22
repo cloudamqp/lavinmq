@@ -16,18 +16,23 @@ describe LavinMQ::VHost do
     end
   end
 
-  # A stale pointer to one of its queues, or to a finished fiber, can stay on a
-  # stack or in the scheduler's run queue. It must not keep all the others.
+  # Stale pointers can stay on a stack or in the scheduler's run queue. One to
+  # the vhost, an exchange or the subscription tree must not keep all queues.
   it "doesn't keep the queues and sessions of a closed vhost reachable" do
     with_amqp_server do |s|
       vhost = s.vhosts.create("closed")
-      refs = VHostSpec.declare_queues_and_sessions(vhost, 200)
+      refs = VHostSpec.declare_queues_and_sessions(vhost, 240)
+      exchanges = vhost.exchanges
+      tree = vhost.mqtt_subscription_tree.@tree.lock(&.itself)
       vhost.close
       wait_for do
         GC.collect
-        refs.count(&.value.nil?) > 360 # conservative GC: a few may be kept
+        refs.count(&.value.nil?) > 450 # conservative GC: a few may be kept
       end
-      vhost.closed?.should be_true # still referenced
+      # Still referenced
+      vhost.closed?.should be_true
+      exchanges.sum(&.binding_count).should eq 0
+      tree.empty?.should be_true
     end
   end
 
@@ -351,10 +356,13 @@ module VHostSpec
   # Not inlined, so that the objects aren't referenced from the caller's stack frame
   @[NoInline]
   def self.declare_queues_and_sessions(vhost, count) : Array(WeakRef(LavinMQ::Queue))
+    vhost.declare_exchange("hash", "x-consistent-hash", false, false)
+    vhost.declare_exchange("mqtt-topic", "x-mqtt-topic", false, false)
+    exchanges = {"amq.direct", "amq.fanout", "amq.topic", "amq.headers", "hash", "mqtt-topic"}
     Array.new(count * 2) do |i|
       if i.even?
         vhost.declare_queue("q#{i}", false, false)
-        vhost.bind_queue("q#{i}", "amq.topic", "rk")
+        vhost.bind_queue("q#{i}", exchanges[i // 2 % exchanges.size], "1")
         WeakRef(LavinMQ::Queue).new(vhost.queue("q#{i}"))
       else
         frame = AMQ::Protocol::Frame::Queue::Declare.new(0_u16, 0_u16, "mqtt.s#{i}", false, false, false,

@@ -640,7 +640,6 @@ module LavinMQ
       Fiber.yield
       definitions.close
       definitions.clear
-      mqtt_subscription_tree.clear
       FileUtils.rm_rf File.join(@data_dir, "transient")
     end
 
