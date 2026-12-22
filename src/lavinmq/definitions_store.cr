@@ -462,6 +462,18 @@ module LavinMQ
       @definitions_file.close
     end
 
+    # Drops the exchanges, queues and sessions of a deleted vhost. Anything
+    # that still refers to the vhost, like a stale pointer to one of its queues,
+    # would otherwise keep all of them from being garbage collected. New
+    # hashes, as the old ones can be iterated without the lock.
+    def release : Nil
+      @definitions_lock.synchronize do
+        @exchanges = Hash(String, Exchange).new
+        @queues = Hash(String, AMQP::Queue).new
+        @sessions = Hash(String, MQTT::Session).new
+      end
+    end
+
     # A definition that can't be restored is logged and skipped, so it
     # doesn't stop the vhost from loading
     private def restore(frame : AMQP::Frame, &) : Nil

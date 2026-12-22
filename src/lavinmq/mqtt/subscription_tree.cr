@@ -19,6 +19,10 @@ module LavinMQ
         @tree.lock(&.empty?)
       end
 
+      def clear : Nil
+        @tree.set(SubscriptionTree(Subscriber).new)
+      end
+
       # Release the tree lock before delivery can block on a subscriber.
       def snapshot(topic : String, ctx : PublishContext) : Nil
         @tree.lock(&.each_entry(topic, &->ctx.add_match(Subscriber, UInt8, String)))

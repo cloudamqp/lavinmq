@@ -16,6 +16,21 @@ describe LavinMQ::VHost do
     end
   end
 
+  # A stale pointer to one of its queues, or to a finished fiber, can stay on a
+  # stack or in the scheduler's run queue. It must not keep all the others.
+  it "doesn't keep the queues and sessions of a deleted vhost reachable" do
+    with_amqp_server do |s|
+      vhost = s.vhosts.create("deleted")
+      refs = VHostSpec.declare_queues_and_sessions(vhost, 200)
+      s.vhosts.delete("deleted")
+      wait_for do
+        GC.collect
+        refs.count(&.value.nil?) > 360 # conservative GC: a few may be kept
+      end
+      vhost.closed?.should be_true # still referenced
+    end
+  end
+
   it "should be able to persist vhosts" do
     with_amqp_server do |s|
       s.vhosts.create("test")
@@ -328,6 +343,27 @@ describe LavinMQ::VHost do
         end
       end
       failures.get.should eq 0
+    end
+  end
+end
+
+module VHostSpec
+  # Not inlined, so that the objects aren't referenced from the caller's stack frame
+  @[NoInline]
+  def self.declare_queues_and_sessions(vhost, count) : Array(WeakRef(LavinMQ::Queue))
+    Array.new(count * 2) do |i|
+      if i.even?
+        vhost.declare_queue("q#{i}", false, false)
+        vhost.bind_queue("q#{i}", "amq.topic", "rk")
+        WeakRef(LavinMQ::Queue).new(vhost.queue("q#{i}"))
+      else
+        frame = AMQ::Protocol::Frame::Queue::Declare.new(0_u16, 0_u16, "mqtt.s#{i}", false, false, false,
+          true, false, LavinMQ::MQTT::Session::ARGUMENTS)
+        session = LavinMQ::QueueFactory.make(vhost, frame).as(LavinMQ::MQTT::Session)
+        vhost.register_session(session)
+        vhost.mqtt_exchange.bind(session, "a/#{i}")
+        WeakRef(LavinMQ::Queue).new(session)
+      end
     end
   end
 end
