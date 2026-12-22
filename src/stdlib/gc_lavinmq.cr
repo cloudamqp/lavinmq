@@ -212,6 +212,10 @@ module LavinGC
   @@bin_tails = uninitialized UInt32*
   # Blocks with free slots, by kind and class
   @@partial = uninitialized UInt32*
+  # Blocks of old objects with free slots, by class. They're only allocated from
+  # to fill @@fill bytes, the free slots in them beyond what `sweep` accepts.
+  @@holes = uninitialized UInt32*
+  @@fill = uninitialized UInt64
 
   @@lock = uninitialized LibC::PthreadMutexT
   @@rwlock = uninitialized Crystal::RWLock
@@ -322,7 +326,9 @@ module LavinGC
     @@bin_tails = small_table(NBINS * 4).as(UInt32*)
     @@partial = small_table(NCLASSES * 2 * 4).as(UInt32*)
     NBINS.times { |i| @@bins[i] = NONE }
+    @@holes = small_table(NCLASSES * 4).as(UInt32*)
     (NCLASSES * 2).times { |i| @@partial[i] = NONE }
+    NCLASSES.times { |i| @@holes[i] = NONE }
 
     LibC.pthread_mutex_init(pointerof(@@lock), nil)
     LibC.pthread_mutex_init(pointerof(@@mark_mutex), nil)
@@ -583,9 +589,8 @@ module LavinGC
       rec.value.cache[idx] = 0_u32
     end
     collect_if_due
-    block = @@partial[idx]
+    block = take_partial(cls, atomic)
     if block != NONE
-      @@partial[idx] = @@next[block]
       # A departing thread already paid for its unused slots. A sweep since
       # then may have freed more, so only charge the difference.
       free = free_slots(block, cls) &- @@span[block]
@@ -606,6 +611,21 @@ module LavinGC
     count_allocated(free.to_u64 &* @@class_size[cls]) unless free == 0
     unlock
     run_finalizers
+  end
+
+  # A block of the class with free slots, NONE if there's none to use
+  private def self.take_partial(cls : Int32, atomic : Bool) : UInt32
+    list = @@partial + (atomic ? cls + NCLASSES : cls)
+    if list.value == NONE && !atomic && @@fill > 0
+      list = @@holes + cls
+      unless list.value == NONE
+        bytes = free_slots(list.value, cls).to_u64 &* @@class_size[cls]
+        @@fill = @@fill > bytes ? @@fill &- bytes : 0_u64
+      end
+    end
+    block = list.value
+    list.value = @@next[block] unless block == NONE
+    block
   end
 
   private def self.free_slots(block : UInt32, cls : Int32) : UInt32
@@ -1853,6 +1873,8 @@ module LavinGC
   private def self.sweep : Nil
     NBINS.times { |i| @@bins[i] = NONE }
     (NCLASSES * 2).times { |i| @@partial[i] = NONE }
+    NCLASSES.times { |i| @@holes[i] = NONE }
+    holes = 0_u64
     @@clean_blocks = 0_u64 # counted anew, `release` adds what it returns to the OS
     live = 0_u64
     free_blocks = 0_u64
@@ -1895,11 +1917,16 @@ module LavinGC
             used &+= marks[w].popcount
           end
           slots = @@class_nobj[cls]
-          atomic = @@flags[block] & F_ATOMIC != 0
-          if used < slots && (atomic || !@@generational || used * 4 < slots || !old_block?(block))
-            idx = atomic ? cls.to_i32 + NCLASSES : cls.to_i32
-            @@next[block] = @@partial[idx]
-            @@partial[idx] = block.to_u32
+          if used < slots
+            atomic = @@flags[block] & F_ATOMIC != 0
+            if atomic || !@@generational || used * 4 < slots || !old_block?(block)
+              list = @@partial + (atomic ? cls.to_i32 + NCLASSES : cls.to_i32)
+            else
+              list = @@holes + cls
+              holes &+= (slots &- used) &* size
+            end
+            @@next[block] = list.value
+            list.value = block.to_u32
           end
         end
         marks.copy_from(@@olds + block * 4, 4) unless @@full
@@ -1915,13 +1942,16 @@ module LavinGC
     reclaimed = @@live &+ @@since_gc.get(:relaxed) &- @@freed_since_gc
     @@reclaimed = reclaimed > live ? reclaimed &- live : 0_u64
     @@live = live
+    accepted = Math.max(4_u64 << 20, live // 10)
+    @@fill = holes > accepted ? holes &- accepted : 0_u64
     @@free_blocks = free_blocks
     @@clean_blocks &+= clean_blocks
   end
 
   # Filling a hole next to old objects makes every minor collection rescan
   # them until the next full collection. Leave those holes alone unless the
-  # block is less than a quarter full, to bound the space lost to fragmentation.
+  # block is less than a quarter full, or they add up to more than a tenth of
+  # what's in use: then the excess is filled, see @@fill.
   @[AlwaysInline]
   private def self.old_block?(block : UInt64) : Bool
     # In a full collection all survivors are about to become old.
