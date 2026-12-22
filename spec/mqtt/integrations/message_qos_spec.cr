@@ -1,13 +1,5 @@
 require "../spec_helper.cr"
 
-class LavinMQ::MQTT::Session
-  # Called directly, as a delivery through a `next_id` that wrongly returns
-  # nil spins the deliver loop and hangs the spec instead of failing it
-  def next_id_for_spec
-    next_id
-  end
-end
-
 module MqttSpecs
   extend MqttHelpers
   extend MqttMatchers
@@ -27,11 +19,10 @@ module MqttSpecs
       end
     end
 
-    it "qos is set according to subscription qos [LavinMQ non-normative]" do
+    it "delivers at the lower of the publish and the subscription qos [MQTT-3.8.4-6]" do
       with_server do |server|
         with_client_io(server) do |io|
           connect(io)
-          # Subscribe with qos=0 means downgrade messages to qos=0
           topic_filters = mk_topic_filters({"a/b", 0u8})
           subscribe(io, topic_filters: topic_filters)
 
@@ -54,6 +45,26 @@ module MqttSpecs
       end
     end
 
+    it "does not raise a qos 0 publish to the subscription's qos [MQTT-3.8.4-6]" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io)
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
+
+          with_client_io(server) do |publisher_io|
+            connect(publisher_io, client_id: "publisher")
+            publish(publisher_io, topic: "a/b", qos: 0u8)
+            disconnect(publisher_io)
+          end
+
+          pub = read_publish(io)
+          pub.qos.should eq 0u8
+
+          disconnect(io)
+        end
+      end
+    end
+
     it "qos1 messages are stored for offline sessions [MQTT-3.1.2-5]" do
       with_server do |server|
         with_client_io(server) do |io|
@@ -66,8 +77,7 @@ module MqttSpecs
         with_client_io(server) do |publisher_io|
           connect(publisher_io, client_id: "publisher")
           100.times do
-            # qos doesnt matter here
-            publish(publisher_io, topic: "a/b", qos: 0u8)
+            publish(publisher_io, topic: "a/b", qos: 1u8)
           end
           disconnect(publisher_io)
         end
@@ -95,8 +105,8 @@ module MqttSpecs
 
           with_client_io(server) do |publisher_io|
             connect(publisher_io, client_id: "publisher")
-            publish(publisher_io, topic: "a/b", payload: "1".to_slice, qos: 0u8)
-            publish(publisher_io, topic: "a/b", payload: "2".to_slice, qos: 0u8)
+            publish(publisher_io, topic: "a/b", payload: "1".to_slice, qos: 1u8)
+            publish(publisher_io, topic: "a/b", payload: "2".to_slice, qos: 1u8)
             pingpong(publisher_io)
             disconnect(publisher_io)
           end
@@ -136,7 +146,7 @@ module MqttSpecs
           with_client_io(server) do |publisher_io|
             connect(publisher_io, client_id: "publisher")
             10.times do |i|
-              publish(publisher_io, topic: "a/b", payload: "#{i}".to_slice, qos: 0u8)
+              publish(publisher_io, topic: "a/b", payload: "#{i}".to_slice, qos: 1u8)
             end
             pingpong(publisher_io)
             disconnect(publisher_io)
@@ -187,7 +197,7 @@ module MqttSpecs
 
           with_client_io(server) do |publisher_io|
             connect(publisher_io, client_id: "publisher")
-            publish(publisher_io, topic: "a/b", qos: 0u8)
+            publish(publisher_io, topic: "a/b", qos: 1u8)
             disconnect(publisher_io)
           end
 
@@ -220,8 +230,7 @@ module MqttSpecs
             number_of_messages.times do |i|
               data = Bytes.new(sizeof(UInt16))
               IO::ByteFormat::SystemEndian.encode(i, data)
-              # qos doesnt matter here
-              publish(publisher_io, topic: "a/b", payload: data, qos: 0u8)
+              publish(publisher_io, topic: "a/b", payload: data, qos: 1u8)
             end
             disconnect(publisher_io)
           end
@@ -286,7 +295,7 @@ module MqttSpecs
 
             with_client_io(server) do |pub_io|
               connect(pub_io, client_id: "publisher")
-              4.times { |i| publish(pub_io, topic: "a/b", payload: "#{i}".to_slice, qos: 0u8) }
+              4.times { |i| publish(pub_io, topic: "a/b", payload: "#{i}".to_slice, qos: 1u8) }
               disconnect(pub_io)
             end
 
@@ -309,7 +318,7 @@ module MqttSpecs
 
             with_client_io(server) do |pub_io|
               connect(pub_io, client_id: "publisher")
-              4.times { |i| publish(pub_io, topic: "a/b", payload: "#{i}".to_slice, qos: 0u8) }
+              4.times { |i| publish(pub_io, topic: "a/b", payload: "#{i}".to_slice, qos: 1u8) }
               disconnect(pub_io)
             end
 
@@ -408,7 +417,8 @@ module MqttSpecs
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
           session = server.vhosts["/"].session("mqtt.subscriber")
           # As after handing out 65535 ids
-          pointerof(session.@count).value = UInt16::MAX
+          ids = session.@packet_ids
+          pointerof(ids.@last_id).value = UInt16::MAX
 
           with_client_io(server) do |pub_io|
             connect(pub_io, client_id: "publisher")
@@ -428,16 +438,16 @@ module MqttSpecs
           connect(io, client_id: "subscriber")
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
           session = server.vhosts["/"].session("mqtt.subscriber")
-          # Every id but the last one handed out is held, one short of the
-          # default window of 65535
+          # Reserve directly so a failed allocation cannot stall the delivery loop.
+          ids = session.@packet_ids
           free = 100u16
-          pointerof(session.@count).value = free
-          held = LavinMQ::SegmentPosition.new(0u32, 0u32, 0u32)
-          (1u16..UInt16::MAX).each { |id| session.@unacked[id] = held unless id == free }
-
-          session.next_id_for_spec.should eq free
+          pointerof(ids.@last_id).value = free
+          (1u16..UInt16::MAX).each { |id| ids.unknown_pubrec(id) unless id == free }
+          sp = LavinMQ::SegmentPosition.new(1u32, 4u32, 10u32)
+          ids.reserve(sp, 1u8, UInt16::MAX).should eq({free, false})
           # Nothing to requeue for the planted ids on disconnect
-          session.@unacked.clear
+          ids.clear
+          ids.delete(free)
           disconnect(io)
         end
       end

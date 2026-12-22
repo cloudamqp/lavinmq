@@ -142,53 +142,186 @@ module MqttSpecs
       end
     end
 
-    it "grants qos1 for a qos2 subscription [LavinMQ non-normative]" do
+    it "grants qos2 for a qos2 subscription" do
       with_server do |server|
         with_client_io(server) do |io|
           connect(io)
 
-          # LavinMQ doesn't support qos2, so a qos2 subscription is downgraded to
-          # qos1. The SubAck return code must show the granted maximum qos, not the
-          # requested one [MQTT-3.9.3-1].
           topic_filters = mk_topic_filters({"a/b", 2})
           suback = subscribe(io, topic_filters: topic_filters)
           suback.should be_a(MQTT::Protocol::SubAck)
           suback = suback.as(MQTT::Protocol::SubAck)
-          suback.return_codes.should eq([MQTT::Protocol::SubAck::ReturnCode::QoS1])
+          suback.return_codes.should eq([MQTT::Protocol::SubAck::ReturnCode::QoS2])
 
-          # Publish something to the topic we're subscribed to...
-          publish(io, topic: "a/b", payload: "a".to_slice, qos: 1u8, expect_response: false)
-          # ... consume it...
-          packet = read_delivery_and_puback(io)
-          # ... and verify it be qos1, i.e. the downgrade is real and not just
-          # reported in the SubAck
-          packet.qos.should eq(1u8)
-          packet.packet_id.should_not be_nil
+          with_client_io(server) do |pub_io|
+            connect(pub_io, client_id: "publisher")
+            publish(pub_io, topic: "a/b", payload: "a".to_slice, qos: 2u8, packet_id: 1u16)
+            pubrel(pub_io, 1u16)
+            read_packet(pub_io).should be_a(MQTT::Protocol::PubComp)
+            disconnect(pub_io)
+          end
+
+          packet = read_publish(io)
+          packet.qos.should eq(2u8)
+          id = packet.packet_id.should_not be_nil
+
+          pubrec(io, id)
+          read_packet(io).should be_a(MQTT::Protocol::PubRel)
+          pubcomp(io, id)
 
           io.should be_drained
         end
       end
     end
 
-    it "binds a qos2 subscription as qos1" do
+    it "keeps the subscription if interrupted after the first frame of a QoS change [MQTT-3.8.4-3]" do
+      with_server(clean_dir: false) do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub")
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1}))
+          path = File.join(server.vhosts["/"].data_dir, "definitions.amqp")
+          offset = File.size(path)
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2}))
+          disconnect(io)
+          File.open(path, "r+") do |file|
+            file.pos = offset
+            stream = AMQ::Protocol::Stream.new(file, format: IO::ByteFormat::SystemEndian)
+            stream.next_frame
+            file.truncate(file.pos)
+          end
+        end
+      end
+      with_server do |server|
+        server.vhosts["/"].session("mqtt.sub").@subscriptions.should eq({"a/b" => 2u8})
+      end
+    end
+
+    it "recovers a partial QoS replacement and can still persist the next subscription" do
+      with_server(clean_dir: false) do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub")
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1}))
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2}))
+          disconnect(io)
+        end
+        path = File.join(server.vhosts["/"].data_dir, "definitions.amqp")
+        File.open(path, "r+") { |f| f.truncate(f.size - 1) }
+      end
+      with_server(clean_dir: false) do |server|
+        server.vhosts["/"].session("mqtt.sub").@subscriptions.should eq({"a/b" => 1u8})
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub")
+          subscribe(io, topic_filters: mk_topic_filters({"c/d", 2}))
+          disconnect(io)
+        end
+      end
+      with_server do |server|
+        server.vhosts["/"].session("mqtt.sub").@subscriptions.should eq({"a/b" => 1u8, "c/d" => 2u8})
+      end
+    end
+
+    it "keeps an unsubscribe across restart even if an older broker supplied a different QoS" do
+      with_server(clean_dir: false) do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub")
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2}))
+          disconnect(io)
+        end
+        server.vhosts["/"].unbind_queue("mqtt.sub", LavinMQ::MQTT::EXCHANGE, "a/b", LavinMQ::MQTT::QOS1_ARGUMENTS)
+      end
+      with_server do |server|
+        server.vhosts["/"].session("mqtt.sub").@subscriptions.should be_empty
+      end
+    end
+
+    it "rebinds when a resubscribe changes the granted qos" do
+      with_server do |server|
+        exchange = server.vhosts["/"].exchange(LavinMQ::MQTT::EXCHANGE).as(LavinMQ::MQTT::Exchange)
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub")
+          session = client_session(server, "sub")
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1}, {"c/#", 1}))
+          session.@subscriptions.should eq({"a/b" => 1u8, "c/#" => 1u8})
+          exchange.bindings_details.find!(&.binding_key.routing_key.==("a/b")).binding_key.qos.should eq 1u8
+
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2}))
+          exchange.bindings_details.size.should eq 2
+          exchange.bindings_details.find!(&.binding_key.routing_key.==("a/b")).binding_key.qos.should eq 2u8
+          session.@subscriptions.should eq({"a/b" => 2u8, "c/#" => 1u8})
+          session.bindings.compact_map(&.as?(LavinMQ::MQTT::SubscriptionDetails)).map { |b| {b.routing_key, LavinMQ::MQTT.qos(b.arguments)} }
+            .sort!.should eq [{"a/b", 2u8}, {"c/#", 1u8}]
+          exchange.binding_count.should eq 2
+
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1}))
+          exchange.bindings_details.size.should eq 2
+          exchange.bindings_details.find!(&.binding_key.routing_key.==("a/b")).binding_key.qos.should eq 1u8
+
+          unsubscribe(io, topics: ["c/#"])
+          session.@subscriptions.should eq({"a/b" => 1u8})
+          disconnect(io)
+        end
+      end
+    end
+
+    it "stores unbinds that remove a replaced QoS on a version without QoS 2" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1}))
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2}))
+          unsubscribe(io, topics: ["a/b"])
+          disconnect(io)
+        end
+        bindings = Array(LavinMQ::AMQP::Frame::Queue::Bind).new
+        File.open(File.join(server.vhosts["/"].data_dir, "definitions.amqp")) do |file|
+          LavinMQ::SchemaVersion.verify(file, :definition)
+          stream = AMQ::Protocol::Stream.new(file, format: IO::ByteFormat::SystemEndian)
+          until file.peek.empty?
+            case frame = stream.next_frame
+            when LavinMQ::AMQP::Frame::Queue::Bind
+              bindings << frame
+            when LavinMQ::AMQP::Frame::Queue::Unbind
+              bindings.reject! { |b| b.routing_key == frame.routing_key && b.arguments == frame.arguments }
+            end
+          end
+        end
+        bindings.map(&.routing_key).should_not contain "a/b"
+      end
+    end
+
+    it "binds a qos2 subscription as qos2" do
       with_server do |server|
         exchange = server.vhosts["/"].exchange(LavinMQ::MQTT::EXCHANGE).as(LavinMQ::MQTT::Exchange)
         with_client_io(server) do |io|
           connect(io)
           suback = subscribe(io, topic_filters: mk_topic_filters({"a/b", 2})).as(MQTT::Protocol::SubAck)
-          suback.return_codes.should eq [MQTT::Protocol::SubAck::ReturnCode::QoS1]
+          suback.return_codes.should eq [MQTT::Protocol::SubAck::ReturnCode::QoS2]
 
           binding = exchange.bindings_details.first
-          binding.binding_key.qos.should eq 1u8
-          binding.arguments.should eq LavinMQ::MQTT::QOS1_ARGUMENTS
+          binding.binding_key.qos.should eq 2u8
+          binding.arguments.should eq LavinMQ::MQTT::QOS2_ARGUMENTS
 
           # A follow up subscribe with the qos we granted is the same
           # subscription, so it must not add a second binding
-          suback = subscribe(io, topic_filters: mk_topic_filters({"a/b", 1})).as(MQTT::Protocol::SubAck)
-          suback.return_codes.should eq [MQTT::Protocol::SubAck::ReturnCode::QoS1]
+          suback = subscribe(io, topic_filters: mk_topic_filters({"a/b", 2})).as(MQTT::Protocol::SubAck)
+          suback.return_codes.should eq [MQTT::Protocol::SubAck::ReturnCode::QoS2]
           exchange.bindings_details.size.should eq 1
           exchange.binding_count.should eq 1
 
+          disconnect(io)
+        end
+      end
+    end
+
+    it "grants Failure and keeps the connection when the session store cannot be created" do
+      with_server do |server|
+        vhost = server.vhosts["/"]
+        File.write(File.join(vhost.data_dir, Digest::SHA1.hexdigest("mqtt.sub")), "")
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          ack = subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8})).as(MQTT::Protocol::SubAck)
+          ack.return_codes.should eq [MQTT::Protocol::SubAck::ReturnCode::Failure]
+          pingpong(io).should be_a(MQTT::Protocol::PingResp)
           disconnect(io)
         end
       end

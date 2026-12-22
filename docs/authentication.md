@@ -47,11 +47,15 @@ LavinMQ creates a default user on first start with the `administrator` tag.
 | `default_password_hash` | `[main]` | (hash of `guest`) | Hashed password for the default user. Expects a hash value, not plaintext. |
 | `default_user_only_loopback` | `[main]` | `true` | If true, the default user can only connect from loopback (127.0.0.1, ::1) |
 
-Only a TCP connection that LavinMQ accepts directly from a loopback address counts as loopback. This applies to AMQP, MQTT, the HTTP API, the management UI and WebSocket connections. A connection doesn't count if:
+Only a TCP connection that LavinMQ accepts directly from a loopback address counts as loopback. This applies to AMQP, MQTT, the HTTP API, the management UI and WebSocket connections.
 
-- it has a PROXY protocol header, also when the header is ignored because its source isn't trusted. See the Proxy Protocol section in [connections](connections.md#proxy-protocol).
+In a cluster, a client that connects over loopback on a follower counts too. The follower signs this in what it forwards, with the clustering password, so clients can't claim it. It requires that both nodes run a version with this support: while the leader is older, the default user can't log in through a follower.
+
+A connection doesn't count as loopback if:
+
+- it has a PROXY protocol header from a load balancer, whatever address the header holds. See the Proxy Protocol section in [connections](connections.md#proxy-protocol).
 - it comes in on a Unix socket. A Unix socket can be served to a reverse proxy, and the clients of the proxy can be on any host.
-- it comes from a cluster follower. Followers forward clients from other hosts to the leader. If the nodes of a cluster connect to each other over loopback, for example a cluster on a single host, the default user can't log in on any node. Disable `default_user_only_loopback` or create another user for such a cluster.
+- it comes to the leader from the address of a follower, without the follower's signature. If the nodes of a cluster connect to each other over loopback, for example a cluster on a single host, this applies to every local client of the leader: use a follower, disable `default_user_only_loopback` or create another user.
 
 A relay on the broker host that connects to LavinMQ's TCP port from a loopback address can't be told apart from a local client: a reverse proxy, a service mesh sidecar, `kubectl port-forward` or an SSH tunnel. Its clients count as loopback. Change the default user's password, or remove the user, on such a host.
 

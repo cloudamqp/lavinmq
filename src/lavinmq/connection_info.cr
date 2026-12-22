@@ -11,32 +11,38 @@ module LavinMQ
     property ssl_key_alg : String?
     property ssl_sig_alg : String?
     property ssl_cn : String?
-    # True only for a connection that a listener of this broker accepted
-    # directly from a loopback address, see `.accepted`. With
-    # default_user_only_loopback, the default user can only log in on such
-    # connections.
+    # True when the addresses come from a PROXY protocol header
+    getter? proxied : Bool
+    # True only for a TCP connection that a listener accepted directly from a
+    # loopback address, on this node (`.accepted`) or on a follower that vouches
+    # for it (`#accepted_on_follower`). With default_user_only_loopback, the
+    # default user can only log in on such connections.
     getter? loopback : Bool = false
 
-    # Remote and local addresses from the server's perspective. The connection
-    # doesn't count as loopback, whatever the addresses are: they may come from
-    # a PROXY header or be placeholders. Only `.accepted` makes one that does.
-    def initialize(remote_address, local_address)
+    # Remote and local addresses from the server's perspective. Doesn't count as
+    # loopback, whatever the addresses are, so that a path that forgets to
+    # decide refuses the default user rather than lets it in.
+    def initialize(remote_address, local_address, *, @proxied : Bool = false)
       @remote_address = IPAddress.new(remote_address)
       @local_address = IPAddress.new(local_address)
     end
 
-    # The only way to make a ConnectionInfo that counts as loopback.
-    # *remote_address* must be the peer of a TCP socket that a listener of this
-    # broker accepted, with no PROXY header in front. Anything that relays
-    # connections hides where the client is, so every other path (PROXY
-    # headers, Unix sockets, cluster followers) is left out rather than let in.
-    # A follower forwards clients from other hosts, so a connection
-    # *from_follower* doesn't count, even when the follower runs on this host.
+    # For a TCP connection a listener of this node accepted, with no PROXY
+    # header in front. A follower forwards clients from other hosts, so a
+    # connection *from_follower* doesn't count as loopback, even when the
+    # follower runs on this host.
     def self.accepted(remote_address : Socket::IPAddress, local_address : Socket::IPAddress,
                       *, from_follower : Bool) : self
       info = new(remote_address, local_address)
       info.loopback = remote_address.loopback? && !from_follower
       info
+    end
+
+    # The connection is one that a follower accepted and forwarded. *loopback*
+    # must be what the follower signed, see `Clustering::ForwardedClient`.
+    def accepted_on_follower(*, loopback : Bool) : self
+      self.loopback = loopback
+      self
     end
 
     protected setter loopback : Bool
@@ -57,7 +63,7 @@ module LavinMQ
       getter port : UInt16
 
       def initialize(ip_address : Socket::IPAddress)
-        @address = unmap_ipv6(ip_address.address)
+        @address = IPAddress.unmap_ipv6(ip_address.address)
         @port = ip_address.port.to_u16!
       end
 
@@ -65,7 +71,9 @@ module LavinMQ
         io << @address << ':' << @port
       end
 
-      private def unmap_ipv6(address : String) : String
+      # An IPv4 address as a dual-stack listener reports it ("::ffff:10.0.0.2")
+      # as an IPv4 listener does ("10.0.0.2")
+      def self.unmap_ipv6(address : String) : String
         return address unless address.starts_with?(IPV4_MAPPED_IPV6_PREFIX)
 
         address.byte_slice(IPV4_MAPPED_IPV6_PREFIX.bytesize)

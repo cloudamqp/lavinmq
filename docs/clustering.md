@@ -1,20 +1,72 @@
 # Clustering
 
-LavinMQ supports multi-node clustering with leader-based replication, using etcd for leader election and coordination.
+One leader serves clients and replicates broker data to followers. Clients can connect to any node through the [clustering proxy](#clustering-proxy). Only an in-sync replica (ISR member) can take over if the leader fails.
 
-## Architecture
+Choose a backend for leader election and ISR tracking in `[clustering]`.
 
-- **Leader** — accepts all client connections and writes. Replicates data to followers.
-- **Followers** — receive replicated data from the leader. Can be promoted to leader on failover.
-- **etcd** — external coordination service for leader election, ISR tracking, and shared state.
+- **`etcd` (default)** uses an external [etcd](https://etcd.io/) cluster. Existing clusters can [migrate to the builtin backend](#migrating-from-etcd-to-the-builtin-backend).
+- **`builtin`** uses [Raft](https://raft.github.io/) and requires no external service. [Form the cluster](#forming-a-cluster) once after configuring the nodes.
 
-Only the leader handles client traffic. Followers maintain a synchronized copy of the data.
+## Enabling clustering
 
-## Enabling Clustering
+### Builtin backend
+
+Configure each node with its own stable hostname and the same password file.
 
 ```ini
 [clustering]
 enabled = true
+backend = builtin
+bind = 0.0.0.0
+port = 5679
+advertised_uri = tcp://node1.example.com:5679
+password_file = /etc/lavinmq/clustering_password
+```
+
+Generate the secret once and copy it securely to every node.
+
+```sh
+openssl rand -base64 32 > /etc/lavinmq/clustering_password
+chown lavinmq: /etc/lavinmq/clustering_password
+chmod 600 /etc/lavinmq/clustering_password
+```
+
+The password must be 1–255 bytes. An unreadable file prevents startup. The file takes precedence over `password`, `LAVINMQ_CLUSTERING_PASSWORD` and `--clustering-password`. Command-line secrets may appear in process listings.
+
+Replication, elections and membership changes share one TCP port (default `5679`) over separate connections. Set `advertised_uri` to the host and port peers can reach, including any port mapping. Followers also use this host to forward clients.
+
+The listener uses `bind`, which defaults to loopback. Nodes sharing a host need distinct listener addresses or ports and separate control sockets. See [Configuration](configuration.md) for all options.
+
+### Forming a cluster
+
+Start the nodes in any order. A new node reports ready to systemd but stays pending until you bootstrap it or join it to a cluster. Existing members restart from `.raft_state` without these commands.
+
+Run each command on the indicated machine over its local control socket. Use `--control-unix-path` to select a custom socket. These commands work with the management listener disabled.
+
+**Bootstrap exactly one node**, the one holding the initial data.
+
+```sh
+lavinmqctl bootstrap_cluster
+```
+
+For existing broker data, verify that this is the authoritative copy and add `--use-existing-data`. Bootstrapping another pending node creates a separate cluster. Never bootstrap a replacement node.
+
+Once the first node serves clients, run this on each joining node, one at a time. **Joining can overwrite local data.**
+
+```sh
+lavinmqctl join_cluster node1.example.com
+```
+
+Specify any member's address. Include the port if it differs from `5679`. The leader verifies the joining node at its advertised address, adds it as a learner and promotes it to a voter once caught up. If the contacted member knows no leader, for example during an election, the joining node keeps trying. If the 60-second timeout expires, rerun the command to resume or extend it with `--timeout=300`.
+
+**Use three or five voters for high availability.** A majority must be reachable to elect a leader or change the ISR. Two voters require both online. Three can tolerate one failure if an eligible voter remains in sync.
+
+### etcd backend
+
+```ini
+[clustering]
+enabled = true
+backend = etcd
 bind = 0.0.0.0
 port = 5679
 advertised_uri = tcp://node1.example.com:5679
@@ -22,59 +74,54 @@ etcd_endpoints = etcd1:2379,etcd2:2379,etcd3:2379
 etcd_prefix = lavinmq
 ```
 
-See [Configuration](configuration.md) for all clustering options.
+Start the nodes with the same endpoints and prefix. LavinMQ generates a shared replication secret under `{etcd_prefix}/clustering_secret`. Builtin election and password settings are ignored.
+
+## Checking cluster status
+
+With the builtin backend, run `lavinmqctl cluster_status` on the node you want to inspect.
+
+- **Local control socket (default)**. A follower reports its own view (`"local": true`), including its role, term, leader, committed membership and ISR. It clears the leader after one election timeout without contact.
+- **Management HTTP**. With `--host` or `--uri`, followers forward `GET /api/cluster` to the leader. Only the leader reports replication progress for each member, also available on its control socket.
+
+Each member has a `connected` field: whether it's connected to the answering node and, on the leader, has answered within the election timeout. A member that goes down while the cluster is idle stays `in_isr` and `caught_up` until the next write. Before restarting a node, check on the leader that every other member is `connected`, `in_isr` and `caught_up`.
+
+Every Raft node exposes [election metrics](monitoring.md#clustering) even without a leader. Check `clustering.backend` in `GET /api/overview` or the `clustering_backend` label on `lavinmq_identity_info` to identify the backend. With etcd, `lavinmqctl cluster_status` lists followers using `/api/nodes`.
 
 ## Replication
 
-### Bulk Sync
+A follower compares file checksums with the leader and requests missing or changed files. The leader queues changes during this bulk sync, then streams appends, deletes and rewrites using LZ4 compression. Replication covers definitions, message segments, acknowledgment files and other persistent vhost data.
 
-When a follower first connects (or has fallen too far behind), it performs a bulk sync:
+A follower joins the in-sync replica set (ISR) once it catches up. A caught-up follower that disconnects stays eligible until the next replicated write. The leader removes followers that miss its acknowledgment deadline.
 
-1. The leader sends a file index with checksums of all data files
-2. The follower requests files that are missing or have mismatching checksums
-3. While syncing, the leader queues changes
+### Replication durability
 
-### Incremental Replication
+Before sending an AMQP publisher confirm or MQTT QoS 1 PUBACK, the leader waits for every in-sync follower to synchronize the affected files and acknowledge the write. If a follower drops out, the leader must commit its removal from the ISR before confirming.
 
-After bulk sync, the leader streams changes in real-time:
+Transaction commits require a whole-filesystem sync. Followers also use one when the file count exceeds their `[main]` setting `syncfs_threshold` (default `64`).
 
-- **Appends** — bytes to append to data files (message segments, definitions)
-- **Deletes** — files that have been removed
-- **Rewrites** — files that have been completely rewritten (e.g., compacted definitions)
-
-Data is compressed with LZ4 during replication.
-
-### Replication Durability
-
-For AMQP publisher confirms and MQTT QoS 1 PUBACKs, the leader requests synchronization of the affected files before waiting for acknowledgments from every in-sync follower. A follower synchronizes the requested files before acknowledging past that point in the replication stream. If a follower leaves the ISR during the wait, the leader commits that membership change before confirming to the publisher, so a node that missed the confirmed data cannot be promoted.
-
-Replication protocol version 2 carries these synchronization requests, allowing followers to sync only the requested files instead of flushing the whole filesystem before every acknowledgment. A whole-filesystem sync is requested for transaction commits, and a follower also falls back to it when the number of requested files exceeds its own `syncfs_threshold` setting in `[main]` (default `64`).
-
-Version 1 peers remain compatible. Version 1 connections use the previous behavior: the follower syncs the whole filesystem before each acknowledgment. The protocol version is negotiated automatically.
-
-Synchronization is enabled by default. Setting `sync=false` in `[main]` (or using `--no-sync`) on a node disables its disk synchronization; replication acknowledgments from that node then do not guarantee disk durability. The leader and each follower use their own configuration. See [Publisher Confirms](publisher-confirms.md#durability-and-synchronization) for the leader's synchronization behavior.
-
-### What Gets Replicated
-
-- Definitions (exchanges, queues, bindings, users, permissions, policies, parameters)
-- Message data (segments, acknowledgment files)
-- All persistent vhost data
-
-### ISR (In-Sync Replicas)
-
-The ISR set tracks which followers are fully synchronized. A follower joins the ISR after completing bulk sync and staying current.
-
-| Config Key | Section | Default | Description |
-|-----------|---------|---------|-------------|
-| `max_unsynced_actions` | `[clustering]` | `8192` | **Deprecated:** still accepted but has no effect. A follower is removed from the ISR when it stops acking replicated data within the leader's ack deadline |
+Each node controls its own disk synchronization. Setting `sync = false` in `[main]` or passing `--no-sync` means that node's acknowledgments no longer guarantee disk durability. See [Publisher confirms](publisher-confirms.md#durability-and-synchronization).
 
 ## Failover
 
-If the leader fails, etcd coordinates leader election among ISR members. A failed leader is detected when its etcd lease expires. The leader renews the lease every third of `etcd_lease_ttl` (default 10 seconds), so after a crash the lease expires between two thirds of `etcd_lease_ttl` and `etcd_lease_ttl` seconds later. A leader that pauses longer than two thirds of `etcd_lease_ttl`, for example in a long GC pause, can lose its leadership. Every node, not just the leader, exits when etcd reports its lease gone or when no lease keepalive has succeeded within `etcd_lease_ttl`, and rejoins as a follower after the restart. Transient etcd errors, for example during an etcd leader election, are retried. A keepalive held by an unresponsive etcd leader is only retried after a third of `etcd_lease_ttl`, so keep a third of `etcd_lease_ttl` above the time etcd needs to elect a new leader. A node that can't connect to any of its etcd endpoints exits at once, so with only the local etcd member as endpoint, a restart of that member restarts LavinMQ too. The first ISR member to successfully campaign becomes the new leader. A node that wins the election while no longer in the ISR (its candidacy was queued before it fell out of sync) steps down immediately: it releases its lease and exits so an in-sync candidate can win, and rejoins as a follower after re-syncing.
+With the builtin backend, a leader that steps down disconnects followers to stop confirms, disconnects clients and continues as a follower. If stopping the broker fails or takes more than 60 seconds, the node exits with code 3. Clients should reconnect after a leadership change.
 
-### Leader Election Hooks
+### Builtin elections
 
-Shell commands can be executed on leadership transitions:
+The leader sends heartbeats every `heartbeat_interval` (default 250 ms, at most half the election timeout). After `election_timeout` (default 1500 ms) without a heartbeat, voters start an election. A leader that loses contact with a majority for that long steps down. Nodes must also authenticate each other's connections within an election timeout (at least one second), so raise it above the round-trip time between nodes for slow links. LavinMQ warns about an election timeout below 500 ms, where short stalls such as a slow fsync can start elections, or above 30 s, since a failover takes at least that long.
+
+Candidates start their election timeout after saving their own vote. Voters reset theirs after saving a vote for a candidate.
+
+A voter only backs an ISR voter whose coordination log is at least as recent as its own. Without a majority or an eligible candidate, the cluster waits. The new leader starts with only itself in the ISR and adds followers as they synchronize. On graceful shutdown the leader attempts to hand over to an in-sync voter.
+
+### etcd elections
+
+The leader renews its lease every third of `etcd_lease_ttl` (default TTL 10 seconds). After a crash, the lease typically expires in two thirds to one full TTL. The first ISR member to win the election takes over. A winner that has since left the ISR releases its lease and exits.
+
+Allow more than etcd's election time for each renewal interval. LavinMQ retries transient errors, but a long pause can cost the leader its lease. A node that loses its lease or whose ISR updates etcd rejects exits with code 3 so a supervisor restarts it. Configure multiple endpoints because a node that cannot connect to any endpoint exits immediately.
+
+### Leader election hooks
+
+Run shell commands when leadership changes.
 
 ```ini
 [clustering]
@@ -82,35 +129,94 @@ on_leader_elected = /usr/local/bin/update-dns.sh
 on_leader_lost = /usr/local/bin/drain-connections.sh
 ```
 
-## Clustering Proxy
+## Changing the cluster membership
 
-When a node is a follower, it automatically proxies client traffic to the current leader. Clients can connect to any node in the cluster on the normal protocol ports and reach the leader without needing to know which node is the leader.
+With the builtin backend, add nodes from the joining machine with `lavinmqctl join_cluster`. Remove members and hand over leadership with `lavinmqctl` on any member, which runs the command on the leader, or through `/api/cluster`. Change one member at a time; a concurrent change returns `409`.
 
-The proxy is transparent and runs on every follower for:
+To remove a member by its address or node ID:
 
-- AMQP and AMQPS
-- MQTT and MQTTS
-- HTTP/management and HTTPS
+```sh
+lavinmqctl remove_cluster_member node2.example.com:5679
+```
 
-The plaintext TCP listeners always proxy. The TLS listeners (`amqps_port`, `mqtts_port`, `https_port`) proxy when TLS is configured (`tls_cert_path` is set) and the port is above 0. Unix-socket proxying activates per protocol when the matching `unix_path` is configured in `[amqp]`, `[mqtt]`, or `[mgmt]`. The same setting controls both the listener on the leader and the proxy socket on a follower, so configuring `unix_path` once gives clients a consistent Unix socket on every node. TLS is only offered on TCP ports, on the leader and on followers alike; Unix sockets are always plaintext.
+Removing a member also removes it from the ISR and disconnects replication. Transfer leadership before removing the leader. A voter can't be removed while the voters left wouldn't have a majority that answers the leader, because the cluster then couldn't commit the removal or elect a leader; bring the other voters back first.
 
-TLS is passed through unterminated: the follower forwards the encrypted bytes to the leader, which does the TLS handshake. Certificates, SNI and kTLS are therefore handled by the leader.
+### Transferring leadership
 
-The follower forwards each connection to the port the leader listens on for that protocol, which doesn't have to be the port the follower listens on. The leader advertises its ports in the query of the URI it registers in etcd, e.g. `tcp://node1:5679?amqp=5672&mqtt=1883&http=15672`; TLS ports are included when TLS is configured. A follower forwards a protocol the leader doesn't advertise, for example when the leader runs an older version, to its own port.
+```sh
+lavinmqctl transfer_leadership --target=node2.example.com:5679
+```
 
-When clients reach the leader through other ports than it binds, for example behind NAT or a container port mapping, put the reachable ports in `advertised_uri`. Ports given there take precedence over the ones the leader listens on:
+Choose a caught-up, responsive ISR voter or omit `--target` to let the leader choose. If it fails to take over within two election timeouts, the old leader resumes serving. HTTP `202` means the transfer was accepted; poll `GET /api/cluster` to confirm the new leader.
+
+### Relocating a replica
+
+1. Start the replacement with the same cluster password and [join it](#forming-a-cluster) as a voter.
+2. If the old node leads, [transfer leadership](#transferring-leadership) to the replacement.
+3. On any member, run `lavinmqctl remove_cluster_member <old-node>`. Stop the old node and clear its data directory before reusing it.
+
+To change a node's cluster address when you cannot keep a stable hostname, use the same procedure to add the node at its new address and remove the old one.
+
+## Recovery
+
+**Never run two copies of a data directory at once.** Both have the same clustering ID and may be mistaken for a single node that moved.
+
+If a node loses its data or you restore a backup, remove its identity file before restarting it so stale data cannot inherit ISR membership. For etcd this is `.clustering_id`. For the builtin backend it is `.raft_state`, which also records past votes. If that file is lost or removed, remove the old ID from the cluster and [join the node again](#forming-a-cluster).
+
+### Recovering when no ISR member can come back
+
+Use this procedure only if all ISR members are permanently lost. **You may lose confirmed messages.**
+
+1. Run `lavinmqctl cluster_status` locally on each survivor and choose the node with the most recent data.
+2. Stop all survivors and isolate lost nodes so they cannot return with old state.
+3. Back up the surviving data directories. Keep the chosen broker data, moving `.raft_state` and any old `.clustering_id` out of its directory.
+4. Start only the chosen node with `backend = builtin` and run `lavinmqctl bootstrap_cluster --use-existing-data`.
+5. Start the other nodes with empty data directories and [join them](#forming-a-cluster).
+
+## Migrating from etcd to the builtin backend
+
+Plan for downtime while the leader restarts. Failover is unavailable until another in-sync voter is promoted.
+
+1. Stop all followers, then the leader, so the former leader holds the latest data.
+2. Set `backend = builtin` and the same shared password on all nodes. Ensure every node can reach every other node on its cluster port.
+3. Start the former leader and run `lavinmqctl bootstrap_cluster --use-existing-data`. LavinMQ does not check the etcd ISR, so make sure this is the node that led last.
+4. Once the former leader serves clients, start and [join each follower](#forming-a-cluster) in turn with `lavinmqctl join_cluster <former-leader-address>`. Joining replaces the follower's local data. Wait for promotion before joining the next follower.
+5. Delete or retire the old etcd ISR key (for example `etcdctl put lavinmq/isr "migrated"`) so nodes accidentally started with the etcd backend cannot trust stale ISR data, then remove the etcd settings.
+
+To roll back to etcd, follow these steps in order.
+
+1. Stop followers first and the leader last.
+2. Delete the migration marker (`etcdctl del lavinmq/isr` with the default prefix).
+3. Restore the etcd settings and set `backend = etcd` on every node. Delete each node's `.raft_state` to prevent reuse of stale coordination logs.
+4. Start the former leader and wait for its election before starting followers.
+
+## Clustering proxy
+
+Nodes keep client ports bound across leadership changes. Followers forward AMQP, MQTT, management HTTP and WebSocket connections to the leader. During elections and broker startup, connections can wait in the listen backlog. A follower closes the connections it forwarded to the old leader when it becomes leader or learns of another leader, so clients reconnect. With `default_user_only_loopback` (the default), the default user can log in through a follower only from loopback on that follower, see [authentication](authentication.md#default-user).
+
+### Ports and TLS
+
+Followers use the leader's advertised ports, falling back to their own port numbers for protocols the leader omits. For NAT or container mappings, override the reachable ports in `advertised_uri` using `amqp`, `amqps`, `mqtt`, `mqtts`, `http` or `https`.
 
 ```ini
 [clustering]
 advertised_uri = tcp://node1.example.com:5679?amqp=30672&https=30671
 ```
 
-The advertised ports are `amqp`, `amqps`, `mqtt`, `mqtts`, `http` and `https`. If a leader restarts with other ports, followers start forwarding to the new ones.
+Followers normally terminate TLS with their own certificates and forward plaintext to the leader. If the plain port is disabled, they pass TLS through and the leader's certificate must cover the follower's hostname. Protocol Unix sockets configured with `unix_path` forward to TCP in plaintext. The local control socket is separate.
 
-For AMQP, AMQPS, MQTT and MQTTS TCP traffic, the proxy prepends a PROXY protocol v1 header so the leader sees the original client address. For AMQPS and MQTTS, the leader reads this header before the TLS handshake. HTTP and HTTPS connections get no PROXY header. No further configuration is needed; the proxy starts and stops automatically as leadership changes.
+### PROXY protocol
 
-A load balancer in front of every node can send its own PROXY header (e.g. HAProxy's `send-proxy`) when `tcp_proxy_protocol` is enabled. A follower then reads that header and forwards a single header to the leader. If the load balancer is one of the `proxy_protocol_trusted_sources`, its header is forwarded as is: a v1 header with the same addresses, a v2 header byte for byte, TLVs included. Otherwise, or for a v2 `LOCAL` header, the follower's own header is forwarded, with the load balancer's address. The leader always accepts the header from a follower, whether or not the follower is listed in `proxy_protocol_trusted_sources`.
+Followers preserve the addresses of TCP clients with a PROXY v2 header, with TLS details when terminating TLS, signed with the clustering password. For TLS passthrough the header precedes the handshake. To a leader too old to verify the signature they send an unsigned header for AMQP and MQTT, and none for HTTP. Clients of Unix sockets are forwarded without a header.
+
+The leader accepts these headers from authenticated replication peers, so a follower forwards new connections only while its replication connection to the leader is authenticated. Until then, for example while a new leader starts, connections wait in the listen backlog. If they keep waiting, check the follower's log for replication errors such as a password mismatch or an unreachable cluster port.
+
+For a load balancer in front of AMQP or MQTT, enable `tcp_proxy_protocol` and list it in `proxy_protocol_trusted_sources`. Send its header before TLS. The follower rejects untrusted headers and forwards a single trusted header, replacing SSL details when terminating TLS. For v2 `LOCAL`, it reports the load balancer's address.
 
 ## Security
 
-Followers authenticate to the leader using a shared secret stored in etcd. The secret is randomly generated on first cluster initialization and stored under `{etcd_prefix}/clustering_secret`.
+Keep replication, coordination and forwarded traffic on a trusted network. **Clustering traffic is unencrypted.**
+
+Use a unique password per cluster and restrict access to the cluster port to trusted nodes. The password lets a node request its own membership and promotion, and lets members remove members and transfer leadership for `lavinmqctl`. The leader only takes these commands from a member at its registered address, but clustering IDs are not secret, so anyone with the password can send them. Removing a node does not revoke its knowledge of the password.
+
+The builtin backend uses mutual HMAC-SHA256 challenges for coordination and replication. Replication protocol v3 keeps the password off the wire. Only etcd clusters allow fallback to older peers during rolling upgrades. Versions 1 and 2 send the secret in plaintext, and version 1 synchronizes the whole filesystem before each acknowledgment.

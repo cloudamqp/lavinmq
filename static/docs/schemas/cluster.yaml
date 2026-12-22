@@ -1,0 +1,71 @@
+---
+cluster:
+  type: object
+  properties:
+    leader:
+      type: string
+      description: Cluster address of the leader.
+    term:
+      type: integer
+    isr:
+      type: array
+      description: Clustering IDs (base 36) of the nodes in the committed in-sync replica set.
+      items:
+        type: string
+    members:
+      type: array
+      items:
+        "$ref": "#/member"
+member:
+  type: object
+  properties:
+    address:
+      type: string
+      description: Cluster address.
+    node_id:
+      type: string
+      description: Stable node ID (base 36), retained across address changes.
+    role:
+      type: string
+      description: A new node is pending until bootstrapped or added to a cluster.
+      enum:
+      - voter
+      - learner
+      - pending
+    in_isr:
+      type: boolean
+      description: Whether the node belongs to the committed in-sync replica set.
+    match_index:
+      type: integer
+      nullable: true
+      description: Last Raft log index known to be replicated to this member.
+    caught_up:
+      type: boolean
+      description: Whether the member has caught up with the leader's Raft log.
+    leader:
+      type: boolean
+    connected:
+      type: boolean
+      description: >-
+        Whether the member has a cluster connection to the answering node and,
+        when that is the leader, has answered it within the election timeout.
+        Always true for the answering node itself. A member that goes down while
+        the cluster is idle stays `in_isr` and `caught_up` until the next write,
+        so also check this before restarting another node.
+TransferLeadershipRequestBody:
+  type: object
+  properties:
+    target:
+      type: string
+      description: Clustering ID (base 36) or cluster address of the caught-up voter to hand over to.
+TransferLeadershipResponse:
+  type: object
+  properties:
+    target:
+      type: string
+      description: Cluster address of the target.
+    node_id:
+      type: string
+      description: Clustering ID (base 36) of the target.
+    term:
+      type: integer

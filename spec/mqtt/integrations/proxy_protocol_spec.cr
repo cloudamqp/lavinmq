@@ -38,8 +38,7 @@ module MqttSpecs
     it "rejects the default user" do
       with_amqp_server do |server|
         path = File.tempname("lavinmq-mqtt", ".sock")
-        server.mqtt_server.bind_unix(path)
-        spawn(name: "mqtt listener") { server.mqtt_server.listen }
+        server.mqtt_server.serve_for_specs(UNIXServer.new(path))
         Fiber.yield
         socket = UNIXSocket.new(path)
         socket.read_timeout = 5.seconds

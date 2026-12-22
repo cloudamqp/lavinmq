@@ -4,7 +4,7 @@ require "./segment_position"
 require "./rate_limiter"
 require "log"
 require "file_utils"
-require "./clustering/server"
+require "./clustering/replication/server"
 require "./persister"
 require "./bool_channel"
 require "./rough_time"
@@ -39,7 +39,7 @@ module LavinMQ
     getter size = 0u32
     getter empty = BoolChannel.new(true)
 
-    def initialize(@msg_dir : String, replicator : Clustering::Replicator?, durable : Bool = true,
+    def initialize(@msg_dir : String, replicator : Clustering::Replication::Replicator?, durable : Bool = true,
                    metadata : ::Log::Metadata = ::Log::Metadata.empty, persister : Persister? = nil)
       @log = Logger.new(Log, metadata)
       @durable = durable
@@ -284,6 +284,7 @@ module LavinMQ
         afile = @acks[sp.segment]
         ack_offset = afile.size.to_i64
         afile.write_bytes sp.position
+        ack_written = true
         @replicator.try &.append_value(afile.path, sp.position, ack_offset)
 
         # if all msgs in a segment are deleted then delete the segment
@@ -298,8 +299,13 @@ module LavinMQ
           @deleted.delete(sp.segment)
         end
       rescue ex
+        raise PartialDeleteError.new(afile || segment, cause: ex) if ack_written
         raise Error.new(afile || segment, cause: ex)
       end
+    end
+
+    protected def delete_ready(env : Envelope) : Nil
+      delete(env.segment_position)
     end
 
     # Deletes all "ready" messages (not unacked)
@@ -313,7 +319,7 @@ module LavinMQ
       count = 0u32
       while count < max_count && (env = shift?)
         sp = env.segment_position
-        delete(sp)
+        delete_ready(env)
         yield sp
         count += 1
         break if count >= max_count
@@ -452,6 +458,8 @@ module LavinMQ
         replicator.delete_file(meta_file_name(file)) if including_meta
         replicator.delete_file(file.path)
       end
+    ensure
+      # Even if replicating the delete raised, see Persister#delete_file
       File.delete?(meta_file_name(file)) if including_meta
       # A delivery may still be reading from the mapping, see Envelope#lease
       file.close
@@ -1089,6 +1097,9 @@ module LavinMQ
         super("path=#{mfile.path} pos=#{mfile.pos} size=#{mfile.size}", cause: cause)
       end
     end
+
+    # The store already wrote the ack. A retry would count the deletion twice.
+    class PartialDeleteError < Error; end
 
     # From a store with data it can't read, which stays failed until it's deleted
     class UnreadableError < Error

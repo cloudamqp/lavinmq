@@ -1,8 +1,34 @@
+require "sync/exclusive"
 require "./session"
 require "./bytes_token_iterator"
 
 module LavinMQ
   module MQTT
+    class Subscriptions
+      @tree = Sync::Exclusive(SubscriptionTree(Subscriber)).new(SubscriptionTree(Subscriber).new, :unchecked)
+
+      def subscribe(filter : String, subscriber : Subscriber, qos : UInt8)
+        @tree.lock(&.subscribe(filter, subscriber, qos))
+      end
+
+      def unsubscribe(filter : String, subscriber : Subscriber)
+        @tree.lock(&.unsubscribe(filter, subscriber))
+      end
+
+      def empty?
+        @tree.lock(&.empty?)
+      end
+
+      # Release the tree lock before delivery can block on a subscriber.
+      def snapshot(topic : String, ctx : PublishContext) : Nil
+        @tree.lock(&.each_entry(topic, &->ctx.add_match(Subscriber, UInt8, String)))
+      end
+
+      def each_entry(&block : Subscriber, UInt8, String -> _)
+        @tree.lock(&.each_entry(&block))
+      end
+    end
+
     class SubscriptionTree(T)
       # MQTT wildcard markers, compared by content against the Bytes tokens.
       HASH = "#".to_slice
@@ -13,14 +39,10 @@ module LavinMQ
       @plus : SubscriptionTree(T)?
       @leafs = Hash(T, UInt8).new
       @leaf_filter : String?
-      # Non wildcards may be an unnecessary "optimization". We store all subscriptions without
-      # wildcard in the first level. No need to make a tree out of them.
       @non_wildcards = Hash(String, Hash(T, UInt8)).new do |h, k|
         h[k] = Hash(T, UInt8).new.compare_by_identity
       end
-      # Keyed by owned Bytes copies of each level. Bytes hash and compare by
-      # content, so matching can look up with zero-allocation views into the
-      # published topic.
+      # Store owned keys so lookups can use slices of the published topic.
       @sublevels = Hash(Bytes, SubscriptionTree(T)).new
 
       def initialize

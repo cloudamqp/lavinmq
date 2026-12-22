@@ -220,7 +220,7 @@ Use [lavinmqperf](https://lavinmq.com/documentation/lavinmqperf) to benchmark yo
 
 LavinMQ can be fully clustered with multiple other LavinMQ nodes. One node is always the leader and the others stream all changes in real-time. Failover happens instantly when the leader is unavailable.
 
-[etcd](https://etcd.io/) is used for leader election and maintaining the In-Sync-Replica (ISR) set. LavinMQ then uses a custom replication protocol between the nodes. When a follower disconnects it will fall out of the ISR set, and will then not be eligible to be a new leader.
+Leader election and the In-Sync-Replica (ISR) set are handled either by [etcd](https://etcd.io/) (the default) or by the nodes themselves with a built-in Raft implementation (`backend = builtin`, no external coordination service needed). LavinMQ then uses a custom replication protocol between the nodes. When a follower disconnects it will fall out of the ISR set, and will then not be eligible to be a new leader.
 
 See [Setting up Clustering with LavinMQ](https://lavinmq.com/documentation/clustering) for more information on Clustering in LavinMQ.
 
@@ -233,15 +233,19 @@ Enable clustering with the following config:
 enabled = true
 bind = ::
 port = 5679
-advertised_uri = tcp://my-ip:5679
-etcd_endpoints = localhost:2379
+advertised_uri = tcp://node1:5679
+backend = builtin
+password_file = /etc/lavinmq/clustering_password # same secret on every node, chmod 600
 ```
 
 or start LavinMQ with:
 
 ```sh
-lavinmq --data-dir /var/lib/lavinmq --clustering --clustering-bind :: --clustering-advertised-uri=tcp://my-ip:5679
+lavinmq --data-dir /var/lib/lavinmq --clustering --clustering-bind :: --clustering-password-file=/etc/lavinmq/clustering_password \
+  --clustering-advertised-uri=tcp://node1:5679 --clustering-backend=builtin
 ```
+
+Run `lavinmqctl bootstrap_cluster` on exactly one new node. On each other node, run `lavinmqctl join_cluster node1` to join through the cluster port (default `5679`) using the shared clustering password. See [Forming a cluster](docs/clustering.md#forming-a-cluster) for the full procedure.
 
 ### Stream Queues
 
@@ -261,7 +265,7 @@ LavinMQ natively supports the MQTT 3.1.0 and 3.1.1 protocol, facilitating seamle
 
 For retained messages, LavinMQ maintains a dedicated storage system that maps topics to their respective retained messages. These retained messages are also persistently stored, ensuring that new subscribers immediately receive the latest retained message upon subscribing, including those using wildcard topic filters. In a clustered environments, the retained message store is replicated across nodes.
 
-Please note that Quality of Service (QoS) level 2 is not supported in LavinMQ; messages published with QoS 2 will be downgraded to QoS 1.
+All three Quality of Service (QoS) levels are supported, including QoS 2 (exactly once). For persistent sessions the QoS 2 state is persisted and replicated, so an unfinished exchange resumes after a broker restart or a failover.
 
 See [MQTT in LavinMQ](https://lavinmq.com/documentation/mqtt-in-lavinmq) for more information on using MQTT.
 
@@ -274,6 +278,7 @@ port = 1883
 tls_port = 8883
 unix_path = ""
 max_inflight_messages = 65535
+max_awaiting_pubrel = 65535
 default_vhost = "/"
 ```
 
@@ -294,7 +299,7 @@ There are a few edge-cases that are handled a bit differently in LavinMQ compare
 
 For questions or suggestions:
 
-- Join our [Slack community](https://join.slack.com/t/lavinmq/shared_invite/zt-1v28sxova-wOyhOvDEKYVQMQpLePNUrg)
+- Join our [Discord community](https://discord.gg/TZbQdzYyym)
 - Use the [lavinmq tag](https://stackoverflow.com/questions/tagged/lavinmq) on Stack Overflow
 - Want to learn more? [Talk with our product experts](https://webforms.pipedrive.com/f/64JnLsqIMAdF2BDQ06ioKLhC2NuNmkwNplNhRxtIqlm0nFnuIeX97eb7fZKej0vFHZ)
 

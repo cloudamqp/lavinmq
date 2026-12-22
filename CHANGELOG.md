@@ -7,9 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- MQTT QoS 2 (exactly once) for publishers and subscribers. Persistent sessions keep their QoS 2 packet IDs across restarts and failovers. A QoS 2 SUBSCRIBE is now granted QoS 2 instead of QoS 1 [#2236](https://github.com/cloudamqp/lavinmq/pull/2236)
+
+- The default user can log in over loopback on a follower, also with `default_user_only_loopback` enabled (the default). WebSocket connections forwarded by a follower now show the client's address instead of the follower's
+
 ### Changed
 
-- With `default_user_only_loopback` enabled (the default), the default user can no longer log in on a Unix socket, through a cluster follower, or on a connection whose PROXY header was ignored. Before, a reverse proxy in front of the HTTP Unix socket let the default user log in from any host, and so did HTTP through a follower on the leader's host. In a cluster whose nodes connect to each other over loopback, such as one on a single host, the default user can't log in on any node: disable `default_user_only_loopback` or create another user
+- With `default_user_only_loopback` enabled (the default), the default user can no longer log in on a Unix socket. A reverse proxy in front of the HTTP Unix socket let it log in from any host. HTTP through a follower on the leader's host did too, and no longer does. In a cluster whose nodes connect to each other over loopback, such as one on a single host, the default user can't log in on the leader directly: use a follower, disable `default_user_only_loopback` or create another user
+- An MQTT message is delivered at the lower of its publish QoS and the subscription QoS, as MQTT 3.1.1 requires. A QoS 0 publish to a QoS 1 subscription was delivered at QoS 1 and stored while the session was offline. It now arrives at QoS 0 and is not stored for an offline session. Publish at QoS 1 if offline sessions must get the message [#2236](https://github.com/cloudamqp/lavinmq/pull/2236)
+- Retained MQTT messages written by older versions are replayed at QoS 0 until the publisher replaces them. Downgrading a data directory after this version has used it is not supported [#2236](https://github.com/cloudamqp/lavinmq/pull/2236)
 - The Docker image is based on Debian 13-slim instead of Ubuntu 24.04. Its OpenSSL 3.5 negotiates the post-quantum X25519MLKEM768 key exchange with TLS 1.3 clients that offer it [#2903](https://github.com/cloudamqp/lavinmq/pull/2903)
 
 ## [2.12.1] - 2026-12-07

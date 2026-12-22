@@ -213,14 +213,14 @@ describe LavinMQ::Etcd, tags: "etcd" do
 
         # The stale node wins first and arms its coordinator via campaign.
         stale_lease = sl = stale_etcd.lease_grant(10)
-        stale_coordinator = LavinMQ::Clustering::EtcdCoordinator.new(config, stale_etcd)
+        stale_coordinator = LavinMQ::Clustering::EtcdCoordinator.new(stale_etcd, config.clustering_etcd_prefix)
         stale_coordinator.campaign("node-a", sl.id)
         stale_coordinator.update_isr(Set{1, 2})
         stale_etcd.get(isr_key).should eq "1,2"
 
         # The current node campaigns on the same election; it blocks until the
         # stale lease is released, then wins and arms its own coordinator.
-        current_coordinator = LavinMQ::Clustering::EtcdCoordinator.new(config, current_etcd)
+        current_coordinator = LavinMQ::Clustering::EtcdCoordinator.new(current_etcd, config.clustering_etcd_prefix)
         current_lease = cl = current_etcd.lease_grant(10)
         elected = Channel(Nil).new(1)
         spawn(name: "stale ISR election spec") do
@@ -239,7 +239,8 @@ describe LavinMQ::Etcd, tags: "etcd" do
 
         # The stale coordinator's election key is gone, so its fenced ISR write
         # is rejected and the ISR the current node will write is left intact.
-        expect_raises(LavinMQ::Etcd::StaleLeadership) do
+        # As a Coordinator::StaleLeadership, so the replication server fences
+        expect_raises(LavinMQ::Clustering::Coordinator::StaleLeadership) do
           stale_coordinator.update_isr(Set{1})
         end
         stale_etcd.get(isr_key).should eq "1,2"
@@ -341,7 +342,7 @@ end
 describe LavinMQ::Etcd::Lease do
   it "revokes the lease before signaling expiry on release" do
     etcd = RecordingEtcd.new("127.0.0.1:1")
-    lease = etcd.lease = LavinMQ::Etcd::Lease.new(etcd, 1i64, 10)
+    lease = etcd.lease = LavinMQ::Etcd::Lease.grant(etcd, 1i64, 10)
     lease.release
     etcd.expired_before_revoke.should be_false
     expect_raises(LavinMQ::Etcd::Lease::Expired) { lease.wait(5.seconds) }
@@ -349,7 +350,7 @@ describe LavinMQ::Etcd::Lease do
 
   it "revokes on every release, and counts a lease already gone as released" do
     etcd = RecordingEtcd.new("127.0.0.1:1")
-    lease = etcd.lease = LavinMQ::Etcd::Lease.new(etcd, 1i64, 10)
+    lease = etcd.lease = LavinMQ::Etcd::Lease.grant(etcd, 1i64, 10)
     lease.release
     etcd.revoke_error = LavinMQ::Etcd::LeaseNotFound.new("etcdserver: requested lease not found")
     lease.release
@@ -358,7 +359,7 @@ describe LavinMQ::Etcd::Lease do
 
   it "signals expiry when the revoke fails" do
     etcd = RecordingEtcd.new("127.0.0.1:1", revoke_error: LavinMQ::Etcd::Error.new("etcd unreachable"))
-    lease = etcd.lease = LavinMQ::Etcd::Lease.new(etcd, 1i64, 10)
+    lease = etcd.lease = LavinMQ::Etcd::Lease.grant(etcd, 1i64, 10)
     expect_raises(LavinMQ::Etcd::Error, "etcd unreachable") { lease.release }
     expect_raises(LavinMQ::Etcd::Lease::Expired) { lease.wait(5.seconds) }
   end
@@ -372,7 +373,7 @@ describe LavinMQ::Etcd::Lease do
         raise error unless failed.swap(true)
         3
       end)
-      lease = LavinMQ::Etcd::Lease.new(etcd, 1i64, 3)
+      lease = LavinMQ::Etcd::Lease.grant(etcd, 1i64, 3)
       lease.wait(4.seconds) # keepalives every second, the first one fails
     ensure
       lease.try &.release
@@ -384,7 +385,7 @@ describe LavinMQ::Etcd::Lease do
     stuck = Channel(Nil).new
     etcd = RecordingEtcd.new("127.0.0.1:1", keepalive: ->(_id : Int64) { stuck.receive?; 3 })
     started = Time.instant
-    lease = LavinMQ::Etcd::Lease.new(etcd, 1i64, 3)
+    lease = LavinMQ::Etcd::Lease.grant(etcd, 1i64, 3)
     expect_raises(LavinMQ::Etcd::Lease::Expired, "No keepalive succeeded within the lease TTL") { lease.wait(6.seconds) }
     (Time.instant - started).should be >= 2.5.seconds
   ensure
@@ -405,7 +406,7 @@ describe LavinMQ::Etcd::Lease do
     address = server.bind_tcp("127.0.0.1", 0)
     spawn(name: "fake etcd") { server.listen }
     etcd = LavinMQ::Etcd.new("127.0.0.1:#{address.port}")
-    lease = LavinMQ::Etcd::Lease.new(etcd, 1i64, 3)
+    lease = LavinMQ::Etcd::Lease.grant(etcd, 1i64, 3)
     lease.wait(5.seconds) # longer than the 3 s TTL
     keepalives.get.should be > 1
   ensure
@@ -449,7 +450,7 @@ describe LavinMQ::Etcd::Lease do
     etcd = RecordingEtcd.new("127.0.0.1:1", keepalive: ->(_id : Int64) : Int32 do
       raise LavinMQ::Etcd::NoLeader.new("etcdserver: no leader")
     end)
-    lease = LavinMQ::Etcd::Lease.new(etcd, 1i64, 1)
+    lease = LavinMQ::Etcd::Lease.grant(etcd, 1i64, 1)
     select
     when err = lease.expired.receive?
       err.should be_a(LavinMQ::Etcd::NoLeader)
@@ -467,7 +468,7 @@ describe LavinMQ::Etcd::Lease do
       sleep 0.6.seconds # a slow answer
       3
     end)
-    lease = LavinMQ::Etcd::Lease.new(etcd, 1i64, 3)
+    lease = LavinMQ::Etcd::Lease.grant(etcd, 1i64, 3)
     first = sent.receive
     # A third of the TTL is 1 s, counted from the answer it would be 1.6 s
     (sent.receive - first).should be_close(1.second, 0.3.seconds)
@@ -478,7 +479,7 @@ describe LavinMQ::Etcd::Lease do
 
   it "expires when etcd reports the lease gone" do
     etcd = RecordingEtcd.new("127.0.0.1:1")
-    lease = LavinMQ::Etcd::Lease.new(etcd, 1i64, 3)
+    lease = LavinMQ::Etcd::Lease.grant(etcd, 1i64, 3)
     # Within the TTL, so the local deadline can't be what ends it
     ex = expect_raises(LavinMQ::Etcd::Lease::Expired) { lease.wait(2.seconds) }
     ex.cause.should be_a(LavinMQ::Etcd::LeaseNotFound)
@@ -486,24 +487,27 @@ describe LavinMQ::Etcd::Lease do
 end
 
 class EtcdCluster
-  @ports : Array(Int32)
+  @client_ports : Array(Int32)
+  @peer_ports : Array(Int32)
 
   def initialize(nodes = 3)
-    @ports = (100..999).sample(nodes)
+    @client_ports = Array.new(nodes) { unused_port }
+    @peer_ports = Array.new(nodes) { unused_port }
+    @data_dir = File.tempname("etcd", "spec")
   end
 
   def endpoints
-    @ports.map { |p| "127.0.0.1:23#{p}" }.join(",")
+    @client_ports.join(",") { |p| "127.0.0.1:#{p}" }
   end
 
   def endpoint(i)
-    "127.0.0.1:23#{@ports[i]}"
+    "127.0.0.1:#{@client_ports[i]}"
   end
 
   # The current etcd leader, as an index into the processes that #run yields
   def leader_index : Int32
-    @ports.each_with_index do |p, i|
-      json = JSON.parse(HTTP::Client.post("http://127.0.0.1:23#{p}/v3/maintenance/status", body: "{}").body)
+    @client_ports.each_with_index do |p, i|
+      json = JSON.parse(HTTP::Client.post("http://127.0.0.1:#{p}/v3/maintenance/status", body: "{}").body)
       return i if json.dig?("header", "member_id") == json["leader"]?
     end
     raise "No etcd leader"
@@ -522,14 +526,14 @@ class EtcdCluster
   def start : Array(Process)
     ensure_etcd_in_path!
     # One member at a time, as a peer that isn't serving yet stalls a starting member's bootstrap check for 1s
-    @ports.map_with_index do |p, i|
-      start_process(p, i).tap { wait_until_serving_peers(p) }
+    Array.new(@peer_ports.size) do |i|
+      start_process(i).tap { wait_until_serving_peers(@peer_ports[i]) }
     end
   end
 
   # The peer port serves once the member has started, the client port only with a quorum
   private def wait_until_serving_peers(port)
-    client = HTTP::Client.new("127.0.0.1", 24000 + port)
+    client = HTTP::Client.new("127.0.0.1", port)
     client.read_timeout = 1.second
     100.times do
       sleep 20.milliseconds
@@ -542,34 +546,37 @@ class EtcdCluster
     client.try &.close
   end
 
-  def start_process(port, node_number)
-    initial_cluster = @ports.map_with_index { |p, i| "l#{i}=http://127.0.0.1:24#{p}" }.join(",")
-    FileUtils.rm_rf "/tmp/l#{node_number}.etcd"
+  def start_process(node_number)
+    client_port = @client_ports[node_number]
+    peer_port = @peer_ports[node_number]
+    initial_cluster = @peer_ports.map_with_index { |p, i| "l#{i}=http://127.0.0.1:#{p}" }.join(",")
+    data_dir = File.join(@data_dir, "l#{node_number}.etcd")
+    FileUtils.rm_rf data_dir
     args = [
       "--name=l#{node_number}",
-      "--data-dir=/tmp/l#{node_number}.etcd",
-      "--listen-peer-urls=http://127.0.0.1:24#{port}",
-      "--listen-client-urls=http://127.0.0.1:23#{port}",
-      "--advertise-client-urls=http://127.0.0.1:23#{port}",
-      "--initial-advertise-peer-urls=http://127.0.0.1:24#{port}",
+      "--data-dir=#{data_dir}",
+      "--listen-peer-urls=http://127.0.0.1:#{peer_port}",
+      "--listen-client-urls=http://127.0.0.1:#{client_port}",
+      "--advertise-client-urls=http://127.0.0.1:#{client_port}",
+      "--initial-advertise-peer-urls=http://127.0.0.1:#{peer_port}",
       "--initial-cluster", initial_cluster,
       "--logger=zap",
       "--log-level=error",
       "--unsafe-no-fsync=true",
     ]
-    args.concat(ETCD_SPEC_TIMING_FLAGS) if @ports.size == 1
+    args.concat(ETCD_SPEC_TIMING_FLAGS) if @peer_ports.size == 1
     Process.new("etcd", args, output: STDOUT, error: STDERR)
   end
 
   def stop(etcds)
     etcds.each { |p| p.terminate(graceful: false) if p.exists? }
-    etcds.size.times { |i| FileUtils.rm_rf "/tmp/l#{i}.etcd" }
+    FileUtils.rm_rf @data_dir
   end
 
   private def wait_until_online(retries = 3)
-    @ports.each_with_index do |port, idx|
+    @client_ports.each_with_index do |port, idx|
       i = 0
-      client = HTTP::Client.new("127.0.0.1", 23000 + port)
+      client = HTTP::Client.new("127.0.0.1", port)
       loop do
         sleep 20.milliseconds
         response = client.get("/version")
@@ -581,9 +588,9 @@ class EtcdCluster
         i += 1
         if i >= 100
           retries -= 1
-          raise "Etcd on port #{23000 + port} not up? (#{e.message})" if retries == 0
+          raise "Etcd on port #{port} not up? (#{e.message})" if retries == 0
 
-          start_process(port, idx)
+          start_process(idx)
           wait_until_online(retries)
         end
         next

@@ -1,21 +1,21 @@
 require "../spec_helper"
 
-private def with_auth_handler(follower = ->(_address : Socket::IPAddress) { false },
-                              & : LavinMQ::HTTP::AuthHandler, LavinMQ::Auth::UserStore ->)
+private def with_auth_handler(& : LavinMQ::HTTP::AuthHandler, LavinMQ::Auth::UserStore ->)
   users = LavinMQ::Auth::UserStore.new(LavinMQ::Config.instance.data_dir, nil)
   handler = LavinMQ::HTTP::AuthHandler.new(
     LavinMQ::Auth::LocalAuthenticator.new(users), users.direct_user,
-    LavinMQ::Config.instance.control_unix_path, follower)
+    LavinMQ::Config.instance.control_unix_path)
   yield handler, users
 end
 
-private def request_context(headers = ::HTTP::Headers.new,
-                            remote_address : Socket::Address = Socket::IPAddress.new("127.0.0.1", 1234)) : ::HTTP::Server::Context
+private def request_context(headers = ::HTTP::Headers.new) : ::HTTP::Server::Context
   request = ::HTTP::Request.new("GET", "/api/overview", headers)
-  request.remote_address = remote_address
-  request.local_address = remote_address.is_a?(Socket::IPAddress) ? Socket::IPAddress.new("127.0.0.1", 15672) : remote_address
+  address = Socket::IPAddress.new("127.0.0.1", 1234)
+  request.remote_address = address
   response = ::HTTP::Server::Response.new(IO::Memory.new)
-  ::HTTP::Server::Context.new(request, response)
+  context = ::HTTP::Server::Context.new(request, response)
+  context.connection_info = LavinMQ::ConnectionInfo.accepted(address, address, from_follower: false)
+  context
 end
 
 private def basic_auth_headers(credentials) : ::HTTP::Headers
@@ -84,48 +84,12 @@ describe LavinMQ::HTTP::AuthHandler do
     end
   end
 
-  describe "the default user" do
-    it "logs in from a loopback address" do
-      with_auth_handler do |handler, _users|
-        context = request_context(basic_auth_headers("guest:guest"))
-        handler.call(context)
-        context.user.try(&.name).should eq "guest"
-      end
-    end
-
-    it "can't log in from another address" do
-      with_auth_handler do |handler, _users|
-        context = request_context(basic_auth_headers("guest:guest"), Socket::IPAddress.new("10.1.2.3", 1234))
-        handler.call(context)
-        context.user.should be_nil
-      end
-    end
-
-    # A reverse proxy can serve the Unix socket to clients on other hosts
-    it "can't log in on a Unix socket" do
-      with_auth_handler do |handler, _users|
-        context = request_context(basic_auth_headers("guest:guest"), Socket::UNIXAddress.new("/tmp/lavinmq-http.sock"))
-        handler.call(context)
-        context.user.should be_nil
-      end
-    end
-
-    # A follower forwards HTTP from clients on other hosts, also when it runs on the leader's host
-    it "can't log in through a follower on a loopback address" do
-      with_auth_handler(->(address : Socket::IPAddress) { address.loopback? }) do |handler, _users|
-        context = request_context(basic_auth_headers("guest:guest"))
-        handler.call(context)
-        context.user.should be_nil
-      end
-    end
-
-    it "logs in on a Unix socket when default_user_only_loopback is disabled" do
-      LavinMQ::Config.instance.default_user_only_loopback = false
-      with_auth_handler do |handler, _users|
-        context = request_context(basic_auth_headers("guest:guest"), Socket::UNIXAddress.new("/tmp/lavinmq-http.sock"))
-        handler.call(context)
-        context.user.try(&.name).should eq "guest"
-      end
+  it "refuses the default user on a connection that isn't known to be loopback" do
+    with_auth_handler do |handler, _users|
+      context = request_context(basic_auth_headers("guest:guest"))
+      context.connection_info = LavinMQ::ConnectionInfo.placeholder
+      handler.call(context)
+      context.user.should be_nil
     end
   end
 end

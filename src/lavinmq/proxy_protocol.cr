@@ -44,24 +44,25 @@ module LavinMQ
       io.read_timeout = nil
     end
 
-    # Reads a PROXY header, v1 or v2, and returns it if the source may send
-    # one, see `.trusted_header`
-    def self.read_trusted(io : IO, remote_address : Socket::IPAddress, config : Config,
-                          log : ::Log, trusted = false) : (V1 | V2)?
-      header = read(io) || return
-      trusted_header(header, remote_address, config, log, trusted)
+    # Reads a v2 header, or returns nil if the connection doesn't start with
+    # one. For HTTP, where a request can start like a v1 header ("P").
+    def self.read_v2(io : IO, timeout : Time::Span = HANDSHAKE_TIMEOUT) : V2?
+      io.read_timeout = timeout
+      V2.from_io(io) if header_prefix?(io.peek, V2::Signature.to_slice)
+    ensure
+      io.read_timeout = nil
     end
 
-    # Returns *header* if the source may send one: if *trusted* (e.g. a cluster
-    # follower), or if *remote_address* is one of the
-    # proxy_protocol_trusted_sources. An untrusted header is logged, and nil
-    # returned, as is a LOCAL header: the connection's own addresses are to be
-    # used then.
-    def self.trusted_header(header : V1 | V2, remote_address : Socket::IPAddress, config : Config,
-                            log : ::Log, trusted = false) : (V1 | V2)?
+    # Reads a PROXY header, v1 or v2, and returns it if the source may send
+    # one: if *trusted* (e.g. a cluster follower), or if *remote_address* is
+    # one of the proxy_protocol_trusted_sources. Raises Error for an untrusted
+    # header, as the connection's own address isn't the client's. Nil for a
+    # LOCAL header: the connection's own addresses are to be used then.
+    def self.read_trusted(io : IO, remote_address : Socket::IPAddress, config : Config,
+                          trusted = false) : (V1 | V2)?
+      header = read(io) || return
       unless trusted || config.trusted_proxy_source?(remote_address.address)
-        log.warn { "PROXY protocol from untrusted source #{remote_address}, ignoring header" }
-        return
+        raise Error.new("PROXY header from untrusted source #{remote_address}")
       end
       header unless header.local?
     end
@@ -121,7 +122,7 @@ module LavinMQ
       end
 
       def to_conn_info : ConnectionInfo
-        ConnectionInfo.new(@src, @dst)
+        ConnectionInfo.new(@src, @dst, proxied: true)
       end
 
       def local? : Bool
@@ -147,7 +148,26 @@ module LavinMQ
       end
 
       # A type-length-value field, kept as read so that it's written back unchanged
-      record TLV, type : UInt8, value : Bytes
+      record TLV, type : UInt8, value : Bytes do
+        def ssl? : Bool
+          type == TLVType::SSL.value
+        end
+      end
+
+      # For a TLS session the sender terminated: the client connected over
+      # TLS, with *version* and *cipher*. No client certificate is vouched
+      # for, verify is non-zero.
+      def self.ssl_tlv(version : String, cipher : String) : TLV
+        value = IO::Memory.new(5 + 3 + version.bytesize + 3 + cipher.bytesize)
+        value.write_byte PP2_CLIENT_SSL
+        value.write_bytes 1u32, IO::ByteFormat::NetworkEndian
+        {SSLSubType::VERSION, SSLSubType::CIPHER}.zip({version, cipher}) do |type, str|
+          value.write_byte type.value
+          value.write_bytes str.bytesize.to_u16, IO::ByteFormat::NetworkEndian
+          value.write str.to_slice
+        end
+        TLV.new(TLVType::SSL.value, value.to_slice)
+      end
 
       getter command : Command
       # Nil when the address family is UNSPEC
@@ -246,7 +266,7 @@ module LavinMQ
         return if local?
         src, dst = @src, @dst
         raise InvalidFamily.new("UNSPEC") unless src && dst
-        conn_info = ConnectionInfo.new(src, dst)
+        conn_info = ConnectionInfo.new(src, dst, proxied: true)
         # TLVs that aren't understood are skipped, as the spec says
         @tlvs.each do |tlv|
           apply_ssl(conn_info, tlv.value) if tlv.type == TLVType::SSL.value

@@ -84,13 +84,12 @@ module LavinMQ
 
   # Acts as a proxy between websocket clients and the normal TCP servers
   class WebsocketProxy
-    def self.new(amqp_server : LavinMQ::AMQP::Server, mqtt_server : LavinMQ::MQTT::Server,
-                 follower : Socket::IPAddress -> Bool)
+    def self.new(amqp_server : LavinMQ::AMQP::Server, mqtt_server : LavinMQ::MQTT::Server)
       WebSocketHandler.new do |io, ctx, protocol|
         req = ctx.request
         protocol ||= fallback_protocol(req)
 
-        connection_info = HTTP.connection_info(req, follower)
+        connection_info = ctx.connection_info
         remote_address = connection_info.remote_address
 
         case protocol

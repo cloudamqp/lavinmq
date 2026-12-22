@@ -83,7 +83,7 @@ module LavinMQ
     getter mqtt_permission_service : MQTT::PermissionService
     # Routing index for MQTT publishes. Owned by the vhost so that it exists
     # before definitions replay; entries are sessions and x-mqtt-topic exchanges.
-    getter mqtt_subscription_tree = MQTT::SubscriptionTree(MQTT::Subscriber).new
+    getter mqtt_subscription_tree = MQTT::Subscriptions.new
     getter closed = BoolChannel.new(true)
     getter max_connections : Int32?
     getter max_queues : Int32?
@@ -201,6 +201,10 @@ module LavinMQ
       definitions.session?(name)
     end
 
+    def register_session(session : MQTT::Session) : Bool
+      definitions.register_session(session)
+    end
+
     def session(name : String) : MQTT::Session
       definitions.session(name)
     end
@@ -248,9 +252,9 @@ module LavinMQ
       client.force_close if closed?
     end
 
+    # A takeover and the old client's exit can both remove the same connection.
     def rm_connection(client : Client)
-      event_tick(EventType::ConnectionClosed)
-      @connections.delete client
+      event_tick(EventType::ConnectionClosed) if @connections.delete client
     end
 
     # Direct reply consumer accessors
@@ -273,7 +277,7 @@ module LavinMQ
 
     Log = LavinMQ::Log.for "vhost"
 
-    def initialize(@name : String, @server_data_dir : String, @users : Auth::UserStore, @replicator : Clustering::Replicator?, @persister : Persister, @description = "", @tags = Array(String).new(0), mqtt_default_group = true)
+    def initialize(@name : String, @server_data_dir : String, @users : Auth::UserStore, @replicator : Clustering::Replication::Replicator?, @persister : Persister, @description = "", @tags = Array(String).new(0), mqtt_default_group = true)
       @log = Logger.new(Log, vhost: @name)
       @dir = Digest::SHA1.hexdigest(@name)
       @data_dir = File.join(@server_data_dir, @dir)

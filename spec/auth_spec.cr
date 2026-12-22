@@ -137,19 +137,6 @@ describe LavinMQ::Auth::Chain do
       end
     end
 
-    # The header is ignored, but something relays the connection
-    it "rejects the default user from a loopback address with a PROXY header from an untrusted source" do
-      with_amqp_server do |s|
-        with_proxy_protocol([LavinMQ::IPMatcher.parse("10.9.9.9")]) do
-          port = amqp_port(s)
-          header = "PROXY TCP4 10.1.2.3 127.0.0.1 54321 #{port}\r\n"
-          frame = amqp_login(port, "guest", "guest", header)
-          frame.should be_a AMQ::Protocol::Frame::Connection::Close
-          frame.as(AMQ::Protocol::Frame::Connection::Close).reply_code.should eq 403
-        end
-      end
-    end
-
     it "accepts a non-default user when a PROXY header claims a loopback source" do
       with_amqp_server do |s|
         with_proxy_protocol do

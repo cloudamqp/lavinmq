@@ -29,9 +29,11 @@ LavinMQ supports HAProxy PROXY protocol for preserving client IP addresses behin
 | `tcp_proxy_protocol` | `[amqp]` | `false` | Enable PROXY protocol on TCP, applies to AMQP, AMQPS, MQTT and MQTTS. On the TLS ports the header comes before the TLS handshake. Accepts `true`/`false`/`yes`/`no`; legacy `1`/`2` are treated as enabled, `0` disables. |
 | `proxy_protocol_trusted_sources` | `[amqp]` | (empty) | Comma-separated list of IPs and CIDR blocks (IPv4/IPv6) allowed to send PROXY headers, e.g. `10.0.0.1, 192.168.0.0/24, 2001:db8::/32`. |
 
-PROXY protocol v1 (text) and v2 (binary) are auto-detected. Only connections from trusted sources may send PROXY headers; headers from untrusted sources are ignored and the real connection address is used. If `tcp_proxy_protocol` is enabled but `proxy_protocol_trusted_sources` is empty, headers are accepted from all sources and a warning is logged at startup. In a cluster the same settings apply on followers, which forward the client address to the leader, see [clustering](clustering.md#clustering-proxy).
+LavinMQ detects PROXY v1 (text) and v2 (binary) automatically. It closes connections that send headers from untrusted sources. Enabling `tcp_proxy_protocol` with an empty `proxy_protocol_trusted_sources` trusts every source and logs a startup warning. [Followers](clustering.md#clustering-proxy) apply the same checks before forwarding client addresses.
 
-The address in a PROXY header is used for logging and for the connection listing. A connection with a PROXY header never counts as loopback for the `default_user_only_loopback` check, not even from a listed source or a cluster follower, and also not when the header is ignored. The address describes the client as seen by the proxy, not a connection on the broker host. See [authentication](authentication.md#default-user). A `PROXY UNKNOWN` header is rejected and the connection is closed, because the client address is not known. This also applies to an untrusted source, because the header is parsed before the source is checked. A v2 `LOCAL` header (e.g. a load balancer's health check) carries no client, so the connection's own addresses are used. v2 TLVs other than SSL are ignored, and the SSL TLV only marks the connection as TLS if its client field says the client used TLS.
+Logs and connection listings use the client address from the header. This address never counts as loopback for `default_user_only_loopback`, even when a trusted proxy supplies it. Only a follower can vouch for a client that connected to it over loopback, see [authentication](authentication.md#default-user).
+
+LavinMQ closes connections with `PROXY UNKNOWN`. A v2 `LOCAL` header uses the socket's own addresses. LavinMQ ignores all TLVs except SSL and marks a connection as TLS only when the SSL client field indicates TLS.
 
 ## Low Disk Space
 
@@ -83,4 +85,4 @@ LavinMQ can listen on Unix domain sockets for all protocols:
 | `unix_path` | `[mqtt]` | MQTT Unix socket path |
 | `unix_path` | `[mgmt]` | HTTP Unix socket path |
 
-Unix sockets auto-detect PROXY protocol headers if present to receive connection metadata. A connection on a Unix socket never counts as loopback, so the default user can't log in on one when `default_user_only_loopback` is enabled. See [authentication](authentication.md#default-user).
+Unix sockets auto-detect PROXY protocol headers if present to receive connection metadata. A connection on a Unix socket never counts as loopback, see [authentication](authentication.md#default-user).

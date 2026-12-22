@@ -6,8 +6,7 @@ module LavinMQ
     class AuthHandler
       include ::HTTP::Handler
 
-      def initialize(@authenticator : Auth::Authenticator, @direct_user : Auth::User, @internal_unix_socket_path : String,
-                     @follower : Socket::IPAddress -> Bool)
+      def initialize(@authenticator : Auth::Authenticator, @direct_user : Auth::User, @internal_unix_socket_path : String)
       end
 
       def call(context)
@@ -21,7 +20,7 @@ module LavinMQ
         # count as credentials.
         if auth = explicit_credentials(context)
           username, password = auth
-          context.user = authenticate(username, password, context.request)
+          context.user = authenticate(username, password, context.connection_info.loopback?)
         end
 
         call_next(context)
@@ -65,9 +64,8 @@ module LavinMQ
       rescue Base64::Error
       end
 
-      private def authenticate(username, password, request) : Auth::BaseUser?
+      private def authenticate(username, password, loopback : Bool) : Auth::BaseUser?
         return if password.empty?
-        loopback = HTTP.connection_info(request, @follower).loopback?
         auth_context = LavinMQ::Auth::Context.new(username, password.to_slice, loopback: loopback)
         user = @authenticator.authenticate(auth_context)
         return if user.nil?

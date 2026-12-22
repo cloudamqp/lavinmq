@@ -356,14 +356,8 @@ module LavinMQ
         send AMQP::Frame::Basic::Ack.new(@id, msgid, multiple)
       end
 
-      # Non-blocking; if the 1-slot mailbox is full, the stale msgid is dropped (acks are cumulative).
       def enqueue_confirm_ack(msgid : UInt64) : Nil
-        mailbox = @confirm_ack_mailbox || return
-        loop do
-          return if mailbox.try_send(msgid)
-          mailbox.try_receive?
-        end
-      rescue ::Channel::ClosedError
+        Persister::ConfirmTarget.offer(@confirm_ack_mailbox, msgid)
       end
 
       private def confirm_writer(mailbox : ::Channel(UInt64))
@@ -851,9 +845,17 @@ module LavinMQ
           @consumers.values.tap { @consumers.clear }
         end
         @confirm_ack_mailbox.try &.close
+        # Every consumer must be closed even if a removal raises, e.g. deleting
+        # an auto-delete queue once replication is fenced: no longer in
+        # @consumers, a consumer left open keeps its queue from closing
+        error = nil
         to_close.each_with_index(1) do |consumer, i|
           consumer.close
-          consumer.queue.rm_consumer(consumer)
+          begin
+            consumer.queue.rm_consumer(consumer)
+          rescue ex
+            error ||= ex
+          end
           Fiber.yield if (i % 128) == 0
         end
         @unack_lock.synchronize do
@@ -869,6 +871,7 @@ module LavinMQ
         @has_capacity.close
         @next_msg_body_file.try &.close
         @log.debug { "Closed" }
+        raise error if error
         true
       end
 
