@@ -48,7 +48,7 @@ module LavinMQ
           ch.exchange_declare(x, "", passive: true)
         end
       rescue ex
-        stop
+        conn.try &.close
         raise ex
       end
 
