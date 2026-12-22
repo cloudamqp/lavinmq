@@ -645,7 +645,7 @@ module LavinMQ
     def delete
       close(reason: "VHost deleted")
       Fiber.yield
-      definitions.release
+      definitions.clear
       mqtt_subscription_tree.clear
       @replicator.try &.delete_dir(@data_dir)
       FileUtils.rm_rf @data_dir

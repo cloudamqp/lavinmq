@@ -466,7 +466,7 @@ module LavinMQ
     # that still refers to the vhost, like a stale pointer to one of its queues,
     # would otherwise keep all of them from being garbage collected. New
     # hashes, as the old ones can be iterated without the lock.
-    def release : Nil
+    def clear : Nil
       @definitions_lock.synchronize do
         @exchanges = Hash(String, Exchange).new
         @queues = Hash(String, AMQP::Queue).new
