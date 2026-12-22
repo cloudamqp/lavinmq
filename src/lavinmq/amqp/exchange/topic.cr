@@ -5,6 +5,10 @@ module LavinMQ
     struct RkIterator
       getter value : Bytes
 
+      def self.parse(routing_key : String) : RkIterator?
+        new(routing_key.to_slice) unless routing_key.empty?
+      end
+
       def initialize(raw : Bytes)
         if first_dot = raw.index '.'.ord
           @value = raw[0, first_dot]
@@ -79,7 +83,8 @@ module LavinMQ
 
       @checker : Segment?
 
-      def initialize(@key : Array(String))
+      def initialize(binding_key : String)
+        @key = binding_key.empty? ? [] of String : binding_key.split(".")
         @checker = @key.reverse_each.reduce(nil) do |prev, v|
           case v
           when "#" then HashSegment.new(prev)
@@ -89,12 +94,11 @@ module LavinMQ
         end
       end
 
-      def matches?(rk) : Bool
-        return false unless rk
+      def matches?(rk : RkIterator?) : Bool
         if checker = @checker
           checker.match(rk).match?
         else
-          false
+          rk.nil?
         end
       end
 
@@ -129,7 +133,7 @@ module LavinMQ
       def bind(destination : AMQP::Destination, routing_key, arguments = nil)
         validate_delayed_binding!(destination)
         binding_key = BindingKey.new(routing_key, arguments)
-        rk = TopicBindingKey.new(routing_key.split("."))
+        rk = TopicBindingKey.new(routing_key)
         return false unless @bindings[rk].add?({destination, binding_key})
         data = BindingDetails.new(name, vhost.name, binding_key, destination)
         upstreams_bound(data)
@@ -137,8 +141,7 @@ module LavinMQ
       end
 
       def unbind(destination : AMQP::Destination, routing_key, arguments = nil)
-        rks = routing_key.split(".")
-        rk = TopicBindingKey.new(rks)
+        rk = TopicBindingKey.new(routing_key)
         bds = @bindings[rk]? || return false
         binding_key = BindingKey.new(routing_key, arguments)
         return false unless bds.delete({destination, binding_key})
@@ -167,7 +170,7 @@ module LavinMQ
           end
         end
 
-        rk = RkIterator.new(routing_key.to_slice)
+        rk = RkIterator.parse(routing_key)
         bindings.each do |bks, dests|
           if bks.matches? rk
             dests.each do |destination, _binding_key|
