@@ -1634,7 +1634,13 @@ module LavinGC
     @@helpers_started = true
     (1...@@nmarkers).each do |i|
       ret = LibC.pthread_create(out thread, nil, ->(data : Void*) { LavinGC.helper_main(data) }, Pointer(Void).new(i.to_u64))
-      fatal("can't start a marker thread") unless ret == 0
+      unless ret == 0
+        # At a limit on threads, for one. Marking waits for all markers, so
+        # don't count on those that aren't there.
+        Crystal::System.print_error "GC: can't start more than %d of %d markers\n", i, @@nmarkers
+        @@nmarkers = i
+        break
+      end
       LibC.pthread_detach(thread)
     end
   end
