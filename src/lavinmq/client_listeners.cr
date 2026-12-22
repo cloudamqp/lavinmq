@@ -274,18 +274,16 @@ module LavinMQ
 
     private def forward_connection(l : Listener, client : Socket, host : String, port : Int32,
                                    signing_password : String?) : Nil
-      # On HTTP the leader only reads a signed header
-      tcp_client = client.as?(TCPSocket) if signing_password || !l.kind.http?
       # A load balancer's header comes before TLS
-      inbound = inbound_proxy_header(l, tcp_client) if tcp_client
+      inbound = inbound_proxy_header(l, client) if client.is_a?(TCPSocket)
       downstream = terminate_tls(l, client)
       target = TCPSocket.new(host, port, connect_timeout: CONNECT_TIMEOUT)
       # No write timeout: a leader that stops reading pauses the client, like
       # the leader's own clients. Untracked, the client was already closed.
       return unless @lock.synchronize { @forwarded.has_key?(client) && (@forwarded[client] = target) }
       set_socket_options(target)
-      if tcp_client
-        target.write_bytes proxy_header(tcp_client, inbound, downstream, signing_password), IO::ByteFormat::NetworkEndian
+      if header = outbound_proxy_header(l, client, inbound, downstream, signing_password)
+        target.write_bytes header, IO::ByteFormat::NetworkEndian
       end
       spawn(name: "Forward #{l.kind} from the leader") do
         IO.copy(target, downstream)
@@ -298,6 +296,18 @@ module LavinMQ
     ensure
       target.try &.close rescue nil
       downstream.try &.close rescue nil
+    end
+
+    # Nil for a leader that can't verify a signature, on HTTP and for the
+    # clients of Unix sockets
+    private def outbound_proxy_header(l : Listener, client : Socket, inbound, downstream : IO,
+                                      signing_password : String?) : (ProxyProtocol::V1 | ProxyProtocol::V2)?
+      case client
+      when TCPSocket
+        proxy_header(client, inbound, downstream, signing_password) if signing_password || !l.kind.http?
+      when UNIXSocket
+        unix_proxy_header(l, client, signing_password) if signing_password
+      end
     end
 
     # The leader expects one PROXY header. Reuse a trusted incoming header when
@@ -341,6 +351,21 @@ module LavinMQ
       else
         ProxyProtocol::V2.new(header.src, header.dst, [ssl])
       end
+    end
+
+    # A client of a Unix socket is local unless a proxy sent a header for it.
+    # That header is signed too, as the leader requires on HTTP.
+    private def unix_proxy_header(l : Listener, client : UNIXSocket, signing_password : String) : ProxyProtocol::V2
+      client.buffer_size = 128 # see #inbound_proxy_header
+      header = ProxyProtocol.read(client, http: l.kind.http?)
+      if header.nil? || header.local?
+        address = Socket::IPAddress.new("127.0.0.1", 0)
+        return Clustering::ForwardedClient.header(signing_password, address, address, loopback: true)
+      end
+      src, dst = header.src, header.dst
+      raise ProxyProtocol::InvalidFamily.new("UNSPEC") unless src && dst
+      tlvs = header.is_a?(ProxyProtocol::V2) ? header.tlvs : Array(ProxyProtocol::V2::TLV).new
+      Clustering::ForwardedClient.header(signing_password, src, dst, loopback: false, tlvs: tlvs)
     end
 
     private def own_header(src, dst, signing_password : String?) : ProxyProtocol::V1 | ProxyProtocol::V2

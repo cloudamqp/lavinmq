@@ -114,6 +114,19 @@ private def tls_connections(s : LavinMQ::Server) : Array(String)
   end
 end
 
+# Why the default user can't log in on *socket*, nil if it can
+private def amqp_login_error(socket : TCPSocket | UNIXSocket, header : String? = nil) : Exception?
+  socket.read_timeout = 5.seconds
+  socket.write header.to_slice if header
+  AMQP::Client::Connection.start(socket, "guest", "guest", "/", 10u16, 4096u32, 0u16,
+    AMQP::Client::ConnectionInformation.new)
+  nil
+rescue ex : AMQP::Client::Error
+  ex
+ensure
+  socket.close
+end
+
 describe LavinMQ::ClientListeners do
   it "forwards AMQP and AMQPS to the leader, with the client's address, until this node serves" do
     # The leader has no TLS port: this node terminates TLS, with its own
@@ -412,6 +425,7 @@ describe LavinMQ::ClientListeners do
       config.http_port = unused_port
       config.https_port = unused_port
       config.http_unix_path = File.tempname("lavinmq-http", ".sock")
+      config.unix_path = File.tempname("lavinmq-amqp", ".sock")
       # Passes TLS through, for lack of a plain port
       passthrough_config = listener_config
       passthrough_config.amqp_port = passthrough_config.amqps_port = -1
@@ -438,19 +452,20 @@ describe LavinMQ::ClientListeners do
         HTTP::Client.new("127.0.0.1", config.https_port, tls_client).get("/api/whoami", auth).status_code.should eq 200
         HTTP::Client.new("127.0.0.1", passthrough_config.https_port, tls_client).get("/api/whoami", auth).status_code.should eq 200
 
-        # Can be served to a proxy, with clients on any host
-        HTTP::Client.new(UNIXSocket.new(config.http_unix_path)).get("/api/whoami", auth).status_code.should eq 401
+        # A client of a Unix socket is local, unless a proxy says it relays one
+        amqp_login_error(UNIXSocket.new(config.unix_path)).should be_nil
+        amqp_login_error(UNIXSocket.new(config.unix_path), "PROXY TCP4 127.0.0.1 127.0.0.1 54321 5672\r\n")
+          .to_s.should contain "ACCESS_REFUSED"
+        HTTP::Client.new(UNIXSocket.new(config.http_unix_path)).get("/api/whoami", auth).status_code.should eq 200
+        HTTP::Client.new(UNIXSocket.new(config.http_unix_path)).post("/api/whoami", auth).status_code.should_not eq 401
+        relayed = UNIXSocket.new(config.http_unix_path)
+        relayed.write "PROXY TCP4 127.0.0.1 127.0.0.1 54321 15672\r\n".to_slice
+        HTTP::Client.new(relayed).get("/api/whoami", auth).status_code.should eq 401
         # What a load balancer says about its client is no proof
         config.tcp_proxy_protocol = true
-        proxied = TCPSocket.new("127.0.0.1", config.amqp_port)
-        proxied.read_timeout = 5.seconds
-        proxied.write "PROXY TCP4 127.0.0.1 127.0.0.1 54321 5672\r\n".to_slice
-        expect_raises(AMQP::Client::Error, /ACCESS_REFUSED/) do
-          AMQP::Client::Connection.start(proxied, "guest", "guest", "/", 10u16, 4096u32, 0u16,
-            AMQP::Client::ConnectionInformation.new)
-        end
+        amqp_login_error(TCPSocket.new("127.0.0.1", config.amqp_port), "PROXY TCP4 127.0.0.1 127.0.0.1 54321 5672\r\n")
+          .to_s.should contain "ACCESS_REFUSED"
       ensure
-        proxied.try &.close
         follower.try &.close
       end
     ensure

@@ -96,8 +96,7 @@ describe "Websocket support" do
     end
   end
 
-  # A reverse proxy can serve the HTTP Unix socket to clients on other hosts
-  it "refuses the default user on a WebSocket over the HTTP Unix socket" do
+  it "refuses the default user on a WebSocket over the HTTP Unix socket behind a PROXY header" do
     with_amqp_server do |s|
       path = File.tempname("lavinmq-http", ".sock")
       s.http_server.serve_for_specs(UNIXServer.new(path))
@@ -105,6 +104,7 @@ describe "Websocket support" do
 
       socket = UNIXSocket.new(path)
       socket.read_timeout = 5.seconds
+      socket.write "PROXY TCP4 127.0.0.1 127.0.0.1 54321 15672\r\n".to_slice
       headers = ::HTTP::Headers{
         "Host"                  => "localhost",
         "Connection"            => "Upgrade",

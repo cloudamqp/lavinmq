@@ -85,4 +85,4 @@ LavinMQ can listen on Unix domain sockets for all protocols:
 | `unix_path` | `[mqtt]` | MQTT Unix socket path |
 | `unix_path` | `[mgmt]` | HTTP Unix socket path |
 
-Unix sockets auto-detect PROXY protocol headers if present to receive connection metadata. A connection on a Unix socket never counts as loopback, see [authentication](authentication.md#default-user).
+Unix sockets auto-detect PROXY protocol headers if present to receive connection metadata. A connection without a header counts as local, so a proxy must send one, see [authentication](authentication.md#default-user).

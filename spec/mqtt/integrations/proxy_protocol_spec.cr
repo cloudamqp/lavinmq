@@ -34,20 +34,25 @@ module MqttSpecs
   end
 
   describe "MQTT default user loopback gate on a Unix socket" do
-    # A Unix socket can be served to a proxy that relays clients from other hosts
-    it "rejects the default user" do
-      with_amqp_server do |server|
-        path = File.tempname("lavinmq-mqtt", ".sock")
-        server.mqtt_server.serve_for_specs(UNIXServer.new(path))
-        Fiber.yield
-        socket = UNIXSocket.new(path)
-        socket.read_timeout = 5.seconds
-        connack = connect(MQTT::Protocol::IO.new(socket))
-        connack.should be_a(MQTT::Protocol::Connack)
-        connack.as(MQTT::Protocol::Connack).return_code.should eq(MQTT::Protocol::Connack::ReturnCode::NotAuthorized)
-      ensure
-        socket.try &.close
-        path.try { |p| File.delete?(p) }
+    {
+      nil                                             => MQTT::Protocol::Connack::ReturnCode::Accepted,
+      "PROXY TCP4 127.0.0.1 127.0.0.1 54321 1883\r\n" => MQTT::Protocol::Connack::ReturnCode::NotAuthorized,
+    }.each do |header, return_code|
+      it "#{header ? "rejects" : "accepts"} the default user #{header ? "with" : "without"} a PROXY header" do
+        with_amqp_server do |server|
+          path = File.tempname("lavinmq-mqtt", ".sock")
+          server.mqtt_server.serve_for_specs(UNIXServer.new(path))
+          Fiber.yield
+          socket = UNIXSocket.new(path)
+          socket.read_timeout = 5.seconds
+          socket.write header.to_slice if header
+          connack = connect(MQTT::Protocol::IO.new(socket))
+          connack.should be_a(MQTT::Protocol::Connack)
+          connack.as(MQTT::Protocol::Connack).return_code.should eq(return_code)
+        ensure
+          socket.try &.close
+          path.try { |p| File.delete?(p) }
+        end
       end
     end
   end

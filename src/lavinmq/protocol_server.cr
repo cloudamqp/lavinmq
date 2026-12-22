@@ -94,7 +94,7 @@ module LavinMQ
         set_write_timeout(client)
         set_buffer_size(client)
         # PROXY protocol over unix socket, else no addresses to show (TODO: show the socket path)
-        conn_info = ProxyProtocol.parse(client) || ConnectionInfo.placeholder
+        conn_info = ProxyProtocol.parse(client) || ConnectionInfo.accepted_unix
         handle_connection(client, conn_info)
       rescue ex
         Log.warn(exception: ex) { "Error accepting connection from #{remote_address}" }

@@ -195,6 +195,7 @@ module LavinMQ
       end
 
       private def handle(context : ::HTTP::Server::Context) : Nil
+        context.connection_info = ConnectionInfo.accepted_unix
         return if formation_request(context)
         api, starting = @api_lock.synchronize { {@api, @starting} }
         return api.call(context) if api

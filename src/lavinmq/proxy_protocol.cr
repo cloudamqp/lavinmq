@@ -26,16 +26,17 @@ module LavinMQ
     end
 
     # Reads a PROXY header, v1 or v2, or returns nil if the connection doesn't
-    # start with one
-    def self.read(io : IO, timeout : Time::Span = HANDSHAKE_TIMEOUT) : (V1 | V2)?
+    # start with one. With *http*, a lone "P" is taken as the start of a
+    # request (POST, PUT) and not of a v1 header.
+    def self.read(io : IO, timeout : Time::Span = HANDSHAKE_TIMEOUT, *, http = false) : (V1 | V2)?
       io.read_timeout = timeout
       # A single peek can return fewer bytes than the full signature on a TCP
       # segment split (issue 2082), so we only need the bytes we have to match
       # the *start* of a signature. No supported protocol (AMQP "AMQP\0\0\9\1",
-      # MQTT, HTTP) begins with "PROXY" or the V2 signature, so a prefix match
+      # MQTT) begins with "PROXY" or the V2 signature, so a prefix match
       # is unambiguous; the V1/V2 parsers then read the rest of the header.
       peeked = io.peek
-      if header_prefix?(peeked, "PROXY".to_slice)
+      if header_prefix?(peeked, "PROXY".to_slice) && !(http && peeked.size == 1)
         V1.from_io(io)
       elsif header_prefix?(peeked, V2::Signature.to_slice)
         V2.from_io(io)

@@ -210,7 +210,7 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
     end
   end
 
-  # A follower sends no PROXY header for clients of its Unix sockets, and a
+  # An older follower sends no PROXY header for clients of its Unix sockets, and a
   # follower on the leader's host connects from a loopback address
   it "refuses the default user over MQTT from a synced follower that sends no PROXY header" do
     with_clustering do |cluster|
@@ -239,7 +239,7 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
     end
   end
 
-  # As for the clients of a follower's HTTP Unix socket, or of an older follower
+  # As for the clients of an older follower
   it "refuses the default user over HTTP from a synced follower that sends no PROXY header" do
     with_clustering do |cluster|
       with_http_server(replicator: cluster.replicator) do |http, leader_s|
@@ -266,11 +266,13 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
         signed = LavinMQ::Clustering::ForwardedClient
         remote_header = signed.header(password, remote, dst, loopback: false)
         {
-          signed.header(password, src, dst, loopback: true)            => 200,
-          remote_header                                                => 401,
-          signed.header("wrong", src, dst, loopback: true)             => nil,
-          LavinMQ::ProxyProtocol::V2.new(src, dst)                     => nil,
-          LavinMQ::ProxyProtocol::V2.new(src, dst, remote_header.tlvs) => nil, # another client's signature
+          signed.header(password, src, dst, loopback: true)                                => 200,
+          remote_header                                                                    => 401,
+          signed.header(password, src, dst, loopback: true, signed_at: 2.minutes.ago)      => 401,
+          signed.header(password, src, dst, loopback: true, signed_at: 2.minutes.from_now) => 401,
+          signed.header("wrong", src, dst, loopback: true)                                 => nil,
+          LavinMQ::ProxyProtocol::V2.new(src, dst)                                         => nil,
+          LavinMQ::ProxyProtocol::V2.new(src, dst, remote_header.tlvs)                     => nil, # another client's signature
         }.each do |header, status|
           socket = TCPSocket.new(http.addr.address, http.addr.port)
           socket.read_timeout = 5.seconds

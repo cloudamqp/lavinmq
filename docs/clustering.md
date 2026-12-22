@@ -192,7 +192,7 @@ To roll back to etcd, follow these steps in order.
 
 ## Clustering proxy
 
-Nodes keep client ports bound across leadership changes. Followers forward AMQP, MQTT, management HTTP and WebSocket connections to the leader. During elections and broker startup, connections can wait in the listen backlog. A follower closes the connections it forwarded to the old leader when it becomes leader or learns of another leader, so clients reconnect. With `default_user_only_loopback` (the default), the default user can log in through a follower only from loopback on that follower, see [authentication](authentication.md#default-user).
+Nodes keep client ports bound across leadership changes. Followers forward AMQP, MQTT, management HTTP and WebSocket connections to the leader. During elections and broker startup, connections can wait in the listen backlog. A follower closes the connections it forwarded to the old leader when it becomes leader or learns of another leader, so clients reconnect. With `default_user_only_loopback` (the default), the default user can log in through a follower only from loopback or a Unix socket on that follower, see [authentication](authentication.md#default-user).
 
 ### Ports and TLS
 
@@ -207,7 +207,7 @@ Followers normally terminate TLS with their own certificates and forward plainte
 
 ### PROXY protocol
 
-Followers preserve the addresses of TCP clients with a PROXY v2 header, with TLS details when terminating TLS, signed with the clustering password. For TLS passthrough the header precedes the handshake. To a leader too old to verify the signature they send an unsigned header for AMQP and MQTT, and none for HTTP. Clients of Unix sockets are forwarded without a header.
+Followers preserve the addresses of TCP clients with a PROXY v2 header, with TLS details when terminating TLS, signed with the clustering password. For TLS passthrough the header precedes the handshake. To a leader too old to verify the signature they send an unsigned header for AMQP and MQTT, and none for HTTP. Clients of Unix sockets get a signed header too, with the addresses from the header that a proxy sent, if any. The leader treats a client as local only if the signature is less than a minute old, so keep the clocks of the nodes in sync.
 
 The leader accepts these headers from authenticated replication peers, so a follower forwards new connections only while its replication connection to the leader is authenticated. Until then, for example while a new leader starts, connections wait in the listen backlog. If they keep waiting, check the follower's log for replication errors such as a password mismatch or an unreachable cluster port.
 

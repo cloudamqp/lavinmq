@@ -51,6 +51,10 @@ describe LavinMQ::ConnectionInfo do
       LavinMQ::ConnectionInfo.new(loopback, loopback).loopback?.should be_false
     end
 
+    it "is true for a Unix socket" do
+      LavinMQ::ConnectionInfo.accepted_unix.loopback?.should be_true
+    end
+
     it "is false for the placeholder" do
       LavinMQ::ConnectionInfo.placeholder.loopback?.should be_false
     end

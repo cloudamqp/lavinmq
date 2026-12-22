@@ -115,11 +115,12 @@ module LavinMQ
         end
       end
 
-      # Followers send a signed PROXY header in front of HTTP, and TLS, from
-      # their TCP clients. No other PROXY header is read here, and
-      # X-Forwarded-For isn't used.
+      # Followers send a signed PROXY header in front of HTTP, and TLS. On TCP no
+      # other PROXY header is read, and X-Forwarded-For isn't used.
       private def connection_info(client : Socket) : ConnectionInfo
-        return ConnectionInfo.placeholder unless client.is_a?(TCPSocket)
+        unless client.is_a?(TCPSocket)
+          return ProxyProtocol.read(client, http: true).try(&.to_conn_info) || ConnectionInfo.accepted_unix
+        end
         remote_address = client.remote_address
         from_follower = @server.follower?(remote_address)
         if from_follower && (header = ProxyProtocol.read_v2(client))

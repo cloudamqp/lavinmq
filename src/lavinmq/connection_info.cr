@@ -13,10 +13,11 @@ module LavinMQ
     property ssl_cn : String?
     # True when the addresses come from a PROXY protocol header
     getter? proxied : Bool
-    # True only for a TCP connection that a listener accepted directly from a
-    # loopback address, on this node (`.accepted`) or on a follower that vouches
-    # for it (`#accepted_on_follower`). With default_user_only_loopback, the
-    # default user can only log in on such connections.
+    # True only for a connection that a listener accepted directly from a
+    # loopback address (`.accepted`) or on a Unix socket (`.accepted_unix`), or
+    # that a follower vouches for (`#accepted_on_follower`). With
+    # default_user_only_loopback, the default user can only log in on such
+    # connections.
     getter? loopback : Bool = false
 
     # Remote and local addresses from the server's perspective. Doesn't count as
@@ -47,8 +48,15 @@ module LavinMQ
 
     protected setter loopback : Bool
 
-    # For a connection without IP addresses, such as on a Unix socket. It
-    # doesn't count as loopback: a Unix socket can be served to a proxy.
+    # For a connection on a Unix socket, with no PROXY header in front. A proxy
+    # must send one, else its clients can't be told from local ones.
+    def self.accepted_unix : self
+      info = placeholder
+      info.loopback = true
+      info
+    end
+
+    # For a connection without IP addresses, doesn't count as loopback
     def self.placeholder
       src = Socket::IPAddress.new("127.0.0.1", 0)
       dst = Socket::IPAddress.new("127.0.0.1", 0)
