@@ -224,18 +224,24 @@ module LavinMQ
                       type: "counter",
                       help: "Total amount of memory obtained from OS, in bytes"})
 
-        gc_pause_metrics(writer)
+        gc_histogram(writer, "gc_pause_seconds", "Stop-the-world GC pause durations in seconds",
+          LavinMQ::GCPauseRecorder.pauses)
+        {% if flag?(:gc_lavinmq) %}
+          gc_histogram(writer, "gc_sweep_seconds",
+            "Durations in seconds of the sweep after each GC pause, which threads that need new memory blocks wait for",
+            LavinMQ::GCPauseRecorder.sweeps)
+        {% end %}
       end
 
-      private def gc_pause_metrics(writer)
-        writer.write_header("gc_pause_seconds", "histogram", "Stop-the-world GC pause durations in seconds")
+      private def gc_histogram(writer, name, help, histogram)
+        writer.write_header(name, "histogram", help)
         count = 0_u64
-        LavinMQ::GCPauseRecorder.each_bucket do |le, cumulative|
-          writer.write_value("gc_pause_seconds_bucket", cumulative, {le: le.nil? ? "+Inf" : le.to_s})
+        histogram.value.each_bucket do |le, cumulative|
+          writer.write_value("#{name}_bucket", cumulative, {le: le.nil? ? "+Inf" : le.to_s})
           count = cumulative
         end
-        writer.write({name: "gc_pause_seconds_sum", value: LavinMQ::GCPauseRecorder.sum})
-        writer.write({name: "gc_pause_seconds_count", value: count})
+        writer.write({name: "#{name}_sum", value: histogram.value.sum})
+        writer.write({name: "#{name}_count", value: count})
       end
     end
 

@@ -214,7 +214,9 @@ GC: lavinmq, markers: 4, generational: on
 
 It's generational where the kernel can tell it which memory was written (Linux 6.7 or later, on arm64 Linux 6.10 or later, with userfaultfd allowed, which the default seccomp profiles of some container runtimes don't): most collections are then minor ones, that only look at the objects made or changed since the last full collection, and pause for a fraction of the time. Otherwise every collection is a full one.
 
-The GC metrics, `lavinmqctl gc_collect` and the GC pause histogram work as with libgc. It reads these environment variables at startup:
+The GC metrics and `lavinmqctl gc_collect` work as with libgc. After each pause the collector sweeps the heap while the other threads run, but a thread that needs a new block of memory waits until that's done. The pause histogram doesn't include this time, the metric `gc_sweep_seconds` does.
+
+The collector reads these environment variables at startup:
 
 | Variable | Default | Description |
 | --- | --- | --- |

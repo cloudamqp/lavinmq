@@ -1,5 +1,8 @@
 module LavinMQ
-  # Records GC stop-the-world pauses in a histogram.
+  # Records GC stop-the-world pauses in a histogram. With the collector built
+  # with `make GC=lavinmq` also its sweeps: the world runs then, but threads that
+  # need a new block of memory wait for it. libgc sweeps bit by bit as threads
+  # allocate, which isn't measured.
   #
   # The collection event callback runs inside the collector with the
   # allocation lock held, so it must not allocate, log or touch fibers.
@@ -12,11 +15,43 @@ module LavinMQ
   module GCPauseRecorder
     BUCKETS = StaticArray[0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0]
 
-    # Last slot is +Inf. `uninitialized` because the global is zeroed anyway, and
-    # pointerof on a class var with an initializer re-runs that initializer
-    @@counts = uninitialized StaticArray(Atomic(UInt64), 12)
-    # Nanoseconds, an integer so a long uptime doesn't accumulate float rounding
-    @@sum_ns = Atomic(UInt64).new(0_u64)
+    struct Histogram
+      # Last slot is +Inf
+      @counts = uninitialized StaticArray(Atomic(UInt64), 12)
+      # Nanoseconds, an integer so a long uptime doesn't accumulate float rounding
+      @sum_ns = uninitialized Atomic(UInt64)
+
+      def record(nanoseconds : UInt64) : Nil
+        seconds = nanoseconds / 1e9
+        idx = BUCKETS.index { |le| seconds <= le } || BUCKETS.size
+        counter(idx).value.add(1_u64, :relaxed)
+        @sum_ns.add(nanoseconds, :relaxed)
+      end
+
+      # Seconds
+      def sum : Float64
+        @sum_ns.get(:relaxed) / 1e9
+      end
+
+      # Yields each upper bound (nil for +Inf) with its cumulative count
+      def each_bucket(& : Float64?, UInt64 ->) : Nil
+        cumulative = 0_u64
+        @counts.size.times do |i|
+          cumulative &+= counter(i).value.get(:relaxed)
+          yield BUCKETS[i]?, cumulative
+        end
+      end
+
+      # StaticArray is a value type: indexing @counts would act on a copy
+      private def counter(idx : Int) : Atomic(UInt64)*
+        pointerof(@counts).as(Atomic(UInt64)*) + idx
+      end
+    end
+
+    # `uninitialized` because globals are zeroed anyway, and pointerof on a
+    # class var with an initializer re-runs that initializer
+    @@pauses = uninitialized Histogram
+    @@sweeps = uninitialized Histogram
     # Read and written only inside the callback, which the GC lock serializes
     @@stop_started_at : Time::Instant? = nil
     {% unless flag?(:gc_lavinmq) %}
@@ -32,7 +67,10 @@ module LavinMQ
       {% if flag?(:gc_lavinmq) %}
         # A constant is initialized on first use, which must not be in the collector
         BUCKETS.size
-        LavinGC.on_pause = ->(nanoseconds : UInt64) { GCPauseRecorder.record(nanoseconds) }
+        LavinGC.on_collection = ->(pause : UInt64, sweep : UInt64) do
+          GCPauseRecorder.pauses.value.record(pause)
+          GCPauseRecorder.sweeps.value.record(sweep)
+        end
       {% else %}
         previous = LibGC.get_on_collection_event
         @@previous = previous unless previous.pointer.null?
@@ -42,7 +80,7 @@ module LavinMQ
             @@stop_started_at = Time.instant
           when .post_start_world?
             if started_at = @@stop_started_at
-              record (Time.instant - started_at).total_nanoseconds.to_u64
+              @@pauses.record (Time.instant - started_at).total_nanoseconds.to_u64
               @@stop_started_at = nil
             end
           end
@@ -51,30 +89,13 @@ module LavinMQ
       {% end %}
     end
 
-    def self.record(nanoseconds : UInt64) : Nil
-      seconds = nanoseconds / 1e9
-      idx = BUCKETS.index { |le| seconds <= le } || BUCKETS.size
-      counter(idx).value.add(1_u64, :relaxed)
-      @@sum_ns.add(nanoseconds, :relaxed)
+    # Pointers, a Histogram is a value type
+    def self.pauses : Histogram*
+      pointerof(@@pauses)
     end
 
-    # Seconds
-    def self.sum : Float64
-      @@sum_ns.get(:relaxed) / 1e9
-    end
-
-    # Yields each upper bound (nil for +Inf) with its cumulative count
-    def self.each_bucket(& : Float64?, UInt64 ->) : Nil
-      cumulative = 0_u64
-      @@counts.size.times do |i|
-        cumulative &+= counter(i).value.get(:relaxed)
-        yield BUCKETS[i]?, cumulative
-      end
-    end
-
-    # StaticArray is a value type: indexing @@counts would act on a copy
-    private def self.counter(idx : Int) : Atomic(UInt64)*
-      pointerof(@@counts).as(Atomic(UInt64)*) + idx
+    def self.sweeps : Histogram*
+      pointerof(@@sweeps)
     end
   end
 end

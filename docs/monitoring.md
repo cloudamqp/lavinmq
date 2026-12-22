@@ -147,6 +147,7 @@ Crystal GC stats, prefixed with `<prefix>_gc_`.
 | `gc_since_recent_collection_explicitly_freed_bytes` | counter | Bytes freed explicitly since the recent GC |
 | `gc_from_os_obtained_bytes_total` | counter | Total memory obtained from OS, in bytes |
 | `gc_pause_seconds` | histogram | Stop-the-world GC pause durations in seconds (buckets 1 ms to 5 s) |
+| `gc_sweep_seconds` | histogram | Durations in seconds of the sweep after each pause. Threads that need new memory blocks wait for it. Only with the [experimental collector](configuration.md#experimental-collector). |
 
 #### Scrape telemetry
 

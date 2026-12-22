@@ -269,7 +269,7 @@ module LavinGC
   @@log = uninitialized Bool
   @@stress = uninitialized UInt64
   @@stress_count = uninitialized Atomic(UInt64)
-  @@on_pause = uninitialized Void*
+  @@on_collection = uninitialized Void*
 
   # Generations
   @@generational = uninitialized Bool # the kernel tracks written pages
@@ -1150,20 +1150,23 @@ module LavinGC
     @@since_gc.set(0_u64, :relaxed)
     @@freed_since_gc = 0_u64
     @@threshold = Math.max(4_u64 << 20, @@live // 100 &* @@growth_percent)
-    unless @@on_pause.null?
-      Proc(UInt64, Nil).new(@@on_pause, Pointer(Void).null).call(pause)
+    swept = Crystal::System::Time.ticks &- started &- pause
+    unless @@on_collection.null?
+      Proc(UInt64, UInt64, Nil).new(@@on_collection, Pointer(Void).null).call(pause, swept)
     end
     if @@log
       Crystal::System.print_error "GC #%llu %s: paused %llu us (stop %llu, mark %llu), sweep %llu us, live %llu KiB, heap %llu KiB, rescanned %llu KiB\n",
         @@gc_no, full ? "full" : "minor", pause // 1000, (stopped &- started) // 1000, (marked &- stopped) // 1000,
-        (Crystal::System::Time.ticks &- started &- pause) // 1000, @@live >> 10, @@frontier << 2, @@dirty_blocks << 2
+        swept // 1000, @@live >> 10, @@frontier << 2, @@dirty_blocks << 2
     end
   end
 
-  def self.on_pause=(callback : UInt64 -> Nil) : Nil
-    raise ArgumentError.new("GC pause callback cannot be a closure") if callback.closure?
+  # Called after each collection, with the lock held, with the nanoseconds that
+  # the world was stopped, and those that the sweep then held the lock
+  def self.on_collection=(callback : UInt64, UInt64 -> Nil) : Nil
+    raise ArgumentError.new("GC collection callback cannot be a closure") if callback.closure?
     lock
-    @@on_pause = callback.pointer
+    @@on_collection = callback.pointer
     unlock
   end
 

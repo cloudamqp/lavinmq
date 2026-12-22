@@ -385,10 +385,10 @@ describe "GC" do
       GC.collect
     end
 
-    it "rejects pause callbacks that capture local state" do
+    it "rejects collection callbacks that capture local state" do
       pauses = [] of UInt64
       expect_raises(ArgumentError) do
-        LavinGC.on_pause = ->(pause : UInt64) { pauses << pause; nil }
+        LavinGC.on_collection = ->(pause : UInt64, _sweep : UInt64) { pauses << pause; nil }
       end
     end
 
