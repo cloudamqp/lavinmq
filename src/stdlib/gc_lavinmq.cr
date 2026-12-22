@@ -193,8 +193,9 @@ module LavinGC
   # Large objects and free runs store their length, continuation blocks the distance
   # to the first block, and small blocks the free slots already counted on refill.
   @@span = uninitialized UInt32*
-  @@next = uninitialized UInt32*   # links free runs and partial blocks
-  @@marks = uninitialized UInt64*  # 4 words per block; large: bit 0 of the first
+  @@next = uninitialized UInt32* # links free runs and partial blocks
+  # 4 words per block; large: bit 0 of the first. The same as @@olds between collections.
+  @@marks = uninitialized UInt64*
   @@olds = uninitialized UInt64*   # the marks of the last full collection
   @@allocs = uninitialized UInt64* # 4 words per block; large: object bytes in the first
 
@@ -1170,11 +1171,9 @@ module LavinGC
 
   private def self.mark : Nil
     marker = @@markers
-    # On failure to learn what was written, everything is marked afresh
-    unless @@full
-      @@marks.copy_from(@@olds, @@frontier &* 4)
-      @@full = true unless push_written(marker)
-    end
+    # A minor collection starts with the old objects marked, as the sweep left
+    # them. On failure to learn what was written, everything is marked afresh.
+    @@full = true unless @@full || push_written(marker)
     if @@full
       marker.value.top = 0_u64
       @@marks.clear(@@frontier &* 4)
@@ -1838,6 +1837,9 @@ module LavinGC
   end
 
   # Sweeping. With the lock held, while threads allocate from the blocks they own.
+  # After a minor collection it also resets the marks to the old objects, for
+  # the next minor one: here that doesn't add to the pause. Blocks that are free,
+  # or the rest of a large object, have no marks.
 
   private def self.sweep : Nil
     NBINS.times { |i| @@bins[i] = NONE }
@@ -1891,9 +1893,11 @@ module LavinGC
             @@partial[idx] = block.to_u32
           end
         end
+        marks.copy_from(@@olds + block * 4, 4) unless @@full
         live &+= used &* size
         block &+= 1
       else
+        @@marks[block * 4] = @@olds[block * 4] unless @@full
         live &+= @@span[block].to_u64 << BLOCK_SHIFT
         block &+= @@span[block]
       end

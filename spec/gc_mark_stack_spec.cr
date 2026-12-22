@@ -95,6 +95,30 @@ require "../src/stdlib/gc_lavinmq"
       end
     end
 
+    describe "minor collections" do
+      it "leave the marks of the old objects only, which the next one starts from" do
+        pending!("needs generational collections") unless generational?
+        old = Array.new(1000) { |i| GC.malloc(i.even? ? 64 : 5000) }
+        GC.collect
+        fresh = Array.new(1000) { |i| GC.malloc(i.even? ? 64 : 5000) }
+        lock
+        begin
+          collect
+          minor = !@@full
+          fresh_marked = fresh.count { |ptr| marked?(ptr.address) }
+          old_marked = old.count { |ptr| marked?(ptr.address) }
+          same = @@marks.memcmp(@@olds, @@frontier * 4) == 0
+        ensure
+          unlock
+        end
+        minor.should be_true
+        fresh_marked.should eq 0
+        old_marked.should eq 1000
+        same.should be_true
+        fresh.all? { |ptr| GC.is_heap_ptr(ptr) }.should be_true
+      end
+    end
+
     describe "parallel marking" do
       it "counts only the queued range lengths without consuming the stack" do
         marker = LibLavinGC::Marker.new
