@@ -1,5 +1,6 @@
 require "http/server/handler"
 require "compress/zlib"
+require "digest/sha1"
 
 module LavinMQ
   module HTTP
@@ -109,7 +110,7 @@ module LavinMQ
           File.open(full_path) do |file|
             Log.debug { "Serving static #{file_path}" }
             file.read_buffering = false
-            etag = %(W/"#{Digest::MD5.hexdigest(file)}")
+            etag = %(W/"#{Digest::SHA1.hexdigest(file)}")
             if context.request.headers["If-None-Match"]? == etag
               context.response.status_code = 304
             else

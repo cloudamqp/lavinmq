@@ -48,6 +48,9 @@ SHOVEL_TEST_SOURCES := $(shell find extras/shovel_test -name '*.cr' 2> /dev/null
 bin/shovel-test: extras/shovel_test.cr $(SHOVEL_TEST_SOURCES) lib $(LIBGC) | bin
 	crystal build $< -o $@ $(CRYSTAL_FLAGS)
 
+bin/fips-test: extras/fips_test.cr lib $(LIBGC) | bin
+	crystal build $< -o $@ $(CRYSTAL_FLAGS)
+
 ext/libgc.a: packaging/libgc/Makefile
 	$(MAKE) -C packaging/libgc
 	mkdir -p $(@D)

@@ -12,6 +12,7 @@ on:
       - '.github/workflows/ci.yml'
       - 'build/build_docs_in_ci'
       - 'openapi/**'
+      - 'extras/fips_test.cr'
   push:
     branches:
       - main
@@ -27,6 +28,7 @@ on:
       - '.github/workflows/ci.yml'
       - 'build/build_docs_in_ci'
       - 'openapi/**'
+      - 'extras/fips_test.cr'
   workflow_dispatch:
 
 jobs:
@@ -671,3 +673,30 @@ jobs:
         timeout-minutes: 10
         run: ./"$QC_BIN"
 
+  fips-test:
+    name: FIPS mode test
+    runs-on: ubuntu-26.04
+    container: 84codes/crystal:1.22.2-el-10
+    timeout-minutes: 10
+    steps:
+      - name: Install dependencies
+        run: dnf install -y --nodocs --setopt=install_weak_deps=False lz4-devel openssl
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Configure git safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Enable FIPS crypto policy
+        run: update-crypto-policies --set FIPS
+
+      - name: Build binaries
+        env:
+          OPENSSL_FORCE_FIPS_MODE: "1"
+        run: make -j bin/lavinmq bin/lavinmqctl bin/fips-test DOCS= LIBGC= CRYSTAL_FLAGS=
+
+      - name: Run FIPS test
+        env:
+          OPENSSL_FORCE_FIPS_MODE: "1"
+        run: bin/fips-test
