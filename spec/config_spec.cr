@@ -1,5 +1,6 @@
 require "log/spec"
 require "./spec_helper"
+require "./support/openssl_keylog"
 require "../src/lavinmq/config"
 require "../src/lavinmq/launcher"
 require "../src/stdlib/openssl_on_server_name"
@@ -19,12 +20,6 @@ end
 
 class LavinMQ::BrokerService
   setter server : LavinMQ::Server?
-end
-
-class OpenSSL::SSL::Context::Server
-  def self.spec_keylog_file(ctx : self) : File?
-    @@keylog_lock.synchronize { @@keylog_files[ctx.to_unsafe]? }
-  end
 end
 
 # Returns the path of a 0600 password file, delete it when done.
@@ -1891,9 +1886,12 @@ describe LavinMQ::Launcher do
           raise ex
         end
         File.read(keylog).should contain("CLIENT_HANDSHAKE_TRAFFIC_SECRET")
+        sni_host = config.sni_manager.get_host("foobar.localhost").should_not be_nil
+        sni_keylog = OpenSSL::SSL::Context::Server.spec_keylog_file(sni_host.amqp_tls_context).should_not be_nil
+        launcher.@service.close
+        sni_keylog.closed?.should be_true
       ensure
         launcher.@service.close
-        config.sni_manager.close_keylogs
       end
     ensure
       leader.try &.close

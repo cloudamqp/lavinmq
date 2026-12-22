@@ -1,5 +1,5 @@
 require "spec"
-require "../../src/stdlib/openssl_keylog"
+require "../support/openssl_keylog"
 
 describe OpenSSL::SSL::Context::Server do
   describe "#keylog_file=" do
@@ -130,12 +130,12 @@ describe OpenSSL::SSL::Context::Server do
         ctx.private_key = "spec/resources/server_key.pem"
         ctx.keylog_file = keylog_path
 
-        file = OpenSSL::SSL::Context::Server.class_keylog_file(ctx).should_not be_nil
+        file = OpenSSL::SSL::Context::Server.spec_keylog_file(ctx).should_not be_nil
         file.closed?.should be_false
 
         ctx.close_keylog
         file.closed?.should be_true
-        OpenSSL::SSL::Context::Server.class_keylog_file(ctx).should be_nil
+        OpenSSL::SSL::Context::Server.spec_keylog_file(ctx).should be_nil
 
         # A handshake still running with the swapped-out context must succeed
         # without raising inside the OpenSSL keylog callback
@@ -251,11 +251,5 @@ describe OpenSSL::SSL::Context::Server do
       current.try(&.get.close_keylog)
       keylog_path.try { |p| File.delete?(p) }
     end
-  end
-end
-
-class OpenSSL::SSL::Context::Server
-  def self.class_keylog_file(ctx : self) : File?
-    @@keylog_lock.synchronize { @@keylog_files[ctx.to_unsafe]? }
   end
 end

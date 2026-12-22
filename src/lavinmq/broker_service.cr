@@ -141,6 +141,7 @@ module LavinMQ
         {@amqp_tls_context, @mqtt_tls_context, @http_tls_context}
       end
       contexts.each &.try &.close_keylog
+      @config.sni_manager.close_keylogs
     end
 
     # Propagate broker close failures. It may still be writing to disk.

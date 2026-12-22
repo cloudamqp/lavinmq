@@ -231,10 +231,11 @@ module LavinMQ
 
     private def dispatch(l : Listener, client : Socket) : Nil
       loop do
-        servers = @lock.synchronize do
+        target = @lock.synchronize do
           return client.close if @closed
           case route = @route
-          in ProtocolServers then route
+          in ProtocolServers
+            {route, l.tls ? @tls_contexts[l.kind]? : nil}
           in Clustering::Replication::Client::Leader
             next unless route == @trusted_by
             # Tracked under the lock, so #serve closes it if it comes next
@@ -244,14 +245,14 @@ module LavinMQ
           in Nil then nil
           end
         end
-        unless servers
+        unless target
           # Held since it was accepted: it waits like the ones in the backlog
           @accepting.when_true.receive
           next
         end
-        amqp, mqtt, http = servers
-        tls = tls_context(l)
+        servers, tls = target
         return client.close if l.tls && tls.nil?
+        amqp, mqtt, http = servers
         case l.kind
         in .amqp? then amqp.accept(client, tls)
         in .mqtt? then mqtt.accept(client, tls)
