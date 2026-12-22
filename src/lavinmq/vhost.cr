@@ -639,14 +639,14 @@ module LavinMQ
       each_exchange &.close
       Fiber.yield
       definitions.close
+      definitions.clear
+      mqtt_subscription_tree.clear
       FileUtils.rm_rf File.join(@data_dir, "transient")
     end
 
     def delete
       close(reason: "VHost deleted")
       Fiber.yield
-      definitions.clear
-      mqtt_subscription_tree.clear
       @replicator.try &.delete_dir(@data_dir)
       FileUtils.rm_rf @data_dir
     end

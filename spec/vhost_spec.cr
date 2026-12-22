@@ -18,11 +18,11 @@ describe LavinMQ::VHost do
 
   # A stale pointer to one of its queues, or to a finished fiber, can stay on a
   # stack or in the scheduler's run queue. It must not keep all the others.
-  it "doesn't keep the queues and sessions of a deleted vhost reachable" do
+  it "doesn't keep the queues and sessions of a closed vhost reachable" do
     with_amqp_server do |s|
-      vhost = s.vhosts.create("deleted")
+      vhost = s.vhosts.create("closed")
       refs = VHostSpec.declare_queues_and_sessions(vhost, 200)
-      s.vhosts.delete("deleted")
+      vhost.close
       wait_for do
         GC.collect
         refs.count(&.value.nil?) > 360 # conservative GC: a few may be kept
