@@ -8,3 +8,6 @@ export TZ=UTC
 
 execute_after_dh_installsystemd:
 	dh_installsysusers
+
+# spec/ isn't copied into the build image, CI runs the specs
+override_dh_auto_test:
