@@ -9,8 +9,8 @@
 # * The heap is one reserved address range of 4 KiB blocks. A block holds
 #   small objects of one size class, or is part of a large object. All
 #   metadata (mark and allocation bitmaps included) lives in side tables, so
-#   the collector never writes to object memory and never reads pointer-free
-#   memory.
+#   a collection never reads pointer-free memory, and only writes to objects
+#   to clear weak links.
 # * Threads allocate small objects without locking, from blocks they own.
 # * A collection stops the world only to mark, with parallel markers. Sweeping
 #   copies the mark bitmaps to the allocation bitmaps, after the world is
