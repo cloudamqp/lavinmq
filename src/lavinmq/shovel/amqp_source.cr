@@ -302,7 +302,6 @@ module LavinMQ
         end
         raise "Consumer cancelled by the source broker" if cancelled_by_broker.get
       rescue e
-        Log.warn { "name=#{@name} #{e.message}" }
         stop
         raise e
       end
