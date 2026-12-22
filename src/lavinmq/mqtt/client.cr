@@ -140,7 +140,7 @@ module LavinMQ
         end
         # The session can queue PUBREL before the attach fails.
         stop_ack_writer
-        record_pending_receipts if vhost.closed?
+        record_pending_receipts if vhost.persister.closed? || vhost.closed?
         close_socket
         @log.info { "Connection disconnected for user=#{@user.name} duration=#{duration}" }
         @waitgroup.done
@@ -349,7 +349,11 @@ module LavinMQ
           while pending
             if pending.needs_receipt? && !receipts_ready
               batch ||= ReceiptBatch.new
-              return close_socket unless confirm_receipts(batch, pending, seq)
+              unless confirm_receipts(batch, pending, seq)
+                # The read fiber can have ended before the persister stopped
+                record_pending_receipts
+                return close_socket
+              end
               receipts_ready = true
             end
             following = next_ack(seq)
@@ -385,11 +389,16 @@ module LavinMQ
       end
 
       # At shutdown the persister stops before the connections, so no drain would record these.
+      # Both fibers can call this: a receipt that is already logged is skipped.
       private def record_pending_receipts : Nil
         receipts = @pending_acks.lock(&.select(&.needs_receipt?))
         return if receipts.empty?
         vhost.sync
         @session.confirm_receipts(receipts)
+      rescue ex : Clustering::Coordinator::StaleLeadership
+        @log.info { "Not recording pending QoS 2 receipts: #{ex.message}" }
+      rescue ex : PacketIdLog::Error | ::IO::Error
+        @log.error(exception: ex) { "Failed to record pending QoS 2 receipts" }
       end
 
       private def ack_packet(pending : PendingAck) : Protocol::Packet
