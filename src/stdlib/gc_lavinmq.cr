@@ -799,11 +799,12 @@ module LavinGC
     large = @@kinds[block] == K_LARGE
     used = start &+ capacity &- pointer.address
     room = large ? start &+ (@@span[block].to_u64 << BLOCK_SHIFT) &- pointer.address : used
-    if large && size < room
+    in_place = resize_in_place?(size, room, pointer.address == start)
+    if large && in_place
       @@allocs[block * 4] = (pointer.address &- start &+ size &+ 8) & ~7_u64
     end
     unlock
-    if size < room
+    if in_place
       # Keep the unused tail zeroed for a later in-place grow.
       (pointer.as(UInt8*) + size).clear(used &- size) if size < used && !atomic
       return pointer
@@ -812,6 +813,21 @@ module LavinGC
     pointer.as(UInt8*).copy_to(fresh.as(UInt8*), Math.min(used, size))
     free(pointer) if large && pointer.address == start
     fresh
+  end
+
+  # If there's room, unless half of it or more would go unused: `String.build`
+  # and others allocate more than they need, and count on getting the rest back
+  private def self.resize_in_place?(size : UInt64, room : UInt64, whole : Bool) : Bool
+    size < room && (!whole || footprint(size) &* 2 > room)
+  end
+
+  # The bytes an object of *size* takes from the heap
+  private def self.footprint(size : UInt64) : UInt64
+    if size < MAX_SMALL
+      @@class_size[@@size_class[(size &+ 16) >> 4]].to_u64
+    else
+      (size &+ BLOCK_SIZE) & ~(BLOCK_SIZE &- 1)
+    end
   end
 
   # Frees a large object now. Small ones are left to the next collection.

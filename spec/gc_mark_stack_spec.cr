@@ -407,6 +407,28 @@ describe "GC" do
       GC.prof_stats.heap_size.should be >= stats.heap_size + (32_u64 << 20)
     end
 
+    it "gives the memory back when an object shrinks to half or less" do
+      # {from, to}: large to small, large to large, small to small
+      { {262_144, 10}, {262_144, 100_000}, {2000, 500}, {64, 10} }.each do |from, to|
+        [false, true].each do |atomic|
+          ptr = (atomic ? GC.malloc_atomic(from) : GC.malloc(from)).as(UInt8*)
+          from.times { |i| ptr[i] = i.to_u8! }
+          shrunk = ptr.realloc(to)
+          shrunk.should_not eq ptr
+          to.times { |i| shrunk[i].should eq i.to_u8! }
+          # Large objects are freed at once, small ones by the next collection
+          GC.is_heap_ptr(ptr.as(Void*)).should be_false if from > 2048
+        end
+      end
+    end
+
+    it "shrinks in place when more than half stays in use" do
+      { {262_144, 200_000}, {2000, 1100}, {64, 40} }.each do |from, to|
+        ptr = GC.malloc(from)
+        GC.realloc(ptr, to).should eq ptr
+      end
+    end
+
     it "has no stale pointers in a large object that grew in place" do
       junk = Array.new(50) { Pointer(Void*).malloc(1536) } # four blocks each
       junk.each { |ptr| 1536.times { |i| ptr[i] = Pointer(Void).new(0xDEADBEEF_u64) } }
