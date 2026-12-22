@@ -600,6 +600,8 @@ module LavinMQ
           end
         {% elsif ivar.name == :sni_manager %}
           @sni_manager.set(other.sni_manager)
+        {% elsif ivar.name == :proxy_protocol_trusted_sources %}
+          @proxy_protocol_trusted_sources.set(other.proxy_protocol_trusted_sources)
         {% else %}
           @{{ ivar.id }} = other.@{{ ivar.id }}
         {% end %}
