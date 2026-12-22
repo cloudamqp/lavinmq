@@ -1,6 +1,5 @@
 require "http/server/handler"
 require "compress/zlib"
-require "digest/sha1"
 
 module LavinMQ
   module HTTP
@@ -106,25 +105,27 @@ module LavinMQ
         private def serve(context, file_path)
           Log.debug { "Serve #{file_path} from static?" }
           full_path = File.join(PUBLIC_DIR, file_path)
-          raise File::NotFoundError.new("file isn't a file", file: full_path) unless File.file?(full_path)
-          File.open(full_path) do |file|
-            Log.debug { "Serving static #{file_path}" }
-            file.read_buffering = false
-            etag = %(W/"#{Digest::SHA1.hexdigest(file)}")
-            if context.request.headers["If-None-Match"]? == etag
-              context.response.status_code = 304
-            else
-              context.response.headers.add("Cache-Control", "no-cache")
-              context.response.headers.add("ETag", etag)
-              context.response.content_type = mime_type(file.path)
-              context.response.content_length = file.size
-              if context.request.method == "GET"
-                file.rewind
+          info = File.info?(full_path)
+          return unless info && info.file?
+          last_modified = info.modification_time
+          context.response.headers.add("Cache-Control", "no-cache")
+          context.response.headers.add("Last-Modified", ::HTTP.format_time(last_modified))
+          if (ims = context.request.headers["If-Modified-Since"]?) &&
+             (header_time = ::HTTP.parse_time(ims)) &&
+             last_modified.to_unix <= header_time.to_unix
+            context.response.status_code = 304
+          else
+            context.response.content_type = mime_type(full_path)
+            context.response.content_length = info.size
+            if context.request.method == "GET"
+              File.open(full_path) do |file|
+                Log.debug { "Serving static #{file_path}" }
+                file.read_buffering = false
                 IO.copy(file, context.response)
               end
             end
-            context
           end
+          context
         rescue File::NotFoundError
           nil
         end

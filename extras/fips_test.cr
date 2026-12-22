@@ -88,19 +88,20 @@ module FipsTest
       check("Generate FIPS certificates (RSA-2048 + ECDSA P-256 + mTLS)") { generate_certs }
       write_config
 
-      start_broker
+      check("Start broker under FIPS") { start_broker }
       check("lavinmqctl status") { verify_lavinmqctl }
       check("TLS 1.3 & 1.2 RSA handshakes on AMQPS, MQTTS, HTTPS") { verify_default_tls }
       check("SNI ECDSA P-256 + mTLS enforcement on AMQPS, MQTTS, HTTPS") { verify_sni_ecdsa_mtls }
       check("Reject non-FIPS cipher (ChaCha20) and legacy TLSv1.1") { verify_rejected_tls }
       check("AMQPS auth, durable queue, publish/consume (TLS 1.3 & 1.2)") { verify_amqps }
       check("MQTTS auth & retained message publish/subscribe") { verify_mqtts_retain }
-      check("HTTPS management API, password hashing & static ETags") { verify_https_api }
+      check("HTTPS management API, password hashing & static caching") { verify_https_api }
 
       check("Restart broker & verify retained MQTT + queue recovery") do
         stop_broker
         start_broker
         verify_mqtts_retained_restored
+        verify_amqps_queue_restored
       end
 
       stop_broker
@@ -385,25 +386,30 @@ module FipsTest
     end
 
     private def verify_rejected_tls : Nil
-      # Run openssl s_client with OPENSSL_FORCE_FIPS_MODE=0 so the client actually
-      # offers disallowed ciphers/versions and we verify the FIPS server rejects them.
-      assert_s_client_fails("-tls1_3", "-ciphersuites", "TLS_CHACHA20_POLY1305_SHA256")
-      assert_s_client_fails("-tls1_1")
+      # Unset OPENSSL_FORCE_FIPS_MODE and bypass the system crypto policy on the
+      # client so s_client actually offers disallowed ciphers/versions and we
+      # verify the FIPS server rejects them with a TLS alert.
+      assert_s_client_rejected("-tls1_3", "-ciphersuites", "TLS_CHACHA20_POLY1305_SHA256")
+      assert_s_client_rejected("-tls1_1", "-cipher", "DEFAULT:@SECLEVEL=0")
     end
 
-    private def assert_s_client_fails(*extra_args : String) : Nil
+    private def assert_s_client_rejected(*extra_args : String) : Nil
       out_io = IO::Memory.new
       err_io = IO::Memory.new
       status = Process.run(
         "openssl",
         ["s_client", "-connect", "127.0.0.1:#{@https_port}", "-servername", "localhost", *extra_args],
-        env: {"OPENSSL_FORCE_FIPS_MODE" => "0"},
+        env: {"OPENSSL_FORCE_FIPS_MODE" => nil, "OPENSSL_CONF" => "/dev/null"},
         input: IO::Memory.new,
         output: out_io,
         error: err_io,
       )
+      stderr = err_io.to_s
       if status.success? && out_io.to_s.includes?("Cipher is ") && !out_io.to_s.includes?("Cipher is (NONE)")
         raise "Expected openssl s_client #{extra_args.join(" ")} to be rejected, but handshake succeeded:\n#{out_io}"
+      end
+      unless stderr.matches?(/alert (handshake failure|protocol version|insufficient security)/i)
+        raise "Expected a server TLS alert for #{extra_args.join(" ")}, got:\n#{stderr}"
       end
     end
 
@@ -419,6 +425,23 @@ module FipsTest
           body = msg.body_io.gets_to_end
           raise "Unexpected AMQP body: #{body.inspect}" unless body == payload
         end
+      end
+
+      # Leave a persistent message in the durable queue to verify recovery across restart
+      AMQP::Client.start(host: "localhost", port: @amqps_port, user: "guest", password: "guest", tls: client_tls_context) do |conn|
+        ch = conn.channel
+        q = ch.queue("fips-test-q", durable: true)
+        q.publish_confirm("persisted-under-fips", props: AMQ::Protocol::Properties.new(delivery_mode: 2u8))
+      end
+    end
+
+    private def verify_amqps_queue_restored : Nil
+      AMQP::Client.start(host: "localhost", port: @amqps_port, user: "guest", password: "guest", tls: client_tls_context) do |conn|
+        ch = conn.channel
+        q = ch.queue("fips-test-q", durable: true)
+        msg = q.get(no_ack: true) || raise "Expected persisted AMQP message after restart, got nil"
+        body = msg.body_io.gets_to_end
+        raise "Unexpected persisted AMQP body: #{body.inspect}" unless body == "persisted-under-fips"
       end
     end
 
@@ -532,15 +555,21 @@ module FipsTest
         raise "GET /api/whoami as fips-user returned #{resp.status_code}" unless resp.status_code == 200
       end
 
-      # Static file serving & ETag (exercises StaticController under FIPS)
-      etag = https_request("GET", "/login.html") do |resp|
+      # Static file serving & conditional caching (Last-Modified unbaked, ETag baked)
+      cond_header = https_request("GET", "/login.html") do |resp|
         raise "GET /login.html returned #{resp.status_code}" unless resp.status_code == 200
         resp.body_io.skip_to_end
-        resp.headers["ETag"]? || raise "Missing ETag header on /login.html"
+        if last_modified = resp.headers["Last-Modified"]?
+          {"If-Modified-Since", last_modified}
+        elsif etag = resp.headers["ETag"]?
+          {"If-None-Match", etag}
+        else
+          raise "Missing Last-Modified or ETag header on /login.html"
+        end
       end
 
-      https_request("GET", "/login.html", headers: HTTP::Headers{"If-None-Match" => etag}) do |resp|
-        raise "Expected 304 Not Modified on /login.html with ETag, got #{resp.status_code}" unless resp.status_code == 304
+      https_request("GET", "/login.html", headers: HTTP::Headers{cond_header[0] => cond_header[1]}) do |resp|
+        raise "Expected 304 Not Modified on /login.html with #{cond_header[0]}, got #{resp.status_code}" unless resp.status_code == 304
       end
     end
 
