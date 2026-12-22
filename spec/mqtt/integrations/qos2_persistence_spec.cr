@@ -190,22 +190,24 @@ module MqttSpecs
       end
     end
 
-    it "closes the connection when an acknowledgement fails with a non-IO error" do
+    it "closes the connection but records a held packet id when an acknowledgement fails with a non-IO error" do
       with_server do |server|
         offline_subscriber(server)
         with_client_io(server) do |io|
           connect(io, client_id: "pub", clean_session: false)
           session = client_session(server, "pub")
-          session.@packet_id_log.should_not be_nil
+          log = session.@packet_id_log.should_not be_nil
           client = session.client.should_not be_nil
           with_drain_held do |gate|
             publish(io, topic: "a/b", payload: "1".to_slice, qos: 1u8, packet_id: 1u16, expect_response: false)
+            publish(io, topic: "a/b", payload: "1".to_slice, qos: 1u8, packet_id: 2u16, expect_response: false)
             publish(io, topic: "a/b", payload: "2".to_slice, qos: 2u8, packet_id: 7u16, expect_response: false)
             pingpong(io)
             pointerof(client.@io).value = MQTT::Protocol::IO.new(NonIOErrorWriteIO.new(client.@io.io))
             release_drain(gate)
           end
           io.should be_closed
+          wait_for { server.persister.last_sync.try &.paths.includes?(log.@path) }
         end
       end
     end

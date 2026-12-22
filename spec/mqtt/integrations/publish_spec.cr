@@ -281,6 +281,59 @@ module MqttSpecs
       end
     end
 
+    it "doesn't block other fibers when a publisher that doesn't read its PUBACKs times out" do
+      LavinMQ::Config.instance.tcp_send_timeout = 1
+      LavinMQ::Config.instance.tcp_send_buffer_size = 4096
+      with_server do |server|
+        with_client_io(server) do |sub|
+          connect(sub, client_id: "sub")
+          subscribe(sub, topic_filters: mk_topic_filters({"t", 1u8}))
+          disconnect(sub)
+        end
+        session = server.vhosts["/"].session("mqtt.sub")
+        wait_for { session.client.nil? }
+
+        address = server.mqtt_server.@listeners.select(TCPServer).first.local_address
+        socket = TCPSocket.new(address.family)
+        socket.recv_buffer_size = 4096 # before connect, so the PUBACK write blocks
+        socket.connect(address)
+        begin
+          pub = MQTT::Protocol::IO.new(socket)
+          connect(pub, client_id: "pub")
+          client = server.mqtt_server.broker("/").@clients.lock(&.["pub"])
+          packet = publish_packet(topic: "t", qos: 1u8)
+          acks = 100_000
+          with_drain_held do |gate|
+            acks.times { packet.to_io(pub) }
+            pub.flush
+            wait_for { client.@pending_acks.lock(&.size) == acks }
+
+            # Closing the socket yields to a read fiber that waits in a read, so park it on the store lock
+            session.@msg_store_lock.synchronize do
+              received = client.recv_oct_count
+              packet.to_io(pub)
+              pub.flush
+              wait_for { client.recv_oct_count > received }
+              release_drain(gate)
+
+              longest_pause = Time::Span.zero
+              last = Time.instant
+              until client.@pending_acks.lock(&.empty?)
+                sleep 1.millisecond
+                now = Time.instant
+                longest_pause = Math.max(longest_pause, now - last)
+                last = now
+              end
+              client.@io.closed?.should be_true # by the timed out PUBACK
+              longest_pause.should be < 1.second
+            end
+          end
+        ensure
+          socket.close
+        end
+      end
+    end
+
     it "disconnects a publisher and doesn't route its message when the server is low on disk space" do
       # Keeps the stats loop from starting flow again
       LavinMQ::Config.instance.free_disk_min = Int64::MAX

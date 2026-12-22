@@ -343,6 +343,7 @@ module LavinMQ
 
       private def ack_writer(mailbox : ::Channel(UInt64))
         batch = nil
+        writable = true
         while seq = mailbox.receive?
           receipts_ready = false
           pending = next_ack(seq)
@@ -354,7 +355,10 @@ module LavinMQ
             end
             following = next_ack(seq)
             flush = !following || (following.needs_receipt? && !receipts_ready)
-            send_ack(pending, flush) unless @read_loop_done.get(:acquire)
+            if writable && !send_ack(pending, flush)
+              writable = false
+              discard_acks_without_receipt
+            end
             pending = following
           end
         end
@@ -363,17 +367,33 @@ module LavinMQ
         close("ack writer failed")
       end
 
-      # A partial write would corrupt the next packet on this connection.
-      private def send_ack(pending : PendingAck, flush : Bool) : Nil
+      # A partial write would corrupt the next packet, so any failure closes the connection.
+      private def send_ack(pending : PendingAck, flush : Bool) : Bool
+        return false if @read_loop_done.get(:acquire)
         send(ack_packet(pending), flush: flush)
+        true
       rescue ex : ::IO::TimeoutError
         @log.info { "Timeout while sending #{pending.type} (#{ex.inspect})" }
         close_socket
+        false
       rescue ::IO::Error | OpenSSL::SSL::Error
         close_socket
+        false
       rescue ex
         @log.warn(exception: ex) { "Failed to send #{pending.type}" }
         close_socket
+        false
+      end
+
+      # Failing each ack on the closed socket would block all other fibers.
+      private def discard_acks_without_receipt : Nil
+        @pending_acks.lock do |pending|
+          # Deque#select! is quadratic when receipts are kept
+          pending.size.times do
+            ack = pending.shift
+            pending.push(ack) if ack.needs_receipt?
+          end
+        end
       end
 
       # Pending receipts must reach the log even after the client disconnects.
