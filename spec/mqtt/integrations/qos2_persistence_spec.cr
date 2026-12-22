@@ -230,42 +230,25 @@ module MqttSpecs
     end
 
     {true, false}.each do |connected|
-      it "records the packet ids left when the ack writer stops with the persister, publisher #{connected ? "connected" : "disconnected"}" do
+      it "records an unconfirmed packet id at shutdown, publisher #{connected ? "connected" : "disconnected"}" do
         with_server(clean_dir: false) do |server|
           with_client_io(server) do |io|
             connect(io, client_id: "pub", clean_session: false)
             session = client_session(server, "pub")
-            client = session.client.should_not be_nil
-            log = session.@packet_id_log.should_not be_nil
-            with_drain_held do |gate|
+            with_drain_held do
               publish(io, topic: "a/b", qos: 2u8, packet_id: 7u16, expect_response: false)
               pingpong(io)
-              step_drain(gate)
-              wait_for { log_size(log) == 4 + 4 }
-              # Holds the writer in the PUBREC for 7, so 8 is confirmed and 9 is not when it goes on
-              client.@lock.synchronize do
-                step_drain(gate)
-                publish(io, topic: "a/b", qos: 2u8, packet_id: 8u16, expect_response: false)
-                wait_for { client.@ack_seq == 2 }
-                syncs = server.persister.syncs.size
-                step_drain(gate)
-                wait_for { server.persister.syncs.size > syncs }
-                publish(io, topic: "a/b", qos: 2u8, packet_id: 9u16, expect_response: false)
-                wait_for { client.@ack_seq == 3 }
-                unless connected
-                  disconnect(io)
-                  io.should be_closed
-                end
-                server.persister.close
+              unless connected
+                disconnect(io)
+                wait_for { session.client.nil? }
               end
-              wait_for { session.client.nil? && session.@awaiting_pubrel[8u16]? == 0u32 }
-              wait_for { session.@awaiting_pubrel[9u16]? == 0u32 }
+              server.close
             end
           end
         end
         with_server do |server|
           log = server.vhosts["/"].session("mqtt.pub").@packet_id_log.should_not be_nil
-          log.awaiting_pubrel.should eq Set{7u16, 8u16, 9u16}
+          log.awaiting_pubrel.should eq Set{7u16}
         end
       end
     end

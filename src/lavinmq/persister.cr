@@ -278,10 +278,6 @@ module LavinMQ
       @publish_confirm_requested.close
     end
 
-    def closed? : Bool
-      @publish_confirm_requested.closed?
-    end
-
     private def unlinking(dir : String) : Nil
       @unlinking.lock { |dirs| dirs[dir] += 1 }
     end
