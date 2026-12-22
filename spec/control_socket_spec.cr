@@ -26,14 +26,9 @@ end
 
 # A follower of a builtin cluster
 private class FollowerRunner < LavinMQ::StandaloneRunner
-  include LavinMQ::Clustering::ClusterAdmin
-  getter node : Raft::Node
+  getter raft_node : Raft::Node
 
-  def initialize(@node : Raft::Node)
-  end
-
-  def transfer_leadership(target : String?, & : Raft::Transfer ->) : String?
-    "This node is not the leader"
+  def initialize(@raft_node : Raft::Node)
   end
 end
 
@@ -224,9 +219,9 @@ describe "control socket" do
       client = HTTP::Client.new(UNIXSocket.new(socket_path))
       client.delete("/api/cluster/members/#{URI.encode_www_form("node 2:5679")}").status_code.should eq 204
 
-      node.answer = Raft::JoinResponse.new(:done, "127.0.0.1:2")
+      node.answer = Raft::JoinResponse.new(:done, Raft::Transfer.new(2, "127.0.0.1:2", 1).to_json)
       response = client.post("/api/cluster/transfer-leadership", body: %({"target":"2"}))
-      {response.status_code, response.body}.should eq({202, %({"target":"127.0.0.1:2"})})
+      {response.status_code, response.body}.should eq({202, %({"target":"127.0.0.1:2","node_id":"2","term":1})})
       client.post("/api/cluster/transfer-leadership", body: "{}").status_code.should eq 202
       client.post("/api/cluster/transfer-leadership", body: %({"target":null})).status_code.should eq 202
       client.post("/api/cluster/transfer-leadership", body: %({"target":2})).status_code.should eq 400

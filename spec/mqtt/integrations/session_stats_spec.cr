@@ -5,6 +5,28 @@ module MqttSpecs
   extend MqttMatchers
 
   describe "MQTT::Session stats" do
+    it "takes a stats ring only once the session got a message" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub")
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 0u8}))
+          session = server.vhosts["/"].session("mqtt.sub")
+          3.times { session.update_rates }
+          session.stats_log_buffered?.should be_false
+          with_client_io(server) do |pub_io|
+            connect(pub_io, client_id: "publisher")
+            publish(pub_io, topic: "a/b", qos: 0u8)
+            pingpong(pub_io)
+            disconnect(pub_io)
+          end
+          read_publish(io)
+          session.update_rates
+          session.stats_log_buffered?.should be_true
+          disconnect(io)
+        end
+      end
+    end
+
     it "increments publish_count when a message is published to the session" do
       with_server do |server|
         with_client_io(server) do |io|
@@ -61,7 +83,7 @@ module MqttSpecs
 
           with_client_io(server) do |pub_io|
             connect(pub_io, client_id: "publisher")
-            publish(pub_io, topic: "a/b", qos: 0u8)
+            publish(pub_io, topic: "a/b", qos: 1u8)
             disconnect(pub_io)
           end
 
@@ -87,7 +109,7 @@ module MqttSpecs
 
           with_client_io(server) do |pub_io|
             connect(pub_io, client_id: "publisher")
-            publish(pub_io, topic: "a/b", qos: 0u8)
+            publish(pub_io, topic: "a/b", qos: 1u8)
             disconnect(pub_io)
           end
 
@@ -115,7 +137,7 @@ module MqttSpecs
 
           with_client_io(server) do |pub_io|
             connect(pub_io, client_id: "publisher")
-            publish(pub_io, topic: "a/b", qos: 0u8)
+            publish(pub_io, topic: "a/b", qos: 1u8)
             disconnect(pub_io)
           end
 
@@ -138,7 +160,7 @@ module MqttSpecs
 
           with_client_io(server) do |pub_io|
             connect(pub_io, client_id: "publisher")
-            publish(pub_io, topic: "a/b", qos: 0u8)
+            publish(pub_io, topic: "a/b", qos: 1u8)
             disconnect(pub_io)
           end
 

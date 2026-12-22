@@ -3,7 +3,7 @@ require "../proxy_protocol"
 require "../../stdlib/http_server"
 require "json"
 require "./constants"
-require "./listener"
+require "../accept_loop"
 require "./handler/*"
 require "./controller"
 require "./controller/*"
@@ -57,11 +57,10 @@ module LavinMQ
           ParametersController.new(@server),
           ShovelsController.new(@server),
           NodesController.new(@server),
-          ClusterController.new(@server, runner.as?(Clustering::ClusterAdmin)),
+          ClusterController.new(@server, runner),
           LogsController.new(@server),
         ].select(::HTTP::Handler) # drops nil entries and types the array to Array(::HTTP::Handler)
         @handler = ::HTTP::Server.build_middleware(handlers)
-        @http = ::HTTP::Server.new(@handler)
         @processor = ::HTTP::Server::RequestProcessor.new(@handler)
       end
 
@@ -81,7 +80,7 @@ module LavinMQ
         return client.close unless open
         spawn(name: "HTTP client") do
           client.sync = false
-          io = tls ? tls_handshake(client, tls) : client
+          io = tls ? AcceptLoop.tls_handshake(client, tls) : client
           # process(io, io) wraps the IO from Crystal 1.22, losing the remote
           # address, e.g. for the loopback-only default user
           {% if compare_versions(Crystal::VERSION, "1.22.0") >= 0 %}
@@ -98,34 +97,6 @@ module LavinMQ
         end
       end
 
-      # A client that never completes the handshake mustn't hold the fiber
-      private def tls_handshake(client : Socket, tls : OpenSSL::SSL::Context::Server) : OpenSSL::SSL::Socket::Server
-        client.read_timeout = ProxyProtocol::HANDSHAKE_TIMEOUT
-        ssl = OpenSSL::SSL::Socket::Server.new(client, tls, sync_close: true)
-        client.read_timeout = nil
-        ssl
-      end
-
-      def bind_tcp(address, port)
-        tcp = HTTP.tcp_listener(address, port) { |socket| @http.bind(socket) }
-        Log.info { "Bound to #{tcp.local_address}" }
-        tcp.local_address
-      end
-
-      def bind_tls(address, port, ctx)
-        tcp = HTTP.tcp_listener(address, port) do |socket|
-          tls = OpenSSL::SSL::Server.new(socket, ctx)
-          tls.start_immediately = false
-          @http.bind(tls)
-        end
-        Log.info { "Bound on #{tcp.local_address}" }
-        tcp.local_address
-      end
-
-      def listen
-        @http.listen
-      end
-
       def close
         clients = @clients_lock.synchronize do
           return if @closed
@@ -134,7 +105,6 @@ module LavinMQ
         end
         # Ends busy keep-alive connections after their current request
         @processor.close
-        @http.try &.close
         # Idle ones would otherwise wait for their next request, and serve it
         # from the closed broker
         clients.each { |c| c.close rescue nil }

@@ -142,6 +142,27 @@ module LavinMQ
 
     # Session accessors
 
+    def register_session(session : MQTT::Session, fsync = true) : Bool
+      @definitions_lock.synchronize do
+        name = session.name
+        return false if @queues.has_key?(name) || @sessions.has_key?(name)
+        # Registrations can wait for replication before they count toward the limit.
+        if @vhost.queue_limit_reached?
+          raise MQTT::Sessions::LimitReached.new("queue limit (#{@vhost.max_queues}) reached in vhost \"#{@vhost.name}\"")
+        end
+        # Persist the definition first so a failed write leaves no session in memory.
+        if session.durable?
+          remove_leftover_queue_dir(name)
+          store_definition(AMQP::Frame::Queue::Declare.new(0_u16, 0_u16, name, false, true, false,
+            session.auto_delete?, false, MQTT::Session::ARGUMENTS), fsync: fsync)
+        end
+        @sessions[name] = session
+        @vhost.apply_policies([session] of Queue)
+        @vhost.event_tick(EventType::QueueDeclared)
+      end
+      true
+    end
+
     def session?(name : String) : MQTT::Session?
       @sessions[name]?
     end
@@ -268,8 +289,9 @@ module LavinMQ
       @definitions_lock.synchronize do
         x = @exchanges[f.exchange_name]? || return false
         q = @queues[f.queue_name]? || @sessions[f.queue_name]? || return false
+        replacing = q.is_a?(MQTT::Session) && q.subscribed?(f.routing_key)
         return false unless x.bind(q, f.routing_key, f.arguments)
-        store_definition(f, fsync: fsync) if persist_binding?(x, q)
+        store_definition(f, dirty: replacing, fsync: fsync) if persist_binding?(x, q)
         true
       end
     end
@@ -279,8 +301,20 @@ module LavinMQ
         x = @exchanges[f.exchange_name]? || return false
         q = @queues[f.queue_name]? || @sessions[f.queue_name]? || return false
         return false unless x.unbind(q, f.routing_key, f.arguments)
-        store_definition(f, dirty: true) if persist_binding?(x, q)
+        if persist_binding?(x, q)
+          store_unbinds_for_other_qos(f) if q.is_a?(MQTT::Session)
+          store_definition(f, dirty: true)
+        end
         true
+      end
+    end
+
+    # A QoS change stores a bind only, and versions without QoS 2 match an unbind on its arguments.
+    private def store_unbinds_for_other_qos(f : AMQP::Frame::Queue::Unbind) : Nil
+      {0u8, 1u8, 2u8}.each do |qos|
+        arguments = MQTT.qos_arguments(qos)
+        next if arguments == f.arguments
+        store_definition(AMQP::Frame::Queue::Unbind.new(0_u16, 0_u16, f.queue_name, f.exchange_name, f.routing_key, arguments), fsync: false)
       end
     end
 
@@ -357,6 +391,7 @@ module LavinMQ
         SchemaVersion.verify(io, :definition)
         stream = AMQ::Protocol::Stream.new(io, format: IO::ByteFormat::SystemEndian)
         loop do
+          break if io.peek.empty?
           f = stream.next_frame
           @log.trace { "Reading frame #{f.inspect}" }
           case f
@@ -393,16 +428,19 @@ module LavinMQ
             queue_bindings[f.queue_name] << f
             queues_bound_from[f.exchange_name] << f.queue_name
           when AMQP::Frame::Queue::Unbind
+            # MQTT subscriptions match by filter even when the granted QoS changes.
             queue_bindings[f.queue_name].reject! do |b|
               b.exchange_name == f.exchange_name &&
                 b.routing_key == f.routing_key &&
-                b.arguments == f.arguments
+                (f.exchange_name == MQTT::EXCHANGE || b.arguments == f.arguments)
             end
             should_compact = true
           else
             raise "Cannot apply frame #{f.class} in vhost #{@vhost.name}"
           end
         rescue IO::EOFError
+          # An append could complete a torn frame with unrelated bytes.
+          should_compact = true
           break
         end
       end
@@ -521,7 +559,8 @@ module LavinMQ
       # Segments the deleted queue emptied can still be about to be unlinked,
       # by their paths
       @vhost.persister.flush_unlinks(dir)
-      FileUtils.rm_rf dir
+      # rm_rf hides errors that could restore messages from a deleted queue.
+      FileUtils.rm_r dir
     end
 
     private def store_definition(frame, dirty = false, fsync = true)

@@ -5,7 +5,7 @@ require "../../src/lavinmq/clustering/raft/transport"
 # A single node raft cluster behind the HTTP API
 private def with_cluster_api(&)
   with_datadir do |dir|
-    port = free_port
+    port = unused_port
     config = LavinMQ::Config.new
     config.data_dir = dir
     config.clustering = true
@@ -31,8 +31,7 @@ private def with_cluster_api(&)
     begin
       with_amqp_server do |s|
         h = LavinMQ::HTTP::Server.new(s, s.amqp_server, s.mqtt_server, runner)
-        addr = h.bind_tcp("127.0.0.1", 0)
-        spawn(name: "http listen") { h.listen }
+        addr = h.serve_for_specs("127.0.0.1", 0)
         Fiber.yield
         yield HTTPSpecHelper.new(addr), "127.0.0.1:#{port}"
         h.close

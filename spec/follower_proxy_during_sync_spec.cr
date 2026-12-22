@@ -183,8 +183,7 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
         leader_s.@config.clustering = true
         leader_s.@config.default_user_only_loopback = true
         mqtt_tcp = TCPServer.new("localhost", 0)
-        leader_s.mqtt_server.bind_tcp(mqtt_tcp)
-        spawn(name: "mqtt listener") { leader_s.mqtt_server.listen }
+        leader_s.mqtt_server.serve_for_specs(mqtt_tcp)
         Fiber.yield
 
         wait_for { cluster.replicator.followers.first?.try &.lag_in_bytes == 0 }
@@ -217,8 +216,7 @@ describe "extract_conn_info during full_sync with syncing_followers", tags: "slo
         leader_s.@config.tcp_proxy_protocol = true
         leader_s.@config.proxy_protocol_trusted_sources = LavinMQ::IPMatcher.parse_list("10.9.9.9")
         mqtt_tcp = TCPServer.new("localhost", 0)
-        leader_s.mqtt_server.bind_tcp(mqtt_tcp)
-        spawn(name: "mqtt listener") { leader_s.mqtt_server.listen }
+        leader_s.mqtt_server.serve_for_specs(mqtt_tcp)
         Fiber.yield
 
         wait_for { cluster.replicator.followers.first?.try &.lag_in_bytes == 0 }

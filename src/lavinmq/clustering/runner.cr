@@ -23,6 +23,8 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   @cluster_listener = Atomic(TCPServer?).new(nil)
   @accepting_followers = BoolChannel.new(false)
   @demotion_timeout = 60.seconds
+  # Set when the leader_elected hook runs, so leader_lost only follows it
+  @announced_leader = Atomic(Bool).new(false)
 
   def initialize(@config : Config, @id : Int32)
     @advertised_uri = Runner.advertised_uri(@config)
@@ -52,11 +54,16 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
 
   # The startup watchdog starts counting only if leadership is lost.
   # A slow startup is safe while this node still leads.
-  private def start_serving(service : BrokerService, leadership_lost : Channel(Nil)) : Replication::Server
+  #
+  # With *narrow_isr* the ISR is just this node before the broker starts, and
+  # followers rejoin as they finish syncing with it, so one that's partway
+  # through deleting and refetching its files can't be elected. Otherwise the
+  # first acknowledged write narrows it.
+  private def start_serving(service : BrokerService, leadership_lost : Channel(Nil),
+                            narrow_isr = false) : Replication::Server
     started = Channel(Nil).new
     spawn(watchdog(started, "Lost leadership while starting to serve, and the startup didn't stop, exiting",
       armed: leadership_lost), name: "Startup watchdog")
-    run_hook(@config.clustering_on_leader_elected, "leader_elected")
     # The replication client has finished storing its checksums. The new
     # server restores them before the broker starts writing.
     replicator = Replication::Server.new(@config, coordinator, @id)
@@ -65,6 +72,11 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     # case it ran while the server was being constructed.
     replicator.fence if leadership_lost.closed?
     begin
+      # Through the server, so its first write finds nothing left to commit.
+      # Not announced if leadership is lost first.
+      replicator.flush_isr if narrow_isr
+      @announced_leader.set(true)
+      run_hook(@config.clustering_on_leader_elected, "leader_elected")
       service.start(replicator) do
         # Followers authenticate before the broker can trust the PROXY
         # headers they forward. Give them a head start on client connections.
@@ -88,14 +100,14 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     @replicator.swap(nil).try &.close
   end
 
-  private def spawn_replication_client(service : BrokerService, uri : String, leader : Replication::Client::Leader,
+  private def spawn_replication_client(service : BrokerService, leader : Replication::Client::Leader,
                                        secret : String, downgrade_allowed = true) : Replication::Client
     service.forward(leader)
     client = Replication::Client.new(@config, @id, secret)
     client.downgrade_allowed = downgrade_allowed
     client.on_trust { |l, trusted| service.trust(l, trusted) }
     @replication_client.set(client)
-    spawn client.follow(leader), name: "Replication client #{uri}"
+    spawn client.follow(leader), name: "Replication client #{leader.host}:#{leader.port}"
     client
   end
 
@@ -159,6 +171,14 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
     end
     uri.query_params = params
     uri.to_s
+  end
+
+  # Run the leader_lost hook, and log *reason*, if the leader_elected hook
+  # ran since it last did
+  private def run_leader_lost_hook(reason : String? = nil) : Nil
+    return unless @announced_leader.swap(false)
+    Log.warn { reason } if reason
+    run_hook(@config.clustering_on_leader_lost, "leader_lost")
   end
 
   private def run_hook(command : String, event : String)

@@ -24,7 +24,7 @@ If you receive a review that requests changes, switch your PR back to `draft` mo
 
 ### Develop
 
-1. Run specs with `make test`
+1. Run specs with `make test`. The suite is compiled once and split over several processes, `SPEC_JOBS=4` sets how many (`SPEC_JOBS=1` for one), `SPEC_SEED=1234` repeats an order
 1. Run a specific spec file with `make test SPEC=spec/storage_spec.cr`
 1. Build locally with `make bin/lavinmq CRYSTAL_FLAGS=`
 1. Compile and run locally with `crystal run src/lavinmq.cr`
@@ -114,11 +114,11 @@ Your schedule won't allow you make code contributions? Still fine, you can:
 ### [Report an issue](https://github.com/cloudamqp/lavinmq/issues/new)
 
 - This could be an easily reproducible bug or even a feature request.
-- If you spot an unexpected behaviour but you are not yet sure what the underlying bug is, the best place to post is [LavinMQ's community Slack](https://join.slack.com/t/lavinmq/shared_invite/zt-1v28sxova-wOyhOvDEKYVQMQpLePNUrg). This would allow us to interactively figure out what is going on.
+- If you spot an unexpected behaviour but you are not yet sure what the underlying bug is, the best place to post is [LavinMQ's community Discord](https://discord.gg/TZbQdzYyym). This would allow us to interactively figure out what is going on.
 
 ### [Give us some feedback](https://github.com/cloudamqp/lavinmq/discussions)
 
-We are also curious and happy to hear about your experience with LavinMQ. You can email us via <contact@cloudamqp.com> or reach us on Slack. Not sure what to write to us?
+We are also curious and happy to hear about your experience with LavinMQ. You can email us via <contact@cloudamqp.com> or reach us on Discord. Not sure what to write to us?
 
 - You can write to us about your first impression of LavinMQ
 - You can talk to us about features that are most important to you or your organization

@@ -436,7 +436,7 @@ describe LavinMQ::Clustering::Replication::Client, tags: "slow" do
     store.retain(MQTT::Protocol::Publish.new(topic: "topic1", payload: "body1".to_slice,
       packet_id: nil, dup: false, qos: 0u8, retain: true))
     store.close
-    msg_file = Dir.children(dir).find!(&.ends_with?(".msg"))
+    msg_file = Dir.children(dir).find!(&.ends_with?(LavinMQ::MQTT::RetainStore::MESSAGE_FILE_SUFFIX))
     with_clustering do |cluster|
       store = LavinMQ::MQTT::RetainStore.new(dir, cluster.replicator)
       files = cluster.replicator.@file_index.shared { |f, _| f.keys }
@@ -446,6 +446,52 @@ describe LavinMQ::Clustering::Replication::Client, tags: "slow" do
     end
   ensure
     FileUtils.rm_rf(dir) if dir
+  end
+
+  it "replicates the MQTT packet id log, also after compaction" do
+    with_clustering do |cluster|
+      replicator = cluster.replicator
+      path = File.join(cluster.config.data_dir, "packet_ids.log")
+      log = LavinMQ::MQTT::PacketIdLog.new(path, replicator, nil)
+      log.publish_received(1u16)
+      log.publish_sent(2u16, LavinMQ::SegmentPosition.new(1u32, 4u32, 0u32))
+      # Check the header before compaction can replace the follower's copy.
+      wait_for { replicator.followers.first?.try &.lag_in_bytes == 0 }
+      follower_path = File.join(cluster.follower_config.data_dir, "packet_ids.log")
+      # The open log extends past its logical end.
+      mfile = log.@mfile.should_not be_nil
+      File.read(follower_path).to_slice.should eq mfile.to_slice
+      log.release_mapping
+      mfile.closed?.should be_true
+      replicator.with_file("packet_ids.log") do |file, size|
+        file.should_not be_nil
+        size.should eq mfile.size
+      end
+      log.publish_received(5u16)
+      wait_for { replicator.followers.first?.try &.lag_in_bytes == 0 }
+      File.read(follower_path).to_slice.should eq log.@mfile.should_not(be_nil).to_slice
+      log.pubrel_received(5u16)
+      (LavinMQ::MQTT::PacketIdLog::MIN_CAPACITY // (2 * LavinMQ::MQTT::PacketIdLog::RECORD_SIZE) + 1).times do
+        log.publish_received(3u16)
+        log.pubrel_received(3u16)
+      end
+      log.publish_received(4u16)
+      wait_for { replicator.followers.first?.try &.lag_in_bytes == 0 }
+      cluster.stop
+      log.close
+      File.size(path).should be < 4 + 4 * 100
+      File.read(follower_path).should eq File.read(path)
+      follower = LavinMQ::MQTT::PacketIdLog.new(follower_path, nil, nil)
+      follower.awaiting_pubrel.should eq Set{1u16, 4u16}
+      follower.publish_sent.keys.should eq [2u16]
+      follower.pubrel_received(1u16)
+      follower.close
+      follower = LavinMQ::MQTT::PacketIdLog.new(follower_path, nil, nil)
+      follower.awaiting_pubrel.should eq Set{4u16}
+    ensure
+      log.try &.close
+      follower.try &.close
+    end
   end
 
   it "replicates and streams retained messages to followers" do
@@ -460,7 +506,7 @@ describe LavinMQ::Clustering::Replication::Client, tags: "slow" do
       pub1 = MQTT::Protocol::Publish.new(topic: "topic1", payload: "body1".to_slice,
         packet_id: nil, dup: false, qos: 0u8, retain: true)
       pub2 = MQTT::Protocol::Publish.new(topic: "topic2", payload: "body2".to_slice,
-        packet_id: nil, dup: false, qos: 0u8, retain: true)
+        packet_id: 7u16, dup: false, qos: 2u8, retain: true)
       retain_store.retain(pub1)
       retain_store.retain(pub2)
 
@@ -468,15 +514,11 @@ describe LavinMQ::Clustering::Replication::Client, tags: "slow" do
       cluster.stop
 
       follower_retain_store = LavinMQ::MQTT::RetainStore.new("#{cluster.follower_config.data_dir}/retain_store", nil)
-      a = Array(String).new(2)
-      b = Array(String).new(2)
-      follower_retain_store.each("#") do |topic, body_io, body_bytesize|
-        a << topic
-        b << body_io.read_string(body_bytesize)
+      messages = [] of Tuple(String, String, UInt8)
+      follower_retain_store.each("#") do |topic, io, size, qos|
+        messages << {topic, io.read_string(size), qos}
       end
-
-      a.sort!.should eq(["topic1", "topic2"])
-      b.sort!.should eq(["body1", "body2"])
+      messages.sort!.should eq [{"topic1", "body1", 0u8}, {"topic2", "body2", 2u8}]
       follower_retain_store.@index.size.should eq(2)
     ensure
       follower_retain_store.try &.close

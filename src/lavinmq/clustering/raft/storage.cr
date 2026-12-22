@@ -10,13 +10,12 @@ module LavinMQ::Clustering::Raft
     Log = LavinMQ::Log.for "clustering.raft"
 
     MAGIC          = "LMQRAFT"
-    VERSION        = 7u8
+    VERSION        = 1u8
     Format         = IO::ByteFormat::LittleEndian
     MAX_STATE_SIZE = 1 << 22
 
     class CorruptError < Exception; end
 
-    getter dir : String
     getter path : String
     @directory : File?
 

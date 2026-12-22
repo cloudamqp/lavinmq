@@ -12,3 +12,12 @@
     fun get_grow_mark_stack = GC_get_grow_mark_stack : Int
   end
 {% end %}
+
+{% if !flag?(:gc_none) && !flag?(:interpreted) %}
+  lib LibGC
+    # Collects, then returns to the OS every heap block that has been free
+    # for more than one collection, regardless of GC_UNMAP_THRESHOLD. Blocks
+    # freed by this collection are returned by a later one.
+    fun gcollect_and_unmap = GC_gcollect_and_unmap
+  end
+{% end %}

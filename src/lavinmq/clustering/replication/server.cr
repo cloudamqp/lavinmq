@@ -5,6 +5,7 @@ require "./follower"
 require "./checksums"
 require "../coordinator"
 require "../../config"
+require "../../connection_info"
 require "../../bool_channel"
 require "../../message"
 require "../../mfile"
@@ -31,6 +32,8 @@ module LavinMQ
       # they authenticate, before they're registered (see #follower_address?)
       @follower_addresses = Hash(String, Int32).new(0)
       @password : String
+      # The coordinator's ISR may list followers that haven't synced with this
+      # leader, until #flush_isr commits the server's view
       @dirty_isr = true
       @id : Int32
       @config : Config
@@ -348,7 +351,7 @@ module LavinMQ
 
       private def handle_socket(socket : TCPSocket, header : Bytes?)
         Log.context.set(follower: socket.remote_address.to_s)
-        address = Replicator.plain_address(socket.remote_address.address)
+        address = ConnectionInfo::IPAddress.unmap_ipv6(socket.remote_address.address)
         follower = Follower.new(socket, @data_dir, self)
         follower.authenticate!(@password, header)
         # Trust PROXY headers immediately after authentication, before another
@@ -399,8 +402,10 @@ module LavinMQ
         end
       end
 
+      # The replication and client listeners may be bound differently, one
+      # dual-stack and one IPv4
       def follower_address?(address : String) : Bool
-        address = Replicator.plain_address(address)
+        address = ConnectionInfo::IPAddress.unmap_ipv6(address)
         @lock.synchronize { @follower_addresses.has_key?(address) }
       end
 
@@ -490,7 +495,7 @@ module LavinMQ
         begin
           @coordinator.update_isr(ids)
         rescue ex : Coordinator::StaleLeadership
-          mark_fenced
+          @fenced.set(true)
           raise ex
         end
         @dirty_isr = false
@@ -560,10 +565,6 @@ module LavinMQ
         @fenced.when_true
       end
 
-      private def mark_fenced : Nil
-        @fenced.set(true)
-      end
-
       def broker_closing : Nil
         @broker_closing.set(true)
       end
@@ -595,7 +596,7 @@ module LavinMQ
       # Disconnects the followers, so nothing more is confirmed, without
       # storing the checksums: later writes still change them, see #close
       def fence : Nil
-        mark_fenced
+        @fenced.set(true)
         @lock.synchronize do
           @followers.each &.close
           @followers.clear

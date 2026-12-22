@@ -4,12 +4,17 @@ require "../vhost"
 module LavinMQ
   module MQTT
     class Sessions
+      class LimitReached < MQTT::Error; end
+
+      # A definitions import can create a regular queue with the MQTT prefix.
+      class NameTaken < MQTT::Error; end
+
+      class NotPermitted < MQTT::Error; end
+
       def initialize(@vhost : VHost)
       end
 
-      # A session stays in the vhost until its delete finishes, which can wait
-      # for the definitions lock, so a reconnecting client waits it out rather
-      # than getting the dying session
+      # The vhost can still return a session while deletion waits for the definitions lock.
       def []?(client_id : String) : Session?
         name = "#{SESSION_PREFIX}#{client_id}"
         session = @vhost.session?(name) || return
@@ -18,21 +23,20 @@ module LavinMQ
         @vhost.session?(name).try { |s| s unless s.deleting? }
       end
 
-      def [](client_id : String) : Session
-        @vhost.session("#{SESSION_PREFIX}#{client_id}")
+      def build(client_id : String, clean_session : Bool) : Session
+        Session.new(@vhost, "#{SESSION_PREFIX}#{client_id}", clean_session, registered: false)
       end
 
-      # Returns nil if creating the session would exceed the vhost's max-queues
-      # limit. An existing session is always returned, reusing one consumes no
-      # new resource.
-      def declare(client : Client) : Session?
-        self[client.client_id]? || begin
-          return if @vhost.queue_limit_reached?
-          @vhost.declare_queue("#{SESSION_PREFIX}#{client.client_id}", !client.@clean_session, client.@clean_session, AMQP::Table.new({"x-queue-type": "mqtt"}))
-          session = self[client.client_id]
-          session.client = client
-          session
+      def name_taken?(client_id : String) : Bool
+        !@vhost.queue?("#{SESSION_PREFIX}#{client_id}").nil?
+      end
+
+      def register(session : Session) : Nil
+        return if session.registered?
+        unless @vhost.register_session(session)
+          raise NameTaken.new("queue \"#{session.name}\" in vhost \"#{@vhost.name}\" is not an MQTT session")
         end
+        session.registered!
       end
     end
   end

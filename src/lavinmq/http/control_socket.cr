@@ -1,7 +1,6 @@
 require "http/server"
 require "../logger"
 require "../runner"
-require "../clustering/cluster_admin"
 
 module LavinMQ
   module HTTP
@@ -131,9 +130,7 @@ module LavinMQ
           return false
         end
         if error
-          context.response.status_code = 409
-          context.response.content_type = "application/json"
-          {error: "conflict", reason: error}.to_json(context.response)
+          error(context, 409, "conflict", error)
         else
           context.response.status_code = 204
         end
@@ -143,11 +140,11 @@ module LavinMQ
       # The leader's API runs these. Other members ask the leader over the
       # cluster port and answer like the API, with 409 for any refusal.
       private def cluster_command(context) : Bool
-        cluster = @runner.as?(Clustering::ClusterAdmin) || return false
+        node = @runner.try(&.raft_node) || return false
         request = context.request
         if request.method == "DELETE" && (member = request.path.lchop?("/api/cluster/members/"))
           member = URI.decode_www_form(member)
-          case answer = cluster.node.ask_leader(:remove, member, CLUSTER_COMMAND_TIMEOUT)
+          case answer = node.ask_leader(:remove, member, CLUSTER_COMMAND_TIMEOUT)
           in String then unavailable(context, answer)
           in Clustering::Raft::JoinResponse
             if answer.result.refused?
@@ -158,7 +155,7 @@ module LavinMQ
           end
         elsif request.method == "POST" && request.path == "/api/cluster/transfer-leadership"
           target = transfer_target(context) || return true
-          case answer = cluster.node.ask_leader(:transfer, target, CLUSTER_COMMAND_TIMEOUT)
+          case answer = node.ask_leader(:transfer, target, CLUSTER_COMMAND_TIMEOUT)
           in String then unavailable(context, answer)
           in Clustering::Raft::JoinResponse
             if answer.result.refused?
@@ -166,7 +163,7 @@ module LavinMQ
             else
               context.response.status_code = 202
               context.response.content_type = "application/json"
-              {target: answer.detail}.to_json(context.response)
+              context.response.print answer.detail
             end
           end
         else

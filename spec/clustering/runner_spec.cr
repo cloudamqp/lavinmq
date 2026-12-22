@@ -6,7 +6,7 @@ private def clustering_config(data_dir : String) : LavinMQ::Config
   config.data_dir = data_dir
   config.clustering = true
   config.clustering_bind = "127.0.0.1"
-  config.clustering_port = free_port
+  config.clustering_port = unused_port
   config.clustering_advertised_uri = "tcp://127.0.0.1:#{config.clustering_port}"
   config.clustering_secret = "runner-spec"
   config
@@ -27,7 +27,7 @@ private def raft_launcher_configs(dirs : Enumerable(String)) : Array(LavinMQ::Co
     config.unix_path = config.http_unix_path = config.mqtt_unix_path = ""
     config.control_unix_path = File.join(dir, "control.sock")
     config.metrics_http_bind = "127.0.0.1"
-    config.metrics_http_port = free_port
+    config.metrics_http_port = unused_port
     config
   end.to_a
   configs
@@ -36,14 +36,14 @@ end
 private def form_cluster(launchers)
   leader, follower = launchers.map { |l| l.@runner.as(LavinMQ::Clustering::RaftRunner) }
   leader.bootstrap_cluster(false).should be_nil
-  wait_for { leader.node.serving? }
-  address = leader.node.status.should_not(be_nil).address
+  wait_for { leader.raft_node.serving? }
+  address = leader.raft_node.status.should_not(be_nil).address
   path = launchers[1].@config.control_unix_path
   wait_for { File.exists?(path) }
   client = HTTP::Client.new(UNIXSocket.new(path))
   response = client.post("/api/cluster/join?address=#{address}&timeout=10")
   response.status_code.should eq(204), response.body
-  leader.node.status.should_not(be_nil).membership.should_not(be_nil).voters.should contain follower.id
+  leader.raft_node.status.should_not(be_nil).membership.should_not(be_nil).voters.should contain follower.id
 ensure
   client.try &.close
 end
@@ -82,7 +82,7 @@ describe LavinMQ::Clustering::Runner do
       config.clustering_election_timeout = 300
       config.clustering_heartbeat_interval = 50
       config.amqp_bind = "127.0.0.1"
-      config.amqp_port = free_port
+      config.amqp_port = unused_port
       config.amqps_port = config.https_port = config.mqtts_port = -1
       config.http_port = config.mqtt_port = 0
       config.metrics_http_port = -1

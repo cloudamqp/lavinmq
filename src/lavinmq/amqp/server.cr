@@ -11,10 +11,6 @@ module LavinMQ
         @connection_factory = ConnectionFactory.new(@server.authenticator, @server.vhosts)
       end
 
-      def bind_tcp(bind : String = "::", port : Int = 5672)
-        super(bind, port)
-      end
-
       def url
         addr = @listeners_lock.synchronize { @listeners.dup }
           .select(TCPServer)

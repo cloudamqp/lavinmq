@@ -39,6 +39,7 @@ module LavinMQ::Clustering::Raft
     Redirect
     Retry
     Refused
+    WaitForIsr
   end
 
   record JoinResponse, result : JoinResult, detail : String = ""
@@ -52,7 +53,7 @@ module LavinMQ::Clustering::Raft
   class TCPTransport
     Log = LavinMQ::Log.for "clustering.raft.transport"
 
-    MAGIC      = "LMQRAFT4".to_slice
+    MAGIC      = "LMQRAFT1".to_slice
     NONCE_SIZE = Clustering::NONCE_SIZE
     MAC_SIZE   = Clustering::MAC_SIZE
     QUEUE_SIZE = 256
@@ -129,7 +130,7 @@ module LavinMQ::Clustering::Raft
     end
 
     # Not named after the peer's address: reading it fails for a connection
-    # that was reset before it was accepted, and would stop the accept loop.
+    # that was reset before it was accepted.
     private def spawn_inbound(socket : TCPSocket) : Nil
       spawn(name: "raft inbound") { inbound(socket) }
     end
@@ -248,7 +249,7 @@ module LavinMQ::Clustering::Raft
       socket.write_timeout = @write_timeout
       magic = Bytes.new(MAGIC.size)
       socket.read_fully(magic)
-      return hand_off_replication(socket) if magic == StartV3
+      return hand_off_replication(socket, magic) if magic[0, 5] == StartV3[0, 5]
       peer = authenticate_server(socket, magic) || return # a join RPC has already been answered
       id, address = peer
       begin
@@ -283,13 +284,19 @@ module LavinMQ::Clustering::Raft
     end
 
     # Once removed from @inbound, only the replication server owns the socket.
-    private def hand_off_replication(socket : TCPSocket) : Nil
+    private def hand_off_replication(socket : TCPSocket, magic : Bytes) : Nil
       accept = @on_replication || return
+      unless magic == StartV3
+        socket.write StartV3
+        raise AuthError.new("Unsupported replication protocol: #{String.new(magic).inspect}")
+      end
       return unless @lock.synchronize { @inbound.delete(socket) }
-      accept.call(socket)
-    rescue ex
-      socket.close rescue nil
-      raise ex
+      begin
+        accept.call(socket)
+      rescue ex
+        socket.close rescue nil
+        raise ex
+      end
     end
 
     # Report Connected before the first message. Return the conflicting address
@@ -342,11 +349,19 @@ module LavinMQ::Clustering::Raft
     end
 
     # Returns the client's clustering id and address for a Raft connection,
-    # or nil after handling a one-shot join request.
+    # or nil after handling a one-shot join request. Echo MAGIC before the
+    # nonce, or write MAGIC and reject on mismatch so a newer peer learns
+    # this node's protocol version (like Replication::Follower).
     private def authenticate_server(socket : IO, magic : Bytes) : Tuple(Int32, String)?
-      raise AuthError.new("Bad protocol header") unless magic == MAGIC
-      nonce = Random::Secure.random_bytes(NONCE_SIZE)
-      socket.write nonce
+      unless magic == MAGIC
+        socket.write MAGIC
+        raise AuthError.new("Unsupported raft protocol: #{String.new(magic).inspect}")
+      end
+      greeting = Bytes.new(MAGIC.size + NONCE_SIZE)
+      MAGIC.copy_to(greeting)
+      nonce = greeting[MAGIC.size..]
+      Random::Secure.random_bytes(nonce)
+      socket.write greeting
       verify_client(socket, nonce)
     end
 
@@ -405,6 +420,11 @@ module LavinMQ::Clustering::Raft
     private def send_identity(socket : IO, action = Action::None, argument = "") : Tuple(Bytes, Bytes)
       socket.write MAGIC
       socket.flush
+      header = Bytes.new(MAGIC.size)
+      socket.read_fully(header)
+      unless header == MAGIC
+        raise AuthError.new("Unsupported raft protocol: #{String.new(header).inspect}")
+      end
       nonce = Bytes.new(NONCE_SIZE)
       socket.read_fully(nonce)
       client_nonce = Random::Secure.random_bytes(NONCE_SIZE)
@@ -495,6 +515,7 @@ module LavinMQ::Clustering::Raft
 
     private def mac(label : String, server_nonce : Bytes, client_nonce : Bytes, id : Int32, & : IO ->) : Bytes
       Clustering.hmac(@password) do |data|
+        data.write MAGIC
         data.write label.to_slice
         data.write server_nonce
         data.write client_nonce

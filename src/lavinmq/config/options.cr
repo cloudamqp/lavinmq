@@ -323,7 +323,11 @@ module LavinMQ
       property syncfs_threshold : Int32 = 64 # files
 
       @[IniOpt(section: "mqtt")]
-      property max_inflight_messages : UInt16 = UInt16::MAX # mqtt messages
+      property max_inflight_messages : UInt16 = UInt16::MAX # outstanding mqtt packet ids per session
+
+      # The inbound limit covers QoS 2 ids until PUBREL.
+      @[IniOpt(section: "mqtt")]
+      property max_awaiting_pubrel : UInt16 = UInt16::MAX
 
       @[IniOpt(ini_name: default_vhost, section: "mqtt")]
       property default_mqtt_vhost = "/"
@@ -340,6 +344,15 @@ module LavinMQ
       # A client that doesn't read for this long is disconnected
       @[IniOpt(section: "main")]
       property tcp_send_timeout : Int32 = 15 # seconds
+
+      # A systemd memory pressure event collects and unmaps the GC heap only
+      # while these collections stop the world for at most this percent of the
+      # time (0 turns them off), and only when this much is reclaimable
+      @[IniOpt(section: "main")]
+      property memory_pressure_gc_max_pause : Int32 = 5 # percent of time
+
+      @[IniOpt(section: "main")]
+      property memory_pressure_gc_min_reclaim : Int64 = 64_i64 * 1024**2 # bytes
 
       # Not in the config file. How long an HTTP API close waits for the Close frame to reach the client
       property http_api_force_close_timeout : Time::Span = 5.seconds
