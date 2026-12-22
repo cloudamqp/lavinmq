@@ -7,6 +7,7 @@ require "./sessions"
 require "./retain_store"
 require "../vhost"
 require "sync/exclusive"
+require "sync/rw_lock"
 
 module LavinMQ
   module MQTT
@@ -21,8 +22,8 @@ module LavinMQ
         # Release the registry lock before closing a client or detaching its session.
         @clients = Sync::Exclusive(Hash(String, Client)).new(Hash(String, Client).new, :unchecked)
         @client_locks = Sync::Exclusive(Hash(String, ClientLock)).new(Hash(String, ClientLock).new, :unchecked)
-        store = RetainStore.new(File.join(@vhost.data_dir, "mqtt_retained_store"), @vhost.replicator, persister: @vhost.persister)
-        @retain_store = Sync::Exclusive(RetainStore).new(store)
+        @retain_store = RetainStore.new(File.join(@vhost.data_dir, "mqtt_retained_store"), @vhost.replicator, persister: @vhost.persister)
+        @retain_lock = Sync::RWLock.new
         @exchange = @vhost.mqtt_exchange
       end
 
@@ -145,8 +146,8 @@ module LavinMQ
         return false unless @vhost.flow?
         # Share the lock with retained replay to avoid duplicate live delivery.
         if packet.retain?
-          @retain_store.lock do |store|
-            store.retain(packet)
+          @retain_lock.write do
+            @retain_store.retain(packet)
             @exchange.snapshot(packet.topic, ctx)
           end
         else
@@ -183,18 +184,32 @@ module LavinMQ
       def grant(session : Session, tf) : Protocol::SubAck::ReturnCode
         qos = tf.qos
         return Protocol::SubAck::ReturnCode::Failure if tf.topic.bytesize > MAX_TOPIC_BYTESIZE
-        @retain_store.lock do |store|
-          return Protocol::SubAck::ReturnCode::Failure unless session.subscribe(tf.topic, qos)
-          ts = RoughTime.unix_ms
-          store.each(tf.topic) do |topic, body_io, body_bytesize, published_qos|
-            delivery_qos = Math.min(qos, published_qos) # [MQTT-3.8.4-6]
-            props = AMQP::Properties.new(headers: RETAIN_HEADERS, delivery_mode: delivery_qos)
-            msg = Message.new(ts, EXCHANGE, topic, props, body_bytesize, body_io)
-            msg.needs_sync = delivery_qos > 0
-            session.publish(msg)
+        locked = false
+        begin
+          # Acquire the shared retain lock only after definitions are persisted,
+          # right before the subscription enters the tree, then release the
+          # definitions lock before replaying retained messages.
+          ok = session.subscribe(tf.topic, qos) do
+            @retain_lock.lock_read
+            locked = true
           end
+          return Protocol::SubAck::ReturnCode::Failure unless ok
+          replay_retained(session, tf.topic, qos)
+        ensure
+          @retain_lock.unlock_read if locked
         end
         Protocol::SubAck::ReturnCode.from_int(qos)
+      end
+
+      private def replay_retained(session : Session, filter : String, qos : UInt8) : Nil
+        ts = RoughTime.unix_ms
+        @retain_store.each(filter) do |topic, body_io, body_bytesize, published_qos|
+          delivery_qos = Math.min(qos, published_qos) # [MQTT-3.8.4-6]
+          props = AMQP::Properties.new(headers: RETAIN_HEADERS, delivery_mode: delivery_qos)
+          msg = Message.new(ts, EXCHANGE, topic, props, body_bytesize, body_io)
+          msg.needs_sync = delivery_qos > 0
+          session.publish(msg)
+        end
       end
 
       def unsubscribe(client, topics)
@@ -205,7 +220,7 @@ module LavinMQ
       end
 
       def close
-        @retain_store.lock(&.close)
+        @retain_lock.write { @retain_store.close }
       end
     end
   end

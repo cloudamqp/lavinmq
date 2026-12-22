@@ -263,6 +263,24 @@ module MqttSpecs
       end
     end
 
+    it "keeps the new qos when a resubscribe triggers definitions compaction" do
+      orig = LavinMQ::Config.instance.max_deleted_definitions
+      LavinMQ::Config.instance.max_deleted_definitions = 1
+      with_server(clean_dir: false) do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1}))
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2}))
+          disconnect(io)
+        end
+      end
+      with_server do |server|
+        server.vhosts["/"].session("mqtt.sub").@subscriptions.should eq({"a/b" => 2u8})
+      end
+    ensure
+      LavinMQ::Config.instance.max_deleted_definitions = orig if orig
+    end
+
     it "stores unbinds that remove a replaced QoS on a version without QoS 2" do
       with_server do |server|
         with_client_io(server) do |io|

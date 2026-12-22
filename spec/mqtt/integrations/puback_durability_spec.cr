@@ -96,6 +96,55 @@ module MqttSpecs
         end
       end
     end
+
+    it "closes the ack mailbox and clears pending acks when the vhost closes with a pending receipt" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub", clean_session: false)
+          session = client_session(server, "pub")
+          client = wait_for { session.client }
+          with_drain_held do
+            publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16, expect_response: false)
+            pingpong(io)
+            server.persister.close
+            server.vhosts["/"].close
+            client.@pending_acks.lock(&.empty?).should be_true
+            client.@ack_mailbox.should_not(be_nil).closed?.should be_true
+            session.@awaiting_pubrel.should eq({7u16 => 0u32})
+          end
+        end
+      end
+    end
+
+    it "syncs again after recording pending QoS 2 receipts when the vhost closes" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub", clean_session: false)
+          session = client_session(server, "pub")
+          client = wait_for { session.client }
+          log = session.@packet_id_log.should_not be_nil
+          with_drain_held do |gate|
+            publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16, expect_response: false)
+            pingpong(io)
+            syncs_before = server.persister.syncs.size
+            close_done = Channel(Nil).new
+            spawn do
+              server.vhosts["/"].close
+              close_done.close
+            end
+            wait_for { server.persister.@pending.lock { |b| !b.waiters.empty? } }
+            client.@ack_mailbox.should_not(be_nil).closed?.should be_true
+            step_drain(gate)
+            wait_for { (log.@mfile.try(&.size) || 0i64) == 8 }
+            wait_for { server.persister.@pending.lock { |b| !b.waiters.empty? } }
+            close_done.closed?.should be_false
+            release_drain(gate)
+            close_done.receive?
+            (server.persister.syncs.size - syncs_before).should eq 2
+          end
+        end
+      end
+    end
   end
 
   describe "QoS 1 PUBACK durability" do
