@@ -870,6 +870,14 @@ describe LavinMQ::Shovel do
       end
     end
 
+    it "should not stay started when the destination exchange is missing" do
+      with_amqp_server do |s|
+        dest = LavinMQ::Shovel::AMQPDestination.new("spec", URI.parse(s.amqp_server.url), nil, "mx_x", "mx", direct_user: s.users.direct_user)
+        expect_raises(AMQP::Client::Channel::ClosedException) { dest.start }
+        dest.started?.should be_false
+      end
+    end
+
     it "should shovel forever" do
       with_amqp_server do |s|
         vhost = s.vhosts.create("x")

@@ -47,6 +47,9 @@ module LavinMQ
         elsif x = @exchange
           ch.exchange_declare(x, "", passive: true)
         end
+      rescue ex
+        stop
+        raise ex
       end
 
       def stop
