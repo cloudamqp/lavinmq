@@ -214,7 +214,7 @@ describe "GC" do
   it "finalizes unreachable objects, and only those" do
     before = GCSpec::Finalized.count
     kept = GCSpec.finalizables(1000)
-    GCSpec.finalizables(1000)
+    GCSpec.drop_finalizables(1000)
     GCSpec.collect
     finalized = GCSpec::Finalized.count - before
     # Conservative: a stale reference on the stack can keep a few
@@ -297,7 +297,7 @@ describe "GC" do
     GC.disable
     GC.disable
     begin
-      GCSpec.finalizables(1000)
+      GCSpec.drop_finalizables(1000)
       GC.enable
       GCSpec.collect
       GCSpec::Finalized.count.should eq before
@@ -337,7 +337,9 @@ describe "GC" do
     it "keeps new allocations out of half-full old pointer blocks" do
       unless LavinGC.generational?
         # Or a bug in minor collections would pass unnoticed
-        fail "CI must run generational collections: is userfaultfd allowed?" if ENV["CI"]?
+        {% if flag?(:linux) %}
+          fail "CI must run generational collections: is userfaultfd allowed?" if ENV["CI"]?
+        {% end %}
         pending!("needs generational collections")
       end
       # Four slots per block. Retain every other slot across a full GC.
@@ -605,13 +607,20 @@ module GCSpec
 
   @[NoInline]
   def self.large_garbage : Nil
-    Array.new(64) { Bytes.new(1 << 20, 1_u8) }
+    # Cleared, or a stale reference to the array keeps all of it
+    Array.new(64) { Bytes.new(1 << 20, 1_u8) }.clear
   end
 
   # Not inlined, so that the objects aren't referenced from the caller's stack frame
   @[NoInline]
   def self.finalizables(count : Int32) : Array(Finalized)
     Array.new(count) { Finalized.new }
+  end
+
+  # Cleared, or a stale reference to the array keeps all of them
+  @[NoInline]
+  def self.drop_finalizables(count : Int32) : Nil
+    finalizables(count).clear
   end
 
   @[NoInline]
