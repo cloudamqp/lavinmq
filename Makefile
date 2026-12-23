@@ -24,11 +24,6 @@ export LIBGC_VERSION := $(shell sed -n 's/^VERSION := //p' packaging/libgc/Makef
 GC_FLAGS := -Dpatched_libgc
 else ifeq ($(GC),lavinmq)
 GC_FLAGS := -Dgc_none -Dgc_lavinmq
-# Standalone specs may not require the collector. Only add it for explicit
-# paths (including file:line), since any input disables spec discovery.
-ifneq ($(wildcard $(subst :, ,$(SPEC))),)
-SPEC_GC := src/stdlib/gc_lavinmq.cr
-endif
 else ifneq ($(GC),system)
 $(error Unknown GC "$(GC)", use vendored, system or lavinmq)
 endif
@@ -167,7 +162,7 @@ test: bin/lavinmq-spec
 	spec/run_parallel.sh $(SPEC_JOBS) $< --verbose $(if $(TAGS),--tag '$(TAGS)')
 else
 test: lib views $(LIBGC)
-	crystal spec $(GC_FLAGS) --order random --verbose $(if $(TAGS),--tag '$(TAGS)') $(SPEC_GC) $(SPEC)
+	crystal spec $(GC_FLAGS) --order random --verbose $(if $(TAGS),--tag '$(TAGS)') $(SPEC)
 endif
 
 .PHONY: format

@@ -1,4 +1,5 @@
 require "spec"
+require "../../src/stdlib/gc_lavinmq"
 require "../../src/stdlib/io_buffered"
 require "../../src/stdlib/io_buffered_discard"
 
