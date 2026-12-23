@@ -359,15 +359,18 @@ module LavinMQ::AMQP
       @msg_store = init_msg_store(@data_dir)
       @empty = @msg_store.empty
       @dead_letter = Argument::DeadLettering::DeadLetterer.new(@vhost, @name, @log)
+      # Dispatch through Queue+ so the compiler instantiates these once, not per subclass
+      # The cast hides self from the ivar initialization check: keep this last
+      queue = self.as(Queue)
       begin
-        start
+        queue.start
       rescue ex
-        fresh ? delete : close
+        fresh ? queue.delete : queue.close
         raise ex
       end
     end
 
-    private def start : Nil
+    protected def start : Nil
       restore_state
       handle_arguments
       init_retry_queue if settings.delayed_retry_min
@@ -399,7 +402,7 @@ module LavinMQ::AMQP
       end
     end
 
-    private def start_message_expire_loop
+    protected def start_message_expire_loop
       return if @message_expire_fiber_active.swap(true)
       @log.debug { "Starting message expire loop" }
       spawn message_expire_loop, name: "Queue#message_expire_loop #{@vhost.name}/#{@name}"
@@ -459,7 +462,8 @@ module LavinMQ::AMQP
     # Ensure the expire fiber is running if there are messages that need expiring
     private def ensure_expire_fiber
       if !closed? && !@message_expire_fiber_active.get(:acquire)
-        start_message_expire_loop if should_start_expire_fiber?
+        # Through Queue+, or delayed queues get their own copies of the expire loop fiber
+        self.as(Queue).start_message_expire_loop if should_start_expire_fiber?
       end
     end
 

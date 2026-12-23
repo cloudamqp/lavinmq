@@ -8,7 +8,6 @@ require "../bool_channel"
 module LavinMQ
   module AMQP
     class Consumer < LavinMQ::Client::Channel::Consumer
-      include SortableJSON
       Log = LavinMQ::Log.for "amqp.consumer"
       getter tag : String
       getter priority : Int32
@@ -42,6 +41,10 @@ module LavinMQ
         @notify_closed.close
         @has_capacity.close
         @flow_change.close
+      end
+
+      def inspect(io : IO)
+        io << "#<" << self.class << ": " << "@tag=" << @tag << " @queue=" << @queue.name << ">"
       end
 
       def ensure_deliver_loop

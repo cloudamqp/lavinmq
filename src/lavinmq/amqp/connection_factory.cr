@@ -160,7 +160,7 @@ module LavinMQ
           end
           frame
         else
-          log.warn { "Expected TuneOk Frame got #{frame.inspect}" }
+          log.warn { "Expected TuneOk Frame got #{frame.class}" }
           return
         end
       end

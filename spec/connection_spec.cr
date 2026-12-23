@@ -275,6 +275,54 @@ describe LavinMQ::Server do
       end
     end
 
+    it "sends heartbeats after an idle consumer flushes without writing" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("idle-consumer-heartbeat")
+          with_raw_amqp_connection(s, heartbeat: 60_u16) do |io, stream|
+            io.write_bytes AMQ::Protocol::Frame::Channel::Open.new(1_u16), IO::ByteFormat::NetworkEndian
+            io.flush
+            stream.next_frame.should be_a(AMQ::Protocol::Frame::Channel::OpenOk)
+            io.write_bytes AMQ::Protocol::Frame::Basic::Consume.new(1_u16, 0_u16, q.name, "", false, true, false, false,
+              AMQ::Protocol::Table.new), IO::ByteFormat::NetworkEndian
+            io.flush
+            stream.next_frame.should be_a(AMQ::Protocol::Frame::Basic::ConsumeOk)
+
+            queue = s.vhosts["/"].queue(q.name)
+            consumer = queue.consumers.first.as(LavinMQ::AMQP::Consumer)
+            client = consumer.channel.client
+            RoughTime.paused do |time|
+              last_sent = client.@last_sent_frame
+              time.travel 31.seconds
+              # Start the real deliver loop on an empty queue, as when another
+              # consumer took its message before it could run. Joining the wait
+              # line proves that the consumer has finished its empty flush.
+              consumer.ensure_deliver_loop
+              wait_for { queue.empty.@line.includes?(consumer.@capacity_turn) }
+              client.@last_sent_frame.should eq last_sent
+
+              # Advance only the server's clock. Its real socket read timeout
+              # is 30 s, longer than the spec timeout, so that fallback cannot
+              # supply the heartbeat and hide a regression on a slow runner.
+              io.write_bytes AMQ::Protocol::Frame::Heartbeat.new, IO::ByteFormat::NetworkEndian
+              io.flush
+              stream.next_frame.should be_a(AMQ::Protocol::Frame::Heartbeat)
+              client.@last_sent_frame.should eq RoughTime.instant
+
+              time.travel 1.second
+              q.publish_confirm "buffered delivery"
+              stream.next_frame.should be_a(AMQ::Protocol::Frame::Basic::Deliver)
+              stream.next_frame.should be_a(AMQ::Protocol::Frame::Header)
+              body = stream.next_frame.as(AMQ::Protocol::Frame::BytesBody)
+              String.new(body.body).should eq "buffered delivery"
+              wait_for { queue.empty.@line.includes?(consumer.@capacity_turn) }
+              client.@last_sent_frame.should eq RoughTime.instant
+            end
+          end
+        end
+      end
+    end
+
     it "closes the connection with unexpected frame for heartbeat on non-zero channel" do
       with_amqp_server do |s|
         with_raw_amqp_connection(s) do |io, stream|
@@ -339,6 +387,37 @@ describe LavinMQ::Server do
         s.connections.first.channel_count.should eq 2
         s.connections.first.as(LavinMQ::AMQP::Client).channel_max.should eq 0
       end
+    end
+  end
+
+  it "doesn't log the password of a second StartOk" do
+    with_amqp_server do |s|
+      io = TCPSocket.new("localhost", amqp_port(s))
+      io.read_timeout = 5.seconds
+      io.write AMQ::Protocol::PROTOCOL_START_0_9_1.to_slice
+      io.flush
+      stream = AMQ::Protocol::Stream.new(io)
+      stream.next_frame.as(AMQ::Protocol::Frame::Connection::Start)
+      start_ok = AMQ::Protocol::Frame::Connection::StartOk.new(
+        AMQ::Protocol::Table.new, "PLAIN", "\u0000guest\u0000guest", "")
+      io.write_bytes start_ok, IO::ByteFormat::NetworkEndian
+      io.flush
+      tune = stream.next_frame.as(AMQ::Protocol::Frame::Connection::Tune)
+      io.write_bytes AMQ::Protocol::Frame::Connection::TuneOk.new(
+        channel_max: tune.channel_max, frame_max: tune.frame_max, heartbeat: 0_u16),
+        IO::ByteFormat::NetworkEndian
+      io.write_bytes AMQ::Protocol::Frame::Connection::Open.new("/"), IO::ByteFormat::NetworkEndian
+      io.flush
+      stream.next_frame.as(AMQ::Protocol::Frame::Connection::OpenOk)
+
+      Log.capture("lmq.amqp.client", :error) do |logs|
+        io.write_bytes start_ok, IO::ByteFormat::NetworkEndian
+        io.flush
+        stream.next_frame.as(AMQ::Protocol::Frame::Connection::Close)
+        logs.check(:error, "Not implemented frame=AMQ::Protocol::Frame::Connection::StartOk channel=0 reason=\"\"")
+      end
+    ensure
+      io.try &.close
     end
   end
 

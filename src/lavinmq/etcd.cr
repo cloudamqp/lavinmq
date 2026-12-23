@@ -11,7 +11,7 @@ module LavinMQ
 
     record Endpoint, host : String, port : Int32, auth : String?, tls : Bool
     record Connection, socket : IO, tcp : TCPSocket, address : String, auth : String?
-    record ElectionLeader, election : String, key : String, lease : Int64
+    record ElectionLeader, election : String, key : String, lease : Int64, rev : Int64
 
     @endpoints : Array(Endpoint)
 
@@ -63,7 +63,7 @@ module LavinMQ
     end
 
     def put_if_election_leader(key, value, leader : ElectionLeader) : String?
-      compare = %({"target":"LEASE","result":"EQUAL","key":"#{Base64.strict_encode leader.key}","lease":"#{leader.lease}"})
+      compare = %({"target":"CREATE","result":"EQUAL","key":"#{Base64.strict_encode leader.key}","create_revision":"#{leader.rev}"})
       put = %({"requestPut":{"key":"#{Base64.strict_encode key}","value":"#{Base64.strict_encode value}","prev_kv":true}})
       json = post("/v3/kv/txn", %({"compare":[#{compare}],"success":[#{put}]}))
       raise StaleLeadership.new(leader.election) unless json["succeeded"]?.try(&.as_bool)
@@ -136,7 +136,7 @@ module LavinMQ
     def election_campaign(name, value, lease = 0i64) : ElectionLeader
       body = %({"name":"#{Base64.strict_encode name}", "value":"#{Base64.strict_encode value}","lease":"#{lease}"})
       json = post("/v3/election/campaign", body: body)
-      ElectionLeader.new(name, Base64.decode_string(json.dig("leader", "key").as_s), json.dig("leader", "lease").as_s.to_i64)
+      ElectionLeader.new(name, Base64.decode_string(json.dig("leader", "key").as_s), json.dig("leader", "lease").as_s.to_i64, json.dig("leader", "rev").as_s.to_i64)
     end
 
     # Campaign for an election
@@ -225,7 +225,7 @@ module LavinMQ
       end
       response_finished = true
     ensure
-      tcp.close unless response_finished # the server will otherwise keep sending chunks
+      close_socket(tcp) unless response_finished # the server will otherwise keep sending chunks
     end
 
     private def read_chunks(tcp) : String
@@ -311,12 +311,22 @@ module LavinMQ
           raise ex # don't retry, lease needs to be re-created
         rescue ex : Error
           Log.warn { "Service Unavailable at #{conn.address}, #{ex.message}, retrying" }
-          conn.socket.close rescue nil
+          close_socket(conn.socket) rescue nil
           sleep 0.1.seconds
         ensure
-          @lock.synchronize { @connections.push(conn) } unless conn.socket.closed?
+          release(conn)
         end
       end
+    end
+
+    # Out of line: blocks yielded to with_tcp and read_chunks inline their
+    # ensure clauses at every exit, and a close on IO dispatches over all IO types
+    private def release(conn : Connection) : Nil
+      @lock.synchronize { @connections.push(conn) } unless conn.socket.closed?
+    end
+
+    private def close_socket(socket : IO) : Nil
+      socket.close
     end
 
     private def connect : Connection

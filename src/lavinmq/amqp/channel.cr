@@ -17,7 +17,6 @@ module LavinMQ
   module AMQP
     class Channel < LavinMQ::Client::Channel
       include Stats
-      include SortableJSON
       include Persister::ConfirmTarget
 
       getter id, name, client

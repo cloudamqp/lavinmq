@@ -8,7 +8,6 @@ require "./stream_offset"
 module LavinMQ
   module AMQP
     class StreamConsumer < Consumer
-      include SortableJSON
       getter cursor : StreamCursor
       @track_offset = false
 
