@@ -92,7 +92,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   end
 
   private def lose_leadership(message : String) : NoReturn
-    @replicator.get.try &.fence
+    @replicator.get.try &.stop_confirming
     run_leader_lost_hook
     @stepping_down.set(true)
     release_lease
@@ -108,7 +108,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   rescue ex : Etcd::Lease::Expired
     return if @stepping_down.get || @releasing_lease.get
     leadership_lost.close
-    @replicator.get.try &.fence
+    @replicator.get.try &.stop_confirming
     run_leader_lost_hook
     Log.fatal { "Lease expired: #{ex.cause.try(&.message) || ex.message}" }
     exit 3
