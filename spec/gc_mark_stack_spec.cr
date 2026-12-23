@@ -355,22 +355,26 @@ describe "GC" do
 
     it "fills old pointer blocks when too much of the heap is unused slots in them" do
       pending!("needs generational collections") unless LavinGC.generational?
-      # Four slots per block. Dropping every other object leaves 20 MiB unused.
-      old = Array.new(40_000) { GC.malloc(1000) }
+      # Four slots per block. Dropping every other object leaves at least 20 MiB
+      # unused, and more than the tenth of what other specs left in use.
+      GC.collect
+      heap = GC.prof_stats
+      count = 40_000 + ((heap.heap_size - heap.free_bytes) // 2048).to_i
+      old = Array.new(count) { GC.malloc(1000) }
       old.each_index { |i| old[i] = Pointer(Void).null if i.odd? }
       GC.collect
       blocks = old.map { |ptr| ptr.address >> 12 }.to_set
       GC.disable
       begin
-        fresh = Array.new(40_000) { GC.malloc(1000) }
+        fresh = Array.new(count) { GC.malloc(1000) }
       ensure
         GC.enable
       end
       reused = fresh.count { |ptr| blocks.includes?(ptr.address >> 12) }
-      reused.should be > 10_000
+      reused.should be > count // 4
       # A few MiB is left alone, to not scan all old blocks again
-      reused.should be < 19_000
-      old.count(&.null?).should eq 20_000
+      reused.should be < count // 2 - 1000
+      old.count(&.null?).should eq count // 2
     end
 
     it "still fills sparse blocks and blocks of pointer-free objects" do
