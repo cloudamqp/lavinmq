@@ -1,3 +1,4 @@
+require "digest/md5"
 require "http/server/handler"
 require "compress/zlib"
 

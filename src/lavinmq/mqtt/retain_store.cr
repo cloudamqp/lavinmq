@@ -3,7 +3,7 @@ require "./consts"
 require "./topic_tree"
 require "./protocol"
 require "../persister"
-require "digest/md5"
+require "crystal/digest/md5"
 require "digest/sha1"
 
 module LavinMQ
@@ -173,15 +173,12 @@ module LavinMQ
 
       # Removes the topic's msg file from files and returns its name. A crash
       # during the first replacement can leave both versions, so .msg2 wins.
-      # MD5 is only needed for a legacy file, so a node with OpenSSL in FIPS
-      # mode starts, but drops retained messages it can't find without MD5.
       private def take_msg_file(topic : String, files : Set(String)) : String?
         name = make_file_name(topic)
         return name if files.delete(name)
-        legacy_name = "#{Digest::MD5.hexdigest(topic)}#{LEGACY_FILE_SUFFIX}"
+        # Not Digest::MD5, which uses OpenSSL and fails in FIPS mode
+        legacy_name = "#{Crystal::Digest::MD5.hexdigest(topic)}#{LEGACY_FILE_SUFFIX}"
         legacy_name if files.delete(legacy_name)
-      rescue OpenSSL::Digest::Error
-        nil
       end
     end
   end
