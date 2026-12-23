@@ -52,7 +52,7 @@ jobs:
           platforms: linux/amd64,linux/arm64
           pull: true
           build-args: |
-            build_image=84codes/crystal:1.22.2-${{ matrix.os }}
+            build_image=84codes/crystal:1.22.3-${{ matrix.os }}
             version=${{ env.version }}
             deb_version=${{ env.deb_version }}
             DEB_BUILD_OPTIONS="parallel=1"

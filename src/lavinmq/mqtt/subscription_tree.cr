@@ -19,6 +19,10 @@ module LavinMQ
         @tree.lock(&.empty?)
       end
 
+      def clear : Nil
+        @tree.lock(&.clear)
+      end
+
       # Release the tree lock before delivery can block on a subscriber.
       def snapshot(topic : String, ctx : PublishContext) : Nil
         @tree.lock(&.each_entry(topic, &->ctx.add_match(Subscriber, UInt8, String)))
@@ -136,6 +140,17 @@ module LavinMQ
         end
         return false unless @sublevels.empty?
         true
+      end
+
+      def clear : Nil
+        @non_wildcards.each_value &.clear
+        @non_wildcards.clear
+        @leafs.clear
+        @wildcard_rest.clear
+        @plus.try &.clear
+        @plus = nil
+        @sublevels.each_value &.clear
+        @sublevels.clear
       end
 
       # Total number of subscriptions (session/filter pairs) held in the tree.

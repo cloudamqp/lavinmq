@@ -882,6 +882,27 @@ module LavinMQ
         end
       end
 
+      # A client that still reads can hold an id it hasn't routed yet.
+      def pending_receipts? : Bool
+        return false if closed? || @client.try { |client| !client.read_loop_done? }
+        @msg_store_lock.synchronize { @awaiting_pubrel.each_value.any?(&.positive?) }
+      end
+
+      # The routed messages must be durable first, see #publish_received.
+      def record_pending_receipts : Nil
+        @msg_store_lock.synchronize do
+          log_packet_id do |log|
+            @awaiting_pubrel.each do |id, generation|
+              next if generation.zero?
+              log.publish_received(id)
+              @awaiting_pubrel[id] = 0u32
+            end
+          end
+        end
+      rescue ex : PacketIdLog::Error
+        @log.error(exception: ex) { "Failed to record pending QoS 2 receipts" }
+      end
+
       def forget_publish_received(packet_id : UInt16) : Nil
         @msg_store_lock.synchronize { @awaiting_pubrel.delete(packet_id) }
       end

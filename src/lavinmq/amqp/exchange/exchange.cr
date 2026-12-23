@@ -266,6 +266,10 @@ module LavinMQ
       # the full `bindings_details` array.
       abstract def binding_count : Int32
 
+      # Drops all bindings when the vhost is closed, without the side effects of
+      # `unbind`. Doesn't touch the definitions file.
+      abstract def clear_bindings : Nil
+
       # Result of routing a message through an exchange.
       # `Routed` is set if at least one queue accepted the message.
       # `Rejected` is set if at least one matched queue didn't store the

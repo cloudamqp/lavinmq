@@ -110,6 +110,8 @@ module LavinMQ
       # Can lose leadership while closing, e.g. while handing it over
       @replicator.try &.broker_closing
       close_log_exchange
+      # Stopping links can take a while, and clients still publish meanwhile
+      @vhosts.stop_links
       @persister.close
       Log.debug { "Closing vhosts" }
       @vhosts.close

@@ -64,6 +64,11 @@ module LavinMQ
         count
       end
 
+      # Also drops the x-mqtt-topic exchanges' entries in the shared tree
+      def clear_bindings : Nil
+        @tree.clear
+      end
+
       def routes_amqp_messages? : Bool
         false
       end

@@ -633,13 +633,29 @@ module LavinMQ
       # delete themselves when closed
       connections.each &.force_close
       Fiber.yield # yield so that Client read_loops can shutdown
+      record_pending_receipts
       each_queue &.close
       each_session &.close
       @mqtt_broker.try &.close
       each_exchange &.close
       Fiber.yield
       definitions.close
+      definitions.clear
       FileUtils.rm_rf File.join(@data_dir, "transient")
+    end
+
+    # At shutdown the persister stops before the connections, so no drain
+    # confirms the last QoS 2 packet ids. Their publishers may be long gone.
+    private def record_pending_receipts : Nil
+      pending = Array(MQTT::Session).new
+      each_session { |session| pending << session if session.pending_receipts? }
+      return if pending.empty?
+      sync
+      pending.each &.record_pending_receipts
+    rescue ex : Clustering::Coordinator::StaleLeadership
+      @log.info { "Not recording pending QoS 2 receipts: #{ex.message}" }
+    rescue ex : IO::Error
+      @log.error(exception: ex) { "Failed to record pending QoS 2 receipts" }
     end
 
     def delete

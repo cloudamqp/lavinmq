@@ -126,6 +126,11 @@ module LavinMQ
         @bindings.each_value.sum(&.size)
       end
 
+      def clear_bindings : Nil
+        @bindings.each_value &.clear
+        @bindings.clear
+      end
+
       def bind(destination : AMQP::Destination, routing_key, arguments = nil)
         validate_delayed_binding!(destination)
         binding_key = BindingKey.new(routing_key, arguments)
