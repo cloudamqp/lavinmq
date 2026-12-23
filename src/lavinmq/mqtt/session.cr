@@ -298,7 +298,7 @@ module LavinMQ
       private def deliver_loop
         delivered_bytes = 0_i32
         loop do
-          break if closed?
+          break if done_delivering?
           # Assign first so rescue cannot close the previous iteration's client.
           client = @client
           if msg_store.empty?
@@ -334,6 +334,11 @@ module LavinMQ
             detach(client)
           end
         end
+      end
+
+      private def done_delivering? : Bool
+        # Once fenced another node leads, and may have older messages to deliver first
+        closed? || @vhost.replicator.try(&.fenced?) || false
       end
 
       # A detach clears @client before @has_client. Yield so it can finish on this thread.
