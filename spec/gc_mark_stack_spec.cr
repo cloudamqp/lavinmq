@@ -51,6 +51,26 @@ require "../src/stdlib/gc_lavinmq"
     end
 
     describe "releasing free pages" do
+      it "leaves zeroed memory that can be used again" do
+        bytes = @@os_page * 4
+        memory = map(bytes, LibC::PROT_READ | LibC::PROT_WRITE).as(UInt8*)
+        Slice.new(memory, bytes).fill(1_u8)
+        discard((memory + @@os_page).as(Void*), @@os_page * 2).should be_true
+        pages = Array.new(4) { |i| Slice.new(memory + @@os_page * i, @@os_page) }
+        pages.map(&.all?(0_u8)).should eq [false, true, true, false]
+        pages[1].fill(1_u8)
+        pages[1].all?(1_u8).should be_true
+        LibC.munmap(memory.as(Void*), bytes)
+      end
+
+      it "keeps the contents of a mark stack that grows" do
+        marker = LibLavinGC::Marker.new
+        5000_u64.times { |i| push(pointerof(marker), i, i) }
+        marker.cap.should be > 4096
+        5000.times.all? { |i| marker.base[i * 2] == i && marker.base[i * 2 + 1] == i }.should be_true
+        LibC.munmap(marker.base.as(Void*), marker.cap * 16)
+      end
+
       it "splits even an exact PMD at the last page for MADV_DONTNEED" do
         {4096_u64, 16384_u64, 65536_u64}.each do |page|
           pmd = page * (page // 8)
@@ -373,7 +393,7 @@ describe "GC" do
       LibC.sigfillset(pointerof(mask))
       stop = Atomic(Bool).new(false)
       started = Atomic(Bool).new(false)
-      LibC.pthread_sigmask(0, pointerof(mask), pointerof(previous)) # SIG_BLOCK
+      LibC.pthread_sigmask(LibLavinGC::SIG_BLOCK, pointerof(mask), pointerof(previous))
       begin
         # Not an execution context: its thread may be a pooled one, started earlier
         thread = Thread.new("gc-spec-masked") do
@@ -383,7 +403,7 @@ describe "GC" do
           end
         end
       ensure
-        LibC.pthread_sigmask(2, pointerof(previous), nil) # SIG_SETMASK
+        LibC.pthread_sigmask(LibC::SIG_SETMASK, pointerof(previous), nil)
       end
       until started.get
         Thread.yield

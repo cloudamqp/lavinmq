@@ -108,7 +108,7 @@ connections and queues overflow it, which otherwise makes every collection
 several times slower. `make LIBGC=` links the system libgc instead.
 
 `make GC=lavinmq` builds without libgc, with the experimental collector in
-`src/stdlib/gc_lavinmq.cr` (Linux on x86-64 and arm64 only). make doesn't
+`src/stdlib/gc_lavinmq.cr` (Linux on x86-64 and arm64, and macOS on Apple silicon). make doesn't
 notice that `GC=` changed: add `-B` when you switch collectors, as in
 `make -B bin/lavinmq GC=lavinmq`, or it keeps the binaries it has. See
 [docs/configuration.md](docs/configuration.md#experimental-collector).

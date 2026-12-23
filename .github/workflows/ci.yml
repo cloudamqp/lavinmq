@@ -117,10 +117,17 @@ jobs:
         run: make test ${{ matrix.make_args }}
 
   spec_osx:
-    name: Spec macOS
+    name: Spec ${{ matrix.name }}
     runs-on: macos-15
     if: github.repository == 'cloudamqp/lavinmq'
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+          - name: macOS, GC=lavinmq
+            make_args: GC=lavinmq
     steps:
       - name: Install dependencies
         run: |
@@ -137,7 +144,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Spec
-        run: make test
+        run: make test ${{ matrix.make_args }}
 
   compile-changed-files:
     name: Compile changed *.cr files independently
