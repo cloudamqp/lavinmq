@@ -32,12 +32,18 @@ module LavinMQ
     @failed = Atomic(Bool).new(false)
     # When the reader moved into @rfile, see #read_fast?
     @rfile_since : Time::Instant = RoughTime.instant
-    # Set once a publish to this store is synced, see #readahead_for_writes
+    # Set once a publish to this store is synced, see #write_to_disk
     @synced_writes = false
+    # Set by the segments and ack files as they are mapped, see #mapped?
+    @mapped = MFile::MappedFlag.new
     getter closed
     getter bytesize = 0u64
     getter size = 0u32
     getter empty = BoolChannel.new(true)
+
+    def mapped? : Bool
+      @mapped.set?
+    end
 
     def initialize(@msg_dir : String, replicator : Clustering::Replication::Replicator?, durable : Bool = true,
                    metadata : ::Log::Metadata = ::Log::Metadata.empty, persister : Persister? = nil)
@@ -65,9 +71,9 @@ module LavinMQ
           prune_orphaned_acks
           delete_unused_segments
         end
-        readahead_for_writes(@wfile)
         @empty.set empty?
       end
+      @mapped.clear
     end
 
     # True if the store has data it can't read. Reads and writes raise.
@@ -159,7 +165,7 @@ module LavinMQ
           return
         end
         if deleted?(seg, pos)
-          BytesMessage.skip(rfile)
+          skip_deleted(rfile, pos)
           next
         end
         msg = BytesMessage.from_bytes(rfile.to_slice + pos)
@@ -197,24 +203,26 @@ module LavinMQ
     # guarding the store is held, see #shift_with_lease? for using it outside it
     def shift?(consumer = nil) : Envelope? # ameba:disable Metrics/CyclomaticComplexity
       check_readable
-      if sp = @requeued.shift?
+      if sp = @requeued.first?
         begin
           segment = @segments[sp.segment]
           msg = BytesMessage.from_bytes(segment.to_slice + sp.position)
-          @bytesize -= sp.bytesize
-          @size -= 1
-          @empty.set true if @size.zero?
-          return Envelope.new(sp, msg, redelivered: true, segment: segment)
         rescue ex
-          # sp has already been removed from @requeued; drop its accounting too
-          # so @size/@bytesize don't leak when the segment is gone or the
-          # payload can't be parsed. Without this, future shift? calls can hit
-          # EOF with @size > 0 because the requeued entry can never be re-read.
-          @bytesize -= sp.bytesize
-          @size -= 1
-          @empty.set true if @size.zero?
+          # Drop sp only when its segment is gone or corrupt; keep it on
+          # temporary errors like mmap ENOMEM.
+          if !@segments.has_key?(sp.segment) || undecodable?(ex)
+            @requeued.shift?
+            @bytesize -= sp.bytesize
+            @size -= 1
+            @empty.set true if @size.zero?
+          end
           raise read_failed(@segments[sp.segment]? || @rfile, ex)
         end
+        @requeued.shift?
+        @bytesize -= sp.bytesize
+        @size -= 1
+        @empty.set true if @size.zero?
+        return Envelope.new(sp, msg, redelivered: true, segment: segment)
       end
 
       loop do
@@ -228,7 +236,7 @@ module LavinMQ
           return
         end
         if deleted?(seg, pos)
-          BytesMessage.skip(rfile)
+          skip_deleted(rfile, pos)
           next
         end
         msg = BytesMessage.from_bytes(rfile.to_slice + pos)
@@ -441,8 +449,8 @@ module LavinMQ
         count_messages(seg, mfile)
         raise Error.new(mfile) if failed? # a corrupt segment
         mfile.pos = read_pos
+        mfile.unmap
       end
-      readahead_for_writes(@wfile) # count_messages left it advised for random access
       # count_messages adds the msgs that aren't acked to the counters, as at
       # load, but all of them have been read
       @size = 0u32
@@ -465,13 +473,27 @@ module LavinMQ
       file.close
     end
 
-    # Unmaps the pages of the segment being written, for when nothing will
-    # read it soon. Writing keeps them mapped until the segment is full,
-    # which for an idle queue can be never. They stay in the page cache, dirty
-    # ones too, so a later read or msync still finds them.
-    def release_idle_pages : Nil
-      return if @closed || @wfile.closed?
-      @wfile.dontneed
+    # Unmaps segments and ack files that were not read or written since the
+    # previous sweep, or all of them when `force` is true. Leased mappings stay
+    # mapped and keep `@mapped` set so a later sweep tries again.
+    def unmap_unused(force = false) : Nil
+      return if @closed || !@mapped.set?
+      @mapped.clear
+      @mapped.set unless unmap_unused_files(force)
+    end
+
+    private def unmap_unused_files(force : Bool) : Bool
+      all = true
+      @segments.each_value { |f| all = false unless f.unmap(if_unused: !force) }
+      @acks.each_value { |f| all = false unless f.unmap(if_unused: !force) }
+      all
+    end
+
+    private def skip_deleted(rfile : MFile, pos : UInt32) : Nil
+      BytesMessage.skip(rfile)
+    rescue ex
+      rfile.pos = pos
+      raise ex
     end
 
     def empty?
@@ -531,7 +553,7 @@ module LavinMQ
       prev_id = @rfile_id
       # Expect @segments to be ordered
       if id = @segments.each_key.find { |sid| sid > @rfile_id }
-        @rfile.dontneed unless @rfile.closed?
+        @rfile.unmap
         rfile = @segments[id]
         # Not the segment being written, it's read as it's written and cached
         if id != @wfile_id && read_fast?(@rfile, @rfile_since)
@@ -555,6 +577,17 @@ module LavinMQ
       if wfile.capacity < wfile.size + msg.bytesize
         wfile = open_new_segment(msg.bytesize)
       end
+      # The write segment gets readahead (large folios, faster writes) until a
+      # publish is synced, after which it stays random access so msync writes
+      # only dirty pages.
+      if !@synced_writes
+        if synced?(msg)
+          wfile.advise(MFile::Advice::Random) unless wfile.unmapped? || wfile.advice.random?
+          @synced_writes = true
+        elsif !wfile.advice.normal?
+          wfile.advise(MFile::Advice::Normal)
+        end
+      end
       wfile_id = @wfile_id
       sp = SegmentPosition.make(wfile_id, wfile.size.to_u32, msg)
       write_message(wfile, msg)
@@ -564,7 +597,6 @@ module LavinMQ
       if (msg.needs_sync? || msg.moved?) && (persister = @persister)
         persister.mark_dirty(wfile)
       end
-      random_access_for_sync(wfile) if !@synced_writes && synced?(msg)
       @segment_msg_count[wfile_id] += 1
       sp
     end
@@ -575,7 +607,7 @@ module LavinMQ
       pos = wfile.size
       wfile.write_bytes msg
     rescue ex
-      wfile.erase(pos) if pos && !wfile.closed?
+      wfile.erase(pos) if pos && !wfile.closed? && wfile.size > pos
       raise ex
     end
 
@@ -583,31 +615,15 @@ module LavinMQ
       (msg.needs_sync? || msg.synced_by_commit?) && @durable && Config.instance.sync?
     end
 
-    # The segment being written is mapped with readahead, which caches it in
-    # large folios and halves the CPU time of writing it. But an msync writes
-    # whole folios, so a confirm would write up to 128 KiB for a small
-    # message. Once a publish to the store is synced, its write segments are
-    # mapped without readahead and a sync only writes the pages that changed.
-    private def readahead_for_writes(wfile : MFile) : Nil
-      wfile.advise(MFile::Advice::Normal) unless @synced_writes
-    end
-
-    private def random_access_for_sync(wfile : MFile) : Nil
-      @synced_writes = true
-      wfile.advise(MFile::Advice::Random)
-    end
-
-    # Segments are mapped without readahead. Readahead on a page fault caches
-    # up to the readahead window (4 MiB on btrfs, 128 KiB on ext4/XFS) around
-    # it: for a slow reader the part it hasn't reached yet, kept for as long
-    # as the queue is read, which with many queues adds up to gigabytes.
-    # Fast readers get readahead back, see #read_fast?, and so does loading
-    # at startup, see #load_stats_from_segments. The segment being written
-    # is the exception, see #readahead_for_writes.
+    # Segments are mapped without readahead (see MFile#advise). Readahead on a
+    # page fault caches up to the readahead window (4 MiB on btrfs, 128 KiB on
+    # ext4/XFS) around it: for a slow reader the part it hasn't reached yet,
+    # kept for as long as the queue is read, which with many queues adds up to
+    # gigabytes. Fast readers get readahead back (see #read_fast?), and so does
+    # loading at startup (see #load_stats_from_segments) and writing until a
+    # publish is synced (see #write_to_disk).
     private def open_segment(path : String, capacity : Int? = nil) : MFile
-      mfile = MFile.new(path, capacity)
-      mfile.advise(MFile::Advice::Random)
-      mfile
+      MFile.new(path, capacity, mapped_flag: @mapped, unlinked: !@durable)
     end
 
     # The last segment isn't full, so it's mapped with room to write to, and
@@ -640,20 +656,19 @@ module LavinMQ
 
     # Called on rollover for the segment that was just written to
     private def unmap_finished_segment(seg : UInt32, mfile : MFile) : Nil
-      mfile.dontneed unless mfile == @rfile
+      mfile.unmap unless mfile == @rfile
     end
 
     private def open_new_segment(next_msg_size = 0) : MFile
       unless @wfile_id.zero?
         write_metadata_file(@wfile_id, @wfile)
         @wfile.truncate(@wfile.size)
-        @wfile.advise(MFile::Advice::Random) unless @synced_writes
       end
       unmap_finished_segment(@wfile_id, @wfile)
+      @wfile.advise(MFile::Advice::Random) unless @synced_writes || @wfile.unmapped?
       next_id = @wfile_id + 1
       capacity = Math.max(Config.instance.segment_size, next_msg_size + 4)
       wfile = create_segment(next_id, capacity)
-      readahead_for_writes(wfile)
       @wfile_id = next_id
       @wfile = @segments[next_id] = wfile
       delete_unused_segments
@@ -668,7 +683,6 @@ module LavinMQ
       mfile.pos = 4
       @replicator.try &.register_file mfile
       @replicator.try &.append_value path, Schema::VERSION, 0i64
-      mfile.delete unless @durable # mark as deleted if non-durable
       mfile
     end
 
@@ -694,12 +708,10 @@ module LavinMQ
     private def open_ack_file(id) : MFile
       path = File.join(@msg_dir, "acks.#{id.to_s.rjust(10, '0')}")
       capacity = Config.instance.segment_size // BytesMessage::MIN_BYTESIZE * 4 + 4
-      mfile = MFile.new(path, capacity, writeonly: true)
       # Page sized folios, so a sync doesn't rewrite up to 128 KiB of acks
-      # for each 4 byte append (see #open_segment). A page fault
-      # still covers 1024 acks, so it's cheap enough to always do.
-      mfile.advise(MFile::Advice::Random)
-      mfile.delete unless @durable # mark as deleted if non-durable
+      # for each 4 byte append (see MFile#advise). A page fault still covers
+      # 1024 acks, so it's cheap enough to always do.
+      mfile = MFile.new(path, capacity, writeonly: true, mapped_flag: @mapped, unlinked: !@durable)
       @replicator.try &.register_file mfile
       mfile
     end
@@ -744,7 +756,7 @@ module LavinMQ
             end
             @replicator.try &.register_file(file)
           end
-          @acks[seg] = open_ack_file(seg)
+          @acks[seg] = open_ack_file(seg).tap &.unmap
           @deleted[seg] = acked.sort! unless acked.empty?
         end
         count += 1
@@ -781,7 +793,6 @@ module LavinMQ
         path = segment_path(seg)
         file = open_segment_at_load(path, idx == last_idx)
         @replicator.try &.register_file file
-        file.delete unless @durable # mark files for non-durable queues for deletion
 
         begin
           SchemaVersion.verify(file, :message)
@@ -804,6 +815,8 @@ module LavinMQ
         end
         file.pos = 4
         @segments[seg] = file
+        # Leave unmapped while loading so long queues don't hold all VMAs at once
+        file.unmap
         Fiber.yield
       end
     end
@@ -840,6 +853,7 @@ module LavinMQ
         else
           count_messages(seg, mfile)
         end
+        mfile.unmap
         break if failed? # a corrupt segment
 
         counter &+= 1
@@ -865,12 +879,12 @@ module LavinMQ
 
     # Advises *mfile* for the block, then back to random access (see
     # #open_segment), also when the block raises. A segment a corrupt record
-    # closed is unmapped, so it's left alone.
+    # closed or unmapped is left alone.
     private def with_advice(mfile : MFile, advice : MFile::Advice, &)
       mfile.advise(advice)
       yield
     ensure
-      mfile.advise(MFile::Advice::Random) unless mfile.closed?
+      mfile.advise(MFile::Advice::Random) unless mfile.closed? || mfile.unmapped?
     end
 
     # Overridden by specs to see how a segment is advised and cached as its
@@ -904,7 +918,6 @@ module LavinMQ
         raise MetadataError.new("Metadata file #{metafile} counts #{count} msgs left in #{bytesize} bytes")
       end
       mfile.pos = 4
-      mfile.dontneed
       @bytesize += bytesize
       @size += count
       @log.debug { "Reading count from #{metafile}: #{count}" }
@@ -974,7 +987,7 @@ module LavinMQ
       # ReplaceAction captures the post-rename file size rather than the
       # capacity-sized file produced by open_ack_file's ftruncate.
       @replicator.try &.replace_file(final_path)
-      @acks[seg] = open_ack_file(seg)
+      @acks[seg] = open_ack_file(seg).tap &.unmap
     end
 
     # Overridden by specs, like #read_metadata_file
@@ -1004,7 +1017,6 @@ module LavinMQ
         return count
       end
       mfile.pos = 4
-      mfile.dontneed
       Fiber.yield
       @segment_msg_count[seg] = count
       @log.debug { "Manually counted #{count} msgs from #{mfile.path}" }

@@ -376,7 +376,12 @@ module LavinMQ::AMQP
       handle_arguments
       init_retry_queue if settings.delayed_retry_min
       ensure_queue_expire_fiber
-      start_message_expire_loop if should_start_expire_fiber?
+      if should_start_expire_fiber?
+        start_message_expire_loop
+      else
+        # Checking the first message for a TTL mapped its segment
+        release_idle_memory(force: true)
+      end
     end
 
     private def restore_state : Nil
@@ -1692,19 +1697,18 @@ module LavinMQ::AMQP
       elsif now_empty
         # Check if fiber needs to restart for message expiration
         ensure_expire_fiber
-        release_idle_memory
       end
     end
 
-    # Called when nothing is expected to read the queue soon: a consumer's
-    # deliver loop idled out on the empty queue, or the last consumer left.
-    # Not per message: a caught-up consumer empties the queue on every take.
-    def release_idle_memory : Nil
+    # Called after startup's TTL check and by Server#unmap_unused_segments.
+    # Not called when the last consumer leaves, to avoid remapping churn.
+    def release_idle_memory(force = false) : Nil
+      return if closed? || !@msg_store.mapped?
       @msg_store_lock.synchronize do
-        @msg_store.release_idle_pages unless closed?
+        @msg_store.unmap_unused(force) unless closed?
       end
     rescue ex : IO::Error
-      @log.warn(exception: ex) { "Releasing idle pages failed" }
+      @log.warn(exception: ex) { "Unmapping idle segments failed" }
     end
 
     private def notify_consumers_empty(is_empty)

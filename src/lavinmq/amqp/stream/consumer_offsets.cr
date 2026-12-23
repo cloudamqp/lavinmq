@@ -22,10 +22,21 @@ module LavinMQ::AMQP
     @positions = Hash(String, Int64).new # consumer_tag => file position of its offset
     @last_cleanup_lowest_offset : Int64? = nil
 
-    def initialize(dir : String, capacity : Int, @replicator : Clustering::Replication::Replicator?)
-      @mfile = MFile.new(File.join(dir, "consumer_offsets"), capacity)
-      @replicator.try &.register_file @mfile
-      restore_positions
+    def initialize(dir : String, capacity : Int, @replicator : Clustering::Replication::Replicator?,
+                   @mapped_flag : MFile::MappedFlag? = nil)
+      @mfile = mfile = MFile.new(File.join(dir, "consumer_offsets"), capacity, mapped_flag: @mapped_flag)
+      begin
+        @replicator.try &.register_file mfile
+        restore_positions
+        mfile.unmap
+      rescue ex
+        mfile.close # the caller gets nothing to close
+        raise ex
+      end
+    end
+
+    def unmap_unused(force = false) : Bool
+      @mfile.unmap(if_unused: !force)
     end
 
     # Current size of the offsets file on disk.
@@ -112,7 +123,7 @@ module LavinMQ::AMQP
     private def replace_file(capacity : Int, offsets_to_save : Array(Tuple(String, Int64, Int64)))
       old_mfile = @mfile
       @positions = Hash(String, Int64).new
-      @mfile = MFile.new("#{old_mfile.path}.tmp", capacity)
+      @mfile = MFile.new("#{old_mfile.path}.tmp", capacity, mapped_flag: @mapped_flag)
       # Write entries directly rather than via `write`, which would replicate
       # each append against the not-yet-registered .tmp file (the #2068 crash).
       offsets_to_save.each do |consumer_tag, offset, _pos|

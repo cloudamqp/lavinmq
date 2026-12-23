@@ -51,3 +51,45 @@ def mapped_rss_kb(path : String) : Int32
   end
   fail "#{path} isn't mapped"
 end
+
+# Whether the file at `path` is mapped in this process
+def mapped?(path : String) : Bool
+  File.each_line("/proc/self/smaps") do |line|
+    return true if line.matches?(/^[0-9a-f]+-[0-9a-f]+ /) && line.ends_with?(" #{path}")
+  end
+  false
+end
+
+# The access pattern flags ("rr", "sr") of a segment's mapping, or for an
+# unmapped segment the one its next mapping gets (see MFile#advise)
+def access_flags(mfile : MFile) : Array(String)
+  return ["rr"] unless mapped?(mfile.path)
+  vm_flags(mfile.path).select(&.in?("rr", "sr"))
+end
+
+# Spec instrumentation: mapping a file fails, as when the process has as many
+# mappings as vm.max_map_count allows
+class MFile
+  class_property? fail_mmap = false
+
+  private def mmap(fd, length = @capacity) : Pointer(UInt8)
+    raise IO::Error.from_os_error("mmap", Errno::ENOMEM) if MFile.fail_mmap?
+    previous_def
+  end
+end
+
+def with_failing_mmap(&)
+  MFile.fail_mmap = true
+  yield
+ensure
+  MFile.fail_mmap = false
+end
+
+# Descriptors of this process that are open on files in `dir`
+def open_fds_in(dir : String) : Int32
+  Dir.children("/proc/self/fd").count do |fd|
+    File.readlink("/proc/self/fd/#{fd}").starts_with?(dir)
+  rescue File::Error
+    false # closed since it was listed
+  end
+end

@@ -1827,75 +1827,119 @@ describe LavinMQ::AMQP::Queue do
     end
   end
 
-  {% if flag?(:linux) %}
-    describe "Idle segment pages" do
-      body = "x" * 1024
+  describe "Idle segment pages" do
+    body = "x" * 1024
 
-      it "unmaps the write segment when a consumer's deliver loop idles out on the empty queue" do
-        config = LavinMQ::Config.new
-        config.deliver_loop_idle_timeout = 500.milliseconds
-        with_amqp_server(config: config) do |s|
-          with_channel(s) do |ch|
-            q = ch.queue("idle-pages")
-            path = s.vhosts["/"].queue("idle-pages").@msg_store.@wfile.path
-            msgs = Channel(Nil).new(100)
-            q.subscribe(no_ack: true) { msgs.send nil }
-            100.times { q.publish body }
-            100.times { msgs.receive }
-            mapped_rss_kb(path).should be > 0
-            should_eventually(eq 0) { mapped_rss_kb(path) }
-            q.publish body
-            msgs.receive
-          end
+    it "leaves loaded queue segments unmapped after restart" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("idle-restart", durable: true)
+          3.times { q.publish_confirm body }
+        end
+        restart_server(s)
+        store = s.vhosts["/"].queue("idle-restart").@msg_store
+        store.mapped?.should be_false
+        store.@segments.each_value(&.unmapped?.should(be_true))
+        with_channel(s) do |ch|
+          q = ch.queue("idle-restart", durable: true)
+          3.times { q.get(no_ack: true).should_not be_nil }
         end
       end
+    end
 
-      it "unmaps the write segment when the last consumer leaves" do
-        with_amqp_server do |s|
-          with_channel(s) do |ch|
-            q = ch.queue("idle-pages-left")
-            queue = s.vhosts["/"].queue("idle-pages-left")
-            path = queue.@msg_store.@wfile.path
-            100.times { |i| q.publish_confirm "#{i} #{body}" }
-            ch.prefetch(count: 1)
-            acked = Atomic(Int32).new(0)
-            tag = q.subscribe(no_ack: false) do |msg|
-              next if acked.get >= 50 # leaves the 51st unacked, so no more are delivered
-              msg.ack
-              acked.add(1)
-            end
-            wait_for { acked.get == 50 }
-            mapped_rss_kb(path).should be > 0
-            q.unsubscribe(tag)
-            should_eventually(eq 0) { mapped_rss_kb(path) }
-            # The backlog is still readable, from the page cache
-            (51...100).each do |i|
-              msg = q.get(no_ack: true).should_not be_nil
-              msg.body_io.to_s.should eq "#{i} #{body}"
-            end
-          end
-        end
-      end
-
-      it "unmaps every sub store's write segment of a priority queue" do
-        with_amqp_server do |s|
-          with_channel(s) do |ch|
-            q = ch.queue("idle-pages-prio", args: AMQP::Client::Arguments.new({"x-max-priority" => 2}))
-            store = s.vhosts["/"].queue("idle-pages-prio").@msg_store.as(LavinMQ::AMQP::PriorityQueue::PriorityMessageStore)
-            paths = store.@stores.map { |sub| sub.@wfile.path }
-            3.times do |prio|
-              10.times { q.publish_confirm body, props: AMQP::Client::Properties.new(priority: prio.to_u8) }
-            end
-            tag = q.subscribe(no_ack: true) { }
-            should_eventually(eq 0) { s.vhosts["/"].queue("idle-pages-prio").message_count }
-            paths.each { |path| mapped_rss_kb(path).should be > 0 }
-            q.unsubscribe(tag)
-            should_eventually(eq 0) { paths.sum { |path| mapped_rss_kb(path) } }
+    it "unmaps a published-only queue after two sweeps and remaps on publish" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("idle-published")
+          queue = s.vhosts["/"].queue("idle-published")
+          wfile = queue.@msg_store.@wfile
+          3.times { |i| q.publish_confirm "#{i} #{body}" }
+          wfile.unmapped?.should be_false
+          s.unmap_unused_segments
+          wfile.unmapped?.should be_false
+          s.unmap_unused_segments
+          wfile.unmapped?.should be_true
+          q.publish_confirm "3 #{body}"
+          wfile.unmapped?.should be_false
+          2.times { s.unmap_unused_segments }
+          wfile.unmapped?.should be_true
+          4.times do |i|
+            msg = q.get(no_ack: true).should_not be_nil
+            msg.body_io.to_s.should eq "#{i} #{body}"
           end
         end
       end
     end
-  {% end %}
+
+    it "unmaps an idle queue again after basic.recover read its unacked messages" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("idle-recover")
+          queue = s.vhosts["/"].queue("idle-recover")
+          wfile = queue.@msg_store.@wfile
+          q.publish_confirm body
+          deliveries = Channel(Nil).new(2)
+          q.subscribe(no_ack: false) { deliveries.send nil }
+          deliveries.receive
+          2.times { s.unmap_unused_segments }
+          wfile.unmapped?.should be_true
+          ch.basic_recover(requeue: false)
+          deliveries.receive
+          wfile.unmapped?.should be_false
+          2.times { s.unmap_unused_segments }
+          wfile.unmapped?.should be_true
+        end
+      end
+    end
+
+    it "keeps segments mapped when the last consumer leaves until swept" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("idle-pages-left")
+          queue = s.vhosts["/"].queue("idle-pages-left")
+          wfile = queue.@msg_store.@wfile
+          100.times { |i| q.publish_confirm "#{i} #{body}" }
+          ch.prefetch(count: 1)
+          acked = Atomic(Int32).new(0)
+          tag = q.subscribe(no_ack: false) do |msg|
+            next if acked.get >= 50
+            msg.ack
+            acked.add(1)
+          end
+          wait_for { acked.get == 50 }
+          wfile.unmapped?.should be_false
+          q.unsubscribe(tag)
+          should_eventually(be_true) { queue.consumers_empty? }
+          wfile.unmapped?.should be_false
+          2.times { s.unmap_unused_segments }
+          wfile.unmapped?.should be_true
+          (51...100).each do |i|
+            msg = q.get(no_ack: true).should_not be_nil
+            msg.body_io.to_s.should eq "#{i} #{body}"
+          end
+        end
+      end
+    end
+
+    it "unmaps every sub store's write segment of a priority queue" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("idle-pages-prio", args: AMQP::Client::Arguments.new({"x-max-priority" => 2}))
+          store = s.vhosts["/"].queue("idle-pages-prio").@msg_store.as(LavinMQ::AMQP::PriorityQueue::PriorityMessageStore)
+          wfiles = store.@stores.map(&.@wfile)
+          3.times do |prio|
+            10.times { q.publish_confirm body, props: AMQP::Client::Properties.new(priority: prio.to_u8) }
+          end
+          tag = q.subscribe(no_ack: true) { }
+          should_eventually(eq 0) { s.vhosts["/"].queue("idle-pages-prio").message_count }
+          wfiles.each(&.unmapped?.should(be_false))
+          q.unsubscribe(tag)
+          2.times { s.unmap_unused_segments }
+          wfiles.all?(&.unmapped?).should be_true
+        end
+      end
+    end
+  end
 
   describe "Idle fiber management" do
     it "should not start message_expire_loop for empty queue" do
