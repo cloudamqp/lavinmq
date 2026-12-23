@@ -52,6 +52,11 @@ module LavinMQ
         @bindings.size
       end
 
+      def clear_bindings : Nil
+        @bindings.clear
+        @hasher.clear
+      end
+
       def bind(destination : Destination, routing_key : String, arguments : AMQP::Table?)
         validate_delayed_binding!(destination)
         w = weight(routing_key)

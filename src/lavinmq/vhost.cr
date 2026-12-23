@@ -639,6 +639,7 @@ module LavinMQ
       each_exchange &.close
       Fiber.yield
       definitions.close
+      definitions.clear
       FileUtils.rm_rf File.join(@data_dir, "transient")
     end
 

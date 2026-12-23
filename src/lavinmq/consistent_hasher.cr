@@ -23,6 +23,11 @@ class RingConsistentHasher(T) < Hasher(T)
     @sorted_keys = @ring.keys.sort!
   end
 
+  def clear : Nil
+    @ring.clear
+    @sorted_keys = Array(UInt32).new
+  end
+
   def get(key : String) : T?
     size = @ring.size
     return if size.zero?

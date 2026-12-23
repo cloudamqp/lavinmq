@@ -458,8 +458,23 @@ module LavinMQ
       compact! if should_compact
     end
 
+    # Under the lock, as an ongoing compaction would reopen the file
     def close : Nil
-      @definitions_file.close
+      @definitions_lock.synchronize { @definitions_file.close }
+    end
+
+    # Drops the exchanges, bindings, queues and sessions of a closed vhost. A
+    # stale pointer to the vhost, a queue or an exchange would otherwise keep all
+    # of them from being garbage collected. The hashes are emptied, not replaced,
+    # as there can be stale pointers to them too. Call it after #close, or a
+    # compaction could write the definitions file without them.
+    def clear : Nil
+      @definitions_lock.synchronize do
+        @exchanges.each_value &.clear_bindings
+        @exchanges.clear
+        @queues.clear
+        @sessions.clear
+      end
     end
 
     # A definition that can't be restored is logged and skipped, so it
