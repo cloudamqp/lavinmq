@@ -4,7 +4,9 @@
   {% raise "-Dgc_lavinmq supports Linux on x86_64 and aarch64, and macOS on aarch64, only" %}
 {% end %}
 {% if flag?(:darwin) %}
-  require "crystal/system/unix/mach_o"
+  require "./gc_lavinmq/darwin"
+{% else %}
+  require "./gc_lavinmq/linux"
 {% end %}
 
 # A garbage collector for LavinMQ, replacing libgc (build with `make GC=lavinmq`).
@@ -34,31 +36,9 @@
 # may lock): state lives in `uninitialized` class vars, which the loader
 # zeroes, and is set up by `init`. While the world is stopped nothing may call
 # libc's malloc either, a stopped thread may hold its lock.
+#
+# What depends on the OS is in gc_lavinmq/linux.cr and gc_lavinmq/darwin.cr.
 lib LibLavinGC
-  {% if flag?(:darwin) %}
-    MAP_NORESERVE            =              0 # never reserved
-    SC_PHYS_PAGES            =            200
-    SIG_BLOCK                =              1
-    VM_PROT_WRITE            =              2
-    SG_READ_ONLY             =           0x10
-    MH_DYLIB_IN_CACHE        = 0x80000000_u32
-    ARM_THREAD_STATE64       =              6
-    ARM_THREAD_STATE64_COUNT =             68 # UInt32s
-
-    # What the compiler may use below the stack pointer
-    RED_ZONE = 128
-    # The general purpose registers of ARM_THREAD_STATE64: x0-x28, fp, lr, sp, pc
-    SUSPENDED_REGISTERS = 33
-  {% else %}
-    MAP_NORESERVE = 0x4000
-    PR_SET_NAME   =     15
-    SC_PHYS_PAGES =     85
-    PT_LOAD       =      1
-    PF_W          =      2
-    SIG_BLOCK     =      0
-    SIG_UNBLOCK   =      1
-  {% end %}
-
   struct ThreadRec
     pthread : LibC::PthreadT
     stack_lo : UInt64 # the thread's own stack, fibers have theirs
@@ -97,63 +77,6 @@ lib LibLavinGC
     count : UInt64
   end
 
-  # userfaultfd and PAGEMAP_SCAN, to learn which pages were written
-  UFFDIO_API              = 0xC018AA3F_u64
-  UFFDIO_REGISTER         = 0xC020AA00_u64
-  UFFD_USER_MODE_ONLY     =              1
-  UFFD_FEATURE_WP_UNPOP   = 1_u64 << 13
-  UFFD_FEATURE_WP_ASYNC   = 1_u64 << 15
-  UFFDIO_REGISTER_MODE_WP =          2_u64
-  PAGEMAP_SCAN            = 0xC0606610_u64
-  PAGE_IS_WPALLOWED       =          1_u64
-  PAGE_IS_WRITTEN         =          2_u64
-  PM_SCAN_WP_MATCHING     =          1_u64
-  O_CLOEXEC               =      0o2000000
-  O_NONBLOCK              =         0o4000
-
-  struct UffdioApi
-    api : UInt64
-    features : UInt64
-    ioctls : UInt64
-  end
-
-  struct UffdioRegister
-    start : UInt64
-    len : UInt64
-    mode : UInt64
-    ioctls : UInt64
-  end
-
-  struct PageRegion
-    start : UInt64
-    stop : UInt64
-    categories : UInt64
-  end
-
-  struct PmScanArg
-    size : UInt64
-    flags : UInt64
-    start : UInt64
-    stop : UInt64
-    walk_end : UInt64
-    vec : UInt64
-    vec_len : UInt64
-    max_pages : UInt64
-    category_inverted : UInt64
-    category_mask : UInt64
-    category_anyof_mask : UInt64
-    return_mask : UInt64
-  end
-
-  {% if flag?(:darwin) %}
-    fun pthread_mach_thread_np(thread : LibC::PthreadT) : UInt32
-    fun thread_suspend(thread : UInt32) : LibC::Int
-    fun thread_resume(thread : UInt32) : LibC::Int
-    fun thread_get_state(thread : UInt32, flavor : LibC::Int, state : UInt32*, count : UInt32*) : LibC::Int
-    fun _dyld_get_image_header(index : UInt32) : Crystal::System::MachO::LibMachO::Header*
-  {% else %}
-    fun prctl(option : LibC::Int, ...) : LibC::Int
-  {% end %}
   fun pthread_atfork(prepare : ->, parent : ->, child : ->) : LibC::Int
   fun pthread_key_create(key : UInt32*, destructor : Void* -> Void) : Int32
   fun pthread_setspecific(key : UInt32, value : Void*) : Int32
@@ -181,17 +104,6 @@ module LavinGC
   # Minor collections in a row, before a full one frees the old objects no longer in use
   MAX_MINORS = 32
   NBINS      = 64
-  # Written page ranges the kernel reports per call
-  NREGIONS = 4096_u64
-  {% if flag?(:x86_64) %}
-    SYS_USERFAULTFD       = 323
-    SYS_IOCTL             =  16
-    SYS_SCHED_GETAFFINITY = 204
-  {% else %}
-    SYS_USERFAULTFD       = 282
-    SYS_IOCTL             =  29
-    SYS_SCHED_GETAFFINITY = 123
-  {% end %}
 
   K_FREE  = 0_u8
   K_SMALL = 1_u8
@@ -204,12 +116,6 @@ module LavinGC
   F_LINKED = 8_u8 # large object may contain a weak link or be its target
 
   TOMB = 1_u64
-
-  {% unless flag?(:darwin) %}
-    # Literals: other constants are initialized lazily, with a lock and an allocation
-    SIG_SUSPEND = 30 # SIGPWR
-    SIG_RESUME  = 24 # SIGXCPU
-  {% end %}
 
   # Heap and block tables
   @@heap_start = uninitialized UInt64
@@ -255,11 +161,6 @@ module LavinGC
   @[ThreadLocal]
   @@current = uninitialized LibLavinGC::ThreadRec*
   @@thread_key = uninitialized UInt32
-  {% unless flag?(:darwin) %}
-    @@ack = uninitialized LibC::SemT
-    @@suspend_gen = uninitialized Int32
-    @@resume_gen = uninitialized Atomic(Int32)
-  {% end %}
 
   # Static data: writable segments of the program and its libraries
   @@nroots = uninitialized Int32
@@ -309,16 +210,13 @@ module LavinGC
   @@on_collection = uninitialized Void*
 
   # Generations
-  @@generational = uninitialized Bool # the kernel tracks written pages
-  @@uffd = uninitialized Int32
-  @@pagemap = uninitialized Int32
-  @@regions = uninitialized LibLavinGC::PageRegion*
+  @@generational = uninitialized Bool   # the kernel tracks written pages
   @@full = uninitialized Bool           # the collection in progress
   @@old_live = uninitialized UInt64     # bytes the last full collection kept
   @@minors = uninitialized UInt32       # minor collections since
   @@dirty_blocks = uninitialized UInt64 # blocks with old objects rescanned by the collection
-  @@verify = uninitialized Bool
   {% if flag?(:gc_stress) %}
+    @@verify = uninitialized Bool
     # For LAVINMQ_GC_VERIFY: a copy of the old memory, which blocks have one,
     # and which blocks the kernel reported as written
     @@shadow = uninitialized UInt8*
@@ -374,65 +272,12 @@ module LavinGC
     @@nmarkers = markers.to_i32
     @@markers = small_table(markers * sizeof(LibLavinGC::Marker)).as(LibLavinGC::Marker*)
 
-    {% if flag?(:darwin) %}
-      @@uffd = @@pagemap = -1
-      add_images
-    {% else %}
-      init_generations(reserve)
-
-      LibC.dl_iterate_phdr(->(info, _size, _data) {
-        LavinGC.add_segments(info)
-        0
-      }, nil)
-      LibC.sem_init(pointerof(@@ack), 0, 0)
-      install_signal_handlers
-    {% end %}
+    init_os
     # For the threads the collector didn't start, and registers when they allocate
     LibLavinGC.pthread_key_create(pointerof(@@thread_key), ->(rec : Void*) { LavinGC.thread_exited(rec) })
     register_thread
     LibLavinGC.pthread_atfork(-> { LavinGC.lock }, -> { LavinGC.unlock }, -> { LavinGC.after_fork })
   end
-
-  {% unless flag?(:darwin) %}
-    # Asks the kernel to track writes to the heap. That takes Linux 6.7, on arm64 6.10, and
-    # userfaultfd not being disabled (by seccomp, as in some containers).
-    private def self.init_generations(reserve : UInt64) : Nil
-      @@uffd = @@pagemap = -1
-      @@verify = !LibC.getenv("LAVINMQ_GC_VERIFY").null?
-      return if env_int("LAVINMQ_GC_GENERATIONAL", 1_u64) == 0
-      flags = LibLavinGC::O_CLOEXEC | LibLavinGC::O_NONBLOCK | LibLavinGC::UFFD_USER_MODE_ONLY
-      uffd = LibC.syscall(SYS_USERFAULTFD, flags).to_i32
-      return if uffd < 0
-      api = LibLavinGC::UffdioApi.new
-      api.api = 0xAA_u64
-      api.features = LibLavinGC::UFFD_FEATURE_WP_UNPOP | LibLavinGC::UFFD_FEATURE_WP_ASYNC
-      register = LibLavinGC::UffdioRegister.new
-      register.start = @@heap_start
-      register.len = reserve
-      register.mode = LibLavinGC::UFFDIO_REGISTER_MODE_WP
-      pagemap = -1
-      if LibC.syscall(SYS_IOCTL, uffd, LibLavinGC::UFFDIO_API, pointerof(api)) == 0 &&
-         LibC.syscall(SYS_IOCTL, uffd, LibLavinGC::UFFDIO_REGISTER, pointerof(register)) == 0
-        pagemap = LibC.open("/proc/self/pagemap", LibC::O_RDONLY | LibLavinGC::O_CLOEXEC)
-      end
-      if pagemap < 0
-        LibC.close(uffd)
-        return
-      end
-      @@uffd = uffd
-      @@pagemap = pagemap
-      @@regions = small_table(NREGIONS * sizeof(LibLavinGC::PageRegion)).as(LibLavinGC::PageRegion*)
-      @@generational = true
-      {% if flag?(:gc_stress) %}
-        if @@verify
-          @@shadow = map(reserve, LibC::PROT_READ | LibC::PROT_WRITE).as(UInt8*)
-          @@shadowed = map(@@max_blocks, LibC::PROT_READ | LibC::PROT_WRITE).as(UInt8*)
-          @@reported = map(@@max_blocks, LibC::PROT_READ | LibC::PROT_WRITE).as(UInt8*)
-          fatal("can't reserve address space to verify") if @@shadow.null? || @@shadowed.null? || @@reported.null?
-        end
-      {% end %}
-    end
-  {% end %}
 
   def self.generational? : Bool
     @@generational
@@ -454,18 +299,6 @@ module LavinGC
     ptr = map(bytes.to_u64, LibC::PROT_READ | LibC::PROT_WRITE)
     fatal("can't allocate a table") if ptr.null?
     ptr
-  end
-
-  # The CPUs the process may run on, which can be fewer than the machine has:
-  # markers without a CPU to run on only make a collection wait for them
-  private def self.available_cpus : UInt64
-    count = 0_u64
-    {% unless flag?(:darwin) %}
-      set = uninitialized UInt8[1024]
-      bytes = LibC.syscall(SYS_SCHED_GETAFFINITY, 0, 1024, set.to_unsafe)
-      bytes.times { |i| count &+= set[i].popcount } if bytes > 0
-    {% end %}
-    count > 0 ? count : LibC.sysconf(LibC::SC_NPROCESSORS_ONLN).to_u64
   end
 
   private def self.env_int(name : String, default : UInt64) : UInt64
@@ -512,36 +345,6 @@ module LavinGC
       @@size_class[i] = cls.to_u8
     end
   end
-
-  {% if flag?(:darwin) %}
-    # Leaves out the system's libraries, in the shared cache: there are
-    # hundreds, and none is given a pointer to an object to keep
-    private def self.add_images : Nil
-      LibC._dyld_image_count.times do |i|
-        header = LibLavinGC._dyld_get_image_header(i)
-        next if header.null? || header.value.flags & LibLavinGC::MH_DYLIB_IN_CACHE != 0
-        slide = LibC._dyld_get_image_vmaddr_slide(i).to_u64!
-        command = (header + 1).as(Crystal::System::MachO::LibMachO::LoadCommand*)
-        header.value.ncmds.times do
-          if command.value.cmd == Crystal::System::MachO::LibMachO::LC_SEGMENT_64
-            segment = command.as(Crystal::System::MachO::LibMachO::SegmentCommand64*)
-            if segment.value.initprot & LibLavinGC::VM_PROT_WRITE != 0 && segment.value.flags & LibLavinGC::SG_READ_ONLY == 0
-              add_segment(segment.value.vmaddr &+ slide, segment.value.vmsize)
-            end
-          end
-          command = (command.as(UInt8*) + command.value.cmdsize).as(Crystal::System::MachO::LibMachO::LoadCommand*)
-        end
-      end
-    end
-  {% else %}
-    protected def self.add_segments(info : LibC::DlPhdrInfo*) : Nil
-      info.value.phnum.times do |i|
-        phdr = info.value.phdr + i
-        next unless phdr.value.type == LibLavinGC::PT_LOAD && phdr.value.flags & LibLavinGC::PF_W != 0
-        add_segment(info.value.addr &+ phdr.value.vaddr, phdr.value.memsz)
-      end
-    end
-  {% end %}
 
   private def self.add_segment(start : UInt64, bytes : UInt64) : Nil
     base = pointerof(@@heap_start).address
@@ -957,34 +760,15 @@ module LavinGC
   def self.register_thread : LibLavinGC::ThreadRec*
     rec = LibLavinGC.calloc(1, sizeof(LibLavinGC::ThreadRec)).as(LibLavinGC::ThreadRec*)
     cache = LibLavinGC.calloc(NCLASSES * 2, 4).as(UInt32*)
+    # macOS writes them all, `save_registers` at most 12
     registers = LibLavinGC.calloc(34, 8).as(UInt64*)
     fatal("out of memory") if rec.null? || cache.null? || registers.null?
     rec.value.pthread = LibC.pthread_self
     rec.value.cache = cache
     rec.value.registers = registers
-    {% if flag?(:darwin) %}
-      rec.value.stack_hi = LibC.pthread_get_stackaddr_np(rec.value.pthread).address
-      rec.value.stack_lo = rec.value.stack_hi &- LibC.pthread_get_stacksize_np(rec.value.pthread)
-    {% else %}
-      if LibC.pthread_getattr_np(rec.value.pthread, out attr) != 0
-        fatal("pthread_getattr_np failed")
-      end
-      address = Pointer(Void).null
-      LibC.pthread_attr_getstack(pointerof(attr), pointerof(address), out stack_size)
-      LibC.pthread_attr_destroy(pointerof(attr))
-      rec.value.stack_lo = address.address
-      rec.value.stack_hi = address.address &+ stack_size
-    {% end %}
+    find_stack(rec)
     LibLavinGC.pthread_setspecific(@@thread_key, rec.as(Void*))
-    {% unless flag?(:darwin) %}
-      # The mask is inherited from the thread that started this one, and a
-      # collection waits for ever for a thread that doesn't get the signal
-      mask = uninitialized LibC::SigsetT
-      LibC.sigemptyset(pointerof(mask))
-      LibC.sigaddset(pointerof(mask), SIG_SUSPEND)
-      LibC.sigaddset(pointerof(mask), SIG_RESUME)
-      LibC.pthread_sigmask(LibLavinGC::SIG_UNBLOCK, pointerof(mask), nil)
-    {% end %}
+    allow_suspending
     @@current = rec
     lock
     rec.value.next = @@threads
@@ -1095,9 +879,7 @@ module LavinGC
     @@nmarkers = 1
     # The kernel doesn't track the child's writes
     @@generational = false
-    LibC.close(@@uffd) if @@uffd >= 0
-    LibC.close(@@pagemap) if @@pagemap >= 0
-    @@uffd = @@pagemap = -1
+    stop_tracking
     @@finalizing.set(0, :relaxed)
     LibC.pthread_mutex_init(pointerof(@@lock), nil)
   end
@@ -1112,100 +894,6 @@ module LavinGC
     {% end %}
     sp
   end
-
-  {% if flag?(:darwin) %}
-    # With the lock held. Not with signals, as there are no unnamed semaphores
-    # to wait on. Threads are looked up each time, as a fork changes them.
-    def self.stop_world : Nil
-      me = @@current
-      each_thread do |rec|
-        next if rec == me
-        thread = LibLavinGC.pthread_mach_thread_np(rec.value.pthread)
-        fatal("can't suspend a thread") if LibLavinGC.thread_suspend(thread) != 0
-      end
-      each_thread do |rec|
-        next if rec == me
-        thread = LibLavinGC.pthread_mach_thread_np(rec.value.pthread)
-        count = LibLavinGC::ARM_THREAD_STATE64_COUNT.to_u32
-        state = rec.value.registers
-        if LibLavinGC.thread_get_state(thread, LibLavinGC::ARM_THREAD_STATE64, state.as(UInt32*), pointerof(count)) != 0
-          fatal("can't get the registers of a thread")
-        end
-        rec.value.sp = state[31] &- LibLavinGC::RED_ZONE
-      end
-    end
-
-    def self.start_world : Nil
-      me = @@current
-      each_thread do |rec|
-        next if rec == me
-        LibLavinGC.thread_resume(LibLavinGC.pthread_mach_thread_np(rec.value.pthread))
-      end
-    end
-  {% else %}
-    private def self.install_signal_handlers : Nil
-      action = LibC::Sigaction.new
-      action.sa_flags = LibC::SA_SIGINFO | LibC::SA_RESTART
-      action.sa_sigaction = LibC::SigactionHandlerT.new { |_, _, _| LavinGC.suspended }
-      # The resume signal is held back until the handler waits for it
-      LibC.sigemptyset(pointerof(action.@sa_mask))
-      LibC.sigaddset(pointerof(action.@sa_mask), SIG_RESUME)
-      LibC.sigaction(SIG_SUSPEND, pointerof(action), nil)
-
-      action = LibC::Sigaction.new
-      action.sa_flags = LibC::SA_RESTART
-      action.sa_sigaction = LibC::SigactionHandlerT.new { |_, _, _| }
-      LibC.sigemptyset(pointerof(action.@sa_mask))
-      LibC.sigaction(SIG_RESUME, pointerof(action), nil)
-    end
-
-    # Runs in the suspend signal handler. The kernel pushed the thread's
-    # registers on its stack before, so scanning from here up finds them.
-    @[NoInline]
-    protected def self.suspended : Nil
-      errno = Errno.value
-      rec = @@current
-      gen = @@suspend_gen
-      # A signal the collector didn't send, or sent for a stop that's over
-      return if rec.null? || rec.value.acked == gen || @@resume_gen.get(:acquire) == gen
-      rec.value.acked = gen
-      rec.value.sp = stack_pointer
-      LibC.sem_post(pointerof(@@ack))
-      mask = uninitialized LibC::SigsetT
-      LibC.sigfillset(pointerof(mask))
-      LibC.sigdelset(pointerof(mask), SIG_RESUME)
-      until @@resume_gen.get(:acquire) == gen
-        LibC.sigsuspend(pointerof(mask))
-      end
-      Errno.value = errno
-    end
-
-    # With the lock held
-    def self.stop_world : Nil
-      me = @@current
-      @@suspend_gen &+= 1
-      # A suspend signal from elsewhere must not stop the thread that collects
-      me.value.acked = @@suspend_gen
-      count = 0
-      each_thread do |rec|
-        next if rec == me
-        fatal("can't signal a thread") if LibC.pthread_kill(rec.value.pthread, SIG_SUSPEND) != 0
-        count += 1
-      end
-      count.times do
-        while LibC.sem_wait(pointerof(@@ack)) != 0
-        end
-      end
-    end
-
-    def self.start_world : Nil
-      me = @@current
-      @@resume_gen.set(@@suspend_gen, :release)
-      each_thread do |rec|
-        LibC.pthread_kill(rec.value.pthread, SIG_RESUME) unless rec == me
-      end
-    end
-  {% end %}
 
   # Collection
 
@@ -1338,38 +1026,6 @@ module LavinGC
     Fiber.unsafe_each do |fiber|
       fiber.push_gc_roots unless fiber.running?
     end
-  end
-
-  # The heap's pages written since the last call with *reset*, which makes
-  # the kernel track them anew. False if it fails to.
-  private def self.each_written(reset : Bool, & : UInt64, UInt64 ->) : Bool
-    {% if flag?(:darwin) %}
-      false
-    {% else %}
-      arg = LibLavinGC::PmScanArg.new
-      arg.size = sizeof(LibLavinGC::PmScanArg).to_u64
-      arg.flags = reset ? LibLavinGC::PM_SCAN_WP_MATCHING : 0_u64
-      arg.start = @@heap_start
-      # Not past what's in use: untouched pages count as written
-      arg.stop = @@heap_start &+ (((@@frontier << BLOCK_SHIFT) &+ @@os_page &- 1) & ~(@@os_page &- 1))
-      arg.vec = @@regions.address
-      arg.vec_len = NREGIONS
-      arg.category_mask = LibLavinGC::PAGE_IS_WPALLOWED | LibLavinGC::PAGE_IS_WRITTEN
-      arg.return_mask = LibLavinGC::PAGE_IS_WRITTEN
-      while arg.start < arg.stop
-        count = LibC.syscall(SYS_IOCTL, @@pagemap, LibLavinGC::PAGEMAP_SCAN, pointerof(arg))
-        if count < 0
-          next if Errno.value == Errno::EINTR
-          return false
-        end
-        count.times do |i|
-          yield @@regions[i].start, @@regions[i].stop
-        end
-        break if arg.walk_end == 0 || arg.walk_end >= arg.stop
-        arg.start = arg.walk_end
-      end
-      true
-    {% end %}
   end
 
   private def self.reset_written : Nil
@@ -1772,11 +1428,7 @@ module LavinGC
     mask = uninitialized LibC::SigsetT
     LibC.sigfillset(pointerof(mask))
     LibC.pthread_sigmask(LibLavinGC::SIG_BLOCK, pointerof(mask), nil)
-    {% if flag?(:darwin) %}
-      LibC.pthread_setname_np("GC-marker".to_unsafe)
-    {% else %}
-      LibLavinGC.prctl(LibLavinGC::PR_SET_NAME, "GC-marker".to_unsafe)
-    {% end %}
+    name_marker
     marker = @@markers + data.address
     gen = 0
     loop do
@@ -2096,17 +1748,6 @@ module LavinGC
     @@clean_blocks &+= released
   end
 
-  # Returns the memory to the OS, it reads as zeros afterwards
-  private def self.discard(memory : Void*, bytes : UInt64) : Bool
-    {% if flag?(:darwin) %}
-      # MADV_DONTNEED keeps the contents on macOS. Map new pages over the old ones.
-      flags = LibC::MAP_FIXED | LibC::MAP_PRIVATE | LibC::MAP_ANON
-      LibC.mmap(memory, bytes, LibC::PROT_READ | LibC::PROT_WRITE, flags, -1, 0) == memory
-    {% else %}
-      LibC.madvise(memory, bytes, LibC::MADV_DONTNEED) == 0
-    {% end %}
-  end
-
   private def self.release_pages(first : UInt64, stop : UInt64, page : UInt64, flags : UInt8*, & : UInt64, UInt64 -> Bool) : UInt64
     lo = ((first << BLOCK_SHIFT) &+ page &- 1) & ~(page &- 1)
     hi = (stop << BLOCK_SHIFT) & ~(page &- 1)
@@ -2311,16 +1952,4 @@ module GC
     LavinGC.start_world
     LavinGC.unlock
   end
-
-  {% unless flag?(:darwin) %}
-    # :nodoc:
-    def self.sig_suspend : Signal
-      Signal.new(LavinGC::SIG_SUSPEND)
-    end
-
-    # :nodoc:
-    def self.sig_resume : Signal
-      Signal.new(LavinGC::SIG_RESUME)
-    end
-  {% end %}
 end
