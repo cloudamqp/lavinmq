@@ -1,4 +1,6 @@
 require "../spec_helper"
+require "digest/md5"
+require "digest/sha1"
 
 # Counts this process's open file descriptors that point at a *.msg file in dir
 def open_msg_fds(dir : String) : Int32
@@ -35,6 +37,7 @@ module MqttSpecs
         index.@leafs.has_key?("a").should be_true
 
         entry = index["a"]?.should be_a String
+        entry.should eq Digest::SHA1.hexdigest("a") + ".msg2"
         File.exists?(File.join(retain_dir, entry)).should be_true
       ensure
         store.try &.close
@@ -68,16 +71,17 @@ module MqttSpecs
         store = LavinMQ::MQTT::RetainStore.new(dir, nil)
         store.retain(publish_packet(topic: "a", payload: "new".to_slice, retain: true, qos: 2u8))
         store.close
-        prefix = File.join(dir, Digest::MD5.hexdigest("a"))
-        File.write(prefix + ".msg", "old")
-        File.write(prefix + ".msg2.tmp", "incomplete")
+        legacy_path = File.join(dir, Digest::MD5.hexdigest("a") + ".msg")
+        tmp_path = File.join(dir, Digest::SHA1.hexdigest("a") + ".msg2.tmp")
+        File.write(legacy_path, "old")
+        File.write(tmp_path, "incomplete")
         File.open(File.join(dir, "index"), "a", &.puts("a"))
         store = LavinMQ::MQTT::RetainStore.new(dir, nil)
         seen = [] of Tuple(String, UInt8)
         store.each("a") { |_, io, size, qos| seen << {io.read_string(size), qos} }
         seen.should eq [{"new", 2u8}]
-        File.exists?(prefix + ".msg").should be_false
-        File.exists?(prefix + ".msg2.tmp").should be_false
+        File.exists?(legacy_path).should be_false
+        File.exists?(tmp_path).should be_false
       ensure
         store.try &.close
       end
