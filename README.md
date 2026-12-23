@@ -102,16 +102,19 @@ make
 sudo make install # optional
 ```
 
-`make` builds libgc from [cloudamqp/bdwgc](https://github.com/cloudamqp/bdwgc)
-and links it statically. The fork grows the GC mark stack when thousands of
-connections and queues overflow it, which otherwise makes every collection
-several times slower. `make LIBGC=` links the system libgc instead.
+`make GC=` chooses the garbage collector:
 
-`make GC=lavinmq` builds without libgc, with the experimental collector in
-`src/stdlib/gc_lavinmq.cr` (Linux on x86-64 and arm64, and macOS on Apple silicon). make doesn't
-notice that `GC=` changed: add `-B` when you switch collectors, as in
-`make -B bin/lavinmq GC=lavinmq`, or it keeps the binaries it has. See
-[docs/configuration.md](docs/configuration.md#experimental-collector).
+- `vendored`, the default, builds libgc from
+  [cloudamqp/bdwgc](https://github.com/cloudamqp/bdwgc) and links it statically.
+  The fork grows the GC mark stack when thousands of connections and queues
+  overflow it, which otherwise makes every collection several times slower.
+- `system` links the system libgc.
+- `lavinmq` builds without libgc, with the experimental collector in
+  `src/stdlib/gc_lavinmq.cr` (Linux on x86-64 and arm64, and macOS on Apple
+  silicon). See [docs/configuration.md](docs/configuration.md#experimental-collector).
+
+make doesn't notice that `GC=` changed. Run `rm -f bin/lavinmq*` when you switch,
+or it keeps the binaries it has.
 
 `make deps` downloads the shards, JS libraries and libgc source, so that a
 package build can run without network access.

@@ -8,25 +8,31 @@ VIEW_PARTIALS := $(wildcard views/partials/*.shtml)
 JS := static/js/lib/uplot.esm.js static/js/lib/uplot.css static/js/lib/elements-8.2.0.js static/js/lib/elements-8.2.0.css $(wildcard static/js/*.js)
 CRYSTAL_FLAGS := --release
 override CRYSTAL_FLAGS += --stats --link-flags="$(LDFLAGS)"
-# By default libgc is built from cloudamqp/bdwgc, `make LIBGC=` links the system libgc instead
-LIBGC ?= ext/libgc.a
-# Experimental: `make GC=lavinmq` builds with the collector in src/stdlib/gc_lavinmq.cr, without libgc
-ifeq ($(GC),lavinmq)
-override LIBGC :=
-override CRYSTAL_FLAGS += -Dgc_none -Dgc_lavinmq
-SPEC_FLAGS := -Dgc_none -Dgc_lavinmq
+# The garbage collector to build with:
+#   vendored  libgc, built from cloudamqp/bdwgc
+#   system    libgc, as installed on the system
+#   lavinmq   the experimental one in src/stdlib/gc_lavinmq.cr
+GC ?= vendored
+# Was how to choose the system libgc, don't silently build with another one
+ifneq ($(origin LIBGC),undefined)
+$(error LIBGC is replaced by GC, use GC=system to link the system libgc)
+endif
+ifeq ($(GC),vendored)
+LIBGC := ext/libgc.a
+export CRYSTAL_LIBRARY_PATH := $(abspath $(dir $(LIBGC))):$(shell crystal env CRYSTAL_LIBRARY_PATH)
+export LIBGC_VERSION := $(shell sed -n 's/^VERSION := //p' packaging/libgc/Makefile)
+GC_FLAGS := -Dpatched_libgc
+else ifeq ($(GC),lavinmq)
+GC_FLAGS := -Dgc_none -Dgc_lavinmq
 # Standalone specs may not require the collector. Only add it for explicit
 # paths (including file:line), since any input disables spec discovery.
 ifneq ($(wildcard $(subst :, ,$(SPEC))),)
 SPEC_GC := src/stdlib/gc_lavinmq.cr
 endif
+else ifneq ($(GC),system)
+$(error Unknown GC "$(GC)", use vendored, system or lavinmq)
 endif
-ifneq ($(LIBGC),)
-export CRYSTAL_LIBRARY_PATH := $(abspath $(dir $(LIBGC))):$(shell crystal env CRYSTAL_LIBRARY_PATH)
-override CRYSTAL_FLAGS += -Dpatched_libgc
-export LIBGC_VERSION := $(shell sed -n 's/^VERSION := //p' packaging/libgc/Makefile)
-SPEC_FLAGS := -Dpatched_libgc
-endif
+override CRYSTAL_FLAGS += $(GC_FLAGS)
 
 .DELETE_ON_ERROR:
 
@@ -123,7 +129,7 @@ js: $(JS)
 # Download all build dependencies, so that make can then run without network access
 .PHONY: deps
 deps: js lib
-	$(if $(filter ext/libgc.a,$(LIBGC)),$(MAKE) -C packaging/libgc fetch)
+	$(if $(LIBGC),$(MAKE) -C packaging/libgc fetch)
 
 bin/ameba: lib/ameba | bin
 	crystal build lib/ameba/bin/ameba.cr -o $@
@@ -151,7 +157,7 @@ SPEC_JOBS ?= $(shell getconf _NPROCESSORS_ONLN)
 
 bin/lavinmq-spec: $(SPEC_SOURCES) $(SOURCES) $(VIEW_TARGETS) lib $(LIBGC) | bin
 	find spec -name '*_spec.cr' | sort | sed 's|.*|require "../&"|' > $@.cr
-	crystal build $@.cr -o $@ $(SPEC_FLAGS)
+	crystal build $@.cr -o $@ $(GC_FLAGS)
 
 # The whole suite is compiled once, kept until a source changes, and run in
 # parallel. With SPEC only those specs are compiled, and run in one process.
@@ -161,7 +167,7 @@ test: bin/lavinmq-spec
 	spec/run_parallel.sh $(SPEC_JOBS) $< --verbose $(if $(TAGS),--tag '$(TAGS)')
 else
 test: lib views $(LIBGC)
-	crystal spec $(SPEC_FLAGS) --order random --verbose $(if $(TAGS),--tag '$(TAGS)') $(SPEC_GC) $(SPEC)
+	crystal spec $(GC_FLAGS) --order random --verbose $(if $(TAGS),--tag '$(TAGS)') $(SPEC_GC) $(SPEC)
 endif
 
 .PHONY: format
