@@ -27,12 +27,26 @@ module LavinMQ::AMQP
 
     def initialize(*args, **kwargs)
       super
+      # The caller gets no store to close if any of this fails, so the files
+      # super opened are closed here (see MessageStore#close_on_error).
       # A store that failed to load isn't counted, so its last offset isn't
       # known and nothing is dropped from it. Nothing is published to it either.
-      @last_offset = failed? ? 0i64 : get_last_offset
-      @consumer_offsets = ConsumerOffsets.new(@msg_dir, Config.instance.segment_size, @replicator)
-      store_offset_after_dropped_segment unless failed?
-      drop_overflow
+      @last_offset = close_on_error { failed? ? 0i64 : get_last_offset }
+      @consumer_offsets = close_on_error do
+        ConsumerOffsets.new(@msg_dir, Config.instance.segment_size, @replicator, @mapped)
+      end
+      begin
+        store_offset_after_dropped_segment unless failed?
+        drop_overflow
+        unmap_unused(force: true)
+      rescue ex
+        close # the offsets file too
+        raise ex
+      end
+    end
+
+    private def unmap_unused_files(force : Bool) : Bool
+      super & @consumer_offsets.unmap_unused(force)
     end
 
     def close : Nil
@@ -116,14 +130,14 @@ module LavinMQ::AMQP
       end
     end
 
-    # Drops a segment's pages from memory once no consumer is reading from it.
-    # The active write segment is kept mapped.
+    # Unmaps a segment once no consumer is reading from it. The active write
+    # segment is kept mapped.
     def unmap_if_unused(seg : UInt32) : Nil
       return if @closed
       return if @segment_readers.has_key?(seg)
       mfile = @segments[seg]? || return
       return if mfile == @wfile
-      mfile.dontneed
+      mfile.unmap
       @offset_index.delete(seg)
     end
 
@@ -167,20 +181,19 @@ module LavinMQ::AMQP
       segment = offset_index_lookup(offset)
       pos = 4u32
       msg_offset = @segment_first_offset[segment] || 0i64
-      @segments[segment]?.try { |mfile| read_ahead(mfile) }
       loop do
         rfile = @segments[segment]?
         while rfile.nil? || pos == rfile.size # a loop as a segment can be empty
           unmap_if_unused(segment)
           if segment = @segments.each_key.find { |sid| sid > segment }
             rfile = @segments[segment]
-            read_ahead(rfile)
             pos = 4u32
             msg_offset = @segment_first_offset[segment]
           else
             return last_offset_seg_pos
           end
         end
+        read_ahead(rfile) if pos == 4
         msg = BytesMessage.from_bytes(rfile.to_slice + pos)
 
         case offset
@@ -263,17 +276,25 @@ module LavinMQ::AMQP
     end
 
     private def shift_requeued(cursor) : Envelope?
-      while sp = cursor.requeued.shift?
+      while sp = cursor.requeued.first?
         if segment = @segments[sp.segment]? # segment might have expired since requeued
           begin
             msg = BytesMessage.from_bytes(segment.to_slice + sp.position)
             offset, _, _ = offset_at(sp.segment, sp.position)
-            unmap_if_unused(sp.segment) if cursor.requeued.none? { |r| r.segment == sp.segment }
-            msg.properties.headers = add_offset_header(msg.properties.headers, offset)
-            return Envelope.new(sp, msg, redelivered: true, segment: segment)
           rescue ex
+            cursor.requeued.shift? if undecodable?(ex)
             raise read_failed(segment, ex)
           end
+          cursor.requeued.shift?
+          # The envelope points into the segment and isn't leased yet, so
+          # unmapping is left to the next idle sweep.
+          if segment != @wfile && !@segment_readers.has_key?(sp.segment) && cursor.requeued.none? { |r| r.segment == sp.segment }
+            @offset_index.delete(sp.segment)
+          end
+          msg.properties.headers = add_offset_header(msg.properties.headers, offset)
+          return Envelope.new(sp, msg, redelivered: true, segment: segment)
+        else
+          cursor.requeued.shift?
         end
       end
     end
@@ -290,7 +311,11 @@ module LavinMQ::AMQP
         # segment the cursor was in
         cursor.enter(seg_id, @segment_first_offset[seg_id])
         pin(cursor)
-        @segments[seg_id].tap { |mfile| read_ahead(mfile) if fast }
+        @segments[seg_id].tap do |mfile|
+          read_ahead(mfile) if fast
+        rescue ex
+          raise read_failed(mfile, ex)
+        end
       end
     end
 
@@ -306,7 +331,7 @@ module LavinMQ::AMQP
 
     # Streams don't use the inherited @rfile, so unmap unless a consumer is reading it
     private def unmap_finished_segment(seg : UInt32, mfile : MFile) : Nil
-      mfile.dontneed unless @segment_readers.has_key?(seg)
+      mfile.unmap unless @segment_readers.has_key?(seg)
     end
 
     private def open_new_segment(next_msg_size = 0) : MFile

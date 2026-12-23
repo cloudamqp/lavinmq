@@ -290,6 +290,17 @@ module LavinMQ
         @auto_delete
       end
 
+      def release_idle_memory(force = false) : Nil
+        return if closed?
+        @msg_store_lock.synchronize do
+          if !closed? && (store = @msg_store) && store.mapped?
+            store.unmap_unused(force)
+          end
+        end
+      rescue ex : IO::Error
+        @log.warn(exception: ex) { "Unmapping idle segments failed" }
+      end
+
       protected def registered! : Nil
         @registered = true
         load_from_disk

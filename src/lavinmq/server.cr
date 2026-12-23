@@ -58,6 +58,7 @@ module LavinMQ
       end
       apply_parameter
       spawn stats_loop, name: "Server#stats_loop"
+      spawn unmap_unused_segments_loop, name: "Server#unmap_unused_segments_loop"
     end
 
     getter persister : Persister
@@ -243,6 +244,31 @@ module LavinMQ
       end
     ensure
       statm.try &.close
+    end
+
+    # Sweeps queues and MQTT sessions across all vhosts to unmap segments and
+    # ack files that were not read or written since the previous sweep.
+    def unmap_unused_segments : Nil
+      @vhosts.values.each do |vhost|
+        next if vhost.closed?
+        vhost.queues.each(&.release_idle_memory)
+        vhost.sessions.each(&.release_idle_memory)
+      end
+    end
+
+    private def unmap_unused_segments_loop
+      until closed?
+        select
+        when @closed.when_true.receive
+          return
+        when timeout(@config.stats_interval.milliseconds)
+        end
+        begin
+          unmap_unused_segments
+        rescue ex
+          Log.error(exception: ex) { "Failed to unmap unused segments" }
+        end
+      end
     end
 
     PAGE_SIZE = LibC.getpagesize

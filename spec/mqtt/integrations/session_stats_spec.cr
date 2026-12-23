@@ -183,5 +183,41 @@ module MqttSpecs
         end
       end
     end
+
+    it "unmaps an idle session's segments and ack files and remaps them on delivery" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, clean_session: false)
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
+          disconnect(io)
+        end
+        with_client_io(server) do |pub_io|
+          connect(pub_io, client_id: "publisher")
+          publish(pub_io, topic: "a/b", payload: "kept".to_slice, qos: 1u8)
+          disconnect(pub_io)
+        end
+        store = server.vhosts["/"].session("mqtt.client_id").@msg_store.should_not be_nil
+        wfile = store.@wfile
+        wfile.unmapped?.should be_false
+        server.unmap_unused_segments
+        wfile.unmapped?.should be_false
+        server.unmap_unused_segments
+        wfile.unmapped?.should be_true
+
+        with_client_io(server) do |io|
+          connect(io, clean_session: false)
+          pub = read_packet(io).as(MQTT::Protocol::Publish)
+          String.new(pub.payload).should eq "kept"
+          puback(io, pub.packet_id)
+          pingpong(io)
+          wfile.unmapped?.should be_false
+          store.@acks.each_value(&.unmapped?.should(be_false))
+          2.times { server.unmap_unused_segments }
+          wfile.unmapped?.should be_true
+          store.@acks.each_value(&.unmapped?.should(be_true))
+          disconnect(io)
+        end
+      end
+    end
   end
 end
