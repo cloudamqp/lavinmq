@@ -295,6 +295,54 @@ describe LavinMQ::Server do
       end
     end
 
+    it "sends heartbeats after an idle consumer flushes without writing" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("idle-consumer-heartbeat")
+          with_raw_amqp_connection(s, heartbeat: 60_u16) do |io, stream|
+            io.write_bytes AMQ::Protocol::Frame::Channel::Open.new(1_u16), IO::ByteFormat::NetworkEndian
+            io.flush
+            stream.next_frame.should be_a(AMQ::Protocol::Frame::Channel::OpenOk)
+            io.write_bytes AMQ::Protocol::Frame::Basic::Consume.new(1_u16, 0_u16, q.name, "", false, true, false, false,
+              AMQ::Protocol::Table.new), IO::ByteFormat::NetworkEndian
+            io.flush
+            stream.next_frame.should be_a(AMQ::Protocol::Frame::Basic::ConsumeOk)
+
+            queue = s.vhosts["/"].queue(q.name)
+            consumer = queue.consumers.first.as(LavinMQ::AMQP::Consumer)
+            client = consumer.channel.client
+            RoughTime.paused do |time|
+              last_sent = client.@last_sent_frame
+              time.travel 31.seconds
+              # Start the real deliver loop on an empty queue, as when another
+              # consumer took its message before it could run. Joining the wait
+              # line proves that the consumer has finished its empty flush.
+              consumer.ensure_deliver_loop
+              wait_for { queue.empty.@line.includes?(consumer.@capacity_turn) }
+              client.@last_sent_frame.should eq last_sent
+
+              # Advance only the server's clock. Its real socket read timeout
+              # is 30 s, longer than the spec timeout, so that fallback cannot
+              # supply the heartbeat and hide a regression on a slow runner.
+              io.write_bytes AMQ::Protocol::Frame::Heartbeat.new, IO::ByteFormat::NetworkEndian
+              io.flush
+              stream.next_frame.should be_a(AMQ::Protocol::Frame::Heartbeat)
+              client.@last_sent_frame.should eq RoughTime.instant
+
+              time.travel 1.second
+              q.publish_confirm "buffered delivery"
+              stream.next_frame.should be_a(AMQ::Protocol::Frame::Basic::Deliver)
+              stream.next_frame.should be_a(AMQ::Protocol::Frame::Header)
+              body = stream.next_frame.as(AMQ::Protocol::Frame::BytesBody)
+              String.new(body.body).should eq "buffered delivery"
+              wait_for { queue.empty.@line.includes?(consumer.@capacity_turn) }
+              client.@last_sent_frame.should eq RoughTime.instant
+            end
+          end
+        end
+      end
+    end
+
     it "closes the connection with unexpected frame for heartbeat on non-zero channel" do
       with_amqp_server do |s|
         with_raw_amqp_connection(s) do |io, stream|
