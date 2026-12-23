@@ -97,11 +97,23 @@ module LavinMQ::AMQP
     # A seek that reaches data it can't read fails the stream, see
     # #read_next, and the error is raised
     def cursor(start : StreamOffset::Any, filter : ConsumerFilter? = nil,
-               stored_offset_tag : String? = nil) : StreamCursor
-      @msg_store_lock.synchronize { stream_msg_store.cursor(start, filter, stored_offset_tag) }
+               stored_offset_tag : String? = nil, track_offset : Bool = false) : StreamCursor
+      @msg_store_lock.synchronize { stream_msg_store.cursor(start, filter, stored_offset_tag, track_offset) }
     rescue ex : MessageStore::Error
       pause_on_store_error(ex)
       raise ex
+    end
+
+    def ack_consumer_offset(consumer_tag : String, cursor : StreamCursor, sp : SegmentPosition) : Nil
+      @msg_store_lock.synchronize do
+        if offset = cursor.ack(sp)
+          stream_msg_store.store_consumer_offset(consumer_tag, offset)
+        end
+      end
+    end
+
+    def discard_pending_offset(cursor : StreamCursor, sp : SegmentPosition) : Nil
+      @msg_store_lock.synchronize { cursor.discard_pending(sp) }
     end
 
     # The deliver path shifts from the cursor's requeued messages under

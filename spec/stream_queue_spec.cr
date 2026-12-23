@@ -1698,6 +1698,308 @@ describe LavinMQ::AMQP::Stream do
         end
       end
     end
+
+    it "resumes at the first unacked offset with prefetch > 1" do
+      queue_name = Random::Secure.hex
+      consumer_tag = Random::Secure.hex
+      c_args = AMQP::Client::Arguments.new({"x-stream-offset": 0, "x-stream-automatic-offset-tracking": "true"})
+
+      with_amqp_server do |s|
+        StreamSpecHelpers.publish(s, queue_name, 4)
+        stream = s.vhosts["/"].queue(queue_name).as(LavinMQ::AMQP::Stream)
+
+        with_channel(s) do |ch|
+          ch.prefetch 3
+          q = ch.queue(queue_name, args: stream_queue_args)
+          msgs = Channel(AMQP::Client::DeliverMessage).new(4)
+          q.subscribe(no_ack: false, tag: consumer_tag, args: c_args) do |msg|
+            msgs.send msg
+          end
+
+          msg1 = msgs.receive
+          msg2 = msgs.receive
+          msg3 = msgs.receive
+          StreamSpecHelpers.offset_from_headers(msg1.properties.headers).should eq 1
+          StreamSpecHelpers.offset_from_headers(msg2.properties.headers).should eq 2
+          StreamSpecHelpers.offset_from_headers(msg3.properties.headers).should eq 3
+
+          # Ack only the first message; offsets 2 and 3 remain unacked in flight.
+          msg1.ack
+          wait_for do
+            stream.@msg_store_lock.synchronize do
+              stream.stream_msg_store.last_offset_by_consumer_tag(consumer_tag) == 2_i64
+            end
+          end
+        end
+
+        resumed = StreamSpecHelpers.consume_one(s, queue_name, consumer_tag, c_args)
+        StreamSpecHelpers.offset_from_headers(resumed.properties.headers).should eq 2
+      end
+    end
+
+    it "does not advance tracked offset past unacked messages on out-of-order acks" do
+      queue_name = Random::Secure.hex
+      consumer_tag = Random::Secure.hex
+      c_args = AMQP::Client::Arguments.new({"x-stream-offset": 0, "x-stream-automatic-offset-tracking": "true"})
+
+      with_amqp_server do |s|
+        StreamSpecHelpers.publish(s, queue_name, 3)
+        stream = s.vhosts["/"].queue(queue_name).as(LavinMQ::AMQP::Stream)
+        stored_offset = -> do
+          stream.@msg_store_lock.synchronize do
+            stream.stream_msg_store.last_offset_by_consumer_tag(consumer_tag)
+          end
+        end
+
+        with_channel(s) do |ch|
+          ch.prefetch 3
+          q = ch.queue(queue_name, args: stream_queue_args)
+          msgs = Channel(AMQP::Client::DeliverMessage).new(3)
+          q.subscribe(no_ack: false, tag: consumer_tag, args: c_args) do |msg|
+            msgs.send msg
+          end
+
+          msg1 = msgs.receive
+          msg2 = msgs.receive
+          msg3 = msgs.receive
+          StreamSpecHelpers.offset_from_headers(msg1.properties.headers).should eq 1
+          StreamSpecHelpers.offset_from_headers(msg2.properties.headers).should eq 2
+          StreamSpecHelpers.offset_from_headers(msg3.properties.headers).should eq 3
+
+          msg2.ack
+          wait_for { stored_offset.call == 1_i64 }
+
+          msg3.ack
+          # Round-trip a channel RPC so msg3.ack is guaranteed processed on the server.
+          ch.queue(Random::Secure.hex, args: stream_queue_args)
+          stored_offset.call.should eq 1_i64
+
+          msg1.ack
+          wait_for { stored_offset.call == 4_i64 }
+        end
+      end
+    end
+
+    it "keeps a requeued message pending when a later message is acked" do
+      queue_name = Random::Secure.hex
+      consumer_tag = Random::Secure.hex
+      consumer_tag2 = Random::Secure.hex
+      c_args = AMQP::Client::Arguments.new({"x-stream-offset": 0, "x-stream-automatic-offset-tracking": "true"})
+
+      with_amqp_server do |s|
+        StreamSpecHelpers.publish(s, queue_name, 2)
+        stream = s.vhosts["/"].queue(queue_name).as(LavinMQ::AMQP::Stream)
+        stored_offset = ->(tag : String) do
+          stream.@msg_store_lock.synchronize do
+            stream.stream_msg_store.last_offset_by_consumer_tag(tag)
+          end
+        end
+
+        # Disconnect before acking the redelivered message -> resumes at offset 1.
+        with_channel(s) do |ch|
+          ch.prefetch 2
+          q = ch.queue(queue_name, args: stream_queue_args)
+          msgs = Channel(AMQP::Client::DeliverMessage).new(3)
+          q.subscribe(no_ack: false, tag: consumer_tag, args: c_args) do |msg|
+            msgs.send msg
+          end
+
+          msg1 = msgs.receive
+          msg2 = msgs.receive
+          StreamSpecHelpers.offset_from_headers(msg1.properties.headers).should eq 1
+          StreamSpecHelpers.offset_from_headers(msg2.properties.headers).should eq 2
+
+          msg1.reject(requeue: true)
+          msg2.ack
+
+          redelivered = msgs.receive
+          redelivered.redelivered.should be_true
+          StreamSpecHelpers.offset_from_headers(redelivered.properties.headers).should eq 1
+          wait_for { stored_offset.call(consumer_tag) == 1_i64 }
+        end
+
+        resumed = StreamSpecHelpers.consume_one(s, queue_name, consumer_tag, c_args)
+        StreamSpecHelpers.offset_from_headers(resumed.properties.headers).should eq 1
+
+        # Acking the redelivered message after msg2 was acked advances watermark to 3.
+        with_channel(s) do |ch|
+          ch.prefetch 2
+          q = ch.queue(queue_name, args: stream_queue_args)
+          msgs = Channel(AMQP::Client::DeliverMessage).new(3)
+          q.subscribe(no_ack: false, tag: consumer_tag2, args: c_args) do |msg|
+            msgs.send msg
+          end
+
+          msg1 = msgs.receive
+          msg2 = msgs.receive
+          msg1.reject(requeue: true)
+          msg2.ack
+
+          redelivered = msgs.receive
+          redelivered.redelivered.should be_true
+          StreamSpecHelpers.offset_from_headers(redelivered.properties.headers).should eq 1
+          wait_for { stored_offset.call(consumer_tag2) == 1_i64 }
+
+          redelivered.ack
+          wait_for { stored_offset.call(consumer_tag2) == 3_i64 }
+        end
+      end
+    end
+
+    it "resumes at the next unacked matching message for filtered consumers with prefetch > 1" do
+      queue_name = Random::Secure.hex
+      consumer_tag = Random::Secure.hex
+      c_args = AMQP::Client::Arguments.new({
+        "x-stream-offset":                    0,
+        "x-stream-automatic-offset-tracking": "true",
+        "x-stream-filter":                    "foo",
+      })
+      foo_props = AMQP::Client::Properties.new(headers: AMQP::Client::Arguments.new({"x-stream-filter-value" => "foo"}))
+      bar_props = AMQP::Client::Properties.new(headers: AMQP::Client::Arguments.new({"x-stream-filter-value" => "bar"}))
+
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue(queue_name, args: stream_queue_args)
+          q.publish_confirm("b1", props: bar_props) # offset 1
+          q.publish_confirm("f2", props: foo_props) # offset 2
+          q.publish_confirm("b3", props: bar_props) # offset 3
+          q.publish_confirm("f4", props: foo_props) # offset 4
+          q.publish_confirm("b5", props: bar_props) # offset 5
+          q.publish_confirm("f6", props: foo_props) # offset 6 (sentinel)
+        end
+        stream = s.vhosts["/"].queue(queue_name).as(LavinMQ::AMQP::Stream)
+
+        with_channel(s) do |ch|
+          ch.prefetch 2
+          q = ch.queue(queue_name, args: stream_queue_args)
+          msgs = Channel(AMQP::Client::DeliverMessage).new(3)
+          q.subscribe(no_ack: false, tag: consumer_tag, args: c_args) do |msg|
+            msgs.send msg
+          end
+
+          msg1 = msgs.receive
+          msg2 = msgs.receive
+          StreamSpecHelpers.offset_from_headers(msg1.properties.headers).should eq 2
+          StreamSpecHelpers.offset_from_headers(msg2.properties.headers).should eq 4
+
+          msg1.ack
+          wait_for do
+            stream.@msg_store_lock.synchronize do
+              stream.stream_msg_store.last_offset_by_consumer_tag(consumer_tag) == 4_i64
+            end
+          end
+        end
+
+        with_channel(s) do |ch|
+          ch.prefetch 1
+          q = ch.queue(queue_name, args: stream_queue_args)
+          msgs = Channel(AMQP::Client::DeliverMessage).new(2)
+          q.subscribe(no_ack: false, tag: consumer_tag, args: c_args) do |msg|
+            msgs.send msg
+            msg.ack
+          end
+
+          StreamSpecHelpers.offset_from_headers(msgs.receive.properties.headers).should eq 4
+          StreamSpecHelpers.offset_from_headers(msgs.receive.properties.headers).should eq 6
+        end
+      end
+    end
+
+    it "ConsumerOffsets#restore_positions ignores zero-filled sparse tail after crash" do
+      with_datadir do |dir|
+        path = File.join(dir, "consumer_offsets")
+        min_size = LavinMQ::AMQP::ConsumerOffsets::MIN_FILE_SIZE
+
+        offsets = LavinMQ::AMQP::ConsumerOffsets.new(dir, min_size, nil)
+        offsets.store("c1", 2_i64) { 0_i64 }
+        offsets.close
+
+        # Simulate a crash that left zero-filled trailing space after the valid entry.
+        File.open(path, "r+", &.truncate(min_size))
+
+        offsets = LavinMQ::AMQP::ConsumerOffsets.new(dir, min_size, nil)
+        offsets.last_offset_by_tag("c1").should eq 2_i64
+        offsets.store("c1", 5_i64) { 0_i64 }
+        offsets.close
+
+        offsets = LavinMQ::AMQP::ConsumerOffsets.new(dir, min_size, nil)
+        offsets.last_offset_by_tag("c1").should eq 5_i64
+        offsets.size.should eq(2 * LavinMQ::AMQP::ConsumerOffsets.entry_size("c1"))
+        offsets.close
+      end
+    end
+
+    it "ConsumerOffsets#restore_positions discards torn EOF offset bytes" do
+      with_datadir do |dir|
+        path = File.join(dir, "consumer_offsets")
+        min_size = LavinMQ::AMQP::ConsumerOffsets::MIN_FILE_SIZE
+        entry_size = LavinMQ::AMQP::ConsumerOffsets.entry_size("c1")
+
+        offsets = LavinMQ::AMQP::ConsumerOffsets.new(dir, min_size, nil)
+        offsets.store("c1", 2_i64) { 0_i64 }
+        offsets.close
+
+        # Append a torn second record: full ShortString("c1") + only 3 of 8 offset bytes.
+        File.open(path, "ab") do |f|
+          f.write_bytes AMQ::Protocol::ShortString.new("c1")
+          f.write Bytes[1, 2, 3]
+        end
+
+        offsets = LavinMQ::AMQP::ConsumerOffsets.new(dir, min_size, nil)
+        offsets.last_offset_by_tag("c1").should eq 2_i64
+        offsets.size.should eq entry_size
+        offsets.store("c1", 9_i64) { 0_i64 }
+        offsets.close
+
+        offsets = LavinMQ::AMQP::ConsumerOffsets.new(dir, min_size, nil)
+        offsets.last_offset_by_tag("c1").should eq 9_i64
+        offsets.size.should eq(2 * entry_size)
+        offsets.close
+      end
+    end
+
+    it "ConsumerOffsets#restore_positions discards torn EOF tag bytes" do
+      with_datadir do |dir|
+        path = File.join(dir, "consumer_offsets")
+        min_size = LavinMQ::AMQP::ConsumerOffsets::MIN_FILE_SIZE
+        entry_size = LavinMQ::AMQP::ConsumerOffsets.entry_size("c1")
+
+        offsets = LavinMQ::AMQP::ConsumerOffsets.new(dir, min_size, nil)
+        offsets.store("c1", 2_i64) { 0_i64 }
+        offsets.close
+
+        # Append a torn tag: length byte 5 with only 2 tag bytes following.
+        File.open(path, "ab", &.write(Bytes[5, 0x61, 0x62]))
+
+        offsets = LavinMQ::AMQP::ConsumerOffsets.new(dir, min_size, nil)
+        offsets.last_offset_by_tag("c1").should eq 2_i64
+        offsets.size.should eq entry_size
+        offsets.store("c1", 9_i64) { 0_i64 }
+        offsets.close
+
+        offsets = LavinMQ::AMQP::ConsumerOffsets.new(dir, min_size, nil)
+        offsets.last_offset_by_tag("c1").should eq 9_i64
+        offsets.size.should eq(2 * entry_size)
+        offsets.close
+      end
+    end
+
+    it "ConsumerOffsets#restore_positions ignores standalone torn EOF record" do
+      with_datadir do |dir|
+        path = File.join(dir, "consumer_offsets")
+        min_size = LavinMQ::AMQP::ConsumerOffsets::MIN_FILE_SIZE
+
+        File.open(path, "wb") do |f|
+          f.write_bytes AMQ::Protocol::ShortString.new("c1")
+          f.write Bytes[1, 2, 3]
+        end
+
+        offsets = LavinMQ::AMQP::ConsumerOffsets.new(dir, min_size, nil)
+        offsets.last_offset_by_tag("c1").should be_nil
+        offsets.size.should eq 0
+        offsets.close
+      end
+    end
   end
 
   describe "Restarting the broker" do
