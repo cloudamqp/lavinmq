@@ -5,17 +5,66 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.13.0-beta.1] - 2026-12-23
+
+This beta is about clusters without etcd and MQTT QoS 2.
+
+LavinMQ nodes can now elect a leader and track in-sync replicas themselves, with Raft. Set `backend = builtin` in `[clustering]` to use it. Existing clusters continue to use etcd by default, and `docs/clustering.md` describes how to migrate.
+
+MQTT clients can publish and subscribe at QoS 2 (exactly once). Persistent sessions keep their QoS 2 state across restarts and failovers.
+
+Connections and consumers close much faster on brokers that have many of them, and listeners accept larger bursts of reconnecting clients.
+
+Four things to check before you upgrade:
+
+- Connections that send a PROXY header from outside `proxy_protocol_trusted_sources` are closed; the header was ignored before.
+- A QoS 0 MQTT publish is no longer stored for an offline session. Publish at QoS 1 if offline sessions must get the message.
+- A client that reuses an active consumer tag on a channel is disconnected.
+- Downgrading a data directory after this version has used it is not supported.
 
 ### Added
 
-- MQTT QoS 2 (exactly once) for publishers and subscribers. Persistent sessions keep their QoS 2 packet IDs across restarts and failovers. A QoS 2 SUBSCRIBE is now granted QoS 2 instead of QoS 1 [#2236](https://github.com/cloudamqp/lavinmq/pull/2236)
+- Builtin clustering backend: LavinMQ can elect a leader and track in-sync replicas with Raft, without etcd. Set `backend = builtin` and a shared password in `[clustering]`, run `lavinmqctl bootstrap_cluster` on one node and `lavinmqctl join_cluster <member>` on the others. Existing clusters continue to use etcd by default [#2928](https://github.com/cloudamqp/lavinmq/pull/2928)
+- MQTT QoS 2 (exactly once) for publishers and subscribers. Persistent sessions keep their QoS 2 packet IDs across restarts and failovers. A QoS 2 SUBSCRIBE is now granted QoS 2 instead of QoS 1. `max_awaiting_pubrel` in `[mqtt]` limits the QoS 2 packet IDs a publisher may hold [#2236](https://github.com/cloudamqp/lavinmq/pull/2236)
+- Show the status of a builtin cluster, transfer leadership and remove members with `lavinmqctl`, `/api/cluster` or the Nodes page. `/metrics` has gauges for Raft elections and peer connectivity [#2928](https://github.com/cloudamqp/lavinmq/pull/2928)
+- `lavinmqctl` `add_user`, `change_password` and `hash_password` ask for the password, or read it from stdin, when it's left out of the command. It then stays out of the process list and the shell history [#2810](https://github.com/cloudamqp/lavinmq/pull/2810)
+- `lavinmq_global_messages_published_total` in the Prometheus metrics, the total number of messages published by clients [#2895](https://github.com/cloudamqp/lavinmq/pull/2895)
 
 ### Changed
 
+- Connections that send a PROXY header from outside `proxy_protocol_trusted_sources` are closed. Before, the header was ignored [#2928](https://github.com/cloudamqp/lavinmq/pull/2928)
 - An MQTT message is delivered at the lower of its publish QoS and the subscription QoS, as MQTT 3.1.1 requires. A QoS 0 publish to a QoS 1 subscription was delivered at QoS 1 and stored while the session was offline. It now arrives at QoS 0 and is not stored for an offline session. Publish at QoS 1 if offline sessions must get the message [#2236](https://github.com/cloudamqp/lavinmq/pull/2236)
 - Retained MQTT messages written by older versions are replayed at QoS 0 until the publisher replaces them. Downgrading a data directory after this version has used it is not supported [#2236](https://github.com/cloudamqp/lavinmq/pull/2236)
+- Reusing an active consumer tag on a channel closes the connection with 530 NOT_ALLOWED, as AMQP 0-9-1 requires. Before, both consumers were registered and `basic.cancel` removed only one of them [#2822](https://github.com/cloudamqp/lavinmq/pull/2822)
+- Clustered nodes bind the client, control socket, metrics and clustering ports once, at startup. With the builtin backend, a leader that steps down continues as a follower in the same process: it closes client connections, and pending publish confirms and transaction commits fail [#2928](https://github.com/cloudamqp/lavinmq/pull/2928)
+- Followers terminate client TLS with their own certificate and forward plaintext to the leader, with the TLS details in a PROXY v2 header, when the plaintext port is enabled. Otherwise they pass TLS through [#2928](https://github.com/cloudamqp/lavinmq/pull/2928)
+- Replication protocol v3: both peers authenticate with an HMAC-SHA256 challenge and response, and non-members are refused. etcd clusters still fall back to the older protocol for older peers [#2928](https://github.com/cloudamqp/lavinmq/pull/2928)
+- The default `advertised_uri` uses the clustering bind address when that is a specific interface, and the hostname when bound to all interfaces. The clustering log source is now `lmq.clustering.runner` [#2928](https://github.com/cloudamqp/lavinmq/pull/2928)
+- LavinMQ again returns free heap memory to the OS under systemd memory pressure, which 2.12.0 stopped doing, but limits how much of the time these collections may pause the broker. Tune this with `memory_pressure_gc_max_pause` and `memory_pressure_gc_min_reclaim` in `[main]`, both reloadable. Set `memory_pressure_gc_max_pause` to 0 to turn these collections off [#2829](https://github.com/cloudamqp/lavinmq/pull/2829)
+- Closing connections and cancelling consumers no longer scans every other one. Closing a connection with 32,000 consumers on one channel takes 4 ms instead of 1.4 s [#2822](https://github.com/cloudamqp/lavinmq/pull/2822)
+- Listeners accept up to 4096 pending connections (capped by `net.core.somaxconn`) instead of 128, so bursts of reconnecting clients no longer stall on dropped connection attempts [#2922](https://github.com/cloudamqp/lavinmq/pull/2922)
+- Stream consumers that filter on the `x-stream-offset` header are rejected with PRECONDITION_FAILED. Filters see only the message's own headers, so messages that a filter skips cost no header allocation [#2919](https://github.com/cloudamqp/lavinmq/pull/2919) [#2887](https://github.com/cloudamqp/lavinmq/pull/2887)
+- A new MQTT session allocates 75% less memory, which keeps the heap smaller when many clients connect [#2921](https://github.com/cloudamqp/lavinmq/pull/2921)
 - The Docker image is based on Debian 13-slim instead of Ubuntu 24.04. Its OpenSSL 3.5 negotiates the post-quantum X25519MLKEM768 key exchange with TLS 1.3 clients that offer it [#2903](https://github.com/cloudamqp/lavinmq/pull/2903)
+- Debug log lines about an expired or rejected message print its exchange, routing key and body size, not all its fields [#2906](https://github.com/cloudamqp/lavinmq/pull/2906)
+- The release binary has 15% less machine code and builds about 20% faster [#2904](https://github.com/cloudamqp/lavinmq/pull/2904)
+
+### Fixed
+
+- An etcd leader whose in-sync replica updates etcd rejected, while its lease was still valid, continued to serve with stalled publish confirms. It now stops replication and exits [#2928](https://github.com/cloudamqp/lavinmq/pull/2928)
+- A late etcd request from a stopped leader could replace the in-sync replica list after a failover [#2929](https://github.com/cloudamqp/lavinmq/pull/2929)
+- A binding key with many `#` words, such as `#.a.#.a.#.z`, could block the broker for seconds on each publish with a long routing key [#2918](https://github.com/cloudamqp/lavinmq/pull/2918)
+- An HTTP API list request with `columns` that LavinMQ lacks, such as RabbitMQ only columns for `/api/queues`, blocked the broker for seconds on a server with thousands of queues [#2923](https://github.com/cloudamqp/lavinmq/pull/2923)
+- LavinMQ didn't start when OpenSSL was in FIPS mode. Retained MQTT messages are now stored in files named by SHA1 [#2953](https://github.com/cloudamqp/lavinmq/pull/2953)
+- Passwords in the log: a shovel or federation upstream that failed to apply logged its whole definition, including the passwords in its URIs, and an AMQP client's password was logged when it sent a second `Connection.StartOk` [#2900](https://github.com/cloudamqp/lavinmq/pull/2900)
+- Followers back off and retry failed replication handshakes, and a newly elected leader closes any pending replication connection to the previous leader before it serves clients [#2928](https://github.com/cloudamqp/lavinmq/pull/2928)
+- A federation link that a policy, parameter or vhost change removed while it was starting could keep running and reconnecting instead of stopping [#2715](https://github.com/cloudamqp/lavinmq/pull/2715)
+- Deleting an MQTT session now disconnects its client, instead of leaving it connected without messages [#2879](https://github.com/cloudamqp/lavinmq/pull/2879)
+- MQTT client ids of 251 to 255 bytes are refused at CONNECT, instead of closing the connection at the first SUBSCRIBE [#2880](https://github.com/cloudamqp/lavinmq/pull/2880)
+- The memory used by the queues of a deleted vhost could stay in use [#2956](https://github.com/cloudamqp/lavinmq/pull/2956)
+- Invalid PROXY protocol headers on TLS connections are logged as warnings instead of unexpected errors [#2841](https://github.com/cloudamqp/lavinmq/pull/2841)
+- The search on the consumers page, and the `name` filter of `/api/consumers`, never matched a consumer. They now match the consumer tag [#2908](https://github.com/cloudamqp/lavinmq/pull/2908)
+- The bulk actions for selected queues in the management UI stay visible in the table's action bar until no queue is selected. Before, they were in a dialog that didn't open again after you closed it, until the selection changed [#2890](https://github.com/cloudamqp/lavinmq/pull/2890)
 
 ## [2.12.1] - 2026-12-07
 
