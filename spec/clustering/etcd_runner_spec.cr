@@ -46,6 +46,31 @@ private class StaleOnDemandCoordinator < LavinMQ::Clustering::EtcdCoordinator
   end
 end
 
+# Blocks ISR writes once *hang* is set, as when etcd accepts requests but doesn't answer
+private class HangingCoordinator < LavinMQ::Clustering::EtcdCoordinator
+  property? hang = false
+  getter hanging = Channel(Nil).new(1)
+  getter answer = Channel(Nil).new
+
+  def update_isr(synced_node_ids : Set(Int32)) : Nil
+    if hang?
+      @hanging.send nil
+      @answer.receive?
+    end
+    super
+  end
+end
+
+# Accepts a lease revoke but doesn't answer it until *answer* is closed
+private class HangingRevokeEtcd < LavinMQ::Etcd
+  getter answer = Channel(Nil).new
+
+  def lease_revoke(id) : Nil
+    @answer.receive?
+    super
+  end
+end
+
 # Records the exit code instead of exiting, from whichever fiber exits, and
 # parks that fiber like a real exit would
 private class ExitRecordingRunner < LavinMQ::Clustering::EtcdRunner
@@ -265,6 +290,33 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
     end
   end
 
+  it "exits when its lease expires while etcd doesn't answer an ISR update" do
+    with_datadir do |data_dir|
+      config = lease_spec_config(data_dir, 5686, ttl: 3)
+      etcd = LavinMQ::Etcd.new(config.clustering_etcd_endpoints)
+      coordinator = HangingCoordinator.new(etcd, config.clustering_etcd_prefix)
+      runner = ExitRecordingRunner.new(config, etcd, coordinator)
+      served = Channel(LavinMQ::Clustering::Replication::Server).new(1)
+      service = SpecService.new { |replicator| served.send replicator.as(LavinMQ::Clustering::Replication::Server) }
+      runner.bind
+      spawn(name: "hanging etcd runner") { runner.run(service) }
+      begin
+        replicator = await(served, "wasn't elected", 10.seconds).should_not be_nil
+        coordinator.hang = true
+        spawn(name: "hanging ISR update") { replicator.flush_isr rescue nil }
+        await(coordinator.hanging, "the ISR wasn't updated")
+        LavinMQ::Etcd.new(SpecEtcd.endpoint).lease_revoke(runner.id)
+        receive_within(runner.exit_codes, 5.seconds).should eq 3
+        replicator.fenced?.should be_true
+        wait_for { runner.leader_lost_hook_ran? }
+      ensure
+        coordinator.hang = false
+        coordinator.answer.close
+        runner.shutdown(service) rescue nil
+      end
+    end
+  end
+
   it "runs the leader_lost hook when it stops while leading" do
     with_datadir do |data_dir|
       runner = ExitRecordingRunner.new(lease_spec_config(data_dir, 5686))
@@ -300,6 +352,28 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         receive_within(runner.exit_codes, 5.seconds).should eq 3
         wait_for { runner.leader_lost_hook_ran? }
       ensure
+        runner.shutdown(service) rescue nil
+      end
+    end
+  end
+
+  it "exits when its replication is fenced and etcd doesn't answer the lease release" do
+    with_datadir do |data_dir|
+      config = lease_spec_config(data_dir, 5698, ttl: 30)
+      etcd = HangingRevokeEtcd.new(config.clustering_etcd_endpoints)
+      coordinator = StaleOnDemandCoordinator.new(etcd, config.clustering_etcd_prefix)
+      runner = ExitRecordingRunner.new(config, etcd, coordinator)
+      served = Channel(LavinMQ::Clustering::Replication::Server).new(1)
+      service = SpecService.new { |replicator| served.send replicator.as(LavinMQ::Clustering::Replication::Server) }
+      runner.bind
+      spawn(name: "unreleased lease runner") { runner.run(service) }
+      begin
+        replicator = await(served, "wasn't elected", 10.seconds).should_not be_nil
+        coordinator.stale = true
+        expect_raises(LavinMQ::Clustering::Coordinator::StaleLeadership) { replicator.flush_isr }
+        receive_within(runner.exit_codes, 5.seconds).should eq 3
+      ensure
+        etcd.answer.close
         runner.shutdown(service) rescue nil
       end
     end

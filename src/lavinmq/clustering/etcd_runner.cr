@@ -92,10 +92,10 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   end
 
   private def lose_leadership(message : String) : NoReturn
-    @replicator.get.try &.fence
+    @replicator.get.try &.stop_confirming
     run_leader_lost_hook
     @stepping_down.set(true)
-    release_lease
+    release_lease_before_exit
     Log.fatal { message }
     exit 3
   end
@@ -108,7 +108,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   rescue ex : Etcd::Lease::Expired
     return if @stepping_down.get || @releasing_lease.get
     leadership_lost.close
-    @replicator.get.try &.fence
+    @replicator.get.try &.stop_confirming
     run_leader_lost_hook
     Log.fatal { "Lease expired: #{ex.cause.try(&.message) || ex.message}" }
     exit 3
@@ -128,6 +128,20 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     @lease.swap(nil).try &.release
   rescue ex
     Log.warn(exception: ex) { "Failed to release lease while #{while_doing}, it will expire on its own" }
+  end
+
+  # Lets another node win at once. If etcd doesn't answer, the lease expires on its own.
+  private def release_lease_before_exit : Nil
+    released = Channel(Nil).new
+    spawn(name: "Lease release") do
+      release_lease("stepping down")
+      released.close
+    end
+    select
+    when released.receive?
+    when timeout(1.second)
+      Log.warn { "etcd didn't answer the lease release, exiting anyway" }
+    end
   end
 
   # Releasing our lease can't interrupt a campaign waiting on another leader's
@@ -241,7 +255,7 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
     Log.fatal { "Won the leader election but is not in the in-sync replica set (ISR: #{isr.to_a}), stepping down" }
     # Release the election key immediately so an in-sync node can win.
     @stepping_down.set(true)
-    release_lease("stepping down")
+    release_lease_before_exit
     exit 3
   end
 
