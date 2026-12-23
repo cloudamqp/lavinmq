@@ -1,4 +1,4 @@
-require "digest/md5"
+require "digest/sha1"
 require "compress/zlib"
 
 def recursive_bake(dir)
@@ -8,7 +8,7 @@ def recursive_bake(dir)
       recursive_bake path
     else
       File.open(path) do |f|
-        etag = %(W/"#{Digest::MD5.hexdigest(f)}")
+        etag = %(W/"#{Digest::SHA1.hexdigest(f)}")
         f.rewind
         if already_compressed?(path)
           data = String.build(f.size) { |s| IO.copy(f, s) }
