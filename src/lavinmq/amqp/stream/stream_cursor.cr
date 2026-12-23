@@ -17,9 +17,12 @@ module LavinMQ::AMQP
     getter requeued = Deque(SegmentPosition).new
     property? pinned = false
     getter? closed = false
+    getter? track_offset : Bool = false
+    @pending_offsets = Deque({SegmentPosition, Int64}).new
+    @last_stored_offset : Int64? = nil
 
     def initialize(@store : StreamMessageStore, @offset : Int64, @segment : UInt32, @pos : UInt32,
-                   @filter : ConsumerFilter? = nil)
+                   @filter : ConsumerFilter? = nil, @track_offset : Bool = false)
     end
 
     # Returns whether there were no requeued messages before
@@ -27,6 +30,37 @@ module LavinMQ::AMQP
       was_empty = @requeued.empty?
       @requeued.push(sp)
       was_empty
+    end
+
+    def track_pending(sp : SegmentPosition, offset : Int64) : Nil
+      return unless @track_offset
+      @pending_offsets.push({sp, offset})
+    end
+
+    def ensure_pending(sp : SegmentPosition, offset : Int64) : Nil
+      return unless @track_offset
+      return if @pending_offsets.any? { |p_sp, _| p_sp == sp }
+      idx = @pending_offsets.bsearch_index { |_, p_off| p_off > offset } || @pending_offsets.size
+      @pending_offsets.insert(idx, {sp, offset})
+    end
+
+    def discard_pending(sp : SegmentPosition) : Nil
+      return unless @track_offset
+      return if @pending_offsets.empty?
+      if @pending_offsets.first[0] == sp
+        @pending_offsets.shift
+      elsif idx = @pending_offsets.index { |p_sp, _| p_sp == sp }
+        @pending_offsets.delete_at(idx)
+      end
+    end
+
+    def ack(sp : SegmentPosition) : Int64?
+      return if !@track_offset || @closed
+      discard_pending(sp)
+      watermark = @pending_offsets.first?.try(&.[1]) || @offset
+      return if (last = @last_stored_offset) && watermark <= last
+      @last_stored_offset = watermark
+      watermark
     end
 
     def caught_up? : Bool
@@ -42,6 +76,7 @@ module LavinMQ::AMQP
     def close : Nil
       return if @closed
       @closed = true
+      @pending_offsets.clear
       @store.unpin(self)
     end
 
