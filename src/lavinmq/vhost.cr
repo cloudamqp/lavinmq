@@ -477,12 +477,20 @@ module LavinMQ
     end
 
     def bind_queue(destination, source, routing_key, arguments = AMQP::Table.new, fsync = true)
-      bind_queue AMQP::Frame::Queue::Bind.new(0_u16, 0_u16, destination, source,
-        routing_key, false, arguments), fsync: fsync
+      bind_queue(destination, source, routing_key, arguments, fsync) { }
+    end
+
+    def bind_queue(destination, source, routing_key, arguments = AMQP::Table.new, fsync = true, &)
+      bind_queue(AMQP::Frame::Queue::Bind.new(0_u16, 0_u16, destination, source,
+        routing_key, false, arguments), fsync: fsync) { yield }
     end
 
     def bind_queue(frame : AMQP::Frame::Queue::Bind, *, fsync = true) : Bool
       definitions.bind_queue(frame, fsync: fsync)
+    end
+
+    def bind_queue(frame : AMQP::Frame::Queue::Bind, *, fsync = true, &) : Bool
+      definitions.bind_queue(frame, fsync: fsync) { yield }
     end
 
     def bind_exchange(destination, source, routing_key, arguments = AMQP::Table.new, fsync = true)
@@ -652,6 +660,7 @@ module LavinMQ
       return if pending.empty?
       sync
       pending.each &.record_pending_receipts
+      sync
     rescue ex : Clustering::Coordinator::StaleLeadership
       @log.info { "Not recording pending QoS 2 receipts: #{ex.message}" }
     rescue ex : IO::Error

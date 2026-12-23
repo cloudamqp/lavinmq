@@ -286,12 +286,33 @@ module LavinMQ
     end
 
     def bind_queue(f : AMQP::Frame::Queue::Bind, *, fsync = true) : Bool
+      bind_queue(f, fsync: fsync) { }
+    end
+
+    def bind_queue(f : AMQP::Frame::Queue::Bind, *, fsync = true, &) : Bool
       @definitions_lock.synchronize do
         x = @exchanges[f.exchange_name]? || return false
         q = @queues[f.queue_name]? || @sessions[f.queue_name]? || return false
-        replacing = q.is_a?(MQTT::Session) && q.subscribed?(f.routing_key)
-        return false unless x.bind(q, f.routing_key, f.arguments)
-        store_definition(f, dirty: replacing, fsync: fsync) if persist_binding?(x, q)
+        if x.is_a?(MQTT::Exchange) && q.is_a?(MQTT::Session)
+          replacing = q.subscribed?(f.routing_key)
+          qos = MQTT.qos(f.arguments)
+          return false unless q.prepare_subscription(f.routing_key)
+          if persist_binding?(x, q)
+            # Compact before persisting so compaction runs without the retain lock
+            # and never drops the new binding before it is added to the tree.
+            if replacing && (@definitions_deletes += 1) >= Config.instance.max_deleted_definitions
+              compact!
+              @definitions_deletes = 1
+            end
+            store_definition(f, fsync: fsync)
+          end
+          yield
+          x.bind_prepared(q, f.routing_key, qos)
+        else
+          return false unless x.bind(q, f.routing_key, f.arguments)
+          store_definition(f, fsync: fsync) if persist_binding?(x, q)
+          yield
+        end
         true
       end
     end

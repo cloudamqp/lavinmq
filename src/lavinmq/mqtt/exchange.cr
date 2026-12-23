@@ -79,9 +79,14 @@ module LavinMQ
 
       def bind(destination : MQTT::Session, routing_key : String, arguments = nil) : Bool
         qos = MQTT.qos(arguments)
-        return false unless destination.subscription_bound(routing_key, qos)
-        @tree.subscribe(routing_key, destination, qos)
+        return false unless destination.prepare_subscription(routing_key)
+        bind_prepared(destination, routing_key, qos)
         true
+      end
+
+      def bind_prepared(destination : MQTT::Session, routing_key : String, qos : UInt8) : Nil
+        destination.subscription_bound(routing_key, qos)
+        @tree.subscribe(routing_key, destination, qos)
       end
 
       def unbind(destination : MQTT::Session, routing_key, arguments = nil) : Bool

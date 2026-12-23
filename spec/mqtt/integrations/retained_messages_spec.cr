@@ -104,6 +104,124 @@ module MqttSpecs
       end
     end
 
+    it "does not block retained publishes while a subscribe waits on the definitions lock" do
+      with_server do |server|
+        vhost = server.vhosts["/"]
+        broker = server.mqtt_server.broker("/")
+        with_client_io(server) do |sub|
+          connect(sub, client_id: "sub", clean_session: false)
+          subscribe(sub, topic_filters: mk_topic_filters({"init", 1u8}))
+          session = vhost.session("mqtt.sub")
+          with_client_io(server) do |pub|
+            connect(pub, client_id: "pub", clean_session: true)
+            sub_started = Channel(Nil).new
+            sub_done = Channel(MQTT::Protocol::SubAck::ReturnCode).new
+            vhost.synchronize_definitions do
+              spawn do
+                sub_started.close
+                sub_done.send(broker.grant(session, subtopic("a/#", 1u8)))
+              end
+              sub_started.receive?
+              5.times { Fiber.yield }
+
+              pub_done = Channel(Nil).new
+              spawn do
+                publish(pub, topic: "a/b", qos: 1u8, retain: true, payload: "v1".to_slice)
+                pub_done.close
+              end
+              select
+              when pub_done.receive?
+              when timeout(2.seconds)
+                fail "retained publish blocked on subscribe waiting for definitions lock"
+              end
+            end
+            sub_done.receive.should eq MQTT::Protocol::SubAck::ReturnCode::QoS1
+            msg = read_publish(sub)
+            msg.retain?.should be_true
+            msg.payload.should eq "v1".to_slice
+            puback(sub, msg.packet_id)
+            expect_no_packet(sub)
+          end
+        end
+      end
+    end
+
+    it "replays retained messages concurrently across subscribers without holding the definitions lock" do
+      with_server do |server|
+        vhost = server.vhosts["/"]
+        broker = server.mqtt_server.broker("/")
+        with_client_io(server) do |pub|
+          connect(pub, client_id: "pub", clean_session: true)
+          publish(pub, topic: "a/b", qos: 1u8, retain: true, payload: "old".to_slice)
+
+          with_client_io(server) do |sub1|
+            connect(sub1, client_id: "sub1", clean_session: false)
+            subscribe(sub1, topic_filters: mk_topic_filters({"a/b", 1u8}), expect_response: false)
+            packets = {read_packet(sub1), read_packet(sub1)}
+            first = packets.find!(&.is_a?(MQTT::Protocol::Publish)).as(MQTT::Protocol::Publish)
+            puback(sub1, first.packet_id)
+            session1 = vhost.session("mqtt.sub1")
+
+            with_client_io(server) do |sub2|
+              connect(sub2, client_id: "sub2", clean_session: false)
+              sub1_started = Channel(Nil).new
+              sub1_done = Channel(MQTT::Protocol::SubAck::ReturnCode).new
+              pub_done = Channel(Nil).new
+
+              session1.@msg_store_lock.synchronize do
+                spawn do
+                  sub1_started.close
+                  sub1_done.send(broker.grant(session1, subtopic("a/b", 1u8)))
+                end
+                sub1_started.receive?
+                5.times { Fiber.yield }
+
+                # The definitions lock must be free during retained replay.
+                vhost.synchronize_definitions { true }.should be_true
+
+                # Another subscriber can replay retained messages concurrently.
+                sub2_done = Channel(Nil).new
+                spawn do
+                  subscribe(sub2, topic_filters: mk_topic_filters({"a/b", 1u8}), expect_response: false)
+                  sub2_packets = {read_packet(sub2), read_packet(sub2)}
+                  sub2_packets.count(&.is_a?(MQTT::Protocol::SubAck)).should eq 1
+                  msg2 = sub2_packets.find!(&.is_a?(MQTT::Protocol::Publish)).as(MQTT::Protocol::Publish)
+                  msg2.retain?.should be_true
+                  msg2.payload.should eq "old".to_slice
+                  puback(sub2, msg2.packet_id)
+                  sub2_done.close
+                end
+                select
+                when sub2_done.receive?
+                when timeout(2.seconds)
+                  fail "concurrent subscribe blocked on another subscriber's retained replay"
+                end
+
+                # A retained replacement waits for replay so it arrives after the old value.
+                spawn do
+                  publish(pub, topic: "a/b", qos: 1u8, retain: true, payload: "new".to_slice)
+                  pub_done.close
+                end
+                5.times { Fiber.yield }
+              end
+
+              sub1_done.receive.should eq MQTT::Protocol::SubAck::ReturnCode::QoS1
+              pub_done.receive?
+              replayed = read_publish(sub1)
+              replayed.retain?.should be_true
+              replayed.payload.should eq "old".to_slice
+              puback(sub1, replayed.packet_id)
+              live = read_publish(sub1)
+              live.retain?.should be_false
+              live.payload.should eq "new".to_slice
+              puback(sub1, live.packet_id)
+              expect_no_packet(sub1)
+            end
+          end
+        end
+      end
+    end
+
     it "retained messages are received on subscribe" do
       with_server do |server|
         with_client_io(server) do |io|

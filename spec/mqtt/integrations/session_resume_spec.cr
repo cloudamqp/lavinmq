@@ -676,5 +676,37 @@ module MqttSpecs
     ensure
       LavinMQ::Config.instance.max_inflight_messages = UInt16::MAX
     end
+
+    it "parks the deliver loop while a detach waits to release the packet id log" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          subscribe(io, topic_filters: mk_topic_filters({"a/b", 2u8}))
+          publish_from(server, "a/b", ["1"], qos: 2u8)
+          read_publish(io)
+          session = server.vhosts["/"].session("mqtt.sub")
+          client = session.client.should_not be_nil
+          log = session.@packet_id_log.should_not be_nil
+          detach_done = Channel(Nil).new
+
+          log.@lock.synchronize do
+            spawn do
+              session.detach(client)
+              detach_done.close
+            end
+            wait_for { session.client.nil? }
+            session.@has_client.value.should be_false
+          end
+          detach_done.receive?
+        end
+
+        with_client_io(server) do |io|
+          connect(io, client_id: "sub", clean_session: false)
+          pub = read_publish(io)
+          String.new(pub.payload).should eq "1"
+          pub.dup?.should be_true
+        end
+      end
+    end
   end
 end
