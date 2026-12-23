@@ -82,6 +82,7 @@ class LavinMQ::Server
   def stop
     return if @closed.swap(true)
     close_log_exchange
+    @vhosts.stop_links
     @persister.close
     @vhosts.close
     @replicator.try &.clear

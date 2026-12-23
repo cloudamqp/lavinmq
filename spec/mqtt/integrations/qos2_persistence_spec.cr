@@ -190,6 +190,69 @@ module MqttSpecs
       end
     end
 
+    it "confirms a QoS 2 PUBLISH while the shovels stop at shutdown" do
+      with_server do |server|
+        config = JSON.parse(%({"src-uri": "amqp://127.0.0.1:1", "src-queue": "q", "dest-uri": "amqp://127.0.0.1:1", "dest-queue": "q"}))
+        shovel = server.vhosts.create("shovels").shovels.create("shovel", config)
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub", clean_session: false)
+          closed = Channel(Nil).new
+          shovel.@stop_lock.synchronize do
+            spawn do
+              server.close
+              closed.close
+            end
+            wait_for { shovel.state.terminated? }
+            publish(io, topic: "a/b", qos: 2u8, packet_id: 7u16, expect_response: false)
+            read_packet(io).as(MQTT::Protocol::PubRec).packet_id.should eq 7u16
+          end
+          closed.receive?
+        end
+      end
+    end
+
+    it "records a packet id received after the persister stopped" do
+      with_server(clean_dir: false) do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub", clean_session: false)
+          session = client_session(server, "pub")
+          server.persister.close
+          publish(io, topic: "a/b", qos: 2u8, packet_id: 7u16, expect_response: false)
+          pingpong(io)
+          disconnect(io)
+          wait_for { session.client.nil? }
+        end
+      end
+      with_server do |server|
+        log = server.vhosts["/"].session("mqtt.pub").@packet_id_log.should_not be_nil
+        log.awaiting_pubrel.should eq Set{7u16}
+      end
+    end
+
+    {true, false}.each do |connected|
+      it "records an unconfirmed packet id at shutdown, publisher #{connected ? "connected" : "disconnected"}" do
+        with_server(clean_dir: false) do |server|
+          with_client_io(server) do |io|
+            connect(io, client_id: "pub", clean_session: false)
+            session = client_session(server, "pub")
+            with_drain_held do
+              publish(io, topic: "a/b", qos: 2u8, packet_id: 7u16, expect_response: false)
+              pingpong(io)
+              unless connected
+                disconnect(io)
+                wait_for { session.client.nil? }
+              end
+              server.close
+            end
+          end
+        end
+        with_server do |server|
+          log = server.vhosts["/"].session("mqtt.pub").@packet_id_log.should_not be_nil
+          log.awaiting_pubrel.should eq Set{7u16}
+        end
+      end
+    end
+
     it "closes the connection when an acknowledgement fails with a non-IO error" do
       with_server do |server|
         offline_subscriber(server)
