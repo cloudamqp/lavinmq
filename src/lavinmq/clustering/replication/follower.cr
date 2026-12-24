@@ -11,6 +11,8 @@ module LavinMQ
     class Follower
       enum State
         Syncing
+        CatchingUp
+        Joining
         Synced
       end
       Log = LavinMQ::Log.for "clustering.replication.follower"
@@ -42,7 +44,7 @@ module LavinMQ
       @flush_requested = ::Channel(Bool).new(1)
       @write_lock = Mutex.new(:unchecked)
       @running = WaitGroup.new
-      @state = State::Syncing
+      @state = Atomic(State).new(State::Syncing)
       # Per-file byte offset that this follower already received via full_sync
       # when it was marked synced. Incremental appends below this offset are
       # already in the snapshot and must be skipped to avoid duplicating them.
@@ -52,7 +54,10 @@ module LavinMQ
       getter id = -1
       getter protocol_version = 1
       getter remote_address
-      getter state
+
+      def state : State
+        @state.get
+      end
 
       def initialize(@socket : TCPSocket, @data_dir : String, @file_index : FileIndex)
         @socket.sync = true # Use buffering in lz4
@@ -109,11 +114,14 @@ module LavinMQ
         send_requested_files(caps: caps)
       end
 
-      def ack_loop(ack_timeout : Time::Span = ACK_TIMEOUT, fallback_flush_interval : Time::Span = 100.milliseconds)
+      def ack_loop(ack_timeout : Time::Span = ACK_TIMEOUT,
+                   fallback_flush_interval : Time::Span = 100.milliseconds,
+                   sync_timeout : Time::Span = SYNC_WRITE_TIMEOUT)
         @running.add
         @running.spawn(name: "Replication follower flush loop") { flush_loop }
         # The ack deadline as write timeout while streaming; full_sync used SYNC_WRITE_TIMEOUT
-        @socket.write_timeout = ack_timeout
+        current_timeout = effective_ack_timeout(ack_timeout, sync_timeout)
+        set_write_timeout(current_timeout)
         @socket.read_timeout = fallback_flush_interval # Wait for an ack max this time, otherwise flush the buffer to trigger acks
         # When data is outstanding and unacked, the time we first noticed it.
         # Reset to nil on any ack (progress) or when fully caught up, so the
@@ -121,11 +129,23 @@ module LavinMQ
         # last ack (which would be stale after an idle period).
         unacked_since : Time::Instant? = nil
         loop do
+          target_timeout = effective_ack_timeout(ack_timeout, sync_timeout)
+          if target_timeout != current_timeout
+            current_timeout = target_timeout
+            set_write_timeout(current_timeout)
+            unacked_since = nil
+          end
           len = @socket.read_bytes(Int64, IO::ByteFormat::LittleEndian)
           @acked_bytes.add(len)
           unacked_since = nil       # progress; restart the deadline
           @ack_notify.try_send(nil) # wake any publish-confirm waiter
         rescue IO::TimeoutError
+          target_timeout = effective_ack_timeout(ack_timeout, sync_timeout)
+          if target_timeout != current_timeout
+            current_timeout = target_timeout
+            set_write_timeout(current_timeout)
+            unacked_since = nil
+          end
           @write_lock.synchronize do
             write_pending_fsyncs
             @lz4.flush
@@ -139,8 +159,8 @@ module LavinMQ
           if lag_in_bytes > 0
             now = Time.instant
             unacked_since ||= now
-            if now - unacked_since > ack_timeout
-              Log.warn { "No ack for #{ack_timeout}, disconnecting follower id=#{@id.to_s(36)}" }
+            if now - unacked_since > current_timeout
+              Log.warn { "No ack for #{current_timeout}, disconnecting follower id=#{@id.to_s(36)}" }
               break
             end
           else
@@ -153,6 +173,28 @@ module LavinMQ
         @ack_notify.close      # unblock any waiter; this follower is gone
         @flush_requested.close # stop flush_loop
         @running.done
+      end
+
+      # Launch ack_loop tracked by @running before returning, so a concurrent
+      # close waits for it cleanly.
+      def start_ack_loop(ack_timeout : Time::Span = ACK_TIMEOUT,
+                         fallback_flush_interval : Time::Span = 100.milliseconds,
+                         sync_timeout : Time::Span = SYNC_WRITE_TIMEOUT) : Channel(Nil)
+        done = Channel(Nil).new
+        @running.spawn(name: "Replication follower ack loop") do
+          ack_loop(ack_timeout, fallback_flush_interval, sync_timeout)
+        ensure
+          done.close
+        end
+        done
+      end
+
+      private def effective_ack_timeout(ack_timeout : Time::Span, sync_timeout : Time::Span) : Time::Span
+        catching_up? ? sync_timeout : ack_timeout
+      end
+
+      private def set_write_timeout(timeout : Time::Span) : Nil
+        @write_lock.synchronize { @socket.write_timeout = timeout }
       end
 
       # True once ack_loop has ended (follower disconnected or timed out) or
@@ -203,7 +245,10 @@ module LavinMQ
       # disconnected. A follower that stops acking is disconnected by
       # ack_loop, which closes @ack_notify and unblocks us here.
       def wait_for_confirm : Bool
-        target = @sent_bytes.get
+        wait_for_ack(@sent_bytes.get)
+      end
+
+      def wait_for_ack(target : Int64) : Bool
         request_flush
         until @acked_bytes.get >= target
           @ack_notify.receive
@@ -495,15 +540,40 @@ module LavinMQ
       end
 
       def syncing?
-        @state.syncing?
+        @state.get.syncing?
+      end
+
+      def catching_up?
+        @state.get.catching_up?
+      end
+
+      def joining?
+        @state.get.joining?
       end
 
       def synced?
-        @state.synced?
+        @state.get.synced?
+      end
+
+      def streaming?
+        !@state.get.syncing?
+      end
+
+      def confirm_required?
+        state = @state.get
+        state.joining? || state.synced?
+      end
+
+      def mark_catching_up!
+        @state.set(State::CatchingUp)
+      end
+
+      def mark_joining!
+        @state.set(State::Joining)
       end
 
       def mark_synced!
-        @state = State::Synced
+        @state.set(State::Synced)
       end
 
       # Record, at the moment of becoming synced, how many bytes of each file

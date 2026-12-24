@@ -106,8 +106,13 @@ module LavinMQ
       # fsynced along with the file when the leader requests it
       @created_files = Set(String).new
       # Parents of directories this client created, whose new entries aren't
-      # fsynced yet, fsynced with the next fsync request (see #make_dirs)
+      # fsynced yet, fsynced with the next fsync request (see #make_dirs).
+      # Guarded by @created_dirs_lock across the stream and ack fibers.
       @created_dirs = Set(String).new
+      @created_dirs_lock = Mutex.new(:unchecked)
+      # Set when full_sync finishes so stream_changes queues a syncfs before
+      # acking anything (letting the stream fiber drain TCP while syncfs runs).
+      @pending_full_sync = false
 
       def initialize(@config : Config, @id : Int32, @password : String)
         System.maximize_fd_limit
@@ -273,9 +278,11 @@ module LavinMQ
           rest_time = Time.measure { sync_files(socket, lz4) }
           Log.info { "Changes since bulk synchronized in #{rest_time.total_seconds} seconds" }
           # Fsync requests only cover what's streamed after this, so make
-          # everything received so far durable before acking anything
-          sync_to_disk
-          @created_dirs.clear
+          # everything received so far durable before acking anything.
+          # Defer the syncfs into stream_changes's ack loop so the stream
+          # reader can keep draining the TCP socket while syncfs runs.
+          @pending_full_sync = true
+          @created_dirs_lock.synchronize { @created_dirs.clear }
         end
         Log.info { "Fully synchronised in #{full_sync_time.total_seconds} seconds" }
       end
@@ -289,7 +296,8 @@ module LavinMQ
         @files.each_value &.close
         @files.clear
         @created_files.clear
-        @created_dirs.clear
+        @created_dirs_lock.synchronize { @created_dirs.clear }
+        @pending_full_sync = false
       end
 
       # Adopt the running digests as the files' checksums and stop tracking them.
@@ -528,6 +536,10 @@ module LavinMQ
 
       private def stream_changes(socket, lz4)
         acks = @acks = Channel(Int64 | String).new(ACK_BUFFER_CAPACITY)
+        if @pending_full_sync
+          @pending_full_sync = false
+          acks.send ""
+        end
         @ack_loops.spawn(name: "Send ack loop") { send_ack_loop(acks, socket) }
         # Stops the logging fiber when this stream ends, so a reconnect doesn't
         # leave one behind per connection (they all report the same counter).
@@ -599,6 +611,7 @@ module LavinMQ
       private def fsync_request(filename : String) : Nil
         Log.debug { "Fsync requested for #{filename.empty? ? "data dir" : filename}" }
         if filename.empty?
+          @created_dirs_lock.synchronize { @created_dirs.clear }
           @acks.send ""
           return
         end
@@ -607,15 +620,19 @@ module LavinMQ
         @acks.send File.dirname(path) if @created_files.delete(filename)
         # Whatever the request covers may sit in a directory created since the
         # last one, so their entries are made durable before the ack too
-        @created_dirs.each { |dir| @acks.send dir }
-        @created_dirs.clear
+        @created_dirs_lock.synchronize do
+          @created_dirs.each { |dir| @acks.send dir }
+          @created_dirs.clear
+        end
       end
 
       # The parent of each directory this creates is fsynced with the next
       # fsync request, before the ack that makes anything in it durable, not
       # inline on the replication stream
       private def make_dirs(dir : String) : Nil
-        FileSystem.mkdir_p(dir) { |parent| @created_dirs << parent }
+        FileSystem.mkdir_p(dir) do |parent|
+          @created_dirs_lock.synchronize { @created_dirs << parent }
+        end
       end
 
       private def delete(filename)
@@ -747,7 +764,7 @@ module LavinMQ
           if syncfs || fsync_paths.size > @config.syncfs_threshold
             # The syncfs covers them. Cleared before it, as #make_dirs can run
             # while it blocks.
-            @created_dirs.clear
+            @created_dirs_lock.synchronize { @created_dirs.clear }
             sync_to_disk
           else
             fsync_to_disk(fsync_paths)
