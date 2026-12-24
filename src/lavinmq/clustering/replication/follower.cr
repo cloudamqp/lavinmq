@@ -119,9 +119,11 @@ module LavinMQ
                    sync_timeout : Time::Span = SYNC_WRITE_TIMEOUT)
         @running.add
         @running.spawn(name: "Replication follower flush loop") { flush_loop }
-        # The ack deadline as write timeout while streaming; full_sync used SYNC_WRITE_TIMEOUT
+        # The ack deadline as write timeout while streaming; full_sync used
+        # SYNC_WRITE_TIMEOUT. Not relaxed while catching up: Server#each_follower
+        # writes with the server's lock held, stalling every publish.
+        @socket.write_timeout = ack_timeout
         current_timeout = effective_ack_timeout(ack_timeout, sync_timeout)
-        set_write_timeout(current_timeout)
         @socket.read_timeout = fallback_flush_interval # Wait for an ack max this time, otherwise flush the buffer to trigger acks
         # When data is outstanding and unacked, the time we first noticed it.
         # Reset to nil on any ack (progress) or when fully caught up, so the
@@ -129,12 +131,6 @@ module LavinMQ
         # last ack (which would be stale after an idle period).
         unacked_since : Time::Instant? = nil
         loop do
-          target_timeout = effective_ack_timeout(ack_timeout, sync_timeout)
-          if target_timeout != current_timeout
-            current_timeout = target_timeout
-            set_write_timeout(current_timeout)
-            unacked_since = nil
-          end
           len = @socket.read_bytes(Int64, IO::ByteFormat::LittleEndian)
           @acked_bytes.add(len)
           unacked_since = nil       # progress; restart the deadline
@@ -143,7 +139,6 @@ module LavinMQ
           target_timeout = effective_ack_timeout(ack_timeout, sync_timeout)
           if target_timeout != current_timeout
             current_timeout = target_timeout
-            set_write_timeout(current_timeout)
             unacked_since = nil
           end
           @write_lock.synchronize do
@@ -191,10 +186,6 @@ module LavinMQ
 
       private def effective_ack_timeout(ack_timeout : Time::Span, sync_timeout : Time::Span) : Time::Span
         catching_up? ? sync_timeout : ack_timeout
-      end
-
-      private def set_write_timeout(timeout : Time::Span) : Nil
-        @write_lock.synchronize { @socket.write_timeout = timeout }
       end
 
       # True once ack_loop has ended (follower disconnected or timed out) or

@@ -503,7 +503,7 @@ module FollowerSpec
       end
     end
 
-    it "uses sync_timeout while catching up and tightens to ack_timeout after" do
+    it "relaxes only the ack deadline to sync_timeout while catching up" do
       with_datadir do |data_dir|
         follower_socket, client_socket = FakeSocket.pair
         file_index = FakeFileIndex.new(data_dir)
@@ -522,11 +522,10 @@ module FollowerSpec
         # Still alive well past ack_timeout while CatchingUp
         sleep 250.milliseconds
         follower.dead?.should be_false
-        follower_socket.write_timeout.should eq 2.seconds
+        follower_socket.write_timeout.should eq 100.milliseconds
 
-        # Transitioning out of CatchingUp tightens write_timeout and evicts on ack_timeout
+        # Transitioning out of CatchingUp evicts on ack_timeout
         follower.mark_joining!
-        wait_for { follower_socket.write_timeout == 100.milliseconds }
         wait_for(2.seconds) { follower.dead? }
       ensure
         follower_socket.try &.close

@@ -1237,6 +1237,58 @@ module ClientSyncSpec
         end
       end
 
+      it "keeps reading the stream however much arrives during the full-sync syncfs" do
+        with_datadir do |data_dir|
+          client = make_client(data_dir)
+          client.sync_delay = 1.second
+          server_io, client_io = UNIXSocket.pair
+          leader_done = Channel(Nil).new
+          spawn do
+            simulate_leader(server_io, Hash(String, String).new, rounds: 2)
+            leader_done.close
+          end
+          client.full_sync_public(client_io, Compress::LZ4::Reader.new(client_io))
+          await(leader_done, "leader fiber timed out")
+          server_io.close
+          client_io.close
+
+          client_socket, leader_io = FakeSocket.pair
+          lz4_reader = Compress::LZ4::Reader.new(client_socket)
+          spawn(name: "client stream_changes") do
+            client.stream_changes_public(client_socket, lz4_reader)
+          rescue IO::Error
+          end
+
+          acked = Atomic(Int64).new(0)
+          spawn(name: "ack reader") do
+            loop { acked.add leader_io.read_bytes(Int64, IO::ByteFormat::LittleEndian) }
+          rescue IO::Error
+          end
+
+          filename = "vhost/queue/msgs.0000000001"
+          appends = 10_000
+          spawn(name: "leader appends") do
+            lz4_writer = Compress::LZ4::Writer.new(leader_io,
+              Compress::LZ4::CompressOptions.new(auto_flush: false, block_mode_linked: true))
+            appends.times { write_append(lz4_writer, filename, "x") }
+            write_fsync_request(lz4_writer, filename)
+            lz4_writer.flush
+          end
+
+          path = File.join(data_dir, filename)
+          wait_for { File.exists?(path) && File.size(path) == appends }
+          # All of it was read while the syncfs still ran
+          client.syncs_started.should eq 1
+          acked.get.should eq 0
+
+          expected = appends * record_size(filename, 1) + record_size("$#{filename}")
+          wait_for { acked.get == expected }
+          client.fsynced_paths.should contain path
+          client_socket.close
+          leader_io.close
+        end
+      end
+
       it "doesn't sync streamed bytes that no fsync request covers" do
         with_datadir do |data_dir|
           client = make_client(data_dir)
@@ -1546,12 +1598,12 @@ module ClientSyncSpec
           # flight or pending throughout the shutdown.
           spawn(name: "ack feeder") do
             20.times do
-              client.@acks.send("")
-              client.@acks.send(1i64)
+              client.@acks.syncfs
+              client.@acks.ack(1i64)
               sleep 10.milliseconds
             end
           rescue Channel::ClosedError
-            # close drained and closed the channel
+            # close drained and closed the queue
           end
 
           client.close

@@ -772,6 +772,35 @@ describe LavinMQ::Clustering::Replication::Server do
       FileUtils.rm_rf LavinMQ::Config.instance.data_dir
     end
 
+    it "doesn't stall appends for sync_timeout when a catching up follower stops reading" do
+      data_dir = LavinMQ::Config.instance.data_dir
+      Dir.mkdir_p(data_dir)
+      server = LavinMQ::Clustering::Replication::Server.new(
+        LavinMQ::Config.instance, SpyCoordinator.new, 0,
+        ack_timeout: 200.milliseconds, sync_timeout: 10.seconds)
+      tcp_server = TCPServer.new("localhost", 0)
+      spawn(server.listen(tcp_server), name: "isr wedged follower spec")
+
+      io, lz4 = sync_follower_v2(server, tcp_server.local_address.port, 16)
+      read_syncfs_record(lz4)
+
+      # Incompressible, to fill the socket buffers
+      bytes = Random.new(1).random_bytes(1024 * 1024)
+      path = File.join(data_dir, "file")
+      worst = Time::Span.zero
+      64.times do |i|
+        worst = Math.max(worst, Time.measure { server.append_bytes(path, bytes, i.to_i64 * bytes.size) })
+        break if server.all_followers.empty?
+      end
+      server.all_followers.should be_empty
+      worst.should be < 5.seconds
+    ensure
+      io.try &.close
+      server.try &.close
+      tcp_server.try &.close
+      FileUtils.rm_rf LavinMQ::Config.instance.data_dir
+    end
+
     it "holds a follower out of the ISR until it catches up to writes confirmed during syncfs" do
       data_dir = LavinMQ::Config.instance.data_dir
       Dir.mkdir_p(data_dir)
