@@ -1034,7 +1034,7 @@ module MqttSpecs
 
     it "syncs the data dir before the PUBREL when the PUBREC deleted the segment" do
       segment_size = LavinMQ::Config.instance.segment_size
-      LavinMQ::Config.instance.segment_size = 64 # one message per segment
+      LavinMQ::Config.instance.segment_size = 112 # one message per segment
       with_server do |server|
         with_client_io(server) do |io|
           connect(io, client_id: "sub", clean_session: false)
@@ -1067,7 +1067,7 @@ module MqttSpecs
 
     it "syncs the data dir before the PUBREL when a new segment deleted the PUBREC'd one" do
       segment_size = LavinMQ::Config.instance.segment_size
-      LavinMQ::Config.instance.segment_size = 128 # two small messages per segment
+      LavinMQ::Config.instance.segment_size = 180 # two small messages per segment
       with_server do |server|
         with_client_io(server) do |io|
           connect(io, client_id: "sub", clean_session: false)

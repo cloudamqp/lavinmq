@@ -256,6 +256,10 @@ module LavinMQ::AMQP
         FileUtils.rm_rf @msg_dir
       end
 
+      def prepare_close : Nil
+        @stores.each &.prepare_close
+      end
+
       def close : Nil
         return if @closed
         @closed = true

@@ -60,6 +60,20 @@ private class SegmentReplica < NoOpReplicator
   end
 end
 
+private class FencedAfterReplicator < NoOpReplicator
+  property? stale = false
+
+  def wait_for_followers : Nil
+    raise LavinMQ::Clustering::Coordinator::StaleLeadership.new("Spec") if stale?
+  end
+end
+
+private class NoAckReplicator < NoOpReplicator
+  def wait_for_acks(timeout : Time::Span) : Bool
+    false
+  end
+end
+
 describe LavinMQ::Persister do
   it "confirms the highest id queued for a target in a batch" do
     with_amqp_server do |s|
@@ -268,7 +282,7 @@ describe LavinMQ::Persister do
     end
   end
 
-  it "syncs a finished stream segment and its meta file without waiting for a confirm" do
+  it "syncs a finished stream segment without waiting for a confirm" do
     with_datadir do |data_dir|
       persister = LavinMQ::Persister.new(data_dir)
       store = LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil, persister: persister)
@@ -279,11 +293,76 @@ describe LavinMQ::Persister do
         store.@segments.size.should eq 2
         sync = wait_for { persister.last_sync }
         sync.paths.should contain File.join(data_dir, "msgs.0000000001")
-        sync.paths.should contain File.join(data_dir, "meta.0000000001")
         sync.paths.should contain data_dir # holds the entry of msgs.0000000002
       ensure
         store.close
         persister.close
+      end
+    end
+  end
+
+  it "sets how much of a file is synced once it's synced by the followers too, not when the batch is discarded" do
+    with_datadir do |data_dir|
+      replicator = FencedAfterReplicator.new
+      persister = LavinMQ::Persister.new(data_dir, replicator)
+      mfile = MFile.new(File.join(data_dir, "segment"), 4096)
+      mfile.write(Bytes.new(8))
+      persister.mark_dirty(mfile)
+      mfile.write(Bytes.new(8)) # not marked, a record that is still being written
+      persister.sync
+      mfile.synced_size.should eq 8
+
+      replicator.stale = true
+      persister.mark_dirty(mfile)
+      expect_raises(LavinMQ::Clustering::Coordinator::StaleLeadership) { persister.sync }
+      mfile.synced_size.should eq 8
+    ensure
+      mfile.try &.close
+      persister.try &.close
+    end
+  end
+
+  it "doesn't count a file as synced by a drain with sync disabled" do
+    with_datadir do |data_dir|
+      LavinMQ::Config.instance.sync = false
+      persister = LavinMQ::Persister.new(data_dir)
+      mfile = MFile.new(File.join(data_dir, "segment"), 4096)
+      mfile.write(Bytes.new(8))
+      persister.mark_dirty(mfile)
+      persister.sync
+      mfile.synced_size.should eq 0
+    ensure
+      mfile.try &.close
+      persister.try &.close
+    end
+  end
+
+  describe "#sync_before_close" do
+    it "syncs the marked files once the persister is closed" do
+      with_datadir do |data_dir|
+        persister = LavinMQ::Persister.new(data_dir)
+        mfile = MFile.new(File.join(data_dir, "segment"), 4096)
+        mfile.write(Bytes.new(8))
+        persister.close
+        persister.mark_dirty(mfile)
+        persister.sync_before_close
+        mfile.synced_size.should eq 8
+      ensure
+        mfile.try &.close
+      end
+    end
+
+    it "doesn't count them as synced when the followers don't ack" do
+      with_datadir do |data_dir|
+        persister = LavinMQ::Persister.new(data_dir, NoAckReplicator.new)
+        mfile = MFile.new(File.join(data_dir, "segment"), 4096)
+        mfile.write(Bytes.new(8))
+        persister.close
+        persister.mark_dirty(mfile)
+        persister.sync_before_close
+        mfile.synced_size.should eq 0
+      ensure
+        mfile.try &.close
       end
     end
   end
@@ -368,6 +447,14 @@ private def expect_kept_until_synced(s : LavinMQ::Server, segment : String, dst_
   syncs = s.persister.syncs[since..]
   syncs.none?(&.syncfs).should be_true
   syncs.any?(&.paths.any?(&.starts_with?(dst_dir))).should be_true
+end
+
+# A rollover syncs the finished segment, for its checkpoint, and its directory
+private def expect_only_synced(s : LavinMQ::Server, since : Int, queue : String) : Nil
+  syncs = s.persister.syncs[since..]
+  syncs.none?(&.syncfs).should be_true
+  dir = queue_dir(s, queue)
+  syncs.flat_map(&.paths).reject { |path| path == dir || path.starts_with?("#{dir}/msgs.") }.should be_empty
 end
 
 private def message_count(s : LavinMQ::Server, queue : String)
@@ -620,7 +707,7 @@ describe LavinMQ::Persister, "messages the broker moves between queues" do
     end
   end
 
-  it "syncs nothing before the unlink when the dead-letter exchange routes nowhere" do
+  it "syncs only the finished segment before the unlink when the dead-letter exchange routes nowhere" do
     with_amqp_server do |s|
       with_channel(s) do |ch|
         src = declare_src(ch) # no "dst"
@@ -628,12 +715,12 @@ describe LavinMQ::Persister, "messages the broker moves between queues" do
         since = s.persister.syncs.size
         8.times { src.publish "x" * 100_000 }
         wait_for { !File.exists?(File.join(queue_dir(s, "src"), "msgs.0000000001")) }
-        s.persister.syncs[since..].all? { |sync| !sync.syncfs && sync.paths.empty? }.should be_true
+        expect_only_synced(s, since, "src")
       end
     end
   end
 
-  it "syncs nothing before the unlink when messages were dead-lettered only into a transient queue" do
+  it "syncs only the finished segment before the unlink when messages were dead-lettered only into a transient queue" do
     with_amqp_server do |s|
       with_channel(s) do |ch|
         ch.queue("dst", durable: false)
@@ -642,7 +729,7 @@ describe LavinMQ::Persister, "messages the broker moves between queues" do
         since = s.persister.syncs.size
         8.times { src.publish "x" * 100_000 }
         wait_for { !File.exists?(File.join(queue_dir(s, "src"), "msgs.0000000001")) }
-        s.persister.syncs[since..].all? { |sync| !sync.syncfs && sync.paths.empty? }.should be_true
+        expect_only_synced(s, since, "src")
       end
     end
   end
@@ -670,7 +757,7 @@ describe LavinMQ::Persister, "segments the stores have emptied" do
         8.times { src.publish "x" * 100_000 }
         src_segment = File.join(queue_dir(s, "src"), "msgs.0000000001")
         wait_for { !File.exists?(src_segment) }
-        last_sync(s).syncfs.should be_true
+        s.persister.syncs.any?(&.syncfs).should be_true
       end
     end
   end
@@ -691,18 +778,17 @@ describe LavinMQ::Persister, "segments the stores have emptied" do
     end
   end
 
-  it "syncs nothing before the unlink of a segment that consumers emptied" do
+  it "syncs only the finished segment before the unlink of a segment that consumers emptied" do
     with_amqp_server do |s|
       with_channel(s) do |ch|
         q = ch.queue("acked")
         s.persister.sync
+        since = s.persister.syncs.size
         8.times { q.publish "x" * 100_000 }
         segment = File.join(queue_dir(s, "acked"), "msgs.0000000001")
         q.subscribe(no_ack: false, &.ack)
         wait_for { !File.exists?(segment) }
-        sync = last_sync(s)
-        sync.syncfs.should be_false
-        sync.paths.should be_empty
+        expect_only_synced(s, since, "acked")
       end
     end
   end

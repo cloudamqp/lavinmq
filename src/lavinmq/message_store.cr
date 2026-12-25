@@ -1,6 +1,7 @@
 require "./mfile"
 require "./filesystem"
 require "./segment_position"
+require "./segment_checkpoint"
 require "./rate_limiter"
 require "log"
 require "file_utils"
@@ -29,6 +30,14 @@ module LavinMQ
     # whose metadata is in a file of its own. Empty once they're deleted, as
     # nothing is written to them, see #roll_v4_write_segment.
     @v4_segments = Set(UInt32).new
+    # The bytes of a segment that are checkpoints, see #msg_bytes
+    @segment_checkpoint_bytes = Hash(UInt32, UInt32).new(0u32)
+    # Finished segments that get a checkpoint once they're synced
+    @awaiting_checkpoint = Deque(UInt32).new
+    # Finished segments that had to be read, see #checkpoint_scanned_segments
+    @scanned_segments = Array(UInt32).new
+    # The size of the segment being written when it got its last checkpoint
+    @wfile_checkpointed_at = 0i64
     @requeued : RequeuedStore = PublishOrderedRequeuedStore.new
     @closed = false
     # Set when data can't be read, at load or later. Nothing is read from or
@@ -75,6 +84,7 @@ module LavinMQ
       prune_orphaned_acks
       roll_v4_write_segment
       delete_unused_segments
+      checkpoint_scanned_segments
     end
 
     # Whether the messages in the segment end with a CRC
@@ -170,10 +180,7 @@ module LavinMQ
           recount_from_segments
           return
         end
-        if deleted?(seg, pos)
-          BytesMessage.skip(rfile, crc?(seg))
-          next
-        end
+        next if skip_not_ready(rfile, seg, pos)
         msg = BytesMessage.from_bytes(rfile.to_slice + pos, crc?(seg))
         raise NoMessage.new("Message at segment #{seg} pos #{pos} has zero timestamp") if msg.timestamp.zero?
         sp = SegmentPosition.make(seg, pos, msg)
@@ -189,6 +196,18 @@ module LavinMQ
         @log.error(exception: ex) { "first? failed: #{state_snapshot}" }
         raise read_failed(@rfile, ex)
       end
+    end
+
+    # Skips what's at *pos* if it's a checkpoint or an acked message
+    private def skip_not_ready(rfile : MFile, seg : UInt32, pos : UInt32) : Bool
+      if SegmentCheckpoint.at?(rfile, pos)
+        rfile.skip(SegmentCheckpoint::BYTESIZE)
+      elsif deleted?(seg, pos)
+        BytesMessage.skip(rfile, crc?(seg))
+      else
+        return false
+      end
+      true
     end
 
     # Shifts the next message, under `lock`, and yields it outside the lock with
@@ -239,10 +258,7 @@ module LavinMQ
           recount_from_segments
           return
         end
-        if deleted?(seg, pos)
-          BytesMessage.skip(rfile, crc?(seg))
-          next
-        end
+        next if skip_not_ready(rfile, seg, pos)
         msg = BytesMessage.from_bytes(rfile.to_slice + pos, crc?(seg))
         raise NoMessage.new("Message at segment #{seg} pos #{pos} has zero timestamp") if msg.timestamp.zero?
         sp = SegmentPosition.make(seg, pos, msg)
@@ -371,8 +387,9 @@ module LavinMQ
           ready = acked < msg_count ? msg_count - acked : 0u32
           @size -= Math.min(ready, @size)
         end
+        meta_path = v4_meta_file(seg_id, file)
         forget_segment(seg_id)
-        unlink_files(file, @acks.delete(seg_id))
+        unlink_files(file, @acks.delete(seg_id), meta_path)
         true
       end
 
@@ -392,17 +409,17 @@ module LavinMQ
       end
 
       # The msgs are gone, so their counts in the meta files are too
-      delete_meta_files
+      delete_v4_meta_files
 
       @bytesize = 0_u64
       @size = 0_u32
       @empty.set true
     end
 
-    private def delete_meta_files : Nil
-      @segments.each_value do |file|
-        meta = meta_file_name(file)
-        next unless File.exists?(meta)
+    private def delete_v4_meta_files : Nil
+      @segments.each do |seg, file|
+        meta = v4_meta_file(seg, file)
+        next unless meta && File.exists?(meta)
         @replicator.try &.delete_file(meta)
         File.delete?(meta)
       end
@@ -416,7 +433,7 @@ module LavinMQ
       # files have nothing left to recover. The messages moved out of them
       # are only in their destinations now, so those are synced soon.
       @persister.try &.drain_soon
-      @segments.reject! { |_, f| delete_file(f, including_meta: true); true }
+      @segments.reject! { |seg, f| delete_file(f, v4_meta_file(seg, f)); true }
       @acks.reject! { |_, f| delete_file(f); true }
       FileUtils.rm_rf @msg_dir
     end
@@ -427,7 +444,7 @@ module LavinMQ
     # non-durable store has none, and no copy to wait for.
     private def unlink_segment(seg_id : UInt32) : Nil
       if segment = @segments.delete(seg_id)
-        unlink_files(segment, @acks.delete(seg_id))
+        unlink_files(segment, @acks.delete(seg_id), v4_meta_file(seg_id, segment))
       elsif acks = @acks.delete(seg_id)
         delete_file(acks)
       end
@@ -438,27 +455,30 @@ module LavinMQ
       @segment_msg_count.delete(seg)
       @deleted.delete(seg)
       @v4_segments.delete(seg)
+      @segment_checkpoint_bytes.delete(seg)
     end
 
-    private def unlink_files(segment : MFile, acks : MFile?) : Nil
+    private def unlink_files(segment : MFile, acks : MFile?, meta_path : String?) : Nil
       if persister = @persister
-        persister.unlink_after_sync(segment, meta_file_name(segment), acks)
+        persister.unlink_after_sync(segment, meta_path, acks)
       else
         # The segment first, see Persister#perform
-        delete_file(segment, including_meta: true)
+        delete_file(segment, meta_path)
         acks.try { |file| delete_file(file) }
       end
     end
 
-    # Segment files are the source of truth: count their msgs and rewrite the
-    # meta files, as a load does without them
+    # Segment files are the source of truth: count their msgs and replace the
+    # metadata that was wrong, as a load does without it
     private def recount_from_segments : Nil
       @log.warn { "#{@size} msgs counted but none left to read, recounting from the segment files" }
       @segments.each do |seg, mfile|
         read_pos = mfile.pos
+        count = @segment_msg_count[seg]
         count_messages(seg, mfile)
         raise Error.new(mfile) if failed? # a corrupt segment
         mfile.pos = read_pos
+        checkpoint_miscounted(seg) if count != @segment_msg_count[seg]
       end
       readahead_for_writes(@wfile) # count_messages left it advised for random access
       # count_messages adds the msgs that aren't acked to the counters, as at
@@ -468,17 +488,18 @@ module LavinMQ
       @empty.set true
       # Segments whose msgs turned out to all be acked
       delete_unused_segments
+      checkpoint_scanned_segments
     end
 
-    private def delete_file(file : MFile, including_meta = false)
+    private def delete_file(file : MFile, meta_path : String? = nil)
       file.delete(raise_on_missing: false)
       if replicator = @replicator
-        replicator.delete_file(meta_file_name(file)) if including_meta
+        replicator.delete_file(meta_path) if meta_path
         replicator.delete_file(file.path)
       end
     ensure
       # Even if replicating the delete raised, see Persister#delete_file
-      File.delete?(meta_file_name(file)) if including_meta
+      File.delete?(meta_path) if meta_path
       # A delivery may still be reading from the mapping, see Envelope#lease
       file.close
     end
@@ -497,7 +518,34 @@ module LavinMQ
     end
 
     def close : Nil
-      close_store
+      return if @closed
+      begin
+        checkpoint_synced_segments
+      ensure
+        close_store
+      end
+    end
+
+    # Marks the segments that are to get a checkpoint when the store closes, so
+    # that the next sync covers them. What's written after it isn't synced, and
+    # then the segment written to gets none.
+    def prepare_close : Nil
+      persister = @persister || return
+      return if @closed || failed?
+      @awaiting_checkpoint.each do |seg|
+        @segments[seg]?.try { |mfile| persister.mark_dirty(mfile) }
+      end
+      persister.mark_dirty(@wfile) if wfile_needs_checkpoint?
+    end
+
+    private def checkpoint_synced_segments : Nil
+      return if failed? || !@durable
+      @awaiting_checkpoint.each do |seg|
+        mfile = @segments[seg]? || next
+        append_checkpoint(seg, mfile) if synced?(mfile)
+      end
+      @awaiting_checkpoint.clear
+      append_checkpoint(@wfile_id, @wfile) if wfile_needs_checkpoint? && synced?(@wfile)
     end
 
     private def close_store : Nil
@@ -569,8 +617,9 @@ module LavinMQ
     private def write_to_disk(msg) : SegmentPosition
       # Its publishers are refused before this, see Queue#publish_internal
       raise UnreadableError.new(@wfile) if failed?
+      write_pending_checkpoints unless @awaiting_checkpoint.empty?
       wfile = @wfile
-      if wfile.capacity < wfile.size + msg.bytesize
+      if wfile.capacity < wfile.size + msg.bytesize + SegmentCheckpoint::BYTESIZE
         wfile = open_new_segment(msg.bytesize)
       end
       wfile_id = @wfile_id
@@ -628,8 +677,8 @@ module LavinMQ
       mfile
     end
 
-    # The last segment isn't full, so it's mapped with room to write to, and
-    # it has no metadata file, so it's read through to count its messages
+    # The last segment isn't full, so it's mapped with room to write to. Unless
+    # it ends with a checkpoint it's read through to count its messages
     # (see #load_stats_from_segments): fetch it in one readahead instead of
     # a page fault at a time. A segment a crash left at its capacity is
     # sparse past its data, so the readahead is bounded by what's allocated.
@@ -640,7 +689,9 @@ module LavinMQ
       mfile = open_segment(path, Config.instance.segment_size)
       {% if flag?(:linux) %}
         length = Math.min(mfile.size, mfile.allocated_size)
-        mfile.advise(MFile::Advice::WillNeed, length: length) unless length.zero?
+        unless length.zero? || SegmentCheckpoint.last?(mfile)
+          mfile.advise(MFile::Advice::WillNeed, length: length)
+        end
       {% end %}
       mfile
     end
@@ -656,26 +707,110 @@ module LavinMQ
       segment.size >= READAHEAD_MIN_BYTES_PER_SECOND * (RoughTime.instant - since).total_seconds
     end
 
-    # Called on rollover for the segment that was just written to
+    # Called for a segment that was just written to, for the last time
     private def unmap_finished_segment(seg : UInt32, mfile : MFile) : Nil
       mfile.dontneed unless mfile == @rfile
     end
 
     private def open_new_segment(next_msg_size = 0) : MFile
-      unless @wfile_id.zero?
-        write_metadata_file(@wfile_id, @wfile)
-        @wfile.truncate(@wfile.size)
-        @wfile.advise(MFile::Advice::Random) unless @synced_writes
+      finished_id, finished = @wfile_id, @wfile
+      if crc?(finished_id)
+        finished.truncate(Math.min(finished.capacity, finished.size + SegmentCheckpoint::BYTESIZE))
+      else
+        write_metadata_file(finished_id, finished)
+        @persister.try &.mark_dirty(meta_file_name(finished))
+        finished.truncate(finished.size)
       end
-      unmap_finished_segment(@wfile_id, @wfile)
-      next_id = @wfile_id + 1
-      capacity = Math.max(Config.instance.segment_size, next_msg_size + 4)
+      finished.advise(MFile::Advice::Random) unless @synced_writes
+      unmap_finished_segment(finished_id, finished)
+      next_id = finished_id + 1
+      # Room for the message and a checkpoint before and after it
+      capacity = Math.max(Config.instance.segment_size, 4 + next_msg_size + 2 * SegmentCheckpoint::BYTESIZE)
       wfile = create_segment(next_id, capacity)
       readahead_for_writes(wfile)
+      @awaiting_checkpoint << finished_id if @durable && wfile_needs_checkpoint?
+      @wfile_checkpointed_at = 0i64
       @wfile_id = next_id
       @wfile = @segments[next_id] = wfile
       delete_unused_segments
+      @persister.try &.sync_soon(finished) if @segments.has_key?(finished_id)
+      write_pending_checkpoints
       wfile
+    end
+
+    # Whether everything in the segment is durable, here and on the in-sync
+    # followers
+    private def synced?(mfile : MFile) : Bool
+      !Config.instance.sync? || mfile.synced_size >= mfile.size
+    end
+
+    # Not if it has no messages, or none after its last checkpoint
+    private def wfile_needs_checkpoint? : Bool
+      @wfile.size > 4 && @wfile.size != @wfile_checkpointed_at && crc?(@wfile_id)
+    end
+
+    # Finished segments are synced in the background, and then get their
+    # checkpoint with the next write to the store or when it's closed
+    private def write_pending_checkpoints : Nil
+      while seg = @awaiting_checkpoint.first?
+        if mfile = @segments[seg]?
+          return unless synced?(mfile)
+          append_checkpoint(seg, mfile)
+          unmap_finished_segment(seg, mfile)
+        end
+        @awaiting_checkpoint.shift
+      end
+    end
+
+    # What's in the segment must be synced before this, see SegmentCheckpoint
+    private def append_checkpoint(seg : UInt32, mfile : MFile) : Nil
+      pos = mfile.size
+      return if mfile.capacity < pos + SegmentCheckpoint::BYTESIZE
+      mfile.write_bytes checkpoint(seg)
+      @segment_checkpoint_bytes[seg] += SegmentCheckpoint::BYTESIZE.to_u32
+      @wfile_checkpointed_at = mfile.size if seg == @wfile_id
+      @replicator.try &.append(mfile.path, pos, SegmentCheckpoint::BYTESIZE)
+    end
+
+    private def checkpoint(seg : UInt32) : SegmentCheckpoint
+      SegmentCheckpoint.new(@segment_msg_count[seg], msg_bytes(seg))
+    end
+
+    # The bytes of the messages in the segment, acked ones included
+    private def msg_bytes(seg : UInt32) : UInt32
+      (@segments[seg].size - 4 - @segment_checkpoint_bytes[seg]).to_u32
+    end
+
+    # Its last checkpoint counts wrong, so it needs another one
+    private def checkpoint_miscounted(seg : UInt32) : Nil
+      if seg == @wfile_id
+        @wfile_checkpointed_at = 0i64
+      elsif crc?(seg)
+        @awaiting_checkpoint.delete(seg)
+        @scanned_segments << seg
+      end
+    end
+
+    # Finished segments that had to be read are given a checkpoint, so they
+    # don't have to be read again. They're mapped read only and without room
+    # for one, so they're mapped again.
+    private def checkpoint_scanned_segments : Nil
+      return unless @durable
+      while seg = @scanned_segments.shift?
+        scanned = @segments[seg]? || next
+        next if scanned.size == 4
+        size = scanned.size
+        mfile = open_segment(scanned.path, size + SegmentCheckpoint::BYTESIZE)
+        mfile.resize(size)
+        mfile.truncate(size + SegmentCheckpoint::BYTESIZE) # what the scan dropped
+        mfile.pos = scanned.pos
+        @segments[seg] = mfile
+        @rfile = mfile if seg == @rfile_id
+        scanned.close(truncate_to_size: false)
+        @replicator.try &.register_file(mfile)
+        mfile.fsync if Config.instance.sync?
+        append_checkpoint(seg, mfile)
+      end
     end
 
     # Messages are only written in the current format, so a v4 segment that
@@ -793,7 +928,7 @@ module LavinMQ
     end
 
     private def delete_empty_segment(seg : UInt32, file : MFile) : Nil
-      delete_file(file, including_meta: true)
+      delete_file(file, meta_file_name(file)) # its version is lost, it can be a v4 segment
     end
 
     private def load_segments_from_disk : Nil
@@ -857,22 +992,7 @@ module LavinMQ
       end
       log_limiter = RateLimiter.new(2.seconds)
       @segments.each do |seg, mfile|
-        if File.exists?(meta_file_name(mfile))
-          begin
-            if @deleted.has_key?(seg)
-              # Skipping the acked messages reads the segment in order.
-              # Without readahead (see #open_segment) that would fault it in
-              # a page at a time.
-              with_advice(mfile, MFile::Advice::Sequential) { read_metadata_file(seg, mfile) }
-            else
-              read_metadata_file(seg, mfile)
-            end
-          rescue MetadataError
-            count_messages(seg, mfile)
-          end
-        else
-          count_messages(seg, mfile)
-        end
+        load_segment_stats(seg, mfile)
         break if failed? # a corrupt segment
 
         counter &+= 1
@@ -885,15 +1005,42 @@ module LavinMQ
       @log.info { "Loaded #{counter} segments, #{@size} messages" }
     end
 
+    private def load_segment_stats(seg : UInt32, mfile : MFile) : Nil
+      if crc?(seg)
+        if checkpoint = SegmentCheckpoint.last?(mfile)
+          return with_readahead_for_acked(seg, mfile) { read_checkpoint(seg, mfile, checkpoint) }
+        end
+      elsif File.exists?(meta_file_name(mfile))
+        return with_readahead_for_acked(seg, mfile) { read_metadata_file(seg, mfile) }
+      end
+      count_messages_at_load(seg, mfile)
+    rescue MetadataError
+      count_messages_at_load(seg, mfile)
+    end
+
+    private def count_messages_at_load(seg : UInt32, mfile : MFile) : Nil
+      count_messages(seg, mfile)
+      @scanned_segments << seg if crc?(seg) && seg != @wfile_id
+    end
+
+    # Skipping the acked messages reads the segment in order. Without readahead
+    # (see #open_segment) that would fault it in a page at a time.
+    private def with_readahead_for_acked(seg : UInt32, mfile : MFile, &) : Nil
+      if @deleted.has_key?(seg)
+        with_advice(mfile, MFile::Advice::Sequential) { yield }
+      else
+        yield
+      end
+    end
+
     # Reads a segment through to count its messages, with readahead. The
     # last segment was fetched when it was opened (see #open_last_segment),
     # but only as far as it's allocated, which on a compressing filesystem is
-    # less than its data, so it's read ahead here too. It isn't full yet, so
-    # it gets no metadata file.
+    # less than its data, so it's read ahead here too.
     private def count_messages(seg, mfile)
       with_advice(mfile, MFile::Advice::Sequential) { produce_metadata(seg, mfile) }
       return if failed? # a corrupt segment
-      write_metadata_file(seg, mfile) unless seg == @segments.last_key
+      write_metadata_file(seg, mfile) unless crc?(seg) || seg == @segments.last_key
     end
 
     # Advises *mfile* for the block, then back to random access (see
@@ -908,6 +1055,18 @@ module LavinMQ
 
     # Overridden by specs to see how a segment is advised and cached as its
     # load starts (AdviceOnLoadStore in spec/message_store_spec.cr)
+    private def read_checkpoint(seg, mfile, checkpoint : SegmentCheckpoint)
+      read_checkpoint_fields(checkpoint, seg)
+      @segment_checkpoint_bytes[seg] = (mfile.size - 4 - checkpoint.msg_bytes).to_u32
+      add_stats(seg, mfile, checkpoint.count, "Checkpoint of #{mfile.path}")
+      @wfile_checkpointed_at = mfile.size if seg == @wfile_id
+    end
+
+    private def read_checkpoint_fields(checkpoint : SegmentCheckpoint, seg : UInt32)
+      # Used in subclasses of MessageStore to read additional metadata fields
+    end
+
+    # Overridden by specs, like #read_checkpoint
     private def read_metadata_file(seg, mfile)
       metafile = meta_file_name(mfile)
       count = File.open(metafile) do |file|
@@ -916,36 +1075,42 @@ module LavinMQ
         read_extra_metadata_fields(file, seg)
         msg_count
       end
+      add_stats(seg, mfile, count, "Metadata file #{metafile}")
+    rescue ex : File::NotFoundError | MetadataError
+      raise ex
+    rescue ex
+      @log.error(exception: ex) { "Metadata file #{metafile} is incorrect" }
+      raise MetadataError.new("Metadata file #{metafile} is incorrect", cause: ex)
+    end
+
+    # Adds the messages that aren't acked of a segment with *count* messages
+    private def add_stats(seg : UInt32, mfile : MFile, count : UInt32, source : String) : Nil
       @segment_msg_count[seg] = count
-      bytesize = mfile.size - 4
-      if deleted = @deleted[seg]?
-        deleted.each do |pos|
-          mfile.pos = pos
-          bs = BytesMessage.skip(mfile, crc?(seg))
-          # don't allow underflow
-          bytesize = bs < bytesize ? bytesize - bs : 0
-          count -= 1 if count > 0
-        rescue ex
-          @log.error { "Error reading metadata file #{metafile}, pos: #{pos}, seg: #{seg}, count: #{count}, bytesize: #{bytesize}" }
-          raise ex
-        end
+      bytesize = msg_bytes(seg).to_i64
+      @deleted[seg]?.try &.each do |pos|
+        mfile.pos = pos
+        bs = BytesMessage.skip(mfile, crc?(seg))
+        # don't allow underflow
+        bytesize = bs < bytesize ? bytesize - bs : 0i64
+        count -= 1 if count > 0
       end
       # Every msg is at least MIN_BYTESIZE, so the msgs left in the segment have
       # to fit in the bytes the acked msgs don't take up. If they don't, the
-      # meta file counts msgs that the segment doesn't hold.
+      # metadata counts msgs that the segment doesn't hold.
       if count.to_u64 * BytesMessage::MIN_BYTESIZE > bytesize
-        raise MetadataError.new("Metadata file #{metafile} counts #{count} msgs left in #{bytesize} bytes")
+        raise MetadataError.new("#{source} counts #{count} msgs left in #{bytesize} bytes")
       end
       mfile.pos = 4
       mfile.dontneed
       @bytesize += bytesize
       @size += count
-      @log.debug { "Reading count from #{metafile}: #{count}" }
-    rescue ex : File::NotFoundError
+      @log.debug { "Reading count from #{source}: #{count}" }
+    rescue ex : MetadataError
+      @log.error { ex.message }
       raise ex
     rescue ex
-      @log.error(exception: ex) { "Metadata file #{metafile} is incorrect" }
-      raise MetadataError.new("Metadata file #{metafile} is incorrect", cause: ex)
+      @log.error(exception: ex) { "#{source} is incorrect" }
+      raise MetadataError.new("#{source} is incorrect", cause: ex)
     end
 
     private def read_extra_metadata_fields(file : File, seg : UInt32)
@@ -1013,12 +1178,17 @@ module LavinMQ
     # Overridden by specs, like #read_metadata_file
     private def produce_metadata(seg, mfile)
       count = 0u32
+      checkpoint_bytes = 0u32
       crc = crc?(seg)
       mfile.pos = 4
       loop do
         pos = mfile.pos
         ts = IO::ByteFormat::SystemEndian.decode(Int64, mfile.to_slice(pos, 8))
         break end_of_messages(seg, mfile, pos) if ts.zero?
+        if ts == SegmentCheckpoint::MARKER
+          checkpoint_bytes += mfile.skip(SegmentCheckpoint::BYTESIZE)
+          next
+        end
         bytesize = BytesMessage.skip(mfile, crc)
         if crc && !MessageCRC.valid?(mfile.to_slice(pos, bytesize))
           drop_corrupt_messages(seg, mfile, pos)
@@ -1045,6 +1215,7 @@ module LavinMQ
       mfile.dontneed
       Fiber.yield
       @segment_msg_count[seg] = count
+      @segment_checkpoint_bytes[seg] = checkpoint_bytes
       @log.debug { "Manually counted #{count} msgs from #{mfile.path}" }
     end
 
@@ -1100,8 +1271,9 @@ module LavinMQ
         if (acks = @acks[seg]?) && @segment_msg_count[seg] <= (acks.size // sizeof(UInt32))
           @log.debug { "Deleting unused segment #{seg}: #{state_snapshot}" }
           select_next_read_segment if seg == @rfile_id
+          meta_path = v4_meta_file(seg, mfile)
           forget_segment(seg)
-          unlink_files(mfile, @acks.delete(seg))
+          unlink_files(mfile, @acks.delete(seg), meta_path)
           true
         else
           false
@@ -1115,6 +1287,11 @@ module LavinMQ
       else
         false
       end
+    end
+
+    # The metadata of a v5 segment is in the segment, see SegmentCheckpoint
+    private def v4_meta_file(seg : UInt32, mfile : MFile) : String?
+      meta_file_name(mfile) unless crc?(seg)
     end
 
     private def meta_file_name(mfile : MFile) : String

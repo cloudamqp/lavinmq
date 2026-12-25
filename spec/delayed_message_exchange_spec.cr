@@ -175,7 +175,7 @@ describe "Delayed Message Exchange" do
       with_datadir do |dir|
         message = ->(body : String, delay : Int32) do
           headers = AMQ::Protocol::Table.new({"x-delay" => delay})
-          LavinMQ::Message.new(RoughTime.unix_ms, "ex", "rk", AMQ::Protocol::Properties.new(headers: headers),
+          LavinMQ::Message.new(1000i64, "ex", "rk", AMQ::Protocol::Properties.new(headers: headers),
             body.bytesize.to_u64, IO::Memory.new(body))
         end
         write_v4_segments(dir, [[message.call("third", 3), message.call("first", 1)], [message.call("fourth", 4)]])

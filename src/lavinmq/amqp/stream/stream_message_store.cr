@@ -16,6 +16,7 @@ module LavinMQ::AMQP
     @segment_last_ts = Hash(UInt32, Int64).new(0i64) # used for max-age
     @segment_first_offset = Hash(UInt32, Int64).new  # segment_id => offset of first msg
     @segment_first_ts = Hash(UInt32, Int64).new      # segment_id => ts of first msg
+    @stored_first_offset = Hash(UInt32, Int64).new   # segment_id => offset in the checkpoint it starts with
     @dropped_segment_end = Hash(UInt32, Int64).new   # empty segment dropped at load => offset after its last msg
     @consumer_offsets : ConsumerOffsets
     @segment_readers = Hash(UInt32, UInt32).new # segment_id => consumers positioned in it
@@ -34,6 +35,8 @@ module LavinMQ::AMQP
       unless failed?
         roll_v4_write_segment
         store_offset_after_dropped_segment
+        store_first_offset if @last_offset > 0
+        checkpoint_scanned_segments
       end
       drop_overflow
     end
@@ -54,7 +57,6 @@ module LavinMQ::AMQP
     end
 
     private def get_last_offset : Int64
-      return 0i64 if @size.zero?
       offset = @segment_first_offset.last_value
       # to_i64 first: when the trailing segment was opened but has no messages
       # yet (4-byte schema header only) @segment_msg_count is 0_u32 and the
@@ -148,6 +150,10 @@ module LavinMQ::AMQP
         count = cursor_count
       end
       while mfile.pos < pos
+        if SegmentCheckpoint.at?(mfile, mfile.pos)
+          mfile.skip(SegmentCheckpoint::BYTESIZE)
+          next
+        end
         BytesMessage.skip(mfile, crc?(seg))
         count += 1
         index << mfile.pos.to_u32 if count == index.size * OFFSET_INDEX_INTERVAL
@@ -187,6 +193,10 @@ module LavinMQ::AMQP
           else
             return last_offset_seg_pos
           end
+        end
+        if SegmentCheckpoint.at?(rfile, pos)
+          pos += SegmentCheckpoint::BYTESIZE
+          next
         end
         msg = BytesMessage.from_bytes(rfile.to_slice + pos, crc?(segment))
 
@@ -251,10 +261,16 @@ module LavinMQ::AMQP
       return if cursor.offset > @last_offset
       pin(cursor)
       rfile = @segments[cursor.segment]? || next_segment(cursor) || return
-      # EOF, a loop as a segment can be empty, e.g. one recreated at load
-      while cursor.pos == rfile.size
-        return if rfile == @wfile
-        rfile = next_segment(cursor) || return
+      # A loop as a segment can be empty, e.g. one recreated at load
+      loop do
+        if cursor.pos == rfile.size # EOF
+          return if rfile == @wfile
+          rfile = next_segment(cursor) || return
+        elsif SegmentCheckpoint.at?(rfile, cursor.pos)
+          cursor.skip_checkpoint
+        else
+          break
+        end
       end
       begin
         msg = BytesMessage.from_bytes(rfile.to_slice + cursor.pos, crc?(cursor.segment))
@@ -317,14 +333,25 @@ module LavinMQ::AMQP
     end
 
     private def open_new_segment(next_msg_size = 0) : MFile
-      finished = @wfile
       super.tap do
-        @persister.try &.sync_soon(finished, meta_file_name(finished))
         @expiry_changed.try_send?(nil)
         drop_overflow
         @segment_first_offset[@segments.last_key] = @last_offset + 1
         @segment_first_ts[@segments.last_key] = RoughTime.unix_ms
+        store_first_offset
       end
+    end
+
+    # A segment starts with a checkpoint for the offset of its first message.
+    # Else it's only known from the segments before it, which retention can drop
+    # before this one gets a checkpoint at its end.
+    private def store_first_offset : Nil
+      append_checkpoint(@wfile_id, @wfile) if @wfile.size == 4
+    end
+
+    private def checkpoint(seg : UInt32) : SegmentCheckpoint
+      SegmentCheckpoint.new(@segment_msg_count[seg], msg_bytes(seg),
+        @segment_first_offset[seg], @segment_first_ts[seg], @segment_last_ts[seg])
     end
 
     private def write_metadata(io, seg)
@@ -370,7 +397,7 @@ module LavinMQ::AMQP
       end
       if max_bytes = @max_length_bytes
         dropped |= drop_segments_while do |seg_id|
-          @bytesize.to_i64 - (@segments[seg_id].size - 4) >= max_bytes
+          @bytesize.to_i64 - msg_bytes(seg_id) >= max_bytes
         end
       end
       dropped
@@ -397,9 +424,10 @@ module LavinMQ::AMQP
         @segment_first_ts.delete(seg_id)
         @offset_index.delete(seg_id)
         @offset_cursor = {0u32, 0u32, 0i64} if @offset_cursor[0] == seg_id
-        @bytesize -= mfile.size - 4
+        @bytesize -= msg_bytes(seg_id)
+        meta_path = v4_meta_file(seg_id, mfile)
         forget_segment(seg_id)
-        delete_file(mfile, including_meta: true)
+        delete_file(mfile, meta_path)
         true
       end
       @segments.size != size_before
@@ -430,15 +458,22 @@ module LavinMQ::AMQP
 
     private def produce_metadata(seg, mfile)
       super
+      pos = 4u32
+      if SegmentCheckpoint.at?(mfile, pos)
+        checkpoint = SegmentCheckpoint.from_bytes?(mfile.to_slice + pos)
+        checkpoint.try { |cp| @stored_first_offset[seg] = cp.first_offset }
+      end
       if empty? || @segment_msg_count[seg].zero?
-        # Whole queue empty, or this trailing segment was opened (4-byte
-        # Schema::VERSION header written by open_new_segment) but no message
+        # Whole queue empty, or this trailing segment was opened but no message
         # was written before shutdown — don't parse a msg out of an empty file.
         @segment_first_offset[seg] = first_offset_from_previous(seg)
         @segment_first_ts[seg] = RoughTime.unix_ms
         @segment_last_ts[seg] = RoughTime.unix_ms
       else
-        msg = BytesMessage.from_bytes(mfile.to_slice + 4u32, crc?(seg))
+        while SegmentCheckpoint.at?(mfile, pos)
+          pos += SegmentCheckpoint::BYTESIZE
+        end
+        msg = BytesMessage.from_bytes(mfile.to_slice + pos, crc?(seg))
         @segment_first_offset[seg] = first_offset_from_previous(seg)
         @segment_first_ts[seg] = msg.timestamp
         # NOTE: scan_last_ts re-scans the segment even though super already did.
@@ -447,7 +482,7 @@ module LavinMQ::AMQP
       end
     end
 
-    # The meta file of an empty segment still tells where the next segment's offsets start
+    # The meta file of an empty v4 segment still tells where the next segment's offsets start
     private def delete_empty_segment(seg : UInt32, file : MFile) : Nil
       File.open(meta_file_name(file)) do |meta|
         count = meta.read_bytes(UInt32)
@@ -465,18 +500,31 @@ module LavinMQ::AMQP
       end
       loaded = @segment_first_offset.each_key.select(&.<(seg)).max?
       loaded_end = loaded ? @segment_first_offset[loaded] + (@segment_msg_count[loaded]? || 0u32) : 1i64
+      if (offset = @stored_first_offset[seg]?) && offset >= loaded_end
+        return offset
+      end
       # A meta file isn't synced when it's written, so a power loss can zero-fill it too
       if (offset = @dropped_segment_end[seg - 1]?) && offset >= loaded_end
         return offset
       end
-      @log.warn { "No segment or meta file before segment #{seg}, the offsets from it on have moved" } if loaded
+      @log.warn { "No segment, checkpoint or meta file before segment #{seg}, the offsets from it on have moved" } if loaded
       loaded_end
     end
 
-    # The offset after a dropped segment is stored when its segment gets a meta file, at a rollover
+    # The offset after a dropped segment is stored in the segment that a rollover opens
     private def store_offset_after_dropped_segment : Nil
       return if @closed || @size.zero? || @segments.size == 1 || @segments.has_key?(@segments.last_key - 1)
       open_new_segment
+    end
+
+    private def read_checkpoint_fields(checkpoint : SegmentCheckpoint, seg : UInt32)
+      if checkpoint.count.zero?
+        @segment_first_ts[seg] = @segment_last_ts[seg] = RoughTime.unix_ms
+      else
+        @segment_first_ts[seg] = checkpoint.first_ts
+        @segment_last_ts[seg] = checkpoint.last_ts
+      end
+      @segment_first_offset[seg] = first_offset_from_stored(seg, checkpoint.first_offset)
     end
 
     private def read_extra_metadata_fields(file : File, seg : UInt32)
@@ -494,16 +542,18 @@ module LavinMQ::AMQP
         write_metadata_file(seg, mfile)
       end
 
-      # Validate and fix (possibly) incorrect offsets from existing metadata
-      @segment_first_offset[seg] = if seg == 1u32
-                                     1i64 # First segment always starts at offset 1
-                                   elsif prev_first = @segment_first_offset[seg - 1]?
-                                     # Calculate based on previous segment
-                                     prev_count = @segment_msg_count[seg - 1]? || 0i64
-                                     prev_first + prev_count
-                                   else
-                                     stored_offset # No previous segment info, use stored value
-                                   end
+      @segment_first_offset[seg] = first_offset_from_stored(seg, stored_offset)
+    end
+
+    # Validate and fix (possibly) incorrect offsets from existing metadata
+    private def first_offset_from_stored(seg : UInt32, stored_offset : Int64) : Int64
+      if seg == 1u32
+        1i64 # First segment always starts at offset 1
+      elsif prev_first = @segment_first_offset[seg - 1]?
+        prev_first + @segment_msg_count[seg - 1]
+      else
+        stored_offset # No previous segment info, use stored value
+      end
     end
 
     # Streams never ack individual messages, so any ack files are leftovers
@@ -530,6 +580,10 @@ module LavinMQ::AMQP
       last_ts = 0i64
       mfile.pos = 4
       while mfile.pos < mfile.size
+        if SegmentCheckpoint.at?(mfile, mfile.pos)
+          mfile.skip(SegmentCheckpoint::BYTESIZE)
+          next
+        end
         last_ts = IO::ByteFormat::SystemEndian.decode(Int64, mfile.to_slice(mfile.pos, 8))
         BytesMessage.skip(mfile, crc?(seg))
       end

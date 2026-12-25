@@ -84,7 +84,7 @@ module LavinMQ
       end
     end
 
-    record Unlink, file : MFile, meta_path : String, acks : MFile?
+    record Unlink, file : MFile, meta_path : String?, acks : MFile?
     # What a synced batch leaves for the unlink loop
     private record Synced, unlinks : Array(Unlink), waiters : Array(::Channel(Nil))
 
@@ -114,6 +114,10 @@ module LavinMQ
     @synced_added = ::Channel(Bool).new(1)
     @data_dir_fd : Int32 = -1
     @publish_confirm_requested = ::Channel(Bool).new(1)
+    SHUTDOWN_SYNC_TIMEOUT = 5.seconds
+    # Closed when the publish confirm loop has exited
+    @loop_done = ::Channel(Nil).new
+    @shutdown_sync_lock = Mutex.new
     # Acks, dirty files and sync waiters share one lock, so a drain swaps out
     # every file marked before the acks it confirms
     @pending = Sync::Exclusive(Batch).new(Batch.new, :unchecked)
@@ -160,18 +164,18 @@ module LavinMQ
       @pending.lock &.depends_on_unmarked=(true)
     end
 
-    # Makes *mfile* and *path* durable in a drain of their own, without
-    # waiting for a confirm to request one. A stream calls it when a segment
-    # is finished: confirms only sync the segments they wrote to, so an
-    # unconfirmed segment could otherwise stay unsynced while later ones
-    # become durable, and a power loss would leave a hole in the offsets.
-    # The directory is synced too, so the entry of the segment opened after
-    # it is durable with the meta file.
-    def sync_soon(mfile : MFile, path : String) : Nil
+    # Makes *mfile* durable in a drain of its own, without waiting for a
+    # confirm to request one. A store calls it when a segment is finished: it
+    # only gets its checkpoint once it's synced, see
+    # MessageStore#write_pending_checkpoints. Confirms only sync the segments
+    # they wrote to, so an unconfirmed segment of a stream could otherwise also
+    # stay unsynced while later ones become durable, and a power loss would
+    # leave a hole in the offsets. The directory is synced too, for the entry
+    # of the segment opened after it.
+    def sync_soon(mfile : MFile) : Nil
       return unless Config.instance.sync?
       mark_dirty(mfile)
-      mark_dirty(path)
-      mark_dirty(File.dirname(path))
+      mark_dirty(File.dirname(mfile.path))
       @publish_confirm_requested.try_send true
     rescue ::Channel::ClosedError
     end
@@ -180,6 +184,43 @@ module LavinMQ
     def drain_soon : Nil
       @publish_confirm_requested.try_send true
     rescue ::Channel::ClosedError
+    end
+
+    # At shutdown, once closed: makes the files marked dirty durable, here and
+    # on the in-sync followers, so that the stores can end their segments with
+    # a checkpoint. Nothing is confirmed by it, so if it can't be done the
+    # stores just get none.
+    def sync_before_close : Nil
+      return unless closed? && Config.instance.sync?
+      select
+      when @loop_done.receive? # its final drain can have taken some of the files
+      when timeout(SHUTDOWN_SYNC_TIMEOUT)
+        Log.warn { "Still syncing, not writing any segment checkpoints" }
+        return
+      end
+      # The vhosts close concurrently, and one's sync can cover another's files
+      @shutdown_sync_lock.synchronize { sync_marked_files }
+    end
+
+    private def sync_marked_files : Nil
+      files = @pending.lock { |batch| batch.files.dup.tap { batch.files.clear } }
+      return if files.empty?
+      files.each &.clear_needs_msync!
+      sizes = files.map &.marked_size
+      if replicator = @replicator
+        return if replicator.fenced?
+        replicator.request_syncfs
+        replicator.followers.each &.request_flush
+      end
+      syncfs_closed
+      # Without updating the ISR, as that can block on the coordinator
+      if replicator && (!replicator.wait_for_acks(SHUTDOWN_SYNC_TIMEOUT) || replicator.fenced?)
+        Log.warn { "Not synced by the followers, not writing segment checkpoints" }
+        return
+      end
+      files.each_with_index { |file, i| file.synced_size = sizes[i] }
+    rescue ex : IO::Error
+      Log.error(exception: ex) { "Failed to sync, not writing segment checkpoints" }
     end
 
     # Block until everything written so far is durable, on the leader and on
@@ -215,12 +256,12 @@ module LavinMQ
     # dirty so far is durable, here and on the in-sync followers, without
     # blocking the caller. The caller must have dropped its references to
     # the files, a delivery can still hold a lease on the mapping.
-    def unlink_after_sync(segment : MFile, meta_path : String, acks : MFile?) : Nil
+    def unlink_after_sync(segment : MFile, meta_path : String?, acks : MFile?) : Nil
       enqueue_unlink(Unlink.new(segment, meta_path, acks), moved_messages: true)
     end
 
     # The segment is already gone. Sync its directory before removing the acks.
-    def unlink_acks_after_sync(acks : MFile, meta_path : String) : Nil
+    def unlink_acks_after_sync(acks : MFile, meta_path : String?) : Nil
       enqueue_unlink(Unlink.new(acks, meta_path, nil), moved_messages: false)
     end
 
@@ -276,6 +317,10 @@ module LavinMQ
 
     def close : Nil
       @publish_confirm_requested.close
+    end
+
+    def closed? : Bool
+      @publish_confirm_requested.closed?
     end
 
     private def unlinking(dir : String) : Nil
@@ -344,6 +389,7 @@ module LavinMQ
       drain
       @synced_added.close
       LibC.close(@data_dir_fd) if @data_dir_fd >= 0
+      @loop_done.close
     end
 
     private def drain : Nil
@@ -361,6 +407,7 @@ module LavinMQ
       # Clear the flags before syncing: a write after this re-registers the
       # file for the next drain, instead of being missed by this one
       batch.files.each &.clear_needs_msync!
+      sizes = batch.files.map &.marked_size
       if replicator.try &.fenced?
         discard(batch) # never confirmed, the waiters raise
         return
@@ -384,8 +431,9 @@ module LavinMQ
         end
         replicator.followers.each &.request_flush
       end
+      sync = Config.instance.sync?
       begin
-        if Config.instance.sync?
+        if sync
           if paths
             syncfs = fsync_paths(batch.files, batch.paths, dirs)
           else
@@ -423,6 +471,8 @@ module LavinMQ
         discard(batch)
         return
       end
+
+      batch.files.each_with_index { |file, i| file.synced_size = sizes[i] } if sync
 
       if batch.after_sync?
         @synced.lock &.push(Synced.new(batch.unlinks, batch.unlink_waiters))

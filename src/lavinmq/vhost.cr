@@ -634,6 +634,7 @@ module LavinMQ
       connections.each &.force_close
       Fiber.yield # yield so that Client read_loops can shutdown
       record_pending_receipts
+      sync_stores_before_close
       each_queue &.close
       each_session &.close
       @mqtt_broker.try &.close
@@ -642,6 +643,16 @@ module LavinMQ
       definitions.close
       definitions.clear
       FileUtils.rm_rf File.join(@data_dir, "transient")
+    end
+
+    # At shutdown, so that the stores can end their segments with a checkpoint
+    # and don't have to read them at the next start. The persister is still
+    # open when only this vhost is closed, to be deleted.
+    private def sync_stores_before_close : Nil
+      return unless @persister.closed?
+      each_queue &.prepare_close
+      each_session &.prepare_close
+      @persister.sync_before_close
     end
 
     # At shutdown the persister stops before the connections, so no drain

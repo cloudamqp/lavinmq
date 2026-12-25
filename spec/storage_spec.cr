@@ -33,7 +33,7 @@ describe LavinMQ::AMQP::DurableQueue do
             q.publish_confirm "test message"
 
             sleep 10.milliseconds
-            bytes = "111111111aaaaauaoeuaoeu".to_slice
+            bytes = "1111111111111aaaaauaoeuaoeu".to_slice
             queue.@msg_store.@segments.each_value do |mfile|
               File.open(mfile.path, "w+") do |f|
                 f.seek(mfile.size - bytes.size)
@@ -65,7 +65,7 @@ describe LavinMQ::AMQP::DurableQueue do
           end
         end
         s.stop
-        File.open(enq_path, "r+") { |f| f.truncate(f.size - 3) }
+        File.open(enq_path, "r+") { |f| f.truncate(f.size - LavinMQ::SegmentCheckpoint::BYTESIZE - 3) }
         restart_server(s)
         with_channel(s, vhost: vhost.name) do |ch|
           q = ch.queue_declare("corrupt_q2", passive: true)

@@ -394,39 +394,47 @@ describe LavinMQ::Clustering::Replication::Client, tags: "slow" do
   # Opens a message store, publishes some messages, then saves replicator.@files
   # Then opens a new message store in the same directory and verifies that the same
   # files are registered in the new replicator (verifies that meta files are registered and replicated).
-  it "registers meta files on startup" do
-    coordinator = NullCoordinator.new
-    msg_dir = File.join(LavinMQ::Config.instance.data_dir, "meta_test_queue")
-    FileUtils.mkdir_p(msg_dir)
-    node_id = 0
-
-    begin
-      replicator = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, coordinator, node_id)
-      msg_store = LavinMQ::MessageStore.new(msg_dir, replicator)
-      segment_size = LavinMQ::Config.instance.segment_size
-      msg_size = 1000_u64
-      num_messages = (segment_size // msg_size) + 100 # ensure we create multiple segments
-      props = LavinMQ::AMQP::Properties.new
-      msg = LavinMQ::Message.new(Time.utc.to_unix_ms, "exchange", "rk", props, msg_size, IO::Memory.new("x" * msg_size.to_i))
-      num_messages.times { msg_store.push(msg) }
-      msg_store.@segments.size.should be > 1
-
-      msg_store.close
-      files_before = replicator.@file_index.shared { |files, _| files.keys }.sort!
-      replicator.close
-
-      # Re-open the message store and verify the same files are registered
-      replicator = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, coordinator, node_id + 1)
-      msg_store = LavinMQ::MessageStore.new(msg_dir, replicator)
-      msg_store.close
-      files_after = replicator.@file_index.shared { |files, _| files.keys }.sort!
-
-      files_before.size.should be > 2
-      files_before.find(&.ends_with?("meta.0000000001")).should_not be_nil
-      files_before.should eq files_after
-      replicator.close
+  it "registers the meta files of v4 segments on startup" do
+    with_datadir do |data_dir|
+      config = LavinMQ::Config.instance.dup.tap &.data_dir = data_dir
+      msg_dir = File.join(data_dir, "meta_test_queue")
+      msgs = Array.new(2) { LavinMQ::Message.new(1i64, "e", "k", LavinMQ::AMQP::Properties.new, 1u64, IO::Memory.new("x")) }
+      write_v4_segments(msg_dir, [msgs, msgs])
+      replicator = LavinMQ::Clustering::Replication::Server.new(config, NullCoordinator.new, 0)
+      store = LavinMQ::MessageStore.new(msg_dir, replicator)
+      files = replicator.@file_index.shared { |f, _| f.keys }
+      files.should contain "meta_test_queue/meta.0000000001"
     ensure
-      FileUtils.rm_rf(msg_dir)
+      store.try &.close
+      replicator.try &.close
+    end
+  end
+
+  it "gives followers the checkpoints of a clean stop" do
+    with_clustering do |cluster|
+      with_amqp_server(replicator: cluster.replicator, config: cluster.config) do |s|
+        with_channel(s) do |ch|
+          queues = [
+            ch.queue("classic", durable: true),
+            ch.queue("priority", durable: true, args: AMQP::Client::Arguments.new({"x-max-priority": 2})),
+            ch.queue("stream", durable: true, args: AMQP::Client::Arguments.new({"x-queue-type": "stream"})),
+          ]
+          body = "x" * 10_000
+          count = LavinMQ::Config.instance.segment_size // body.bytesize + 10
+          ch.confirm_select
+          queues.each { |q| count.times { q.publish body, props: AMQP::Client::Properties.new(delivery_mode: 2_u8) } }
+          ch.wait_for_confirms.should be_true
+        end
+      end
+      cluster.stop
+
+      leader_files = Dir.glob(File.join(cluster.config.data_dir, "**", "msgs.*")).reject { |path| File.size(path) == 4 }
+      leader_files.size.should be >= 6
+      leader_files.each do |path|
+        last_checkpoint(path).should_not be_nil, "no checkpoint in #{path}"
+        follower_path = path.sub(cluster.config.data_dir, cluster.follower_config.data_dir)
+        File.read(follower_path).to_slice.should eq(File.read(path).to_slice), "#{path} differs"
+      end
     end
   end
 
@@ -849,7 +857,8 @@ describe LavinMQ::Clustering::Replication::Client, tags: "slow" do
           dq.@msg_store.@segments.size.should be > 1
           repl_qdir = File.join(cluster.follower_config.data_dir, dq.@data_dir[(s.data_dir.size + 1)..])
           wait_for { cluster.replicator.followers.first?.try &.lag_in_bytes == 0 }
-          files_before = Dir.children(repl_qdir).size
+          segment = File.join(repl_qdir, "msgs.0000000001")
+          File.exists?(segment).should be_true
 
           # consume and ack everything; fully-acked non-write segments get deleted
           q.subscribe(no_ack: false, &.ack)
@@ -858,7 +867,7 @@ describe LavinMQ::Clustering::Replication::Client, tags: "slow" do
 
           # a segment file was deleted, but the queue dir exists
           Dir.exists?(repl_qdir).should be_true
-          wait_for { Dir.children(repl_qdir).size < files_before } # unlinked after the persister's sync
+          wait_for { !File.exists?(segment) } # unlinked after the persister's sync
         end
       end
     end

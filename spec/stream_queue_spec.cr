@@ -57,6 +57,23 @@ module StreamSpecHelpers
   end
 end
 
+# A power loss can leave a file zero-filled
+private def zero_fill(path : String) : Nil
+  File.write(path, Bytes.new(File.size(path)))
+end
+
+# Loads a stream of 3 segments with a message each, that lost the second one, twice
+private def expect_offsets_after_dropped_segment(data_dir : String, offset : Int64) : Nil
+  2.times do
+    store = LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil)
+    store.@segment_first_offset[1u32].should eq 1
+    store.@segment_first_offset[3u32].should eq offset
+    store.last_offset.should eq offset
+    store.@segment_first_offset[4u32].should eq offset + 1
+    store.close
+  end
+end
+
 describe LavinMQ::AMQP::Stream do
   stream_queue_args = LavinMQ::AMQP::Table.new({"x-queue-type": "stream"})
 
@@ -1807,29 +1824,105 @@ describe LavinMQ::AMQP::Stream do
       end
     end
 
-    # state of the meta file of zero-filled segment 2 => first offset of segment 3 after the load
+    # state of the meta file of zero-filled v4 segment 2 => first offset of segment 3 after the load
     {kept: 3i64, deleted: 2i64, zero_filled: 2i64}.each do |meta, offset|
-      it "numbers the offsets after a zero-filled segment whose meta file is #{meta}, also after a second restart" do
+      it "numbers the offsets after a zero-filled v4 segment whose meta file is #{meta}, also after a second restart" do
         with_datadir do |data_dir|
-          store = LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil)
-          StreamSpecHelpers.push(store, 3, LavinMQ::Config.instance.segment_size // 2)
-          store.@segments.size.should eq 3
-          store.close
-          segment = File.join(data_dir, "msgs.0000000002")
-          File.write(segment, Bytes.new(File.size(segment))) # a power loss can leave a segment zero-filled
+          write_v4_segments(data_dir, Array.new(3) { |i| [LavinMQ::Message.new("ex", "rk", "m#{i}")] }, stream: true)
+          zero_fill(File.join(data_dir, "msgs.0000000002"))
           meta_file = File.join(data_dir, "meta.0000000002")
           File.delete(meta_file) if meta == :deleted
-          File.write(meta_file, Bytes.new(File.size(meta_file))) if meta == :zero_filled
-
-          2.times do
-            store = LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil)
-            store.@segment_first_offset[1u32].should eq 1
-            store.@segment_first_offset[3u32].should eq offset
-            store.last_offset.should eq offset
-            store.@segment_first_offset[4u32].should eq offset + 1
-            store.close
-          end
+          zero_fill(meta_file) if meta == :zero_filled
+          expect_offsets_after_dropped_segment(data_dir, offset)
         end
+      end
+    end
+
+    it "numbers the offsets after a zero-filled segment from the checkpoint that the next one starts with" do
+      with_datadir do |data_dir|
+        store = LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil)
+        StreamSpecHelpers.push(store, 3, LavinMQ::Config.instance.segment_size // 2)
+        store.@segments.size.should eq 3
+        store.close
+        zero_fill(File.join(data_dir, "msgs.0000000002"))
+        expect_offsets_after_dropped_segment(data_dir, 3i64)
+      end
+    end
+
+    it "keeps the offsets when retention has dropped every segment before the write segment" do
+      with_datadir do |data_dir|
+        store = LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil)
+        StreamSpecHelpers.push(store, 3, LavinMQ::Config.instance.segment_size // 2)
+        store.max_length = 1
+        store.drop_overflow
+        store.@segments.keys.should eq [3u32]
+        crashed = File.join(data_dir, "crashed")
+        Dir.mkdir(crashed)
+        File.copy(store.@wfile.path, File.join(crashed, "msgs.0000000003"))
+        store.close
+
+        {data_dir, crashed}.each do |dir|
+          store = LavinMQ::AMQP::StreamMessageStore.new(dir, nil)
+          store.last_offset.should eq 3
+          store.close
+        end
+      end
+    end
+
+    it "keeps the offsets of a v4 stream when retention then drops all of its messages" do
+      with_datadir do |data_dir|
+        write_v4_segments(data_dir, [[LavinMQ::Message.new(1i64, "ex", "rk", AMQ::Protocol::Properties.new, 0u64, IO::Memory.new)]], stream: true)
+        store = LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil)
+        store.max_age = 1.hour
+        store.drop_overflow
+        store.size.should eq 0
+        store.bytesize.should eq 0
+        store.close
+        store = LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil)
+        store.last_offset.should eq 1
+        store.push(LavinMQ::Message.new("ex", "rk", "new"))
+        store.last_offset.should eq 2
+        store.close
+      end
+    end
+
+    it "takes offsets and timestamps from a checkpoint, and reads across the checkpoints in a segment" do
+      LavinMQ::Config.instance.sync = false # checkpoints don't wait for a sync
+      with_datadir do |data_dir|
+        3.times do |restart|
+          store = LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil)
+          store.last_offset.should eq restart * 100
+          store.bytesize.should eq store.@segments.keys.sum { |seg| store.@segments[seg].size - 4 - 44 * restart }
+          100.times do |i|
+            ts = 1000i64 * (restart * 100 + i + 1)
+            store.push(LavinMQ::Message.new(ts, "ex", "rk", AMQ::Protocol::Properties.new, 1u64, IO::Memory.new("x")))
+          end
+          store.close
+        end
+        checkpoint = last_checkpoint(File.join(data_dir, "msgs.0000000001")).should_not be_nil
+        checkpoint.count.should eq 300
+        {checkpoint.first_offset, checkpoint.last_ts}.should eq({1, 300_000})
+
+        store = LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil)
+        store.@segment_last_ts[1u32].should eq 300_000
+        store.@segment_first_ts[1u32].should eq checkpoint.first_ts
+        cursor = store.cursor(LavinMQ::AMQP::StreamOffset::First.new)
+        sps = Array.new(300) do |i|
+          env = store.shift?(cursor).should_not be_nil
+          env.message.timestamp.should eq (i + 1) * 1000
+          StreamSpecHelpers.offset_from_headers(env.message.properties.headers).should eq i + 1
+          env.segment_position
+        end
+        store.shift?(cursor).should be_nil
+        {100, 101, 102, 200, 201, 300}.each do |offset|
+          pos = store.find_offset(LavinMQ::AMQP::StreamOffset::Absolute.new(offset.to_i64))
+          pos.should eq({offset, 1, sps[offset - 1].position})
+          store.find_offset(LavinMQ::AMQP::StreamOffset::Timestamp.new(Time.unix(offset))).should eq pos
+          cursor.requeue(sps[offset - 1])
+          env = store.shift?(cursor).should_not be_nil
+          StreamSpecHelpers.offset_from_headers(env.message.properties.headers).should eq offset
+        end
+        store.close
       end
     end
 
@@ -1853,7 +1946,7 @@ describe LavinMQ::AMQP::Stream do
         end
         offsets.should eq [1, 2, 3, 4]
         # Finding an offset walks the segments too
-        store.find_offset(LavinMQ::AMQP::StreamOffset::Absolute.new(4)).should eq({4i64, 5u32, 4u32})
+        store.find_offset(LavinMQ::AMQP::StreamOffset::Absolute.new(4)).should eq({4i64, 5u32, 4u32 + LavinMQ::SegmentCheckpoint::BYTESIZE})
         store.find_offset(LavinMQ::AMQP::StreamOffset::Timestamp.new(StreamSpecHelpers::T0 + 1.hour)).should eq({5i64, 5u32, store.@segments[5u32].size.to_u32})
         store.close
       end

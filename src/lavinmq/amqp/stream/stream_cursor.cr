@@ -51,6 +51,11 @@ module LavinMQ::AMQP
       @offset += 1
     end
 
+    # Steps past a checkpoint at the current position, used by the store
+    def skip_checkpoint : Nil
+      @pos += SegmentCheckpoint::BYTESIZE
+    end
+
     # Moves to the start of `segment`, whose first message has `offset`, used
     # by the store
     def enter(segment : UInt32, offset : Int64) : Nil
