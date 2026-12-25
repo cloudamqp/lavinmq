@@ -503,6 +503,36 @@ module FollowerSpec
       end
     end
 
+    it "relaxes only the ack deadline to sync_timeout while catching up" do
+      with_datadir do |data_dir|
+        follower_socket, client_socket = FakeSocket.pair
+        file_index = FakeFileIndex.new(data_dir)
+        follower = LavinMQ::Clustering::Replication::Follower.new(follower_socket, data_dir, file_index)
+        follower.mark_catching_up!
+
+        spawn do
+          buf = uninitialized UInt8[4096]
+          loop { client_socket.read(buf.to_slice) }
+        rescue IO::Error
+        end
+
+        follower.append("#{data_dir}/file", "hello world".to_slice)
+        spawn { follower.ack_loop(ack_timeout: 100.milliseconds, fallback_flush_interval: 20.milliseconds, sync_timeout: 2.seconds) }
+
+        # Still alive well past ack_timeout while CatchingUp
+        sleep 250.milliseconds
+        follower.dead?.should be_false
+        follower_socket.write_timeout.should eq 100.milliseconds
+
+        # Transitioning out of CatchingUp evicts on ack_timeout
+        follower.mark_joining!
+        wait_for(2.seconds) { follower.dead? }
+      ensure
+        follower_socket.try &.close
+        client_socket.try &.close
+      end
+    end
+
     # ack_loop flushes on each read timeout, before anything started the LZ4
     # frame here, which liblz4 1.11 refused before lz4.cr handled it
     it "keeps a follower that is idle before anything is written to it" do

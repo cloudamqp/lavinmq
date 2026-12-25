@@ -3,6 +3,7 @@ require "../../clustering"
 require "../../rate_limiter"
 require "../../filesystem"
 require "./checksums"
+require "./ack_queue"
 require "lz4"
 require "http/server"
 require "wait_group"
@@ -23,12 +24,6 @@ module LavinMQ
       # Files #compare_files compares between Fiber.yields when their checksums
       # are cached, which makes each comparison only a stat and a few lookups.
       COMPARE_YIELD_INTERVAL = 1024
-
-      # Capacity of the channel buffering acks from the stream-reading fiber to
-      # the ack-sending fiber. Only bounds an in-process queue (send_ack_loop
-      # drains and coalesces it continuously), so a fixed size is fine; the
-      # leader's ack deadline, not this, governs how far a follower may lag.
-      ACK_BUFFER_CAPACITY = 8192
 
       # Client protocols whose port a leader advertises in its URI's query, e.g.
       # tcp://leader:5679?amqp=5672&http=15672
@@ -90,10 +85,9 @@ module LavinMQ
       @follower_done = Channel(Nil).new
       # Claimed by whichever of #follow and #close runs first, so #close only waits for a started follow loop
       @follow_claimed = Atomic(Bool).new(false)
-      # Buffers acks (byte counts) and fsync requests (paths, "" for the whole
-      # data dir) from the stream-reading fiber to the ack-sending fiber.
-      # Replaced with a fresh channel on each (re)connect in #stream_changes.
-      @acks = Channel(Int64 | String).new
+      # Acks and fsync requests from the stream-reading fiber to the
+      # ack-sending fiber. Replaced on each (re)connect in #stream_changes.
+      @acks = AckQueue.new
       # Tracks the ack-sending fiber: #close must wait for it to finish before
       # closing @data_dir_fd, since it may sync (syncfs on that fd) before acks
       # it sends — even acks still buffered in @acks after the stream ends.
@@ -106,8 +100,13 @@ module LavinMQ
       # fsynced along with the file when the leader requests it
       @created_files = Set(String).new
       # Parents of directories this client created, whose new entries aren't
-      # fsynced yet, fsynced with the next fsync request (see #make_dirs)
+      # fsynced yet, fsynced with the next fsync request (see #make_dirs).
+      # Guarded by @created_dirs_lock across the stream and ack fibers.
       @created_dirs = Set(String).new
+      @created_dirs_lock = Mutex.new(:unchecked)
+      # Set when full_sync finishes so stream_changes queues a syncfs before
+      # acking anything (letting the stream fiber drain TCP while syncfs runs).
+      @pending_full_sync = false
 
       def initialize(@config : Config, @id : Int32, @password : String)
         System.maximize_fd_limit
@@ -199,7 +198,7 @@ module LavinMQ
             break if closed_while_waiting?(1.second)
           end
         rescue ex
-          break if @closed # e.g. #close closed the ack channel
+          break if @closed # e.g. #close closed the ack queue
           # A bug, and what it left behind is unknown: start over cleanly
           Log.fatal(exception: ex) { "Unexpected error following #{host}:#{port}" }
           exit 1
@@ -273,9 +272,11 @@ module LavinMQ
           rest_time = Time.measure { sync_files(socket, lz4) }
           Log.info { "Changes since bulk synchronized in #{rest_time.total_seconds} seconds" }
           # Fsync requests only cover what's streamed after this, so make
-          # everything received so far durable before acking anything
-          sync_to_disk
-          @created_dirs.clear
+          # everything received so far durable before acking anything.
+          # Defer the syncfs into stream_changes's ack loop so the stream
+          # reader can keep draining the TCP socket while syncfs runs.
+          @pending_full_sync = true
+          @created_dirs_lock.synchronize { @created_dirs.clear }
         end
         Log.info { "Fully synchronised in #{full_sync_time.total_seconds} seconds" }
       end
@@ -289,7 +290,8 @@ module LavinMQ
         @files.each_value &.close
         @files.clear
         @created_files.clear
-        @created_dirs.clear
+        @created_dirs_lock.synchronize { @created_dirs.clear }
+        @pending_full_sync = false
       end
 
       # Adopt the running digests as the files' checksums and stop tracking them.
@@ -527,7 +529,11 @@ module LavinMQ
       end
 
       private def stream_changes(socket, lz4)
-        acks = @acks = Channel(Int64 | String).new(ACK_BUFFER_CAPACITY)
+        acks = @acks = AckQueue.new
+        if @pending_full_sync
+          @pending_full_sync = false
+          acks.syncfs
+        end
         @ack_loops.spawn(name: "Send ack loop") { send_ack_loop(acks, socket) }
         # Stops the logging fiber when this stream ends, so a reconnect doesn't
         # leave one behind per connection (they all report the same counter).
@@ -599,23 +605,35 @@ module LavinMQ
       private def fsync_request(filename : String) : Nil
         Log.debug { "Fsync requested for #{filename.empty? ? "data dir" : filename}" }
         if filename.empty?
-          @acks.send ""
+          @created_dirs_lock.synchronize { @created_dirs.clear }
+          @acks.syncfs
           return
         end
         path = File.join(@data_dir, filename)
-        @acks.send path
-        @acks.send File.dirname(path) if @created_files.delete(filename)
+        @acks.fsync path
+        @acks.fsync File.dirname(path) if @created_files.delete(filename)
         # Whatever the request covers may sit in a directory created since the
         # last one, so their entries are made durable before the ack too
-        @created_dirs.each { |dir| @acks.send dir }
-        @created_dirs.clear
+        take_created_dirs.try &.each { |dir| @acks.fsync dir }
+      end
+
+      # Swaps the set, so @created_dirs_lock isn't held while queueing the dirs
+      private def take_created_dirs : Set(String)?
+        @created_dirs_lock.synchronize do
+          next if @created_dirs.empty?
+          created_dirs = @created_dirs
+          @created_dirs = Set(String).new
+          created_dirs
+        end
       end
 
       # The parent of each directory this creates is fsynced with the next
       # fsync request, before the ack that makes anything in it durable, not
       # inline on the replication stream
       private def make_dirs(dir : String) : Nil
-        FileSystem.mkdir_p(dir) { |parent| @created_dirs << parent }
+        FileSystem.mkdir_p(dir) do |parent|
+          @created_dirs_lock.synchronize { @created_dirs << parent }
+        end
       end
 
       private def delete(filename)
@@ -687,7 +705,7 @@ module LavinMQ
           f.fsync if @config.sync?
           f.rename f.path[0..-5]
           @file_digests[filename] = sha1
-          @acks.send File.dirname(f.path)
+          @acks.fsync File.dirname(f.path)
           ack(deferred)
         end
       end
@@ -722,7 +740,7 @@ module LavinMQ
       private def ack(bytes : Int) : Nil
         n = bytes.to_i64
         @streamed_bytes &+= n
-        @acks.send(n)
+        @acks.ack(n)
       end
 
       # Concatenate as many acks as possible to generate few TCP packets.
@@ -734,20 +752,12 @@ module LavinMQ
       private def send_ack_loop(acks, socket)
         socket.tcp_nodelay = true
         fsync_paths = Set(String).new
-        while item = acks.receive?
-          ack_bytes = 0i64
-          syncfs = @protocol_version < 2
-          loop do
-            case item
-            in Int64  then ack_bytes += item
-            in String then item.empty? ? (syncfs = true) : fsync_paths << item
-            end
-            item = acks.try_receive? || break
-          end
-          if syncfs || fsync_paths.size > @config.syncfs_threshold
+        while taken = acks.take?(fsync_paths)
+          ack_bytes, syncfs = taken
+          if syncfs || @protocol_version < 2 || fsync_paths.size > @config.syncfs_threshold
             # The syncfs covers them. Cleared before it, as #make_dirs can run
             # while it blocks.
-            @created_dirs.clear
+            @created_dirs_lock.synchronize { @created_dirs.clear }
             sync_to_disk
           else
             fsync_to_disk(fsync_paths)
@@ -755,7 +765,6 @@ module LavinMQ
           fsync_paths.clear
           socket.write_bytes ack_bytes, IO::ByteFormat::LittleEndian if ack_bytes > 0
         end
-      rescue Channel::ClosedError
       rescue IO::Error
         socket.close rescue nil
       end
@@ -920,10 +929,10 @@ module LavinMQ
             Log.warn { "Follower loop did not exit within timeout, forcing shutdown" }
           end
         end
-        # The ack loop keeps draining acks buffered in @acks even after the
-        # channel is closed, syncing to disk before each send. Wait for it to
-        # finish before closing @data_dir_fd below, or its syncfs would hit a
-        # closed (or worse, reused) fd and the process would exit 1 mid
+        # The ack loop still takes what's left in @acks after it's closed,
+        # syncing to disk before it's acked. Wait for it to finish before
+        # closing @data_dir_fd below, or its syncfs would hit a closed (or
+        # worse, reused) fd and the process would exit 1 mid
         # shutdown/promotion. Closing @acks is normally done by stream_changes,
         # but do it here too in case the follower loop is stuck.
         @acks.close

@@ -45,10 +45,11 @@ module LavinMQ
       # disk via fresh File handles; only the append hot path reads the mmap.
       @file_index : Sync::Shared(Tuple(Hash(String, MFile?), Checksums))
 
-      # ack_timeout and isr_retry_interval are only lowered by specs
+      # ack_timeout, isr_retry_interval and sync_timeout are only lowered by specs
       def initialize(config : Config, @coordinator : Coordinator, @id : Int32,
                      @ack_timeout : Time::Span = Follower::ACK_TIMEOUT,
-                     @isr_retry_interval : Time::Span = 0.5.seconds)
+                     @isr_retry_interval : Time::Span = 0.5.seconds,
+                     @sync_timeout : Time::Span = Follower::SYNC_WRITE_TIMEOUT)
         @config = config
         @data_dir = @config.data_dir
         @password = password
@@ -329,7 +330,19 @@ module LavinMQ
 
       def syncing_followers : Array(Follower)
         @lock.synchronize do
-          @followers.select(&.syncing?) # select returns new array => thread safe
+          @followers.reject(&.synced?) # select returns new array => thread safe
+        end
+      end
+
+      private def streaming_followers : Array(Follower)
+        @lock.synchronize do
+          @followers.select(&.streaming?)
+        end
+      end
+
+      private def confirm_followers : Array(Follower)
+        @lock.synchronize do
+          @followers.select(&.confirm_required?)
         end
       end
 
@@ -424,6 +437,7 @@ module LavinMQ
       # Full-sync an already-registered follower into the Synced state, then
       # serve its ack loop until it disconnects or is closed.
       private def sync_and_serve(follower : Follower) : Nil
+        initial_sync_target = nil.as(Int64?)
         # Only allow one follower to do full sync at a time
         # The bandwidth between nodes should be very high, so
         # better with one fully synced than 2 partially synced followers
@@ -439,14 +453,29 @@ module LavinMQ
             # tail if the cut landed mid-record (Follower#already_synced).
             cut = snapshot_sizes
             follower.full_sync(cut) # sync the last, capped at the cut
+            follower.write_timeout = @ack_timeout
             follower.capture_synced_baseline(cut)
-            follower.mark_synced! # Change state to Synced
-            update_isr
+            if follower.protocol_version < 2
+              follower.mark_synced! # Change state to Synced
+              update_isr
+            else
+              follower.mark_catching_up!
+              follower.request_syncfs
+              initial_sync_target = follower.sent_bytes
+            end
           end
         end
-        # Wait for follower to disconnect or be closed
-        follower.ack_loop(@ack_timeout)
+        if target = initial_sync_target
+          ack_done = follower.start_ack_loop(@ack_timeout, sync_timeout: @sync_timeout)
+          return unless promote_to_isr(follower, target)
+          ack_done.receive?
+        else
+          # Wait for follower to disconnect or be closed
+          follower.ack_loop(@ack_timeout)
+        end
       ensure
+        # Stop ack_loop and flush_loop outside @lock (follower.close waits on @running).
+        follower.close
         # Covers everything after registration, including a full_sync that
         # raised or an update_isr that failed right after mark_synced! — a
         # follower left in @followers as Synced with no ack_loop running
@@ -477,6 +506,23 @@ module LavinMQ
             end
           end
         end
+      end
+
+      private def promote_to_isr(follower : Follower, initial_sync_target : Int64) : Bool
+        return false unless follower.wait_for_ack(initial_sync_target)
+        return false unless follower.wait_for_confirm
+        barrier = @lock.synchronize do
+          return false if fenced? || follower.dead? || !@followers.includes?(follower)
+          follower.mark_joining!
+          follower.sent_bytes
+        end
+        return false unless follower.wait_for_ack(barrier)
+        @lock.synchronize do
+          return false if fenced? || follower.dead? || !@followers.includes?(follower)
+          follower.mark_synced!
+          update_isr
+        end
+        true
       end
 
       private def update_isr
@@ -548,11 +594,11 @@ module LavinMQ
       def request_fsync(paths : Enumerable(String)) : Nil
         return if paths.empty?
         relative = paths.map { |p| strip_datadir p }
-        followers.each &.request_fsync(relative)
+        streaming_followers.each &.request_fsync(relative)
       end
 
       def request_syncfs : Nil
-        followers.each &.request_syncfs
+        streaming_followers.each &.request_syncfs
       end
 
       def fenced? : Bool
@@ -571,9 +617,13 @@ module LavinMQ
 
       def wait_for_followers : Nil
         raise_if_fenced
-        all_acked = true
-        followers.each { |f| all_acked &= f.wait_for_confirm }
-        flush_isr if !all_acked || isr_dirty?
+        isr_dropped = false
+        confirm_followers.each do |f|
+          unless f.wait_for_confirm
+            isr_dropped = true if f.synced?
+          end
+        end
+        flush_isr if isr_dropped || isr_dirty?
         # Closed while waiting: what the followers didn't ack isn't replicated
         raise_if_fenced
       end
@@ -620,10 +670,10 @@ module LavinMQ
         # was lost
         return if fenced?
         dirty = false
+        broken = nil
         @lock.synchronize do
-          broken = nil
           @followers.each do |f|
-            next if f.syncing? # Performing a full sync
+            next unless f.streaming? # Performing a full sync
             yield f
           rescue IO::Error | Socket::Error
             Log.info { "Follower disconnected address=#{f.remote_address} id=#{f.id.to_s(36)}" }
@@ -638,6 +688,9 @@ module LavinMQ
           end
           broken.try &.each { |f| @followers.delete(f) }
           dirty = @dirty_isr
+        end
+        broken.try &.each do |f|
+          Fiber::ExecutionContext.default.spawn(name: "Close broken follower") { f.close }
         end
         return unless dirty
         begin

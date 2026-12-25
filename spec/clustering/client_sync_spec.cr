@@ -1168,7 +1168,7 @@ module ClientSyncSpec
           end
           server_io.close
           client_io.close
-          client.syncs_started.should eq 1
+          client.syncs_started.should eq 0
 
           client_socket, leader_io = FakeSocket.pair
           lz4_reader = Compress::LZ4::Reader.new(client_socket)
@@ -1180,10 +1180,118 @@ module ClientSyncSpec
           end
 
           filename = "vhost/queue/msgs.0000000001"
+          write_fsync_request(lz4_writer, "")
+          read_acks(leader_io, record_size("$"))
+          client.syncs_started.should eq 1
+
           write_fsync_request(lz4_writer, filename)
           read_acks(leader_io, record_size("$#{filename}"))
           client.fsynced_paths.should eq [File.join(data_dir, filename)]
           client_socket.close
+        end
+      end
+
+      it "runs full-sync syncfs before acking the first append even without a leader syncfs request" do
+        with_datadir do |data_dir|
+          client = make_client(data_dir)
+          client.sync_delay = 200.milliseconds
+          server_io, client_io = UNIXSocket.pair
+          lz4_reader = Compress::LZ4::Reader.new(client_io)
+          done = Channel(Nil).new
+          spawn do
+            simulate_leader(server_io, {"vhost/queue/msgs.0000000001" => "init"}, rounds: 2)
+            done.send nil
+          end
+          client.full_sync_public(client_io, lz4_reader)
+          select
+          when done.receive
+          when timeout(1.second)
+            fail "leader fiber timed out"
+          end
+          server_io.close
+          client_io.close
+          client.syncs_started.should eq 0
+
+          client_socket, leader_io = FakeSocket.pair
+          lz4_reader = Compress::LZ4::Reader.new(client_socket)
+          lz4_writer = Compress::LZ4::Writer.new(leader_io,
+            Compress::LZ4::CompressOptions.new(auto_flush: true, block_mode_linked: true))
+          spawn(name: "client stream_changes") do
+            client.stream_changes_public(client_socket, lz4_reader)
+          rescue IO::Error
+          end
+
+          filename = "vhost/queue/msgs.0000000001"
+          write_append(lz4_writer, filename, "tail")
+          # Stream fiber keeps reading and writing to disk while syncfs blocks send_ack_loop
+          wait_for { client.syncs_started == 1 }
+          wait_for { File.read(File.join(data_dir, filename)) == "inittail" }
+
+          # Ack only arrives after syncfs finished
+          start = Time.instant
+          expected = record_size(filename, 4)
+          read_acks(leader_io, expected).should eq expected
+          (Time.instant - start).should be >= 100.milliseconds
+          client.syncs_started.should eq 1
+          client_socket.close
+        end
+      end
+
+      it "keeps reading the stream however much arrives during the full-sync syncfs" do
+        with_datadir do |data_dir|
+          client = make_client(data_dir)
+          sync_gate = Channel(Nil).new
+          client.sync_gate = sync_gate
+          server_io, client_io = UNIXSocket.pair
+          leader_done = Channel(Nil).new
+          spawn do
+            simulate_leader(server_io, Hash(String, String).new, rounds: 2)
+            leader_done.close
+          end
+          client.full_sync_public(client_io, Compress::LZ4::Reader.new(client_io))
+          await(leader_done, "leader fiber timed out")
+          server_io.close
+          client_io.close
+
+          client_socket, leader_io = FakeSocket.pair
+          lz4_reader = Compress::LZ4::Reader.new(client_socket)
+          spawn(name: "client stream_changes") do
+            client.stream_changes_public(client_socket, lz4_reader)
+          rescue IO::Error
+          end
+
+          acked = Atomic(Int64).new(0)
+          spawn(name: "ack reader") do
+            loop { acked.add leader_io.read_bytes(Int64, IO::ByteFormat::LittleEndian) }
+          rescue IO::Error
+          end
+
+          wait_for { client.syncs_started == 1 }
+
+          filename = "vhost/queue/msgs.0000000001"
+          appends = 10_000
+          spawn(name: "leader appends") do
+            lz4_writer = Compress::LZ4::Writer.new(leader_io,
+              Compress::LZ4::CompressOptions.new(auto_flush: false, block_mode_linked: true))
+            appends.times { write_append(lz4_writer, filename, "x") }
+            write_fsync_request(lz4_writer, filename)
+            lz4_writer.flush
+          end
+
+          path = File.join(data_dir, filename)
+          wait_for { File.exists?(path) && File.size(path) == appends }
+          # All of it was read while the syncfs still ran
+          client.syncs_started.should eq 1
+          acked.get.should eq 0
+
+          sync_gate.close
+          expected = appends * record_size(filename, 1) + record_size("$#{filename}")
+          wait_for { acked.get == expected }
+          client.fsynced_paths.should contain path
+        ensure
+          sync_gate.try &.close
+          client_socket.try &.close
+          leader_io.try &.close
         end
       end
 
@@ -1496,12 +1604,12 @@ module ClientSyncSpec
           # flight or pending throughout the shutdown.
           spawn(name: "ack feeder") do
             20.times do
-              client.@acks.send("")
-              client.@acks.send(1i64)
+              client.@acks.syncfs
+              client.@acks.ack(1i64)
               sleep 10.milliseconds
             end
           rescue Channel::ClosedError
-            # close drained and closed the channel
+            # close drained and closed the queue
           end
 
           client.close

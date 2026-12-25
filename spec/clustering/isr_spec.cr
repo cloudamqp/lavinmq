@@ -672,4 +672,245 @@ describe LavinMQ::Clustering::Replication::Server do
       FileUtils.rm_rf LavinMQ::Config.instance.data_dir
     end
   end
+
+  describe "waiting for follower syncfs before ISR" do
+    it "waits for a v2 follower to ack the post-full-sync syncfs request" do
+      data_dir = LavinMQ::Config.instance.data_dir
+      Dir.mkdir_p(data_dir)
+      coordinator = SpyCoordinator.new
+      server = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, coordinator, 0)
+      tcp_server = TCPServer.new("localhost", 0)
+      spawn(server.listen(tcp_server), name: "isr syncfs gate spec")
+
+      syncfs_record_size = (sizeof(Int32) + 1 + sizeof(Int64)).to_i64
+
+      # First follower drops before acking "$": must never enter ISR
+      follower_id = 11
+      io, lz4 = sync_follower_v2(server, tcp_server.local_address.port, follower_id)
+      read_syncfs_record(lz4)
+      wait_for { server.syncing_followers.any? &.id.== follower_id }
+      sleep 100.milliseconds
+      server.followers.should be_empty
+      coordinator.last_isr.should be_nil
+
+      io.close
+      wait_for { server.all_followers.empty? }
+      coordinator.last_isr.should be_nil
+
+      # Second follower acks "$": enters followers and ISR
+      follower_id_2 = 12
+      io2, lz4_2 = sync_follower_v2(server, tcp_server.local_address.port, follower_id_2)
+      read_syncfs_record(lz4_2)
+      wait_for { server.syncing_followers.any? &.id.== follower_id_2 }
+      server.followers.should be_empty
+      coordinator.last_isr.should be_nil
+
+      io2.write_bytes syncfs_record_size, IO::ByteFormat::LittleEndian
+      io2.flush
+      wait_for { server.followers.any? &.id.== follower_id_2 }
+      coordinator.last_isr.try(&.includes?(follower_id_2)).should be_true
+    ensure
+      io.try &.close
+      io2.try &.close
+      server.try &.close
+      tcp_server.try &.close
+      FileUtils.rm_rf LavinMQ::Config.instance.data_dir
+    end
+
+    it "keeps confirming publishes without evicting a follower running a slow post-full-sync syncfs" do
+      data_dir = LavinMQ::Config.instance.data_dir
+      follower_dir = File.tempname
+      Dir.mkdir_p(data_dir)
+      Dir.mkdir_p(follower_dir)
+      coordinator = SpyCoordinator.new
+      server = LavinMQ::Clustering::Replication::Server.new(
+        LavinMQ::Config.instance, coordinator, 0,
+        ack_timeout: 150.milliseconds, sync_timeout: 5.seconds)
+      tcp_server = TCPServer.new("localhost", 0)
+      spawn(server.listen(tcp_server), name: "isr slow syncfs spec")
+
+      follower_config = LavinMQ::Config.instance.dup
+      follower_config.data_dir = follower_dir
+      follower_config.sync = true
+      follower_config.metrics_http_port = -1
+      client = ClusteringSpecHelper::TestClient.new(follower_config, 13, server.password)
+      client.sync_delay = 500.milliseconds
+      follower_done = WaitGroup.new(1)
+
+      with_amqp_server(replicator: server) do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("isr_slow_syncfs", durable: true)
+          q.publish_confirm("before", props: AMQP::Client::Properties.new(delivery_mode: 2_u8)).should be_true
+
+          spawn(name: "slow syncfs follower spec") do
+            client.follow("localhost", tcp_server.local_address.port)
+            follower_done.done
+          end
+
+          wait_for { client.syncs_started > 0 }
+          server.followers.should be_empty
+          coordinator.last_isr.should eq Set{0}
+
+          # Live confirm completes immediately without waiting for the CatchingUp follower's syncfs
+          confirm_time = Time.measure do
+            q.publish_confirm("during", props: AMQP::Client::Properties.new(delivery_mode: 2_u8)).should be_true
+          end
+          confirm_time.should be < 300.milliseconds
+
+          # Follower survives past ack_timeout and joins the ISR once syncfs finishes
+          wait_for(5.seconds) { server.followers.any? &.id.== 13 }
+          coordinator.last_isr.try(&.includes?(13)).should be_true
+          wait_for { server.followers.find(&.id.== 13).try(&.lag_in_bytes) == 0 }
+        end
+      end
+    ensure
+      client.try &.close
+      follower_done.try &.wait
+      server.try &.close
+      tcp_server.try &.close
+      FileUtils.rm_rf follower_dir if follower_dir
+      FileUtils.rm_rf LavinMQ::Config.instance.data_dir
+    end
+
+    it "doesn't stall appends for sync_timeout when a catching up follower stops reading" do
+      data_dir = LavinMQ::Config.instance.data_dir
+      Dir.mkdir_p(data_dir)
+      server = LavinMQ::Clustering::Replication::Server.new(
+        LavinMQ::Config.instance, SpyCoordinator.new, 0,
+        ack_timeout: 200.milliseconds, sync_timeout: 10.seconds)
+      tcp_server = TCPServer.new("localhost", 0)
+      spawn(server.listen(tcp_server), name: "isr wedged follower spec")
+
+      io, lz4 = sync_follower_v2(server, tcp_server.local_address.port, 16)
+      read_syncfs_record(lz4)
+
+      # Incompressible, to fill the socket buffers
+      bytes = Random.new(1).random_bytes(1024 * 1024)
+      path = File.join(data_dir, "file")
+      worst = Time::Span.zero
+      64.times do |i|
+        worst = Math.max(worst, Time.measure { server.append_bytes(path, bytes, i.to_i64 * bytes.size) })
+        break if server.all_followers.empty?
+      end
+      server.all_followers.should be_empty
+      worst.should be < 5.seconds
+      wait_for(2.seconds) { !server.follower_address?("127.0.0.1") }
+    ensure
+      io.try &.close
+      server.try &.close
+      tcp_server.try &.close
+      FileUtils.rm_rf LavinMQ::Config.instance.data_dir
+    end
+
+    it "holds a follower out of the ISR until it catches up to writes confirmed during syncfs" do
+      data_dir = LavinMQ::Config.instance.data_dir
+      Dir.mkdir_p(data_dir)
+      coordinator = SpyCoordinator.new
+      server = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, coordinator, 0)
+      tcp_server = TCPServer.new("localhost", 0)
+      spawn(server.listen(tcp_server), name: "isr barrier spec")
+
+      syncfs_record_size = (sizeof(Int32) + 1 + sizeof(Int64)).to_i64
+      follower_id = 14
+      io, lz4 = sync_follower_v2(server, tcp_server.local_address.port, follower_id)
+      read_syncfs_record(lz4)
+      wait_for { server.syncing_followers.any? &.id.== follower_id }
+
+      with_amqp_server(replicator: server) do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("isr_barrier", durable: true)
+          q.publish_confirm("m", props: AMQP::Client::Properties.new(delivery_mode: 2_u8)).should be_true
+        end
+
+        wait_for { server.syncing_followers.find(&.id.== follower_id).try { |f| f.lag_in_bytes > syncfs_record_size } }
+
+        # Ack only the initial "$"; writes confirmed during syncfs remain unacked
+        io.write_bytes syncfs_record_size, IO::ByteFormat::LittleEndian
+        io.flush
+        sleep 150.milliseconds
+        server.followers.should be_empty
+        coordinator.last_isr.should eq Set{0}
+
+        # Acking the remaining backlog releases the follower into the ISR
+        remaining = server.syncing_followers.find!(&.id.== follower_id).lag_in_bytes
+        io.write_bytes remaining, IO::ByteFormat::LittleEndian
+        io.flush
+        wait_for { server.followers.any? &.id.== follower_id }
+        coordinator.last_isr.try(&.includes?(follower_id)).should be_true
+      end
+    ensure
+      io.try &.close
+      server.try &.close
+      tcp_server.try &.close
+      FileUtils.rm_rf LavinMQ::Config.instance.data_dir
+    end
+
+    it "drops a v2 follower cleanly if the ISR commit fails after syncfs ack" do
+      data_dir = LavinMQ::Config.instance.data_dir
+      Dir.mkdir_p(data_dir)
+      coordinator = SpyCoordinator.new
+      server = LavinMQ::Clustering::Replication::Server.new(LavinMQ::Config.instance, coordinator, 0)
+      tcp_server = TCPServer.new("localhost", 0)
+      spawn(server.listen(tcp_server), name: "isr v2 join failure spec")
+
+      syncfs_record_size = (sizeof(Int32) + 1 + sizeof(Int64)).to_i64
+      coordinator.failing = true
+      follower_id = 15
+      io, lz4 = sync_follower_v2(server, tcp_server.local_address.port, follower_id)
+      read_syncfs_record(lz4)
+      io.write_bytes syncfs_record_size, IO::ByteFormat::LittleEndian
+      io.flush
+
+      wait_for { server.all_followers.empty? }
+
+      coordinator.failing = false
+      server.append_bytes(File.join(data_dir, "file"), "x".to_slice, 0i64)
+      done = Channel(Nil).new(1)
+      spawn(name: "wait_for_followers v2 join failure spec") do
+        server.wait_for_followers
+        done.send nil
+      end
+      select
+      when done.receive
+      when timeout(5.seconds)
+        fail "wait_for_followers hung after the failed v2 join"
+      end
+      coordinator.last_isr.try(&.includes?(follower_id)).should be_false
+    ensure
+      io.try &.close
+      server.try &.close
+      tcp_server.try &.close
+      FileUtils.rm_rf LavinMQ::Config.instance.data_dir
+    end
+  end
+end
+
+private def sync_follower_v2(server, port, id : Int32) : {TCPSocket, Compress::LZ4::Reader}
+  io = TCPSocket.new("localhost", port)
+  io.read_timeout = 5.seconds
+  io.write LavinMQ::Clustering::StartV2
+  io.write_bytes server.password.bytesize.to_u8, IO::ByteFormat::LittleEndian
+  io.write server.password.to_slice
+  io.read_byte # password-accepted byte
+  io.write_bytes id, IO::ByteFormat::LittleEndian
+  io.flush
+  lz4 = Compress::LZ4::Reader.new(io)
+  sha1_size = Digest::SHA1.new.digest_size
+  2.times do
+    loop do
+      len = lz4.read_bytes Int32, IO::ByteFormat::LittleEndian
+      break if len.zero?
+      lz4.skip len
+      lz4.skip sha1_size
+    end
+    io.write_bytes 0i32 # request no files
+    io.flush
+  end
+  {io, lz4}
+end
+
+private def read_syncfs_record(lz4 : Compress::LZ4::Reader) : Nil
+  len = lz4.read_bytes Int32, IO::ByteFormat::LittleEndian
+  lz4.read_string(len).should eq "$"
+  lz4.read_bytes(Int64, IO::ByteFormat::LittleEndian).should eq 0i64
 end
