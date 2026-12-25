@@ -155,7 +155,7 @@ module LavinMQ::AMQP
       @msg_store_lock.synchronize do
         return PublishResult::Failed if @msg_store.failed?
         @msg_store.push(msg)
-        @publish_count.add(1, :relaxed)
+        publish_count_add!
       end
       # Notify all waiting stream consumers about new messages
       notify_all_stream_consumers
@@ -179,7 +179,7 @@ module LavinMQ::AMQP
       cursor = self.cursor(start)
       limit.times do
         break unless read_next(cursor) do |env|
-                       @get_no_ack_count.add(1, :relaxed)
+                       get_no_ack_count_atomic_add!
                        yield env
                      end
       end
@@ -194,9 +194,9 @@ module LavinMQ::AMQP
       read_next(cursor) do |env|
         yield env
         if env.redelivered
-          @redeliver_count.add(1, :relaxed)
+          redeliver_count_atomic_add!
         else
-          @deliver_count.add(1, :relaxed)
+          deliver_count_atomic_add!
         end
       end
     rescue MessageStore::Error

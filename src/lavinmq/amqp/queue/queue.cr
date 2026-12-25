@@ -778,7 +778,11 @@ module LavinMQ::AMQP
     # fails the message isn't put back, which would deliver it again. It's
     # still in its segment, so it can come back after a restart.
     private def delete_moved(sp : SegmentPosition) : Nil
-      delete_message(sp)
+      delete_moved(sp) { }
+    end
+
+    private def delete_moved(sp : SegmentPosition, &) : Nil
+      delete_message(sp) { yield }
     rescue ex : MessageStore::Error
       @log.debug(ex) { "Failed to delete #{sp}" }
       pause_on_store_error(ex)
@@ -1139,7 +1143,7 @@ module LavinMQ::AMQP
       return PublishResult::Failed if @msg_store.failed?
       if d = @deduper
         if d.duplicate?(msg)
-          @dedup_count.add(1, :relaxed)
+          dedup_count_atomic_add!
           return PublishResult::Dropped
         end
         d.add(msg)
@@ -1156,9 +1160,9 @@ module LavinMQ::AMQP
         was_empty = @msg_store.empty?
         @msg_store.push(msg)
         pushed = true
+        publish_count_add!
         drop_overflow(dlx_tasks)
       end
-      @publish_count.add(1, :relaxed)
       ensure_consumers_deliver_loops if was_empty
 
       # Record activity if message has TTL (needs expiration)
@@ -1395,7 +1399,7 @@ module LavinMQ::AMQP
       return false if !state.running? && (state.paused? && !force)
       return false if state.failed? # nothing can be read
       @queue_expiration_ttl_change.try_send? nil
-      no_ack ? @get_no_ack_count.add(1, :relaxed) : @get_count.add(1, :relaxed)
+      no_ack ? get_no_ack_count_atomic_add! : get_count_atomic_add!
       get(no_ack) do |env|
         yield env
       end.tap { ensure_expire_fiber }
@@ -1411,9 +1415,9 @@ module LavinMQ::AMQP
       get(no_ack) do |env|
         yield env
         if env.redelivered
-          @redeliver_count.add(1, :relaxed)
+          redeliver_count_atomic_add!
         else
-          no_ack ? @deliver_no_ack_count.add(1, :relaxed) : @deliver_count.add(1, :relaxed)
+          no_ack ? deliver_no_ack_count_atomic_add! : deliver_count_atomic_add!
         end
       end
     end
@@ -1466,7 +1470,7 @@ module LavinMQ::AMQP
             # requeuing of other failed deliveries is up to the consumer
           end
           # Signal expire loop to recalculate wait time for next message
-          @message_ttl_change.try_send? nil
+          signal_message_ttl_change
           return true
         end || break
       end
@@ -1474,6 +1478,10 @@ module LavinMQ::AMQP
     rescue ex : MessageStore::Error
       pause_on_store_error(ex)
       false
+    end
+
+    private def signal_message_ttl_change : Nil
+      @message_ttl_change.try_send? nil if message_expire_fiber_active?
     end
 
     def unacked_messages : Array(UnackedMessage)
@@ -1522,13 +1530,17 @@ module LavinMQ::AMQP
     def ack(sp : SegmentPosition) : Nil
       return if closed?
       @log.debug { "Acking #{sp}" }
-      @ack_count.add(1, :relaxed)
       @unacked_count.sub(1, :relaxed)
       @unacked_bytesize.sub(sp.bytesize, :relaxed)
-      delete_moved(sp)
+      delete_moved(sp) { ack_count_add! }
     end
 
     protected def delete_message(sp : SegmentPosition) : Nil
+      delete_message(sp) { }
+    end
+
+    # Yields under @msg_store_lock, for bookkeeping that is kept under it
+    protected def delete_message(sp : SegmentPosition, &) : Nil
       # Close tears down @msg_store under @msg_store_lock; a dead-letter routed
       # callback (or any other in-flight delete) racing with close would hit
       # MessageStore::ClosedError on @msg_store.delete. The store is gone
@@ -1538,6 +1550,7 @@ module LavinMQ::AMQP
         @log.debug { "Deleting: #{sp}" }
       {% end %}
       @msg_store_lock.synchronize do
+        yield
         # The message may have been counted before its delivery-limit
         # policy was removed
         @deliveries.delete(sp) unless @deliveries.empty?
@@ -1549,7 +1562,7 @@ module LavinMQ::AMQP
     def reject(sp : SegmentPosition, requeue : Bool)
       return if closed?
       @log.debug { "Rejecting #{sp}, requeue: #{requeue}" }
-      @reject_count.add(1, :relaxed)
+      reject_count_atomic_add!
       @unacked_count.sub(1, :relaxed)
       @unacked_bytesize.sub(sp.bytesize, :relaxed)
       keep_on_store_error(sp) do
@@ -1578,7 +1591,7 @@ module LavinMQ::AMQP
     def requeue(sp : SegmentPosition)
       return if closed?
       @log.debug { "Requeuing #{sp}" }
-      @reject_count.add(1, :relaxed)
+      reject_count_atomic_add!
       @unacked_count.sub(1, :relaxed)
       @unacked_bytesize.sub(sp.bytesize, :relaxed)
       keep_on_store_error(sp) { redeliver_message(sp, route_to_retry: false) }
@@ -1729,7 +1742,7 @@ module LavinMQ::AMQP
       # Signal expire loop to recalculate wait time for next message, and
       # restart it if it had stopped while the (now purged) head message had no TTL
       if delete_count > 0
-        @message_ttl_change.try_send? nil
+        signal_message_ttl_change
         ensure_expire_fiber
       end
       delete_count += purge_delayed(max_count - delete_count)

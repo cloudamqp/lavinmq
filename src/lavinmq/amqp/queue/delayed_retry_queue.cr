@@ -37,8 +37,8 @@ module LavinMQ::AMQP
         # The store has data it can't read, the message is requeued instantly
         return false if @msg_store.failed?
         @msg_store.push(msg)
+        publish_count_add!
       end
-      @publish_count.add(1, :relaxed)
       @message_ttl_change.try_send? nil
       ensure_expire_fiber
       true
