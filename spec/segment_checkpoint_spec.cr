@@ -109,6 +109,28 @@ describe LavinMQ::SegmentCheckpoint do
       end
     end
 
+    it "leaves the segment that is being read to be synced at the next rollover" do
+      with_datadir do |dir|
+        with_persister(dir) do |persister|
+          store = LavinMQ::MessageStore.new(dir, nil, persister: persister)
+          with_drain_held do
+            store.push(large_message)
+            3.times do |i|
+              store.push(large_message)
+              store.delete(store.shift?.should_not(be_nil).segment_position) if i < 2
+            end
+            # 1 and 2 were consumed, and 3 is being read
+            dirty = persister.@pending.lock(&.files.map { |file| File.basename(file.path) })
+            dirty.should be_empty
+            store.push(large_message)
+            dirty = persister.@pending.lock(&.files.map { |file| File.basename(file.path) })
+            dirty.should eq ["msgs.0000000003", "msgs.0000000004"]
+          end
+          store.close
+        end
+      end
+    end
+
     it "is written at once when sync is disabled, and replicated as an append" do
       LavinMQ::Config.instance.sync = false
       with_datadir do |dir|
