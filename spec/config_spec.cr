@@ -45,7 +45,31 @@ private def fiber_count
   count
 end
 
+# Sets the worker env vars for the block and restores them after, as the
+# multi-threaded CI job runs the specs with LAVINMQ_WORKERS set
+private def with_worker_env(crystal_workers : String?, lavinmq_workers : String?, &)
+  saved = {ENV["CRYSTAL_WORKERS"]?, ENV["LAVINMQ_WORKERS"]?}
+  begin
+    set_env("CRYSTAL_WORKERS", crystal_workers)
+    set_env("LAVINMQ_WORKERS", lavinmq_workers)
+    yield
+  ensure
+    set_env("CRYSTAL_WORKERS", saved[0])
+    set_env("LAVINMQ_WORKERS", saved[1])
+  end
+end
+
+private def set_env(key : String, value : String?) : Nil
+  value ? (ENV[key] = value) : ENV.delete(key)
+end
+
 describe LavinMQ::Config do
+  describe "workers" do
+    it "defaults to CRYSTAL_WORKERS" do
+      with_worker_env("3", nil) { LavinMQ::Config.new.workers.should eq 3 }
+    end
+  end
+
   describe "clustering advertised addresses" do
     it "advertises the hostname when bound to all interfaces" do
       {"::", "0.0.0.0"}.each do |bind|
