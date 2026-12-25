@@ -567,12 +567,13 @@ describe "Retry Queue" do
       with_datadir do |dir|
         store = LavinMQ::AMQP::DelayedQueue::DelayedMessageStore.new(dir, nil)
         headers = AMQ::Protocol::Table.new({"x-delay" => 1000, "k" => "v"})
-        store.push(LavinMQ::Message.new("ex", "rk", "body", AMQ::Protocol::Properties.new(headers: headers)))
+        sp = store.push(LavinMQ::Message.new("ex", "rk", "body", AMQ::Protocol::Properties.new(headers: headers)))
         path = store.@segments.first_value.path
         store.close
         bytes = File.read(path).to_slice
         type_pos = bytes.to_a.each_cons(3).index!(&.==([1u8, 'k'.ord.to_u8, 'S'.ord.to_u8])) + 2
         write_at(path, type_pos, '!'.ord.to_u8)
+        rewrite_crc(path, sp.position, sp.bytesize)
 
         # The index is built from the headers, and doesn't raise on them
         store = LavinMQ::AMQP::DelayedQueue::DelayedMessageStore.new(dir, nil)

@@ -171,6 +171,26 @@ describe "Delayed Message Exchange" do
       end
     end
 
+    it "indexes the messages of v4 and v5 segments" do
+      with_datadir do |dir|
+        message = ->(body : String, delay : Int32) do
+          headers = AMQ::Protocol::Table.new({"x-delay" => delay})
+          LavinMQ::Message.new(RoughTime.unix_ms, "ex", "rk", AMQ::Protocol::Properties.new(headers: headers),
+            body.bytesize.to_u64, IO::Memory.new(body))
+        end
+        write_v4_segments(dir, [[message.call("third", 3), message.call("first", 1)], [message.call("fourth", 4)]])
+        store = LavinMQ::AMQP::DelayedQueue::DelayedMessageStore.new(dir, nil)
+        store.push(message.call("second", 2))
+        store.close
+        store = LavinMQ::AMQP::DelayedQueue::DelayedMessageStore.new(dir, nil)
+        store.size.should eq 4
+        bodies = Array.new(4) { String.new(store.shift_delayed?.should_not(be_nil).message.body) }
+        bodies.should eq %w[first second third fourth]
+        store.bytesize.should eq 0
+        store.close
+      end
+    end
+
     it "should rebuild index on restart preserving valid messages despite trailing corrupt data" do
       with_amqp_server do |s|
         with_channel(s) do |ch|

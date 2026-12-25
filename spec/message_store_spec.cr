@@ -523,9 +523,105 @@ describe LavinMQ::MessageStore do
     end
   end
 
+  describe "a message that isn't as it was written" do
+    it "ends the messages of the segment written to, with the rest of it erased" do
+      with_store do |store, dir|
+        sps = Array.new(5) { |i| store.push(LavinMQ::Message.new("ex", "rk", "body#{i}")) }
+        path = store.@segments.first_value.path
+        store.close
+        write_at(path, sps[2].position + sps[2].bytesize - 5, 'X'.ord.to_u8) # the last byte of the body
+
+        replicator = SpyReplicator.new
+        store = LavinMQ::MessageStore.new(dir, replicator)
+        store.failed?.should be_false
+        store.size.should eq 2
+        store.bytesize.should eq sps[0].bytesize + sps[1].bytesize
+        replicator.replaced_files.should contain path
+        # A shorter message takes the place of the dropped ones
+        store.push(LavinMQ::Message.new("ex", "rk", "n")).position.should eq sps[2].position
+        crashed = File.join(dir, "crashed")
+        Dir.mkdir(crashed)
+        File.copy(path, File.join(crashed, "msgs.0000000001"))
+        store.close
+
+        store = LavinMQ::MessageStore.new(crashed, nil)
+        Array.new(store.size) { shift_body(store) }.should eq %w[body0 body1 n]
+        store.close
+      end
+    end
+  end
+
+  describe "a store with v4 segments" do
+    messages = ->(segment : Int32, count : Int32) do
+      Array.new(count) { |i| LavinMQ::Message.new("ex", "rk", "seg#{segment} msg#{i}") }
+    end
+
+    it "is loaded with the same messages, and new ones are written to a v5 segment" do
+      mktmpdir do |dir|
+        write_v4_segments(dir, [messages.call(1, 3), messages.call(2, 2)])
+        store = LavinMQ::MessageStore.new(dir, nil)
+        store.size.should eq 5
+        store.@segments.keys.should eq [1u32, 2u32, 3u32]
+        # Not the segment being written to anymore, so it gets a meta file
+        File.open(File.join(dir, "meta.0000000002"), &.read_bytes(UInt32)).should eq 2
+        store.push(LavinMQ::Message.new("ex", "rk", "new")).segment.should eq 3
+        store.close
+        File.open(File.join(dir, "msgs.0000000003"), &.read_bytes(Int32)).should eq 5
+
+        store = LavinMQ::MessageStore.new(dir, nil)
+        store.@segments.keys.should eq [1u32, 2u32, 3u32]
+        expected = ["seg1 msg0", "seg1 msg1", "seg1 msg2", "seg2 msg0", "seg2 msg1", "new"]
+        envs = Array.new(6) { store.shift?.should_not be_nil }
+        envs.map { |env| String.new(env.message.body) }.should eq expected
+        store.bytesize.should eq 0
+        store.requeue(envs[0].segment_position)
+        shift_body(store).should eq expected[0]
+        envs.each { |env| store.delete(env.segment_position) }
+        Dir.children(dir).sort!.should eq ["acks.0000000003", "msgs.0000000003"]
+        store.@v4_segments.should be_empty
+        store.close
+      end
+    end
+
+    it "subtracts the acked messages, and deletes a write segment without any left" do
+      mktmpdir do |dir|
+        msgs = messages.call(1, 3)
+        write_v4_segments(dir, [msgs])
+        bytesize = (File.size(File.join(dir, "msgs.0000000001")).to_u32 - 4) // 3
+        ack = ->(pos : UInt32) { File.open(File.join(dir, "acks.0000000001"), "a", &.write_bytes(pos)) }
+        ack.call(4u32)
+        store = LavinMQ::MessageStore.new(dir, nil)
+        store.size.should eq 2
+        shift_body(store).should eq "seg1 msg1"
+        store.close
+        2.times { |i| ack.call(4u32 + bytesize * (i + 1)) }
+
+        store = LavinMQ::MessageStore.new(dir, nil)
+        store.size.should eq 0
+        store.@segments.keys.should eq [2u32]
+        store.close
+      end
+    end
+
+    it "makes an empty segment a v5 segment" do
+      mktmpdir do |dir|
+        write_v4_segments(dir, [[] of LavinMQ::Message])
+        replicator = SpyReplicator.new
+        store = LavinMQ::MessageStore.new(dir, replicator)
+        store.@segments.keys.should eq [1u32]
+        replicator.replaced_files.should eq [File.join(dir, "msgs.0000000001")]
+        store.push(LavinMQ::Message.new("ex", "rk", "new"))
+        store.close
+        store = LavinMQ::MessageStore.new(dir, nil)
+        shift_body(store).should eq "new"
+        store.close
+      end
+    end
+  end
+
   it "ignores a delete for a segment purged after the message was shifted" do
     with_store do |store, dir|
-      msg_size = LavinMQ::Config.instance.segment_size.to_u64 - (LavinMQ::BytesMessage::MIN_BYTESIZE + 5)
+      msg_size = one_message_segment_bodysize
       msg = LavinMQ::Message.new(RoughTime.unix_ms, "e", "k", AMQ::Protocol::Properties.new, msg_size, IO::Memory.new("a" * msg_size))
       3.times { store.push(msg) }
       # Shifting into the second segment moves the read segment past the first,
@@ -545,7 +641,7 @@ describe LavinMQ::MessageStore do
   # Verifies #1296
   it "deletes unused segments on startup when multiple 'empty' segments exist" do
     with_store do |store, dir|
-      msg_size = LavinMQ::Config.instance.segment_size.to_u64 - (LavinMQ::BytesMessage::MIN_BYTESIZE + 5)
+      msg_size = one_message_segment_bodysize
       msg = LavinMQ::Message.new(RoughTime.unix_ms, "e", "k", AMQ::Protocol::Properties.new, msg_size, IO::Memory.new("a" * msg_size))
 
       5.times { store.push(msg) }
@@ -1125,7 +1221,7 @@ describe LavinMQ::MessageStore do
     mktmpdir do |dir|
       # Create a store with multiple segments (one message per segment)
       store = LavinMQ::MessageStore.new(dir, nil)
-      msg_size = LavinMQ::Config.instance.segment_size.to_u64 - (LavinMQ::BytesMessage::MIN_BYTESIZE + 5)
+      msg_size = one_message_segment_bodysize
       msg = LavinMQ::Message.new(RoughTime.unix_ms, "e", "k", AMQ::Protocol::Properties.new, msg_size, IO::Memory.new("a" * msg_size))
       3.times { store.push(msg) }
       store.@segments.size.should eq 3
@@ -1158,7 +1254,7 @@ describe LavinMQ::MessageStore do
   describe "replication" do
     it "unmaps a purged segment and deletes its meta file even if replicating the delete fails" do
       with_store(replicator: StaleDeleteReplicator.new) do |store, dir|
-        msg_size = LavinMQ::Config.instance.segment_size.to_u64 - (LavinMQ::BytesMessage::MIN_BYTESIZE + 5)
+        msg_size = one_message_segment_bodysize
         msg = LavinMQ::Message.new(RoughTime.unix_ms, "e", "k", AMQ::Protocol::Properties.new, msg_size, IO::Memory.new("a" * msg_size))
         3.times { store.push(msg) }
         # Shifting into the second segment lets purge_all delete the first
@@ -1268,7 +1364,7 @@ describe LavinMQ::MessageStore do
 
     it "deletes fully-acked segments from the replicator on startup" do
       mktmpdir do |dir|
-        msg_size = LavinMQ::Config.instance.segment_size.to_u64 - (LavinMQ::BytesMessage::MIN_BYTESIZE + 5)
+        msg_size = one_message_segment_bodysize
         msg = LavinMQ::Message.new(RoughTime.unix_ms, "e", "k", AMQ::Protocol::Properties.new, msg_size, IO::Memory.new("a" * msg_size))
 
         store = LavinMQ::MessageStore.new(dir, nil, durable: true)
@@ -1302,7 +1398,7 @@ describe LavinMQ::MessageStore do
     it "registers ack files from all segments on normal startup" do
       mktmpdir do |dir|
         store = LavinMQ::MessageStore.new(dir, nil, durable: true)
-        msg_size = LavinMQ::Config.instance.segment_size.to_u64 - (LavinMQ::BytesMessage::MIN_BYTESIZE + 5)
+        msg_size = one_message_segment_bodysize
         msg = LavinMQ::Message.new(RoughTime.unix_ms, "e", "k", AMQ::Protocol::Properties.new, msg_size, IO::Memory.new("a" * msg_size))
         3.times { store.push(msg) }
         store.close
@@ -1323,7 +1419,7 @@ describe LavinMQ::MessageStore do
     it "deletes orphaned ack file and registers valid ack files when a segment is corrupt" do
       mktmpdir do |dir|
         store = LavinMQ::MessageStore.new(dir, nil, durable: true)
-        msg_size = LavinMQ::Config.instance.segment_size.to_u64 - (LavinMQ::BytesMessage::MIN_BYTESIZE + 5)
+        msg_size = one_message_segment_bodysize
         msg = LavinMQ::Message.new(RoughTime.unix_ms, "e", "k", AMQ::Protocol::Properties.new, msg_size, IO::Memory.new("a" * msg_size))
         3.times { store.push(msg) }
         store.close
@@ -1356,7 +1452,7 @@ describe LavinMQ::MessageStore do
       it "registers all files when the #{desc} is corrupt" do
         mktmpdir do |dir|
           store = LavinMQ::MessageStore.new(dir, nil, durable: true)
-          msg_size = LavinMQ::Config.instance.segment_size.to_u64 - (LavinMQ::BytesMessage::MIN_BYTESIZE + 5)
+          msg_size = one_message_segment_bodysize
           msg = LavinMQ::Message.new(RoughTime.unix_ms, "e", "k", AMQ::Protocol::Properties.new, msg_size, IO::Memory.new("a" * msg_size))
           n_segments.times { store.push(msg) }
           store.close

@@ -42,12 +42,12 @@ module LavinMQ::AMQP
             pos = mfile.pos.to_u32
             break if pos == mfile.size
             if deleted?(seg_id, pos)
-              BytesMessage.skip(mfile)
+              BytesMessage.skip(mfile, crc?(seg_id))
               next
             end
             ts = IO::ByteFormat::SystemEndian.decode(Int64, mfile.to_slice(pos, 8))
             break if ts.zero? # This means that the rest of the file is zero, so break.
-            msg = BytesMessage.from_bytes(mfile.to_slice + pos)
+            msg = BytesMessage.from_bytes(mfile.to_slice + pos, crc?(seg_id))
             sp = SegmentPosition.make(seg_id, pos, msg)
             mfile.seek(sp.bytesize, IO::Seek::Current)
             count += 1
@@ -79,7 +79,7 @@ module LavinMQ::AMQP
         sp = @requeued.first? || return
         seg = @segments[sp.segment]
         begin
-          msg = BytesMessage.from_bytes(seg.to_slice + sp.position)
+          msg = BytesMessage.from_bytes(seg.to_slice + sp.position, crc?(sp.segment))
           Envelope.new(sp, msg, redelivered: true, segment: seg)
         rescue ex
           raise read_failed(seg, ex)
@@ -91,7 +91,7 @@ module LavinMQ::AMQP
         sp = @requeued.shift? || return
         segment = @segments[sp.segment]
         begin
-          msg = BytesMessage.from_bytes(segment.to_slice + sp.position)
+          msg = BytesMessage.from_bytes(segment.to_slice + sp.position, crc?(sp.segment))
           @bytesize -= sp.bytesize
           @size -= 1
           @empty.set true if @size.zero?

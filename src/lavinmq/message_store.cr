@@ -25,6 +25,10 @@ module LavinMQ
     @segments = Hash(UInt32, MFile).new
     @deleted = Hash(UInt32, Array(UInt32)).new
     @segment_msg_count = Hash(UInt32, UInt32).new(0u32)
+    # Segments written by an older version, whose messages have no CRC and
+    # whose metadata is in a file of its own. Empty once they're deleted, as
+    # nothing is written to them, see #roll_v4_write_segment.
+    @v4_segments = Set(UInt32).new
     @requeued : RequeuedStore = PublishOrderedRequeuedStore.new
     @closed = false
     # Set when data can't be read, at load or later. Nothing is read from or
@@ -61,13 +65,21 @@ module LavinMQ
       @rfile = @segments.first_value
       close_on_error do
         load_stats_from_segments unless failed?
-        unless failed?
-          prune_orphaned_acks
-          delete_unused_segments
-        end
+        finish_load unless failed?
         readahead_for_writes(@wfile)
         @empty.set empty?
       end
+    end
+
+    private def finish_load : Nil
+      prune_orphaned_acks
+      roll_v4_write_segment
+      delete_unused_segments
+    end
+
+    # Whether the messages in the segment end with a CRC
+    private def crc?(seg : UInt32) : Bool
+      !@v4_segments.includes?(seg)
     end
 
     # True if the store has data it can't read. Reads and writes raise.
@@ -141,7 +153,7 @@ module LavinMQ
       if sp = @requeued.first?
         seg = @segments[sp.segment]
         begin
-          msg = BytesMessage.from_bytes(seg.to_slice + sp.position)
+          msg = BytesMessage.from_bytes(seg.to_slice + sp.position, crc?(sp.segment))
           return Envelope.new(sp, msg, redelivered: true, segment: seg)
         rescue ex
           raise read_failed(seg, ex)
@@ -159,10 +171,10 @@ module LavinMQ
           return
         end
         if deleted?(seg, pos)
-          BytesMessage.skip(rfile)
+          BytesMessage.skip(rfile, crc?(seg))
           next
         end
-        msg = BytesMessage.from_bytes(rfile.to_slice + pos)
+        msg = BytesMessage.from_bytes(rfile.to_slice + pos, crc?(seg))
         raise NoMessage.new("Message at segment #{seg} pos #{pos} has zero timestamp") if msg.timestamp.zero?
         sp = SegmentPosition.make(seg, pos, msg)
         return Envelope.new(sp, msg, redelivered: false, segment: rfile)
@@ -200,7 +212,7 @@ module LavinMQ
       if sp = @requeued.shift?
         begin
           segment = @segments[sp.segment]
-          msg = BytesMessage.from_bytes(segment.to_slice + sp.position)
+          msg = BytesMessage.from_bytes(segment.to_slice + sp.position, crc?(sp.segment))
           @bytesize -= sp.bytesize
           @size -= 1
           @empty.set true if @size.zero?
@@ -228,10 +240,10 @@ module LavinMQ
           return
         end
         if deleted?(seg, pos)
-          BytesMessage.skip(rfile)
+          BytesMessage.skip(rfile, crc?(seg))
           next
         end
-        msg = BytesMessage.from_bytes(rfile.to_slice + pos)
+        msg = BytesMessage.from_bytes(rfile.to_slice + pos, crc?(seg))
         raise NoMessage.new("Message at segment #{seg} pos #{pos} has zero timestamp") if msg.timestamp.zero?
         sp = SegmentPosition.make(seg, pos, msg)
         rfile.seek(sp.bytesize, IO::Seek::Current)
@@ -255,7 +267,7 @@ module LavinMQ
       raise ClosedError.new if @closed
       segment = @segments[sp.segment]
       begin
-        BytesMessage.from_bytes(segment.to_slice + sp.position)
+        BytesMessage.from_bytes(segment.to_slice + sp.position, crc?(sp.segment))
       rescue ex
         raise read_failed(segment, ex)
       end
@@ -266,7 +278,7 @@ module LavinMQ
       raise ClosedError.new if @closed
       segment = @segments[sp.segment]
       begin
-        msg = BytesMessage.from_bytes(segment.to_slice + sp.position)
+        msg = BytesMessage.from_bytes(segment.to_slice + sp.position, crc?(sp.segment))
         Envelope.new(SegmentPosition.make(sp.segment, sp.position, msg), msg, redelivered: redelivered, segment: segment)
       rescue ex
         raise read_failed(segment, ex)
@@ -295,8 +307,7 @@ module LavinMQ
           @log.debug { "Deleting segment #{sp.segment} (delete sp): #{state_snapshot}" }
           select_next_read_segment if sp.segment == @rfile_id
           unlink_segment(sp.segment)
-          @segment_msg_count.delete(sp.segment)
-          @deleted.delete(sp.segment)
+          forget_segment(sp.segment)
         end
       rescue ex
         raise PartialDeleteError.new(afile || segment, cause: ex) if ack_written
@@ -360,8 +371,8 @@ module LavinMQ
           ready = acked < msg_count ? msg_count - acked : 0u32
           @size -= Math.min(ready, @size)
         end
+        forget_segment(seg_id)
         unlink_files(file, @acks.delete(seg_id))
-        @deleted.delete(seg_id)
         true
       end
 
@@ -420,6 +431,13 @@ module LavinMQ
       elsif acks = @acks.delete(seg_id)
         delete_file(acks)
       end
+    end
+
+    # What is kept about a segment that is deleted
+    private def forget_segment(seg : UInt32) : Nil
+      @segment_msg_count.delete(seg)
+      @deleted.delete(seg)
+      @v4_segments.delete(seg)
     end
 
     private def unlink_files(segment : MFile, acks : MFile?) : Nil
@@ -660,14 +678,28 @@ module LavinMQ
       wfile
     end
 
+    # Messages are only written in the current format, so a v4 segment that
+    # isn't full gets no more of them
+    private def roll_v4_write_segment : Nil
+      return if crc?(@wfile_id)
+      if @wfile.size == 4 # no messages, only the version tells the formats apart
+        @wfile.write_at(0, SchemaVersion::VERSIONS[:message])
+        @v4_segments.delete(@wfile_id)
+        @replicator.try &.replace_file(@wfile)
+      else
+        open_new_segment
+      end
+    end
+
     # A new segment holding only the schema version
     private def create_segment(seg : UInt32, capacity = Config.instance.segment_size) : MFile
       path = segment_path(seg)
       mfile = open_segment(path, capacity)
-      mfile.write_bytes Schema::VERSION
+      version = SchemaVersion::VERSIONS[:message]
+      mfile.write_bytes version
       mfile.pos = 4
       @replicator.try &.register_file mfile
-      @replicator.try &.append_value path, Schema::VERSION, 0i64
+      @replicator.try &.append_value path, version, 0i64
       mfile.delete unless @durable # mark as deleted if non-durable
       mfile
     end
@@ -784,7 +816,8 @@ module LavinMQ
         file.delete unless @durable # mark files for non-durable queues for deletion
 
         begin
-          SchemaVersion.verify(file, :message)
+          version = SchemaVersion.verify(file, :message)
+          @v4_segments << seg if version == SchemaVersion::MESSAGE_V4
         rescue IO::EOFError
           # delete empty file, it will be recreated if it's needed
           @log.warn { "Empty file at #{path}, deleting it" }
@@ -888,7 +921,7 @@ module LavinMQ
       if deleted = @deleted[seg]?
         deleted.each do |pos|
           mfile.pos = pos
-          bs = BytesMessage.skip(mfile)
+          bs = BytesMessage.skip(mfile, crc?(seg))
           # don't allow underflow
           bytesize = bs < bytesize ? bytesize - bs : 0
           count -= 1 if count > 0
@@ -980,12 +1013,17 @@ module LavinMQ
     # Overridden by specs, like #read_metadata_file
     private def produce_metadata(seg, mfile)
       count = 0u32
+      crc = crc?(seg)
       mfile.pos = 4
       loop do
         pos = mfile.pos
         ts = IO::ByteFormat::SystemEndian.decode(Int64, mfile.to_slice(pos, 8))
         break end_of_messages(seg, mfile, pos) if ts.zero?
-        bytesize = BytesMessage.skip(mfile)
+        bytesize = BytesMessage.skip(mfile, crc)
+        if crc && !MessageCRC.valid?(mfile.to_slice(pos, bytesize))
+          drop_corrupt_messages(seg, mfile, pos)
+          break
+        end
         count += 1
         next if deleted?(seg, pos)
         @bytesize += bytesize
@@ -1021,12 +1059,25 @@ module LavinMQ
       end
     end
 
+    # A message that isn't as it was written ends the messages of its segment:
+    # its length can't be trusted, so what follows it can't be found.
+    private def drop_corrupt_messages(seg : UInt32, mfile : MFile, pos : Int64) : Nil
+      last = mfile.to_slice(pos, mfile.size - pos).rindex { |byte| !byte.zero? } || -1
+      @log.error { "CRC mismatch in segment #{seg} at pos #{pos}, dropping the last #{last + 1} bytes of its messages" }
+      cut_segment(seg, mfile, pos)
+      @replicator.try &.replace_file(mfile) # followers append at their own end
+    end
+
+    private def drop_incomplete_message(seg : UInt32, mfile : MFile, pos : Int64) : Nil
+      @log.warn { "Dropping incomplete trailing message in segment #{seg} at pos #{pos}" }
+      cut_segment(seg, mfile, pos)
+    end
+
     # In the segment that's written to, what's left of the message is zeroed.
     # Else a shorter message written over it would leave its tail in the
     # file, to be loaded as a message after the next crash. The other
     # segments are mapped read only, and nothing more is written to them.
-    private def drop_incomplete_message(seg : UInt32, mfile : MFile, pos : Int64) : Nil
-      @log.warn { "Dropping incomplete trailing message in segment #{seg} at pos #{pos}" }
+    private def cut_segment(seg : UInt32, mfile : MFile, pos : Int64) : Nil
       seg == @segments.last_key ? mfile.erase(pos) : mfile.resize(pos)
     end
 
@@ -1049,8 +1100,7 @@ module LavinMQ
         if (acks = @acks[seg]?) && @segment_msg_count[seg] <= (acks.size // sizeof(UInt32))
           @log.debug { "Deleting unused segment #{seg}: #{state_snapshot}" }
           select_next_read_segment if seg == @rfile_id
-          @segment_msg_count.delete seg
-          @deleted.delete seg
+          forget_segment(seg)
           unlink_files(mfile, @acks.delete(seg))
           true
         else
