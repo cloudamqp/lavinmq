@@ -18,6 +18,10 @@ module LavinMQ
 
     CONNECT_TIMEOUT = 5.seconds
 
+    # Forwarded connections run on a thread of their own, so hashing, decompressing
+    # or fsyncing on a follower can't stall client traffic to the leader
+    FORWARD_CONTEXT = Fiber::ExecutionContext::Concurrent.new("Forward")
+
     enum Kind
       AMQP
       MQTT
@@ -28,7 +32,7 @@ module LavinMQ
     # the local TCP port, which may be nil for a Unix socket. Pass TLS through
     # when no plaintext port is available.
     record Listener, kind : Kind, server : Socket::Server, address : String,
-      tls : OpenSSL::SSL::Context::Server?, target_port : Int32?, tls_passthrough : Bool = false do
+      tls : Bool, target_port : Int32?, tls_passthrough : Bool = false do
       def target_protocol : String
         tls_passthrough ? "#{kind.to_s.downcase}s" : kind.to_s.downcase
       end
@@ -48,6 +52,9 @@ module LavinMQ
     # shuts down
     @forwarded = Hash(IO, IO?).new
     @forwarded_to : Clustering::Replication::Client::Leader? = nil
+    # The TLS listeners' contexts. A reload replaces them instead of changing
+    # them, as handshakes on the Forward thread use them meanwhile.
+    @tls_contexts = Hash(Kind, OpenSSL::SSL::Context::Server?).new
     # The leader that has authenticated this node's replication client, see #trust
     @trusted_by : Clustering::Replication::Client::Leader? = nil
     @lock = Mutex.new
@@ -62,6 +69,7 @@ module LavinMQ
     # Raises Socket::BindError if a port is in use
     def bind(amqp_tls : OpenSSL::SSL::Context::Server?, mqtt_tls : OpenSSL::SSL::Context::Server?,
              http_tls : OpenSSL::SSL::Context::Server?) : Nil
+      reload_tls(amqp_tls, mqtt_tls, http_tls)
       c = @config
       bind(Kind::AMQP, c.amqp_bind, c.amqp_port, c.amqps_port, amqp_tls, c.unix_path)
       bind(Kind::MQTT, c.mqtt_bind, c.mqtt_port, c.mqtts_port, mqtt_tls, c.mqtt_unix_path)
@@ -103,7 +111,18 @@ module LavinMQ
     private def add(kind, server, tls, target_port, tls_passthrough = false) : Nil
       address = server.local_address.to_s
       Log.info { "Bound #{kind} to #{address}#{" (TLS)" if tls}" }
-      @listeners << Listener.new(kind, server, address, tls, target_port, tls_passthrough)
+      @listeners << Listener.new(kind, server, address, !tls.nil?, target_port, tls_passthrough)
+    end
+
+    # New connections use these. Handshakes in progress keep the old ones.
+    def reload_tls(amqp : OpenSSL::SSL::Context::Server?, mqtt : OpenSSL::SSL::Context::Server?,
+                   http : OpenSSL::SSL::Context::Server?) : Nil
+      @lock.synchronize do
+        return if @closed
+        @tls_contexts[Kind::AMQP] = amqp
+        @tls_contexts[Kind::MQTT] = mqtt
+        @tls_contexts[Kind::HTTP] = http
+      end
     end
 
     # Serve locally and close forwarded connections so clients reconnect here.
@@ -154,6 +173,7 @@ module LavinMQ
       forwarded = @lock.synchronize do
         @closed = true
         @route = nil
+        @tls_contexts.clear
         @accepting.set(true)
         take_forwarded
       end
@@ -211,32 +231,40 @@ module LavinMQ
 
     private def dispatch(l : Listener, client : Socket) : Nil
       loop do
-        servers = @lock.synchronize do
+        target = @lock.synchronize do
           return client.close if @closed
           case route = @route
-          in ProtocolServers then route
+          in ProtocolServers
+            {route, l.tls ? @tls_contexts[l.kind]? : nil}
           in Clustering::Replication::Client::Leader
             next unless route == @trusted_by
             # Tracked under the lock, so #serve closes it if it comes next
             @forwarded[client] = nil
-            spawn(name: "Forward #{l.kind} to the leader") { forward_to(l, client, route) }
+            FORWARD_CONTEXT.spawn(name: "Forward #{l.kind} to the leader") { forward_to(l, client, route) }
             return
           in Nil then nil
           end
         end
-        unless servers
+        unless target
           # Held since it was accepted: it waits like the ones in the backlog
           @accepting.when_true.receive
           next
         end
+        servers, tls = target
+        return client.close if l.tls && tls.nil?
         amqp, mqtt, http = servers
         case l.kind
-        in .amqp? then amqp.accept(client, l.tls)
-        in .mqtt? then mqtt.accept(client, l.tls)
-        in .http? then http.accept(client, l.tls)
+        in .amqp? then amqp.accept(client, tls)
+        in .mqtt? then mqtt.accept(client, tls)
+        in .http? then http.accept(client, tls)
         end
         return
       end
+    end
+
+    # A handshake keeps the context it started with, see #reload_tls
+    private def tls_context(l : Listener) : OpenSSL::SSL::Context::Server?
+      @lock.synchronize { @tls_contexts[l.kind]? } if l.tls
     end
 
     private def forward_to(l : Listener, client : Socket, leader : Clustering::Replication::Client::Leader) : Nil
@@ -276,7 +304,7 @@ module LavinMQ
       if tcp_client
         target.write_bytes proxy_header(tcp_client, inbound, downstream), IO::ByteFormat::NetworkEndian
       end
-      spawn(name: "Forward #{l.kind} from the leader") do
+      FORWARD_CONTEXT.spawn(name: "Forward #{l.kind} from the leader") do
         IO.copy(target, downstream)
       rescue IO::Error | OpenSSL::Error
       ensure
@@ -303,8 +331,8 @@ module LavinMQ
     # The TLS session with the client, or the client itself when *l* is
     # plaintext or passes TLS through
     private def terminate_tls(l : Listener, client : Socket) : IO
-      tls = l.tls
-      return client if tls.nil? || l.tls_passthrough
+      return client if !l.tls || l.tls_passthrough
+      tls = tls_context(l) || raise IO::Error.new("TLS context unavailable")
       ssl = AcceptLoop.tls_handshake(client, tls)
       # IO.copy flushes nothing, and has its own buffer
       ssl.sync = true

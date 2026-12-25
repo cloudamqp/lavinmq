@@ -187,8 +187,19 @@ module LavinMQ
       @[IniOpt(section: "amqp", transform: ->(v : String) { true?(v) || v.to_u8? == 2 })]
       property? tcp_proxy_protocol = false
 
+      # Atomic so inbound PROXY checks on the Forward thread see a fully built
+      # array after a reload replaces it
       @[IniOpt(section: "amqp", transform: ->IPMatcher.parse_list(String))]
-      property proxy_protocol_trusted_sources = Array(IPMatcher).new
+      @proxy_protocol_trusted_sources = Atomic(Array(IPMatcher)).new(Array(IPMatcher).new)
+
+      def proxy_protocol_trusted_sources : Array(IPMatcher)
+        @proxy_protocol_trusted_sources.get
+      end
+
+      def proxy_protocol_trusted_sources=(sources : Array(IPMatcher)) : Array(IPMatcher)
+        @proxy_protocol_trusted_sources.set(sources)
+        sources
+      end
 
       @[CliOpt("", "--http-bind=BIND", "IP address that the HTTP server will listen on (default: 127.0.0.1)", section: "bindings")]
       @[IniOpt(ini_name: bind, section: "mgmt", reloadable: false)]

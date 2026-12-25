@@ -22,11 +22,17 @@ module LavinMQ
     class Error < Exception; end
 
     @@instance : Config = self.new
-    getter sni_manager : SNIManager = SNIManager.new
+    # Atomic so SNI callbacks on the Forward thread see a fully built manager
+    # after a reload replaces it
+    @sni_manager = Atomic(SNIManager).new(SNIManager.new)
     @io : IO = STDERR
     # The command line arguments given to #parse, replayed by #reload
     @argv = Array(String).new
     @log_backend : LogBackend?
+
+    def sni_manager : SNIManager
+      @sni_manager.get
+    end
 
     def self.instance : LavinMQ::Config
       @@instance
@@ -249,8 +255,8 @@ module LavinMQ
     # callback always reads contexts that carry the listener's ciphers.
     # Without a TLS listener no SNI host is used, so a bad one only warns.
     private def validate_sni_tls!
-      @sni_manager.hosts.each_value { |host| validate_sni_host!(host) }
-      @sni_manager.wildcard_hosts.each_value { |host| validate_sni_host!(host) }
+      sni_manager.hosts.each_value { |host| validate_sni_host!(host) }
+      sni_manager.wildcard_hosts.each_value { |host| validate_sni_host!(host) }
     end
 
     private def validate_sni_host!(host : SNIHost) : Nil
@@ -378,7 +384,7 @@ module LavinMQ
 
     # ameba:disable Metrics/CyclomaticComplexity
     private def parse_sni(hostname : String, settings)
-      host = @sni_manager.get_exact_host(hostname) || SNIHost.new(hostname)
+      host = sni_manager.get_exact_host(hostname) || SNIHost.new(hostname)
       settings.each do |config, v|
         case config
         # Default TLS settings
@@ -419,7 +425,7 @@ module LavinMQ
       if host.tls_cert.empty?
         @io.puts "WARNING: SNI host '#{hostname}' missing required tls_cert"
       else
-        @sni_manager.add_host(host)
+        sni_manager.add_host(host)
       end
     end
 
@@ -527,12 +533,19 @@ module LavinMQ
     # serving.
     def reload
       new_config = Config.new(@io)
-      new_config.parse_for_reload(@config_file, @argv)
+      begin
+        new_config.parse_for_reload(@config_file, @argv)
+      rescue ex
+        new_config.sni_manager.close_keylogs
+        raise ex
+      end
       sync_was = sync?
       # The fresh config has no log backend; keep the running one so
       # setup_logger can close it
       log_backend = @log_backend
+      old_sni_manager = sni_manager
       apply(new_config)
+      old_sni_manager.close_keylogs
       @log_backend = log_backend
       setup_logger
       sync_data_dir_after_enabled if sync? && !sync_was
@@ -585,6 +598,10 @@ module LavinMQ
           unless @{{ ivar.id }} == other.@{{ ivar.id }}
             Log.warn { "A restart is required to change '{{ (ann[:ini_name] || ivar.name).id }}' in section [{{ ann[:section].id }}]" }
           end
+        {% elsif ivar.name == :sni_manager %}
+          @sni_manager.set(other.sni_manager)
+        {% elsif ivar.name == :proxy_protocol_trusted_sources %}
+          @proxy_protocol_trusted_sources.set(other.proxy_protocol_trusted_sources)
         {% else %}
           @{{ ivar.id }} = other.@{{ ivar.id }}
         {% end %}
