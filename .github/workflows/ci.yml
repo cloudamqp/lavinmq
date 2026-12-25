@@ -666,6 +666,7 @@ jobs:
       QC_VERSION: v0.2.6
       QC_BIN: lavinmq-quickcheck-tests-x86_64-linux
       QC_MQTT_QOS2: "1"
+      QC_AE_MODE: per-exchange
     steps:
       - name: Install LavinMQ dependencies
         run: |
