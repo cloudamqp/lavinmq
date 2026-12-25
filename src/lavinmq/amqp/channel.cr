@@ -65,7 +65,7 @@ module LavinMQ
       @recover_pending = Atomic(Int32).new(0)
       @confirm = false
       @confirm_total = 0_u64
-      @confirm_ack_mailbox : ::Channel(UInt64)?
+      @confirm_signal : Persister::ConfirmSignal?
       @next_publish_mandatory = false
       @next_publish_immediate = false
       @next_publish_exchange_name : String?
@@ -145,8 +145,8 @@ module LavinMQ
           return
         end
         unless @confirm
-          @confirm_ack_mailbox = mailbox = ::Channel(UInt64).new(1)
-          spawn confirm_writer(mailbox), name: "Channel##{@id} confirm writer"
+          @confirm_signal = signal = Persister::ConfirmSignal.new
+          spawn confirm_writer(signal), name: "Channel##{@id} confirm writer"
           @confirm = true
         end
         unless frame.no_wait
@@ -357,11 +357,11 @@ module LavinMQ
       end
 
       def enqueue_confirm_ack(msgid : UInt64) : Nil
-        Persister::ConfirmTarget.offer(@confirm_ack_mailbox, msgid)
+        @confirm_signal.try &.offer(msgid)
       end
 
-      private def confirm_writer(mailbox : ::Channel(UInt64))
-        while msgid = mailbox.receive?
+      private def confirm_writer(signal : Persister::ConfirmSignal)
+        while msgid = signal.receive?
           do_confirm_ack(msgid, multiple: true)
         end
       end
@@ -852,7 +852,7 @@ module LavinMQ
           end
           @consumers.values.tap { @consumers.clear }
         end
-        @confirm_ack_mailbox.try &.close
+        @confirm_signal.try &.close
         # Every consumer must be closed even if a removal raises, e.g. deleting
         # an auto-delete queue once replication is fenced: no longer in
         # @consumers, a consumer left open keeps its queue from closing

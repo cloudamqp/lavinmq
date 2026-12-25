@@ -76,7 +76,7 @@ module LavinMQ
       @protocol : String
       @ack_seq = 0u64
       @pending_acks = Sync::Exclusive(Deque(PendingAck)).new(Deque(PendingAck).new, :unchecked)
-      @ack_mailbox : ::Channel(UInt64)?
+      @ack_signal : Persister::ConfirmSignal?
       @read_loop_done = Atomic(Bool).new(false)
       rate_stats({"send_oct", "recv_oct"})
       Log = LavinMQ::Log.for "mqtt.client"
@@ -311,18 +311,18 @@ module LavinMQ
       def queue_ack(type : PendingAck::PacketType, packet_id : UInt16, generation = 0u32) : Nil
         @pending_acks.lock do |pending|
           next if @read_loop_done.get(:acquire)
-          unless @ack_mailbox
-            mailbox = @ack_mailbox = ::Channel(UInt64).new(1)
-            spawn ack_writer(mailbox), name: "MQTT client #{@client_id} ack writer"
+          unless @ack_signal
+            signal = @ack_signal = Persister::ConfirmSignal.new
+            spawn ack_writer(signal), name: "MQTT client #{@client_id} ack writer"
           end
           seq = @ack_seq &+= 1
           pending.push(PendingAck.new(seq, type, packet_id, generation))
-          @ack_mailbox.try &.close unless vhost.enqueue_ack(self, seq)
+          @ack_signal.try &.close unless vhost.enqueue_ack(self, seq)
         end
       end
 
       def enqueue_confirm_ack(msgid : UInt64) : Nil
-        Persister::ConfirmTarget.offer(@ack_mailbox, msgid)
+        @ack_signal.try &.offer(msgid)
       end
 
       private def confirm_receipts(batch : ReceiptBatch, first : PendingAck, seq : UInt64) : Bool
@@ -340,10 +340,10 @@ module LavinMQ
         batch.sync(vhost)
       end
 
-      private def ack_writer(mailbox : ::Channel(UInt64))
+      private def ack_writer(signal : Persister::ConfirmSignal)
         batch = nil
         writable = true
-        while seq = mailbox.receive?
+        while seq = signal.receive?
           receipts_ready = false
           pending = next_ack(seq)
           while pending
@@ -399,7 +399,7 @@ module LavinMQ
       private def stop_ack_writer : Nil
         @pending_acks.lock do |pending|
           @read_loop_done.set(true, :release)
-          @ack_mailbox.try &.close if pending.none?(&.needs_receipt?)
+          @ack_signal.try &.close if pending.none?(&.needs_receipt?)
         end
       end
 
@@ -420,7 +420,7 @@ module LavinMQ
       private def next_ack(seq : UInt64) : PendingAck?
         @pending_acks.lock do |pending|
           if pending.empty?
-            @ack_mailbox.try &.close if @read_loop_done.get(:acquire)
+            @ack_signal.try &.close if @read_loop_done.get(:acquire)
           elsif pending.first.seq <= seq
             return pending.shift
           end
