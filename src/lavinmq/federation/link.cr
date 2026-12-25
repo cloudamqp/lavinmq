@@ -1,4 +1,5 @@
 require "amqp-client"
+require "../amqp_client_patches"
 require "../bool_channel"
 require "../logger"
 require "../sortable_json"
