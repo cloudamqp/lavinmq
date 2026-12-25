@@ -312,7 +312,10 @@ describe LavinMQ::Client::Channel::Consumer do
             # The deliver loop exits once it notices the closed channel
             sq.deliver_loop_wg.wait
             sq.consumers.should be_empty
-            sq.unacked_count.should eq 0
+            # Closing the channel ends the deliver loop before it requeues the
+            # unacked messages, possibly on another thread, so wait for them.
+            # A stranded message fails this by timing out.
+            wait_for { sq.unacked_count == 0 }
             sq.message_count.should eq 1000
           end
         end
@@ -378,6 +381,33 @@ describe LavinMQ::Client::Channel::Consumer do
           end
           # Closing the low priority consumer's channel must end that wait
           wait_for { !low.@deliver_loop_running.get }
+        end
+      end
+    end
+  end
+
+  it "sends Basic::ConsumeOk before delivering messages" do
+    with_amqp_server do |s|
+      with_channel(s) do |pub_ch|
+        with_raw_amqp_connection(s) do |io, stream|
+          io.write_bytes AMQ::Protocol::Frame::Channel::Open.new(1_u16), IO::ByteFormat::NetworkEndian
+          io.flush
+          stream.next_frame.as(AMQ::Protocol::Frame::Channel::OpenOk)
+          20.times do |i|
+            qname = "consume-ok-order-#{i}"
+            q = pub_ch.queue(qname)
+            q.publish_confirm("msg-#{i}")
+            io.write_bytes AMQ::Protocol::Frame::Basic::Consume.new(1_u16, 0_u16, qname, "ctag-#{i}",
+              false, true, false, false, AMQ::Protocol::Table.new), IO::ByteFormat::NetworkEndian
+            io.flush
+            stream.next_frame.should be_a(AMQ::Protocol::Frame::Basic::ConsumeOk)
+            stream.next_frame.should be_a(AMQ::Protocol::Frame::Basic::Deliver)
+            stream.next_frame.should be_a(AMQ::Protocol::Frame::Header)
+            stream.next_frame.should be_a(AMQ::Protocol::Frame::BytesBody)
+            io.write_bytes AMQ::Protocol::Frame::Basic::Cancel.new(1_u16, "ctag-#{i}", false), IO::ByteFormat::NetworkEndian
+            io.flush
+            stream.next_frame.should be_a(AMQ::Protocol::Frame::Basic::CancelOk)
+          end
         end
       end
     end

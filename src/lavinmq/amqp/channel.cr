@@ -436,6 +436,7 @@ module LavinMQ
           @client.send_resource_error(frame, "Max #{Config.instance.max_consumers_per_channel} consumers per channel reached")
           return
         end
+        consumer : Consumer? = nil
         if direct_reply_to?(frame.queue)
           add_direct_reply_consumer(frame) || return
         elsif q = @client.vhost.queue?(frame.queue)
@@ -448,17 +449,24 @@ module LavinMQ
             return
           end
           c = if q.is_a? Stream
-                AMQP::StreamConsumer.new(self, q, frame)
+                AMQP::StreamConsumer.new(self, q, frame, started: frame.no_wait)
               else
-                AMQP::Consumer.new(self, q, frame)
+                AMQP::Consumer.new(self, q, frame, started: frame.no_wait)
               end
           return unless add_consumer(q, c, frame)
+          consumer = c
         else
           @client.send_not_found(frame, "Queue '#{frame.queue}' not declared")
           return
         end
-        send AMQP::Frame::Basic::ConsumeOk.new(frame.channel, frame.consumer_tag) unless frame.no_wait
+        send_consume_ok(frame, consumer)
         Fiber.yield # Notify :add_consumer observers
+      end
+
+      private def send_consume_ok(frame, consumer : Consumer?) : Nil
+        return if frame.no_wait
+        return unless send AMQP::Frame::Basic::ConsumeOk.new(frame.channel, frame.consumer_tag)
+        consumer.try &.start
       end
 
       private def add_direct_reply_consumer(frame) : Bool
@@ -895,10 +903,12 @@ module LavinMQ
           @unack_lock.synchronize do
             raise UnrecordedError.new("Channel is closed") unless @running
             @unacked.push Unack.new(tag, queue, sp, consumer, RoughTime.instant)
+            @basic_get_unacked_count.add(1u32, :relaxed) unless consumer
+            # Under the lock, as in #notify_has_capacity: outside it, an ack on
+            # another thread could set the flag between this check and the set,
+            # clearing it while capacity is free and stalling every consumer.
+            @has_capacity.set(false) unless has_capacity?
           end
-          add = consumer ? 0u32 : 1u32
-          basic_get_unacked_count = @basic_get_unacked_count.add(add, :relaxed) + add
-          @has_capacity.set(false) if 0 < @global_prefetch_count <= (@unacked.size - basic_get_unacked_count)
         end
         tag
       end

@@ -11,7 +11,7 @@ module LavinMQ
       getter cursor : StreamCursor
       @track_offset = false
 
-      def initialize(@channel : Client::Channel, @queue : Stream, frame : AMQP::Frame::Basic::Consume)
+      def initialize(@channel : Client::Channel, @queue : Stream, frame : AMQP::Frame::Basic::Consume, started : Bool = true)
         @tag = frame.consumer_tag
         validate_preconditions(frame)
         start = StreamOffset.from_amqp(frame.arguments["x-stream-offset"]?)
@@ -20,7 +20,7 @@ module LavinMQ
         # The stored offset wins when tracking offsets or when no offset is given
         stored_offset_tag = @tag if @track_offset || start.nil?
         @cursor = new_cursor(start || StreamOffset::Absolute.new(0), filter, stored_offset_tag)
-        super
+        super(@channel, @queue, frame, started: started)
         @new_message_available = BoolChannel.new(false)
       end
 

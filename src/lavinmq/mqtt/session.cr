@@ -556,7 +556,7 @@ module LavinMQ
         batch = @batch
         processed = 0
         begin
-          @msg_store_lock.synchronize { prepare_batch(batch) }
+          @msg_store_lock.synchronize { prepare_batch(client, batch) }
           return if batch.empty?
 
           requires_sync = requires_durability?(batch.first.envelope)
@@ -595,7 +595,8 @@ module LavinMQ
         end
       end
 
-      private def prepare_batch(batch : Array(Delivery)) : Nil
+      private def prepare_batch(client : Client, batch : Array(Delivery)) : Nil
+        return unless @client.same?(client)
         env = msg_store.shift_leased? || return
         qos = delivery_qos(env)
         if qos.zero?
