@@ -193,6 +193,42 @@ module LavinMQ
       true
     end
 
+    # Shifts up to `buf.size` messages while the caller holds the store lock,
+    # leasing each segment. If a later shift? raises, requeues the messages
+    # already shifted (unless the store is closed) and releases their leases.
+    def shift_batch_locked(buf : Slice(Envelope)) : Int32
+      n = 0
+      begin
+        while n < buf.size && (env = shift?)
+          buf[n] = env.lease
+          n += 1
+        end
+      rescue ex
+        unless @closed
+          (n - 1).downto(0) { |i| requeue(buf[i].segment_position) }
+        end
+        buf[0, n].each &.release
+        raise ex
+      end
+      n
+    end
+
+    # Like #shift_with_lease?, for up to `buf.size` messages under one
+    # acquisition of `lock`. Yields the shifted messages (a prefix of `buf`),
+    # outside the lock and with their segments leased until the block
+    # returns. Returns false if there was no message.
+    def shift_batch_with_lease?(lock : Mutex, buf : Slice(Envelope), & : Slice(Envelope) -> _) : Bool
+      count = lock.synchronize { shift_batch_locked(buf) }
+      return false if count.zero?
+      batch = buf[0, count]
+      begin
+        yield batch
+      ensure
+        batch.each &.release
+      end
+      true
+    end
+
     # The envelope points into the segment, so it's only valid while the lock
     # guarding the store is held, see #shift_with_lease? for using it outside it
     def shift?(consumer = nil) : Envelope? # ameba:disable Metrics/CyclomaticComplexity

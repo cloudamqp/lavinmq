@@ -336,7 +336,8 @@ module LavinMQ
         }
       end
 
-      @write_lock = Mutex.new(:checked)
+      # Never re-entered, see Channel's @unack_lock
+      @write_lock = Mutex.new(:unchecked)
       # Deliveries written but not flushed yet, guarded by @write_lock
       @unflushed_deliveries = false
 
