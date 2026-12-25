@@ -58,6 +58,8 @@ module LavinMQ
         io << ", @prefetch_count=" << @prefetch_count << ">"
       end
 
+      MAX_BATCH_SIZE = 64
+
       def start : Nil
         @started.swap(true, :sequentially_consistent)
         ensure_deliver_loop if @queue.deliver_to?(self) && !@queue.empty?
@@ -66,6 +68,7 @@ module LavinMQ
       def ensure_deliver_loop
         return if @closed
         return unless @started.get(:acquire)
+        return if @deliver_loop_running.get(:acquire)
         return if @deliver_loop_running.swap(true, :acquire_release)
         fiber_name = "Consumer vhost=#{@queue.vhost.name} queue=#{@queue.name}"
         @queue.deliver_loop_wg.spawn(name: fiber_name) { deliver_loop }
@@ -93,22 +96,13 @@ module LavinMQ
         return if standby_consumer?
         queue = @queue
         delivered_bytes = 0_i32
+        buf = uninitialized StaticArray(Envelope, MAX_BATCH_SIZE)
         loop do
           wait_for_capacity
           loop do
             raise ClosedError.new if @closed
             next if wait_for_global_capacity
             next if wait_for_priority_consumers
-            case wait_for_queue_ready
-            when :timeout
-              @log.debug { "deliver loop idle, exiting fiber" }
-              @deliver_loop_running.set(false, :release)
-              @queue.release_idle_memory
-              ensure_deliver_loop unless @queue.empty?
-              return
-            when :ready
-              next
-            end
             next if wait_for_paused_queue
             next if wait_for_flow
             break
@@ -118,10 +112,34 @@ module LavinMQ
           {% unless flag?(:release) %}
             @log.debug { "Getting a new message" }
           {% end %}
-          queue.consume_get(@no_ack) do |env|
-            deliver(env.message, env.segment_position, env.redelivered)
-            delivered_bytes &+= env.segment_position.bytesize
-            @channel.increment_deliver_count(env.redelivered, @no_ack)
+          batch_delivered = 0
+          batch_redelivered = 0
+          # Try the queue first and only wait when it had nothing: checking
+          # emptiness before each take reads a line the publisher writes
+          got = begin
+            queue.consume_get(@no_ack, buf.to_slice[0, batch_size]) do |env|
+              raise ClosedError.new if @closed
+              deliver(env.message, env.segment_position, env.redelivered)
+              delivered_bytes &+= env.segment_position.bytesize
+              if env.redelivered
+                batch_redelivered += 1
+              else
+                batch_delivered += 1
+              end
+            end
+          ensure
+            @channel.increment_deliver_count(true, @no_ack, batch_redelivered) if batch_redelivered > 0
+            @channel.increment_deliver_count(false, @no_ack, batch_delivered) if batch_delivered > 0
+          end
+          unless got
+            if wait_for_queue_ready == :timeout
+              @log.debug { "deliver loop idle, exiting fiber" }
+              @deliver_loop_running.set(false, :release)
+              @queue.release_idle_memory
+              ensure_deliver_loop unless @queue.empty?
+              return
+            end
+            next
           end
           if delivered_bytes > Config.instance.yield_each_delivered_bytes
             delivered_bytes = 0
@@ -135,6 +153,23 @@ module LavinMQ
         @log.debug { "deliver loop exiting unexpectedly: #{ex.inspect}" }
         @deliver_loop_running.set(false, :release)
         raise ex
+      end
+
+      # How many messages to take from the queue per store lock acquisition:
+      # as many as the prefetch allows, but one at a time when competing with
+      # other consumers without a prefetch limit, so they still get messages
+      # in turn, and with a global prefetch, which is only enforced per take
+      private def batch_size : Int32
+        prefetch = @prefetch_count
+        if prefetch.zero?
+          return 1 if @queue.consumers_size > 1
+          return 1 if @channel.global_prefetch_count > 0
+          MAX_BATCH_SIZE
+        else
+          return 1 if @channel.global_prefetch_count > 0
+          headroom = prefetch.to_i32 - @unacked.get(:relaxed).to_i32
+          headroom.clamp(1, MAX_BATCH_SIZE)
+        end
       end
 
       # A standby consumer of a single active consumer queue runs no deliver loop

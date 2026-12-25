@@ -1422,6 +1422,154 @@ module LavinMQ::AMQP
       end
     end
 
+    # Delivers up to `buf.size` messages (at most 64), shifted under one
+    # acquisition of @msg_store_lock, by yielding each to the block. Expired
+    # messages are dead-lettered instead. Returns false if the queue had no
+    # message or is paused, true if it shifted any (even if all expired).
+    def consume_get(no_ack : Bool, buf : Slice(Envelope), & : Envelope -> Nil) : Bool
+      count = shift_batch_for_consume(no_ack, buf)
+      return false if count.zero?
+      settings = self.settings
+      batch = buf[0, count]
+      delivered = 0_u64
+      redelivered = 0
+      expired_count = 0_u32
+      expired_bytes = 0_u64
+      begin
+        batch.each_with_index do |env, i|
+          if has_expired?(env.message) # guarantee to not deliver expired messages
+            unless no_ack
+              expired_count += 1
+              expired_bytes &+= env.segment_position.bytesize
+            end
+            begin
+              expire_msg(env, :expired)
+            rescue ex
+              rollback_batch(batch, i + 1, delivered, redelivered, expired_count, expired_bytes, no_ack)
+              raise ex
+            end
+            next
+          end
+          env = begin
+            prepare_envelope(env, settings, no_ack)
+          rescue ex
+            rollback_batch(batch, i, delivered, redelivered, expired_count, expired_bytes, no_ack)
+            raise ex
+          end
+          begin
+            yield env # deliver the message
+          rescue ex : AMQP::Consumer::ClosedError | AMQP::Channel::UnrecordedError
+            rollback_delivery(batch, i, settings, delivered, redelivered, expired_count, expired_bytes, no_ack, unrecorded: true)
+            raise ex
+          rescue ex
+            # When acked, message i is already recorded on the channel and requeued from there
+            rollback_delivery(batch, i, settings, delivered, redelivered, expired_count, expired_bytes, no_ack, unrecorded: false)
+            raise ex
+          end
+          delivered |= 1_u64 << i
+          redelivered += 1 if env.redelivered
+        end
+        release_unacked_batch(Slice(Envelope).empty, expired_count, expired_bytes) unless no_ack
+        finish_batch(batch, delivered, redelivered, no_ack)
+        signal_message_ttl_change
+        true
+      ensure
+        batch.each &.release
+      end
+    rescue ex : MessageStore::Error
+      pause_on_store_error(ex)
+      false
+    end
+
+    private def shift_batch_for_consume(no_ack : Bool, buf : Slice(Envelope)) : Int32
+      raise ArgumentError.new("Batch size #{buf.size} exceeds 64") if buf.size > 64
+      raise ClosedError.new if closed?
+      @msg_store_lock.synchronize do
+        raise ClosedError.new if closed?
+        return 0 unless state.running?
+        n = @msg_store.shift_batch_locked(buf)
+        if !no_ack && n > 0
+          batch_bytes = 0_u64
+          n.times { |i| batch_bytes &+= buf[i].segment_position.bytesize }
+          @unacked_count.add(n.to_u32, :relaxed)
+          @unacked_bytesize.add(batch_bytes, :relaxed)
+        end
+        n
+      end
+    end
+
+    private def prepare_envelope(env : Envelope, settings : Settings, no_ack : Bool) : Envelope
+      if settings.counts_deliveries? && !no_ack
+        with_delivery_count_header(env, settings)
+      elsif delivery_count_from_header(env.message.properties.headers, settings)
+        env.as_redelivered
+      else
+        env
+      end
+    end
+
+    private def rollback_delivery(batch : Slice(Envelope), i : Int32, settings : Settings,
+                                  delivered : UInt64, redelivered : Int32, expired_count : UInt32,
+                                  expired_bytes : UInt64, no_ack : Bool, unrecorded : Bool) : Nil
+      if unrecorded
+        uncount_delivery(batch[i].segment_position) if !no_ack && settings.counts_deliveries?
+        rollback_batch(batch, i, delivered, redelivered, expired_count, expired_bytes, no_ack)
+      else
+        rollback_batch(batch, no_ack ? i : i + 1, delivered, redelivered, expired_count, expired_bytes, no_ack)
+      end
+    end
+
+    private def rollback_batch(batch : Slice(Envelope), requeue_from : Int32, delivered : UInt64,
+                               redelivered : Int32, expired_count : UInt32, expired_bytes : UInt64,
+                               no_ack : Bool) : Nil
+      release_unacked_batch(batch[requeue_from..], expired_count, expired_bytes) unless no_ack
+      requeue_undelivered(batch[requeue_from..])
+      finish_batch(batch, delivered, redelivered, no_ack)
+    end
+
+    private def release_unacked_batch(requeued : Slice(Envelope), expired_count : UInt32, expired_bytes : UInt64) : Nil
+      count = expired_count + requeued.size.to_u32
+      return if count.zero?
+      bytes = expired_bytes
+      requeued.each { |env| bytes &+= env.segment_position.bytesize }
+      @unacked_count.sub(count, :relaxed)
+      @unacked_bytesize.sub(bytes, :relaxed)
+    end
+
+    # Counts the delivered messages of a batch, once per batch, and deletes
+    # them under one acquisition of @msg_store_lock if no_ack
+    private def finish_batch(batch : Slice(Envelope), delivered : UInt64, redelivered : Int32, no_ack : Bool) : Nil
+      count = delivered.popcount
+      return if count.zero?
+      redeliver_count_atomic_add!(redelivered) if redelivered > 0
+      if count > redelivered
+        no_ack ? deliver_no_ack_count_atomic_add!(count - redelivered) : deliver_count_atomic_add!(count - redelivered)
+      end
+      return unless no_ack
+      return if closed? # see delete_message
+      @msg_store_lock.synchronize do
+        return if closed?
+        batch.each_with_index do |env, i|
+          next if delivered.bit(i).zero?
+          sp = env.segment_position
+          @deliveries.delete(sp) unless @deliveries.empty?
+          @msg_store.delete(sp)
+        end
+      end
+    rescue ex : MessageStore::Error
+      pause_on_store_error(ex)
+    end
+
+    # The requeued store keeps publish order, so the order of the requeues
+    # doesn't matter
+    private def requeue_undelivered(envs : Slice(Envelope)) : Nil
+      return if envs.empty?
+      @msg_store_lock.synchronize do
+        envs.each { |env| @msg_store.requeue(env.segment_position) }
+      end
+    rescue MessageStore::ClosedError
+    end
+
     # yield the next message in the ready queue
     # returns true if a message was deliviered, false otherwise
     # A message that can't be read pauses the queue, and isn't delivered
@@ -1436,11 +1584,7 @@ module LavinMQ::AMQP
             expire_msg(env, :expired)
             next
           end
-          if settings.counts_deliveries? && !no_ack
-            env = with_delivery_count_header(env, settings)
-          elsif delivery_count_from_header(env.message.properties.headers, settings)
-            env = env.as_redelivered
-          end
+          env = prepare_envelope(env, settings, no_ack)
           sp = env.segment_position
           if no_ack
             begin
