@@ -76,7 +76,7 @@ module MqttSpecs
                   end
                 end
                 2.times { ready.receive }
-                client.@ack_mailbox.should be_nil
+                client.@ack_signal.should be_nil
                 client.@ack_seq.should eq 0
               end
             end
@@ -92,7 +92,7 @@ module MqttSpecs
           client.@waitgroup.wait
           client.queue_ack(LavinMQ::MQTT::Client::PendingAck::PacketType::PubRel, 3u16)
           client.@pending_acks.lock(&.empty?).should be_true
-          client.@ack_mailbox.should_not(be_nil).closed?.should be_true
+          client.@ack_signal.should_not(be_nil).closed?.should be_true
         end
       end
     end
