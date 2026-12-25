@@ -101,6 +101,10 @@ Transaction commits require a whole-filesystem sync. Followers also use one when
 
 Each node controls its own disk synchronization. Setting `sync = false` in `[main]` or passing `--no-sync` means that node's acknowledgments no longer guarantee disk durability. See [Publisher confirms](publisher-confirms.md#durability-and-synchronization).
 
+### Upgrading to segment format 5
+
+LavinMQ versions with [segment format 5](storage.md#upgrading-from-an-older-segment-format) write message segments that older versions can't read. Upgrade the followers first, one at a time, and wait until each is back in sync. Upgrade the leader last. Once an upgraded node has been the leader, a node with an older version can replicate from it, but refuses to start as leader. Don't leave the cluster with mixed versions.
+
 ## Failover
 
 With the builtin backend, a leader that steps down disconnects followers to stop confirms, disconnects clients and continues as a follower. If stopping the broker fails or takes more than 60 seconds, the node exits with code 3. Clients should reconnect after a leadership change.

@@ -141,6 +141,26 @@ by default 8MB each. Message segments are memory-mapped files allocated using th
 Each incoming message is appended to the last segment, prefixed with a timestamp, its exchange
 name, routing key and message headers.
 
+A segment (`msgs.0000000001`) starts with its format version as an `Int32`, 5, followed by records.
+The first 8 bytes of a record, an `Int64`, tell what it is:
+
+- Above 0: a message, and this is its timestamp. After it come the exchange name, routing key,
+  properties, body size (`UInt64`), body and a `UInt32` CRC-32C of all of that. The timestamp is written last, so
+  that a partly written message isn't taken for a whole one.
+- 0: the end of the segment. The file is larger than its content while it's written to.
+- `SegmentCheckpoint::MARKER`: a checkpoint, 44 bytes with the number of messages before it in the
+  segment, their size, the first offset and the first and last timestamps (streams only), and a CRC-32C.
+
+A checkpoint is only appended when everything before it is synced to disk, here and on the in-sync
+followers. That happens when a segment is finished and at a clean shutdown. If a file ends with a
+valid checkpoint, `MessageStore` takes the counts from it and doesn't read the segment at load.
+Otherwise it reads the segment, verifies the CRCs and cuts the segment at the first message that doesn't match.
+A checkpoint is only looked for at the end of the file, as publishers decide what's in the
+message bodies. Messages can follow a checkpoint, and readers skip it.
+
+Segments with format version 4 have no CRCs or checkpoints, and keep their counts in a
+separate file (`meta.0000000001`). They're read in place, but not written to.
+
 ### Message Processing
 
 When a message is being consumed it reads sequentially from the segments.

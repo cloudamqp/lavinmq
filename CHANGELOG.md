@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Every message on disk has a CRC-32C checksum. When LavinMQ reads a segment at startup it verifies them, and drops a damaged message and what follows it in that segment, instead of delivering damaged data [#2751](https://github.com/cloudamqp/lavinmq/issues/2751)
+
+### Changed
+
+- New segment format, version 5. Existing segments are read as they are, but older versions refuse to start with a data directory that this version has used. In a cluster, upgrade the followers before the leader, see `docs/clustering.md` [#2751](https://github.com/cloudamqp/lavinmq/issues/2751)
+- Faster start after a clean stop: segments end with a checkpoint that holds their message counts, stream offsets and timestamps, so none has to be read. This replaces the `meta.*` files [#2845](https://github.com/cloudamqp/lavinmq/issues/2845)
+- The message bytes reported for queues grow by 4 bytes per message, for the checksum. A queue with `x-max-length-bytes` or a stream with `max-length-bytes` holds slightly fewer messages [#2751](https://github.com/cloudamqp/lavinmq/issues/2751)
+
 ## [2.13.0-beta.1] - 2026-12-23
 
 This beta is about clusters without etcd and MQTT QoS 2.

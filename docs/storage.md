@@ -10,6 +10,22 @@ Messages are stored in fixed-size segment files. New messages are appended to th
 |-----------|---------|---------|-------------|
 | `segment_size` | `[main]` | `8388608` | Segment file size in bytes (8MB) |
 
+### Checksums
+
+Every message is stored with a CRC-32C of its timestamp, routing data, properties and body. LavinMQ verifies it for the segments it reads when it starts, but not when it delivers a message. The checksum takes 4 bytes per message, which are included in the message bytes that LavinMQ reports for a queue.
+
+If a message in a segment doesn't match its checksum, LavinMQ logs an error and drops that message and everything after it in the same segment. The next segments are kept.
+
+### Checkpoints
+
+A segment ends with a checkpoint: a 44 byte record with the number of messages in the segment, their size and, for streams, offsets and timestamps. LavinMQ writes it when the segment is full and synced to disk, and to the segments that are still being written when the broker stops cleanly. A segment that ends with a checkpoint isn't read when LavinMQ starts, so the start time doesn't depend on how much data the queues hold.
+
+After a crash, LavinMQ reads the segments that have no checkpoint, normally only the last one of each queue. Checkpoints aren't written at a clean stop if `sync = false`.
+
+### Upgrading from an older segment format
+
+Checksums and checkpoints were added in segment format 5. Segments in format 4 are read as they are and disappear as their messages are consumed or expire. New messages go to new segments. An older version of LavinMQ refuses to start with a data directory that a version with format 5 has used, so take a backup before upgrading if you may need to go back.
+
 ## Memory-Mapped Files
 
 Segment files are accessed via `mmap(MAP_SHARED)` rather than `read`/`write` syscalls. When a segment is created, the file is pre-grown to `segment_size` with `ftruncate` and the entire range is mapped into the process address space. Reads and writes then go through normal pointer access, and the kernel's page cache transparently handles which pages are resident in RAM.
@@ -51,7 +67,7 @@ For standard and priority queues, when all messages in a segment have been ackno
     <queue_sha1>/            # Per-queue directory (SHA1 of queue name)
       msgs.0000000000        # Message segment files
       acks.0000000000        # Ack tracking files
-      meta.0000000000        # Metadata files (used by some queue types)
+      meta.0000000000        # Metadata of segments written before segment format 5
 ```
 
 ## Data Directory Locking
