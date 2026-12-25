@@ -1,3 +1,5 @@
+require "../stdlib/channel"
+
 # A class which has two channels, one for which a state is true
 # and the other for when the state if false
 class BoolChannel
@@ -37,13 +39,15 @@ class BoolChannel
   getter when_true = StateChannel.new
   getter when_false = StateChannel.new
   @value : Atomic(Bool)
+  @wake_one : Bool?
   # Makes updating the value and switching the active channel one step, so
   # concurrent sets can't leave them disagreeing
   @lock = Mutex.new
   # Turn channels of the fibers in #wait_until, first in line first
   @line = Deque(::Channel(Nil)).new
+  @line_size = Atomic(Int32).new(0)
 
-  def initialize(value : Bool)
+  def initialize(value : Bool, @wake_one : Bool? = nil)
     @value = Atomic.new(value)
     if value
       @when_true.activate
@@ -54,6 +58,17 @@ class BoolChannel
 
   def value
     @value.get(:acquire)
+  end
+
+  def has_waiters? : Bool
+    @line_size.get(:acquire) > 0
+  end
+
+  # Wakes one waiter in #wait_until when the value is already *target*.
+  # Unlocked fast return when nobody is waiting.
+  def signal_one(target : Bool) : Nil
+    return unless value == target && has_waiters?
+    @lock.synchronize { wake_one_in_line if value == target }
   end
 
   def swap(value : Bool)
@@ -80,7 +95,11 @@ class BoolChannel
       @when_true.deactivate
       @when_false.activate
     end
-    wake_first_in_line
+    if @wake_one.nil?
+      wake_first_in_line
+    elsif @wake_one == value
+      wake_one_in_line
+    end
   end
 
   # Blocks until the value is *target* and this fiber is first in line. Only
@@ -91,38 +110,107 @@ class BoolChannel
   # would hold the turn for everyone behind it.
   def wait_until(target : Bool, turn : ::Channel(Nil), abort : ::Channel,
                  timeout : Time::Span? = nil) : Bool
-    @lock.synchronize { @line.push turn }
+    if @wake_one == target
+      wait_until_wake_one(target, turn, abort, timeout)
+    else
+      wait_until_all(target, turn, abort, timeout)
+    end
+  end
+
+  private def wait_until_all(target : Bool, turn : ::Channel(Nil), abort : ::Channel,
+                             timeout : Time::Span? = nil) : Bool
+    @lock.synchronize do
+      @line.push turn
+      @line_size.set(@line.size, :release)
+    end
     loop do
       return true if @lock.synchronize { value == target && @line.first? == turn }
-      if timeout
-        select
-        when turn.receive
-        when abort.receive?
-          return false
-        when timeout(timeout)
-          return false
-        end
-      else
-        select
-        when turn.receive
-        when abort.receive?
-          return false
-        end
-      end
+      return false unless receive_turn(turn, abort, timeout)
     end
   ensure
     @lock.synchronize do
-      @line.first? == turn ? @line.shift : @line.delete(turn)
+      if @line.first? == turn
+        @line.shift
+        @line_size.set(@line.size, :release)
+      elsif @line.delete(turn)
+        @line_size.set(@line.size, :release)
+      end
+      turn.try_receive?
       wake_first_in_line if value == target
+    end
+  end
+
+  # Wake-one mode: each transition to *target* or #signal_one(target) pops
+  # and wakes a single waiter instead of letting every waiter pass in turn.
+  # A woken waiter that exits via abort/timeout passes the wake on.
+  private def wait_until_wake_one(target : Bool, turn : ::Channel(Nil), abort : ::Channel,
+                                  timeout : Time::Span? = nil) : Bool
+    granted = false
+    @lock.synchronize do
+      if value == target && @line.empty?
+        granted = true
+        return true
+      end
+      turn.try_receive?
+      @line.push turn
+      @line_size.set(@line.size, :release)
+    end
+    loop do
+      return false unless receive_turn(turn, abort, timeout)
+      @lock.synchronize do
+        if value == target
+          granted = true
+          return true
+        end
+        turn.try_receive?
+        @line.unshift turn
+        @line_size.set(@line.size, :release)
+      end
+    end
+  ensure
+    unless granted
+      @lock.synchronize do
+        if @line.delete(turn)
+          @line_size.set(@line.size, :release)
+          turn.try_receive?
+        else
+          turn.try_receive?
+          wake_one_in_line if value == target
+        end
+      end
+    end
+  end
+
+  private def receive_turn(turn : ::Channel(Nil), abort : ::Channel, timeout : Time::Span?) : Bool
+    if timeout
+      select
+      when turn.receive
+        true
+      when abort.receive?
+        false
+      when timeout(timeout)
+        false
+      end
+    else
+      select
+      when turn.receive
+        true
+      when abort.receive?
+        false
+      end
     end
   end
 
   private def wake_first_in_line : Nil
     if turn = @line.first?
-      select
-      when turn.send(nil)
-      else
-      end
+      turn.try_send?(nil)
+    end
+  end
+
+  private def wake_one_in_line : Nil
+    if turn = @line.shift?
+      @line_size.set(@line.size, :release)
+      turn.try_send?(nil)
     end
   end
 
