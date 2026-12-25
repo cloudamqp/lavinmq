@@ -1210,6 +1210,34 @@ describe LavinMQ::AMQP::Stream do
       end
     end
 
+    it "keeps the messages and offsets of v4 segments" do
+      with_datadir do |dir|
+        segments = Array.new(3) do |seg|
+          Array.new(3) { |i| LavinMQ::Message.new(1000i64 * seg + i, "ex", "rk", AMQ::Protocol::Properties.new, 4u64, IO::Memory.new("m#{seg}.#{i}")) }
+        end
+        write_v4_segments(dir, segments, stream: true)
+        # Dropped by retention: the offsets after it are in the meta file
+        File.delete(File.join(dir, "msgs.0000000001"))
+        File.delete(File.join(dir, "meta.0000000001"))
+        2.times do
+          store = LavinMQ::AMQP::StreamMessageStore.new(dir, nil)
+          store.last_offset.should eq 9
+          store.@segment_first_offset.values.should eq [4, 7, 10]
+          store.@segment_last_ts.values.first(2).should eq [1002, 2002]
+          store.find_offset(LavinMQ::AMQP::StreamOffset::Absolute.new(8i64))[..1].should eq({8, 3})
+          cursor = store.cursor(LavinMQ::AMQP::StreamOffset::First.new)
+          bodies = Array.new(6) { String.new(store.shift?(cursor).should_not(be_nil).message.body) }
+          bodies.should eq %w[m1.0 m1.1 m1.2 m2.0 m2.1 m2.2]
+          store.close
+        end
+        store = LavinMQ::AMQP::StreamMessageStore.new(dir, nil)
+        store.push(LavinMQ::Message.new("ex", "rk", "new")).segment.should eq 4
+        store.last_offset.should eq 10
+        store.close
+        File.open(File.join(dir, "msgs.0000000004"), &.read_bytes(Int32)).should eq 5
+      end
+    end
+
     it "schedules no retention for a stream that failed to load" do
       with_datadir do |data_dir|
         store = LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil)
@@ -1754,7 +1782,7 @@ describe LavinMQ::AMQP::Stream do
       with_datadir do |data_dir|
         # Push 2 large msgs so segment 1 fills and segment 2 is opened.
         store = LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil)
-        msg_size = LavinMQ::Config.instance.segment_size.to_u64 - (LavinMQ::BytesMessage::MIN_BYTESIZE + 5)
+        msg_size = one_message_segment_bodysize
         msg = LavinMQ::Message.new(RoughTime.unix_ms, "e", "k",
           AMQ::Protocol::Properties.new, msg_size, IO::Memory.new("a" * msg_size))
         2.times { store.push(msg) }
@@ -1982,7 +2010,7 @@ describe LavinMQ::AMQP::Stream do
       # to hit mfile.dontneed -> IO::Error: Closed mfile.
       with_datadir do |data_dir|
         store = LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil)
-        msg_size = LavinMQ::Config.instance.segment_size.to_u64 - (LavinMQ::BytesMessage::MIN_BYTESIZE + 5)
+        msg_size = one_message_segment_bodysize
         msg = LavinMQ::Message.new(RoughTime.unix_ms, "e", "k",
           AMQ::Protocol::Properties.new, msg_size, IO::Memory.new("a" * msg_size))
         2.times { store.push(msg) }

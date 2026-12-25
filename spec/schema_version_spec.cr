@@ -1,6 +1,14 @@
 require "./spec_helper"
 require "../src/lavinmq/schema"
 
+private class SchemaReplicator < NoOpReplicator
+  getter replaced = Array(String).new
+
+  def replace_file(path : String)
+    @replaced << path
+  end
+end
+
 describe LavinMQ::SchemaVersion do
   describe "Schema version" do
     it "Empty file should raise IO::EOFError" do
@@ -34,6 +42,23 @@ describe LavinMQ::SchemaVersion do
           file.write_bytes LavinMQ::Schema::VERSION
           LavinMQ::SchemaVersion.verify(file, :message).should eq LavinMQ::SchemaVersion::VERSIONS[:message]
         end
+      end
+    end
+
+    it "accepts segments of version 4" do
+      with_datadir do |data_dir|
+        MFile.open(File.join(data_dir, "test_schema_version"), 12) do |file|
+          file.write_bytes 4
+          LavinMQ::SchemaVersion.verify(file, :message).should eq 4
+        end
+      end
+    end
+
+    it "is 5 in a new segment" do
+      with_datadir do |data_dir|
+        store = LavinMQ::MessageStore.new(data_dir, nil)
+        store.close
+        File.open(File.join(data_dir, "msgs.0000000001"), &.read_bytes(Int32)).should eq 5
       end
     end
 
@@ -71,6 +96,16 @@ describe LavinMQ::SchemaVersion do
       with_datadir do |data_dir|
         LavinMQ::Schema.verify(data_dir, nil)
         File.read(File.join(data_dir, "schema_version")).should eq LavinMQ::Schema::VERSION.to_s
+      end
+    end
+
+    it "bumps the version of a version 4 data directory" do
+      with_datadir do |data_dir|
+        File.write(File.join(data_dir, "schema_version"), "4")
+        replicator = SchemaReplicator.new
+        LavinMQ::Schema.verify(data_dir, replicator)
+        File.read(File.join(data_dir, "schema_version")).should eq "5"
+        replicator.replaced.should eq [File.join(data_dir, "schema_version")]
       end
     end
 
@@ -140,7 +175,7 @@ describe LavinMQ::SchemaVersion do
 
     it "refuses an unknown schema version" do
       with_datadir do |data_dir|
-        File.write(File.join(data_dir, "schema_version"), "5")
+        File.write(File.join(data_dir, "schema_version"), (LavinMQ::Schema::VERSION + 1).to_s)
         expect_raises(LavinMQ::UnsupportedSchemaVersion) do
           LavinMQ::Schema.verify(data_dir, nil)
         end

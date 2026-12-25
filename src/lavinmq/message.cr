@@ -1,9 +1,36 @@
 require "amq-protocol"
 require "./mfile"
+require "./crc32c"
 
 module LavinMQ
+  # The CRC-32C that ends a message in a segment. It covers the whole message
+  # before it, and is only verified when a segment is read through at load,
+  # see MessageStore#produce_metadata.
+  module MessageCRC
+    BYTESIZE = sizeof(UInt32)
+
+    # Appends the CRC of the message at *pos*, which ends the file, and then
+    # writes its timestamp
+    protected def finish_record(io : MFile, pos : Int64, timestamp : Int64, format) : Nil
+      ts = uninitialized UInt8[8]
+      format.encode(timestamp, ts.to_slice)
+      after_timestamp = pos + sizeof(Int64)
+      crc = CRC32C.update(ts.to_slice)
+      crc = CRC32C.update(io.to_slice(after_timestamp, io.size - after_timestamp), crc)
+      io.write_bytes crc, format
+      io.write_at(pos, timestamp, format)
+    end
+
+    # Whether *record*, a whole message with its CRC, is as it was written
+    def self.valid?(record : Bytes, format = IO::ByteFormat::SystemEndian) : Bool
+      covered = record.size - BYTESIZE
+      CRC32C.update(record[0, covered]) == format.decode(UInt32, record + covered)
+    end
+  end
+
   # Messages read from message store (mmap filed) and being delivered to consumers
   struct BytesMessage
+    include MessageCRC
     getter timestamp, exchange_name, routing_key, properties, bodysize, body
 
     def needs_sync? : Bool
@@ -18,11 +45,19 @@ module LavinMQ
       false
     end
 
+    # Without a CRC, as in a v4 segment
     MIN_BYTESIZE = 8 + 1 + 1 + 2 + 8 + 1
 
     def initialize(@timestamp : Int64, @exchange_name : String,
                    @routing_key : String, @properties : AMQ::Protocol::Properties,
-                   @bodysize : UInt64, @body : Bytes)
+                   @bodysize : UInt64, @body : Bytes, @crc_bytesize : UInt8 = 0u8)
+    end
+
+    # As it's stored in a new segment, for a message that is read from a v4
+    # segment and written again
+    def with_crc : self
+      BytesMessage.new(@timestamp, @exchange_name, @routing_key, @properties, @bodysize, @body,
+        MessageCRC::BYTESIZE.to_u8)
     end
 
     def to_s(io : IO) : Nil
@@ -42,7 +77,7 @@ module LavinMQ
 
     def bytesize
       sizeof(Int64) + 1 + @exchange_name.bytesize + 1 + @routing_key.bytesize +
-        @properties.bytesize + sizeof(UInt64) + @bodysize
+        @properties.bytesize + sizeof(UInt64) + @bodysize + @crc_bytesize
     end
 
     def ttl
@@ -67,7 +102,7 @@ module LavinMQ
       pos = io.size
       io.write_bytes 0i64, format
       write_after_timestamp(io, format)
-      io.write_at(pos, @timestamp, format)
+      finish_record(io, pos, @timestamp, format)
     end
 
     private def write_after_timestamp(io : IO, format) : Nil
@@ -78,29 +113,35 @@ module LavinMQ
       io.write @body
     end
 
-    def self.skip(io, format = IO::ByteFormat::SystemEndian) : UInt64
+    # *crc* tells if the message is followed by its CRC, which it's not in a
+    # v4 segment
+    def self.skip(io, crc : Bool, format = IO::ByteFormat::SystemEndian) : UInt64
       skipped = 0_u64
       skipped += io.skip(sizeof(UInt64))                             # ts
       skipped += 1 + io.skip(io.read_byte || raise IO::EOFError.new) # ex
       skipped += 1 + io.skip(io.read_byte || raise IO::EOFError.new) # rk
       skipped += AMQ::Protocol::Properties.skip(io, format)
       skipped += io.skip(UInt64.from_io io, format) + sizeof(UInt64)
+      skipped += io.skip(MessageCRC::BYTESIZE) if crc
       skipped
     end
 
-    def self.from_bytes(bytes, format = IO::ByteFormat::SystemEndian) : self
+    def self.from_bytes(bytes, crc : Bool, format = IO::ByteFormat::SystemEndian) : self
       ts = format.decode(Int64, bytes[0, 8]); pos = 8
       ex = AMQ::Protocol::ShortString.from_bytes(bytes + pos); pos += 1 + ex.bytesize
       rk = AMQ::Protocol::ShortString.from_bytes(bytes + pos); pos += 1 + rk.bytesize
       pr = AMQ::Protocol::Properties.from_bytes(bytes + pos, format); pos += pr.bytesize
       sz = format.decode(UInt64, bytes[pos, 8]); pos += 8
       body = bytes[pos, sz]
-      BytesMessage.new(ts, ex, rk, pr, sz, body)
+      return BytesMessage.new(ts, ex, rk, pr, sz, body) unless crc
+      raise IndexError.new if bytes.size - pos - sz < MessageCRC::BYTESIZE
+      BytesMessage.new(ts, ex, rk, pr, sz, body, MessageCRC::BYTESIZE.to_u8)
     end
   end
 
   # Messages from publishers, read from socket and then written to mmap files
   struct Message
+    include MessageCRC
     property timestamp
     getter exchange_name, routing_key, properties, bodysize, body_io
     # Set for publishes that are confirmed (AMQP confirm mode, MQTT QoS 1), so
@@ -154,7 +195,7 @@ module LavinMQ
 
     def bytesize
       sizeof(Int64) + 1 + @exchange_name.bytesize + 1 + @routing_key.bytesize +
-        @properties.bytesize + sizeof(UInt64) + @bodysize
+        @properties.bytesize + sizeof(UInt64) + @bodysize + MessageCRC::BYTESIZE
     end
 
     def to_io(io : IO, format = IO::ByteFormat::SystemEndian)
@@ -162,15 +203,15 @@ module LavinMQ
       write_after_timestamp(io, format)
     end
 
-    # To a segment the timestamp is written last, after the body. Nothing
-    # else marks a message as complete, and a zero timestamp ends a segment's
-    # messages at load (see MessageStore#end_of_messages), so a message that a
-    # crash cut off isn't loaded with part of its body missing.
+    # To a segment the timestamp is written last, after the body and the CRC.
+    # A zero timestamp ends a segment's messages at load (see
+    # MessageStore#end_of_messages), so a message that a crash cut off isn't
+    # loaded with part of its body missing.
     def to_io(io : MFile, format = IO::ByteFormat::SystemEndian)
       pos = io.size
       io.write_bytes 0i64, format
       write_after_timestamp(io, format)
-      io.write_at(pos, @timestamp, format)
+      finish_record(io, pos, @timestamp, format)
     end
 
     private def write_after_timestamp(io : IO, format) : Nil

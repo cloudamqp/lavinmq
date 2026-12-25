@@ -31,7 +31,10 @@ module LavinMQ::AMQP
       # known and nothing is dropped from it. Nothing is published to it either.
       @last_offset = failed? ? 0i64 : get_last_offset
       @consumer_offsets = ConsumerOffsets.new(@msg_dir, Config.instance.segment_size, @replicator)
-      store_offset_after_dropped_segment unless failed?
+      unless failed?
+        roll_v4_write_segment
+        store_offset_after_dropped_segment
+      end
       drop_overflow
     end
 
@@ -44,6 +47,10 @@ module LavinMQ::AMQP
     def delete
       super
       @consumer_offsets.delete
+    end
+
+    # A rollover needs the last offset, so it's left to #initialize
+    private def finish_load : Nil
     end
 
     private def get_last_offset : Int64
@@ -141,7 +148,7 @@ module LavinMQ::AMQP
         count = cursor_count
       end
       while mfile.pos < pos
-        BytesMessage.skip(mfile)
+        BytesMessage.skip(mfile, crc?(seg))
         count += 1
         index << mfile.pos.to_u32 if count == index.size * OFFSET_INDEX_INTERVAL
       end
@@ -181,7 +188,7 @@ module LavinMQ::AMQP
             return last_offset_seg_pos
           end
         end
-        msg = BytesMessage.from_bytes(rfile.to_slice + pos)
+        msg = BytesMessage.from_bytes(rfile.to_slice + pos, crc?(segment))
 
         case offset
         in Int  then break if offset <= msg_offset
@@ -250,7 +257,7 @@ module LavinMQ::AMQP
         rfile = next_segment(cursor) || return
       end
       begin
-        msg = BytesMessage.from_bytes(rfile.to_slice + cursor.pos)
+        msg = BytesMessage.from_bytes(rfile.to_slice + cursor.pos, crc?(cursor.segment))
         sp = SegmentPosition.new(cursor.segment, cursor.pos, msg.bytesize.to_u32)
         current_offset = cursor.offset
         cursor.advance(sp.bytesize)
@@ -266,7 +273,7 @@ module LavinMQ::AMQP
       while sp = cursor.requeued.shift?
         if segment = @segments[sp.segment]? # segment might have expired since requeued
           begin
-            msg = BytesMessage.from_bytes(segment.to_slice + sp.position)
+            msg = BytesMessage.from_bytes(segment.to_slice + sp.position, crc?(sp.segment))
             offset, _, _ = offset_at(sp.segment, sp.position)
             unmap_if_unused(sp.segment) if cursor.requeued.none? { |r| r.segment == sp.segment }
             msg.properties.headers = add_offset_header(msg.properties.headers, offset)
@@ -384,14 +391,14 @@ module LavinMQ::AMQP
         should_drop = yield seg_id
         break unless should_drop
         next if mfile == @wfile # never delete the last active segment
-        msg_count = @segment_msg_count.delete(seg_id)
-        @size -= msg_count if msg_count
+        @size -= @segment_msg_count[seg_id]
         @segment_last_ts.delete(seg_id)
         @segment_first_offset.delete(seg_id)
         @segment_first_ts.delete(seg_id)
         @offset_index.delete(seg_id)
         @offset_cursor = {0u32, 0u32, 0i64} if @offset_cursor[0] == seg_id
         @bytesize -= mfile.size - 4
+        forget_segment(seg_id)
         delete_file(mfile, including_meta: true)
         true
       end
@@ -431,12 +438,12 @@ module LavinMQ::AMQP
         @segment_first_ts[seg] = RoughTime.unix_ms
         @segment_last_ts[seg] = RoughTime.unix_ms
       else
-        msg = BytesMessage.from_bytes(mfile.to_slice + 4u32)
+        msg = BytesMessage.from_bytes(mfile.to_slice + 4u32, crc?(seg))
         @segment_first_offset[seg] = first_offset_from_previous(seg)
         @segment_first_ts[seg] = msg.timestamp
         # NOTE: scan_last_ts re-scans the segment even though super already did.
         # This path only runs when metadata files are missing, so the cost is acceptable.
-        @segment_last_ts[seg] = scan_last_ts(mfile)
+        @segment_last_ts[seg] = scan_last_ts(seg, mfile)
       end
     end
 
@@ -483,7 +490,7 @@ module LavinMQ::AMQP
         @log.warn { "Metadata for segment #{seg} is missing last_ts, scanning segment to determine it" }
         mfile = @segments[seg]
         # Read through, without readahead it would fault a page at a time
-        @segment_last_ts[seg] = with_advice(mfile, MFile::Advice::Sequential) { scan_last_ts(mfile) }
+        @segment_last_ts[seg] = with_advice(mfile, MFile::Advice::Sequential) { scan_last_ts(seg, mfile) }
         write_metadata_file(seg, mfile)
       end
 
@@ -519,12 +526,12 @@ module LavinMQ::AMQP
     private def delete_unused_segments : Nil
     end
 
-    private def scan_last_ts(mfile) : Int64
+    private def scan_last_ts(seg, mfile) : Int64
       last_ts = 0i64
       mfile.pos = 4
       while mfile.pos < mfile.size
         last_ts = IO::ByteFormat::SystemEndian.decode(Int64, mfile.to_slice(mfile.pos, 8))
-        BytesMessage.skip(mfile)
+        BytesMessage.skip(mfile, crc?(seg))
       end
       last_ts
     end

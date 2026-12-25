@@ -3,7 +3,7 @@ require "./filesystem"
 
 module LavinMQ
   module Schema
-    VERSION = 4
+    VERSION = 5
 
     Log = LavinMQ::Log.for "schema"
 
@@ -15,6 +15,12 @@ module LavinMQ
       path = File.join(data_dir, "schema_version")
       case v = version(path)
       when VERSION
+      when 4
+        # Its segments are read as they are, see MessageStore#roll_v4_write_segment.
+        # Bumped so that an older version, which can't read v5 segments, refuses
+        # the data directory.
+        Log.info { "Upgrading #{path} from version 4 to #{VERSION}" }
+        FileSystem.replace(path, &.print(VERSION))
       when nil
         vhosts_path = File.join(data_dir, "vhosts.json")
         if File.exists?(vhosts_path)
@@ -76,9 +82,12 @@ module LavinMQ
 
     VERSIONS = {
       definition: 1,
-      message:    4,
+      message:    5,
       index:      4,
     }
+
+    # Messages without a CRC, and metadata in a file next to the segment
+    MESSAGE_V4 = 4
 
     def self.verify(file : File, type) : Int32
       version = file.read_bytes Int32
@@ -98,6 +107,7 @@ module LavinMQ
         len = file.read_at(4, buffer.to_slice)
         raise IO::EOFError.new if len != 8 || buffer.all?(&.zero?)
       end
+      return version if type == :message && version == MESSAGE_V4
       if version != VERSIONS[type]
         raise OutdatedSchemaVersion.new version, file.path
       end

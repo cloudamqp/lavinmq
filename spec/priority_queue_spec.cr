@@ -149,6 +149,23 @@ describe LavinMQ::AMQP::PriorityQueue do
       end
     end
 
+    it "migrates a store with v4 segments" do
+      with_datadir do |data_dir|
+        msgs = Array.new(6) do |i|
+          LavinMQ::Message.new("ex", "rk", "body#{i}", AMQP::Client::Properties.new(priority: (i % 3).to_u8))
+        end
+        write_v4_segments(data_dir, [msgs])
+        store = PrioSpec::PrioMessageStore.new(2u8, data_dir, nil, durable: true)
+        store.size.should eq 6
+        store.close
+        store = PrioSpec::PrioMessageStore.new(2u8, data_dir, nil, durable: true)
+        bodies = Array.new(6) { String.new(store.shift?.should_not(be_nil).message.body) }
+        bodies.should eq %w[body2 body5 body1 body4 body0 body3]
+        store.bytesize.should eq 0
+        store.close
+      end
+    end
+
     it "should use sub stores" do
       with_prio_store(5) do |store|
         store.@stores.size.should eq 6
