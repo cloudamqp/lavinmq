@@ -28,7 +28,9 @@ describe LavinMQ::VHost do
       VHostSpec.clear_stack
       wait_for do
         GC.collect
-        refs.count(&.value.nil?) > 450 # conservative GC: a few may be kept
+        # Conservative GC: a stale pointer to an old binding set or
+        # subscription tree node keeps the queues in it
+        refs.count(&.value.nil?) > 400
       end
       # Still referenced
       vhost.closed?.should be_true
