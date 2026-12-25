@@ -733,9 +733,25 @@ module LavinMQ
       @wfile_id = next_id
       @wfile = @segments[next_id] = wfile
       delete_unused_segments
-      @persister.try &.sync_soon(finished) if @segments.has_key?(finished_id)
+      sync_finished_segments
       write_pending_checkpoints
       wfile
+    end
+
+    private def sync_finished_segments : Nil
+      persister = @persister || return
+      @awaiting_checkpoint.each do |seg|
+        next if seg == @wfile_id - 1 && defer_sync?(seg)
+        mfile = @segments[seg]? || next
+        persister.sync_soon(mfile) unless synced?(mfile)
+      end
+    end
+
+    # A consumer that keeps up soon empties the segment, which deletes it, and
+    # syncing pages that are mapped for reading interrupts every CPU. If the
+    # segment is still there at the next rollover it's synced then.
+    private def defer_sync?(seg : UInt32) : Bool
+      seg == @rfile_id
     end
 
     # Whether everything in the segment is durable, here and on the in-sync

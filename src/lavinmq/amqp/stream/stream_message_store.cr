@@ -332,6 +332,11 @@ module LavinMQ::AMQP
       mfile.dontneed unless @segment_readers.has_key?(seg)
     end
 
+    # Acks don't delete the segments of a stream
+    private def defer_sync?(seg : UInt32) : Bool
+      false
+    end
+
     private def open_new_segment(next_msg_size = 0) : MFile
       super.tap do
         @expiry_changed.try_send?(nil)

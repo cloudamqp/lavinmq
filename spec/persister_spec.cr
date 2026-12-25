@@ -358,6 +358,7 @@ describe LavinMQ::Persister do
         mfile = MFile.new(File.join(data_dir, "segment"), 4096)
         mfile.write(Bytes.new(8))
         persister.close
+        persister.@loop_done.receive? # or its final drain can take the file
         persister.mark_dirty(mfile)
         persister.sync_before_close
         mfile.synced_size.should eq 0
