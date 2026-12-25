@@ -228,6 +228,11 @@ module LavinMQ
         ARGUMENTS
       end
 
+      # See MessageStore#prepare_close
+      def prepare_close : Nil
+        @msg_store_lock.synchronize { @msg_store.try &.prepare_close }
+      end
+
       def close : Bool
         return false if @closed.swap(true)
         @client.try &.force_close

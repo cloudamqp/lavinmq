@@ -40,3 +40,11 @@ def rewrite_crc(path : String, pos : Int, bytesize : Int) : Nil
     f.write_bytes LavinMQ::CRC32C.update(record)
   end
 end
+
+def append_checkpoint(path : String, count : UInt32, msg_bytes : UInt32) : Nil
+  File.open(path, "a", &.write_bytes(LavinMQ::SegmentCheckpoint.new(count, msg_bytes)))
+end
+
+def last_checkpoint(path : String) : LavinMQ::SegmentCheckpoint?
+  MFile.open(path) { |mfile| return LavinMQ::SegmentCheckpoint.last?(mfile) }
+end

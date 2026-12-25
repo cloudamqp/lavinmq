@@ -41,6 +41,10 @@ module LavinMQ::AMQP
           loop do
             pos = mfile.pos.to_u32
             break if pos == mfile.size
+            if SegmentCheckpoint.at?(mfile, pos)
+              mfile.skip(SegmentCheckpoint::BYTESIZE)
+              next
+            end
             if deleted?(seg_id, pos)
               BytesMessage.skip(mfile, crc?(seg_id))
               next

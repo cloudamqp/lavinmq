@@ -970,6 +970,11 @@ module LavinMQ::AMQP
       File.join(@data_dir, "paused")
     end
 
+    # See MessageStore#prepare_close
+    def prepare_close : Nil
+      @msg_store_lock.synchronize { @msg_store.prepare_close }
+    end
+
     def close : Bool
       # Under @state_lock so that a pause!/resume! in progress finishes its
       # side effects before the queue is torn down

@@ -47,6 +47,10 @@ class MFile < IO
   # Set on the first write after a sync so the Persister registers the file
   # for msync at most once per sync cycle
   @needs_msync = Atomic(Bool).new(false)
+  # The size when the file was last marked, and how much of it that is durable,
+  # here and on the in-sync followers. Set by the Persister.
+  @marked_size = Atomic(Int64).new(0i64)
+  @synced_size = Atomic(Int64).new(0i64)
   # Whether open created the inode, so its directory entry needs an fsync too
   @created = Atomic(Bool).new(false)
   # Held while msyncing and while unmapping (close/truncate), as msync runs on
@@ -274,13 +278,27 @@ class MFile < IO
     raise RuntimeError.from_errno("msync") if code < 0
   end
 
-  # Returns whether the file already was marked
+  # Returns whether the file already was marked. Called after a whole record is
+  # written: #size can be in the middle of one when the Persister reads it.
   def mark_needs_msync! : Bool
+    @marked_size.set(@size, :release)
     @needs_msync.swap(true, :acquire_release)
   end
 
   def clear_needs_msync! : Nil
     @needs_msync.set(false, :release)
+  end
+
+  def marked_size : Int64
+    @marked_size.get(:acquire)
+  end
+
+  def synced_size : Int64
+    @synced_size.get(:acquire)
+  end
+
+  def synced_size=(size : Int64)
+    @synced_size.set(size, :release)
   end
 
   # Returns true once if this MFile created the file on disk

@@ -89,7 +89,6 @@ end
 def zero_fill_segments(dir, segs)
   segs.each do |seg|
     id = seg.to_s.rjust(10, '0')
-    File.delete?(File.join(dir, "meta.#{id}"))
     File.open(File.join(dir, "msgs.#{id}"), "w", &.truncate(LavinMQ::Config.instance.segment_size))
   end
 end
@@ -106,9 +105,8 @@ def mktmpdir(&)
 end
 
 # Pushes 12 msgs (9 in seg 1, 3 in seg 2), shifts them all, yields so the spec
-# can ack some, then cuts the last 3 msgs off seg 1 at a record boundary while
-# meta.0000000001 still counts 9: the state a follower was left in when its
-# appends went to a replaced file.
+# can ack some, then cuts the last 3 msgs off seg 1 at a record boundary, and
+# ends it with a checkpoint that still counts 9
 def push_with_lost_tail(dir, &) : Array(LavinMQ::SegmentPosition)
   size = LavinMQ::Config.instance.segment_size.to_u64 // 10 + 1
   msg = LavinMQ::Message.new(RoughTime.unix_ms, "e", "k",
@@ -123,6 +121,7 @@ def push_with_lost_tail(dir, &) : Array(LavinMQ::SegmentPosition)
   store.close
   seg1 = File.join(dir, "msgs.#{sps.first.segment.to_s.rjust(10, '0')}")
   File.open(seg1, "r+", &.truncate(sps[6].position.to_i64))
+  append_checkpoint(seg1, 9u32, sps[6].position - 4)
   sps
 end
 
@@ -177,6 +176,11 @@ end
 
     private def read_metadata_file(seg, mfile)
       @@advice_on_load << {"read_metadata_file", vm_flags(mfile.path)}
+      super
+    end
+
+    private def read_checkpoint(seg, mfile, checkpoint : LavinMQ::SegmentCheckpoint)
+      @@advice_on_load << {"read_checkpoint", vm_flags(mfile.path)}
       super
     end
 
@@ -672,9 +676,8 @@ describe LavinMQ::MessageStore do
       (LavinMQ::Config.instance.segment_size * 5 // 2 // 1000).times { store.push(LavinMQ::Message.new("ex", "rk", body)) }
       store.close
       last = Dir.children(dir).select(&.starts_with?("msgs.")).max
-      # A power loss after a rollover: the last segment lost its tail and meta
-      # file, and the next one is at its full size but zero-filled
-      File.delete?(File.join(dir, last.sub("msgs.", "meta.")))
+      # A power loss after a rollover: the last segment lost its tail, and the
+      # next one is at its full size but zero-filled
       File.open(File.join(dir, last), "r+") do |f|
         f.seek(f.size // 2)
         f.write(Bytes.new(f.size - f.size // 2))
@@ -694,14 +697,14 @@ describe LavinMQ::MessageStore do
     end
   end
 
-  it "counts a message written after a zero-filled last segment is dropped when the segment before it kept its meta file" do
+  it "counts a message written after a zero-filled last segment is dropped" do
     mktmpdir do |dir|
       store = LavinMQ::MessageStore.new(dir, nil)
       body = "x" * 1000
       (LavinMQ::Config.instance.segment_size * 5 // 2 // 1000).times { store.push(LavinMQ::Message.new("ex", "rk", body)) }
       store.close
       last = Dir.children(dir).select(&.starts_with?("msgs.")).max
-      # The rollover reached the disk with the meta file, the new segment's header didn't
+      # The rollover reached the disk, the new segment's header didn't
       File.delete(File.join(dir, last))
       File.open(File.join(dir, last), "w", &.truncate(LavinMQ::Config.instance.segment_size))
 
@@ -758,7 +761,6 @@ describe LavinMQ::MessageStore do
       store.close
       # Retention dropped the first segment, then a power loss zero-filled the last one
       File.delete(File.join(dir, "msgs.#{segs.first.to_s.rjust(10, '0')}"))
-      File.delete(File.join(dir, "meta.#{segs.first.to_s.rjust(10, '0')}"))
       last = File.join(dir, "msgs.#{segs.last.to_s.rjust(10, '0')}")
       File.delete(last)
       File.open(last, "w", &.truncate(LavinMQ::Config.instance.segment_size))
@@ -1109,7 +1111,7 @@ describe LavinMQ::MessageStore do
       end
     end
 
-    it "empties the store on disk when a segment's meta counts msgs the segment doesn't hold" do
+    it "empties the store on disk when a segment's checkpoint counts msgs the segment doesn't hold" do
       mktmpdir do |dir|
         sps = push_with_lost_tail(dir)
 
@@ -1132,7 +1134,7 @@ describe LavinMQ::MessageStore do
     end
   end
 
-  describe "when a segment's meta counts msgs the segment doesn't hold" do
+  describe "when a segment's checkpoint counts msgs the segment doesn't hold" do
     it "counts the segment at load when the msgs left in it can't fit" do
       mktmpdir do |dir|
         sps = push_with_lost_tail(dir) do |store, envs|
@@ -1148,7 +1150,6 @@ describe LavinMQ::MessageStore do
           store.first?.should be_nil
           # Every msg left in seg 1 is acked, so the segment is gone
           File.exists?(File.join(dir, "msgs.#{seg1}")).should be_false
-          File.exists?(File.join(dir, "meta.#{seg1}")).should be_false
         ensure
           store.close
         end
@@ -1253,10 +1254,9 @@ describe LavinMQ::MessageStore do
 
   describe "replication" do
     it "unmaps a purged segment and deletes its meta file even if replicating the delete fails" do
-      with_store(replicator: StaleDeleteReplicator.new) do |store, dir|
-        msg_size = one_message_segment_bodysize
-        msg = LavinMQ::Message.new(RoughTime.unix_ms, "e", "k", AMQ::Protocol::Properties.new, msg_size, IO::Memory.new("a" * msg_size))
-        3.times { store.push(msg) }
+      mktmpdir do |dir|
+        write_v4_segments(dir, Array.new(3) { [LavinMQ::Message.new("e", "k", "body")] })
+        store = LavinMQ::MessageStore.new(dir, StaleDeleteReplicator.new)
         # Shifting into the second segment lets purge_all delete the first
         store.shift?.should_not be_nil
         store.shift?.should_not be_nil
@@ -1267,6 +1267,7 @@ describe LavinMQ::MessageStore do
         # Left mapped, the deleted segment would keep its disk blocks allocated
         segment.closed?.should be_true
         File.exists?(meta).should be_false
+        store.close
       end
     end
 
@@ -1277,11 +1278,8 @@ describe LavinMQ::MessageStore do
         seg_path = store.@segments.last_value.path
         store.close
 
-        # Tear the last record and remove the meta file, so produce_metadata
-        # rebuilds the segment and resizes it past the incomplete record.
+        # Tear the last record, so it's dropped when the segment is read at load
         File.open(seg_path, "r+") { |f| f.truncate(f.size - 3) }
-        meta_path = seg_path.sub("msgs.", "meta.")
-        File.delete(meta_path) if File.exists?(meta_path)
 
         replicator = SpyReplicator.new
         store = LavinMQ::MessageStore.new(dir, replicator)
@@ -1290,17 +1288,12 @@ describe LavinMQ::MessageStore do
       end
     end
 
-    it "does not send intact segments to followers when it rebuilds metadata" do
+    it "does not send intact segments to followers when it reads them at load" do
       mktmpdir do |dir|
         store = LavinMQ::MessageStore.new(dir, nil)
         2.times { store.push(LavinMQ::Message.new("ex", "rk", "a stored message")) }
         seg_path = store.@segments.last_value.path
         store.close
-
-        # Remove only the meta file. The segment itself is intact, so the
-        # metadata rebuild must not re-replicate it.
-        meta_path = seg_path.sub("msgs.", "meta.")
-        File.delete(meta_path) if File.exists?(meta_path)
 
         replicator = SpyReplicator.new
         store = LavinMQ::MessageStore.new(dir, replicator)
@@ -1776,14 +1769,16 @@ describe LavinMQ::MessageStore do
           env = store.shift?.should_not be_nil
           store.delete(env.segment_position) # acks to skip through on load
           store.@segments.size.should eq 2
+          first = store.@segments.first_value.path
           store.close
+          append_checkpoint(first, 3u32, File.size(first).to_u32 - 4)
           AdviceOnLoadStore.advice_on_load.clear
           store = AdviceOnLoadStore.new(dir, nil)
           store.size.should eq 4
           loads = AdviceOnLoadStore.advice_on_load
-          loads.map(&.first).should eq ["read_metadata_file", "produce_metadata"]
+          loads.map(&.first).should eq ["read_checkpoint", "produce_metadata"]
           # Skipping the acked message, and counting the messages of the write
-          # segment, which has no meta file: what its readahead when opened
+          # segment, which has no checkpoint: what its readahead when opened
           # didn't fetch, on a compressing filesystem, is read ahead here
           loads.each do |_, flags|
             flags.should contain "sr"
@@ -1810,7 +1805,7 @@ describe LavinMQ::MessageStore do
         end
       end
 
-      it "recounts a segment with acks and a corrupt meta file with readahead, then random access" do
+      it "recounts a segment with acks and an incorrect checkpoint with readahead, then random access" do
         with_datadir do |dir|
           store = LavinMQ::MessageStore.new(dir, nil)
           body = "x" * (LavinMQ::Config.instance.segment_size // 4)
@@ -1818,12 +1813,13 @@ describe LavinMQ::MessageStore do
           env = store.shift?.should_not be_nil
           store.delete(env.segment_position) # acks to skip through on load
           store.close
-          File.write(Dir.glob(File.join(dir, "meta.*")).sort.first, "x") # too short for its count
+          first = Dir.glob(File.join(dir, "msgs.*")).sort.first
+          append_checkpoint(first, UInt32::MAX, File.size(first).to_u32 - 4) # more than fit in the segment
           AdviceOnLoadStore.advice_on_load.clear
           store = AdviceOnLoadStore.new(dir, nil)
           store.size.should eq 4
           loads = AdviceOnLoadStore.advice_on_load
-          loads.map(&.first).should eq ["read_metadata_file", "produce_metadata", "produce_metadata"]
+          loads.map(&.first).should eq ["read_checkpoint", "produce_metadata", "produce_metadata"]
           loads.each { |_, flags| flags.should contain "sr" }
           store.@segments.each_value { |s| vm_flags(s.path).should contain "rr" unless s == store.@wfile }
           store.close

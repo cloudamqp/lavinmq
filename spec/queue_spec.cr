@@ -600,17 +600,18 @@ describe LavinMQ::AMQP::Queue do
         store = s.vhosts["/"].queue("phantom-msgs").as(LavinMQ::AMQP::Queue).@msg_store
         store.@segments.keys.should eq [1u32, 2u32]
         msg_dir = store.@msg_dir
-        seg1_size = store.@segments[1].size
-        msg_bytesize = (seg1_size - 4) // 3
         s.stop
+        seg1 = File.join(msg_dir, "msgs.0000000001")
+        msg_bytes = last_checkpoint(seg1).should_not(be_nil).msg_bytes
+        msg_bytesize = msg_bytes // 3
 
-        # Ack every message on disk, but let segment 1's metadata claim 10
+        # Ack every message on disk, but let segment 1's checkpoint claim 10
         # more messages than it holds, so the store counts 10 that it can't read
         File.open(File.join(msg_dir, "acks.0000000001"), "a") do |f|
           3.times { |i| f.write_bytes((4 + i * msg_bytesize).to_u32) }
         end
         File.open(File.join(msg_dir, "acks.0000000002"), "a", &.write_bytes(4u32))
-        File.open(File.join(msg_dir, "meta.0000000001"), "r+", &.write_bytes(13u32))
+        append_checkpoint(seg1, 13u32, msg_bytes)
 
         restart_server(s)
         queue = s.vhosts["/"].queue("phantom-msgs").as(LavinMQ::AMQP::Queue)
@@ -618,8 +619,7 @@ describe LavinMQ::AMQP::Queue do
         queue.message_count.should eq 0
         # Segment 1's msgs are all acked once it's recounted, so it's deleted,
         # unlinked after the persister's sync
-        wait_for { !File.exists?(File.join(msg_dir, "msgs.0000000001")) }
-        File.exists?(File.join(msg_dir, "meta.0000000001")).should be_false
+        wait_for { !File.exists?(seg1) }
         with_channel(s) do |ch|
           q = ch.queue("phantom-msgs", durable: true)
           q.publish_confirm "after"

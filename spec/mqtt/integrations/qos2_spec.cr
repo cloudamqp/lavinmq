@@ -552,7 +552,7 @@ module MqttSpecs
     {1u8, 2u8}.each do |qos|
       it "keeps later QoS #{qos} deliveries through restart when segment cleanup fails" do
         segment_size = LavinMQ::Config.instance.segment_size
-        LavinMQ::Config.instance.segment_size = 64 # one message per segment
+        LavinMQ::Config.instance.segment_size = 112 # one message per segment
         with_server(clean_dir: false) do |server|
           with_client_io(server) do |io|
             connect(io, client_id: "sub")
@@ -561,8 +561,8 @@ module MqttSpecs
             first = read_publish(io).packet_id.should_not be_nil
             read_publish(io)
             session = client_session(server, "sub")
-            # Fail only the metadata unlink after the first ack.
-            path = File.join(session.@data_dir, "meta.0000000001")
+            # Fail the unlink of the segment after the first ack.
+            path = File.join(session.@data_dir, "msgs.0000000001")
             File.delete(path)
             Dir.mkdir(path)
             if qos == 2

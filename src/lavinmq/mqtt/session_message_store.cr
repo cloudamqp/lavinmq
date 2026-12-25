@@ -56,15 +56,15 @@ module LavinMQ
           @log.error(exception: ex) { "Failed to unlink #{segment.path}, keeping its acknowledgements" }
           return
         end
-        persister.unlink_acks_after_sync(acks, meta_file_name(segment))
+        persister.unlink_acks_after_sync(acks, v4_meta_file(id, segment))
       end
 
-      private def unlink_files(segment : MFile, acks : MFile?) : Nil
+      private def unlink_files(segment : MFile, acks : MFile?, meta_path : String?) : Nil
         if (persister = @persister) && acks
           delete_file(segment)
-          persister.unlink_acks_after_sync(acks, meta_file_name(segment))
+          persister.unlink_acks_after_sync(acks, meta_path)
         else
-          delete_file(segment, including_meta: true)
+          delete_file(segment, meta_path)
           acks.try { |file| delete_file(file) }
         end
       end
