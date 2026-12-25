@@ -625,3 +625,68 @@ describe "concurrent readers" do
     foreign.get.should eq 0
   end
 end
+
+class LavinMQ::StripedStatsProbe
+  include LavinMQ::Stats
+  rate_stats({"deliver", "deliver_no_ack", "get", "get_no_ack", "deliver_get", "publish"}, striped: true)
+
+  def bump_publish(n = 1)
+    publish_count_add!(n)
+  end
+
+  def sub_publish(n = 1)
+    publish_count_sub!(n)
+  end
+
+  def bump_deliver(n = 1)
+    deliver_count_add!(n)
+  end
+
+  def bump_get_no_ack(n = 1)
+    get_no_ack_count_add!(n)
+  end
+end
+
+describe "striped rate_stats" do
+  it "tracks derived deliver_get and idles without allocating stripes until first add" do
+    p = LavinMQ::StripedStatsProbe.new
+    p.@rate_stats_stripes.get.should be_nil
+    p.update_rates(1.0)
+    p.@rate_stats_stripes.get.should be_nil
+    p.deliver_get_count.should eq 0
+    p.bump_publish(3)
+    p.bump_deliver(2)
+    p.bump_get_no_ack(5)
+    p.@rate_stats_stripes.get.should_not be_nil
+    p.publish_count.should eq 3
+    p.deliver_get_count.should eq 7
+    p.update_rates(1.0)
+    p.stats_details[:deliver_get].should eq 7
+    p.stats_details[:deliver_get_details][:rate].should eq 7.0
+    p.stats_details[:publish_details][:rate].should eq 3.0
+  end
+
+  it "clamps transiently negative striped counter sums to zero" do
+    p = LavinMQ::StripedStatsProbe.new
+    p.sub_publish(1)
+    p.publish_count.should eq 0_u64
+    p.bump_publish(1)
+    p.publish_count.should eq 0_u64
+    p.bump_publish(4)
+    p.publish_count.should eq 4_u64
+  end
+
+  it "does not raise OverflowError when a striped counter decrements between update_rates ticks" do
+    p = LavinMQ::StripedStatsProbe.new
+    p.bump_publish(1)
+    p.update_rates(1.0)
+    p.sub_publish(1)
+    p.update_rates(1.0)
+    p.stats_details[:publish].should eq 0
+    p.stats_details[:publish_details][:rate].should eq 0.0
+    p.bump_publish(2)
+    p.update_rates(1.0)
+    p.stats_details[:publish].should eq 2
+    p.stats_details[:publish_details][:rate].should eq 2.0
+  end
+end

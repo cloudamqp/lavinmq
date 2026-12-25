@@ -267,7 +267,7 @@ module LavinMQ
       end
 
       private def finish_publish(body_io)
-        @publish_count.add(1, :relaxed)
+        publish_count_add!
         @client.vhost.event_tick(EventType::ClientPublish)
         props = @next_msg_props.not_nil!("No message headers received")
         props.timestamp = RoughTime.utc if props.timestamp_raw.nil? && Config.instance.set_timestamp?
@@ -352,7 +352,7 @@ module LavinMQ
 
       def do_confirm_ack(msgid, multiple = false)
         @client.vhost.event_tick(EventType::ClientPublishConfirm)
-        @confirm_count.add(1, :relaxed)
+        confirm_count_atomic_add!
         send AMQP::Frame::Basic::Ack.new(@id, msgid, multiple)
       end
 
@@ -368,7 +368,7 @@ module LavinMQ
 
       private def confirm_nack(msgid, multiple = false)
         @client.vhost.event_tick(EventType::ClientPublishConfirm)
-        @confirm_count.add(1, :relaxed)
+        confirm_count_atomic_add!
         send AMQP::Frame::Basic::Nack.new(@id, msgid, multiple, requeue: false)
       end
 
@@ -392,7 +392,7 @@ module LavinMQ
       end
 
       private def basic_return(msg : Message, mandatory : Bool, immediate : Bool)
-        @return_unroutable_count.add(1, :relaxed)
+        return_unroutable_count_add!
         @client.vhost.event_tick(EventType::ClientReturnUnroutable)
         if immediate
           retrn = AMQP::Frame::Basic::Return.new(@id, 313_u16, "NO_CONSUMERS", msg.exchange_name, msg.routing_key)
@@ -411,15 +411,16 @@ module LavinMQ
       end
 
       def increment_deliver_count(redelivered : Bool, no_ack : Bool = false)
+        # From any consumer's deliver loop, so atomic
         if redelivered
-          @redeliver_count.add(1, :relaxed)
+          redeliver_count_atomic_add!
           @client.vhost.event_tick(EventType::ClientRedeliver)
         else
           if no_ack
-            @deliver_no_ack_count.add(1, :relaxed)
+            deliver_no_ack_count_atomic_add!
             @client.vhost.event_tick(EventType::ClientDeliverNoAck)
           else
-            @deliver_count.add(1, :relaxed)
+            deliver_count_atomic_add!
             @client.vhost.event_tick(EventType::ClientDeliver)
           end
         end
@@ -513,10 +514,10 @@ module LavinMQ
           else
             case frame.no_ack
             when true
-              @get_no_ack_count.add(1, :relaxed)
+              get_no_ack_count_add!
               @client.vhost.event_tick(EventType::ClientGetNoAck)
             when false
-              @get_count.add(1, :relaxed)
+              get_count_add!
               @client.vhost.event_tick(EventType::ClientGet)
             end
             ok = q.basic_get(frame.no_ack) do |env|
@@ -629,7 +630,7 @@ module LavinMQ
           unack.queue.basic_get_unacked_reject! { |u| u.channel == self && u.delivery_tag == unack.tag }
         end
         @client.vhost.event_tick(EventType::ClientAck)
-        @ack_count.add(1, :relaxed)
+        ack_count_add!
       end
 
       def basic_reject(frame)
@@ -744,7 +745,7 @@ module LavinMQ
         if unack.consumer.nil? # only basic.get deliveries are in the queue's basic.get unacked list
           unack.queue.basic_get_unacked_reject! { |u| u.channel == self && u.delivery_tag == unack.tag }
         end
-        @reject_count.add(1, :relaxed)
+        reject_count_add!
         @client.vhost.event_tick(EventType::ClientReject)
       end
 
