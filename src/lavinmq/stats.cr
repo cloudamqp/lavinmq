@@ -1,5 +1,6 @@
 require "./config"
 require "./stat_log"
+require "./stats/striped_counters"
 
 module LavinMQ
   # Only the stats loop writes a log. Any fiber may read a view; one on another thread may
@@ -9,12 +10,19 @@ module LavinMQ
     # Columns share one ring position and only take a ring while their values change.
     # Message rates are 4-byte samples, byte rates 8 and gauges their log_type; the vhost
     # totals need UInt64. deliver_get is the sum of deliver, deliver_no_ack, get and
-    # get_no_ack, so it's derived from those instead of counted
-    macro rate_stats(stats_keys, log_keys = %w[], log_type = UInt32)
+    # get_no_ack, so it's derived from those instead of counted.
+    #
+    # Counters are bumped with `<name>_count_add!(n)`. By default that's a relaxed load and
+    # store, so it is only for counters with a single concurrent writer (or callers holding
+    # the same lock). Anything written from several fibers at once must use
+    # `<name>_count_atomic_add!`. With `striped: true`, tracked counters live in a lazily
+    # allocated `StripedCounters` and `_add!` / `_sub!` are safe from any thread.
+    # `pad_after: "key"` inserts 64 bytes after that key's fields to avoid false sharing.
+    macro rate_stats(stats_keys, log_keys = %w[], log_type = UInt32, striped = false, pad_after = nil)
       {% stats_keys = stats_keys.resolve if stats_keys.is_a?(Path) %}
       {% derived = {"deliver_get" => %w[deliver deliver_no_ack get get_no_ack]} %}
       {% rates = stats_keys.map do |k|
-           {name: k.id, ivar: "@#{k.id}_rate_log".id, type: k.ends_with?("_oct") ? UInt64 : UInt32, parts: derived[k]}
+           {key: k, name: k.id, ivar: "@#{k.id}_rate_log".id, type: k.ends_with?("_oct") ? UInt64 : UInt32, parts: derived[k]}
          end %}
       {% tracked = rates.reject { |c| c[:parts] } %}
       {% gauges = log_keys.map { |k| {name: k.id, ivar: "@#{k.id}_log".id, type: log_type} } %}
@@ -25,13 +33,56 @@ module LavinMQ
       @_stats_log_size = Atomic(Int32).new(0)
       @_stats_baselined = false # the first tick is no sample, see update_rates
 
-      {% for c in tracked %}
-        @{{ c[:name] }}_count = Atomic(UInt64).new(0_u64)
-        @{{ c[:name] }}_count_prev = 0_u64
+      {% if striped %}
+        @rate_stats_stripes = Atomic(::LavinMQ::Stats::StripedCounters?).new(nil)
 
-        def {{ c[:name] }}_count
-          @{{ c[:name] }}_count.get(:relaxed)
+        private def rate_stats_stripes : ::LavinMQ::Stats::StripedCounters
+          @rate_stats_stripes.get(:acquire) || begin
+            stripes = ::LavinMQ::Stats::StripedCounters.new({{ tracked.size }})
+            prev, ok = @rate_stats_stripes.compare_and_set(nil, stripes, :acquire_release, :acquire)
+            ok ? stripes : prev.not_nil!
+          end
         end
+
+        {% for c, i in tracked %}
+          @{{ c[:name] }}_count_prev = 0_u64
+
+          def {{ c[:name] }}_count : UInt64
+            v = @rate_stats_stripes.get(:acquire).try(&.get({{ i }})) || 0_u64
+            v.to_i64! < 0 ? 0_u64 : v
+          end
+
+          private def {{ c[:name] }}_count_add!(n = 1) : Nil
+            rate_stats_stripes.add({{ i }}, n.to_u64)
+          end
+
+          private def {{ c[:name] }}_count_sub!(n = 1) : Nil
+            rate_stats_stripes.sub({{ i }}, n.to_u64)
+          end
+        {% end %}
+      {% else %}
+        {% for c in tracked %}
+          @{{ c[:name] }}_count = Atomic(UInt64).new(0_u64)
+          @{{ c[:name] }}_count_prev = 0_u64
+
+          def {{ c[:name] }}_count : UInt64
+            @{{ c[:name] }}_count.get(:relaxed)
+          end
+
+          # Only when the caller is the sole concurrent writer, or holds the
+          # lock every other writer holds
+          private def {{ c[:name] }}_count_add!(n = 1) : Nil
+            @{{ c[:name] }}_count.set(@{{ c[:name] }}_count.get(:relaxed) &+ n, :relaxed)
+          end
+
+          private def {{ c[:name] }}_count_atomic_add!(n = 1) : Nil
+            @{{ c[:name] }}_count.add(n.to_u64, :relaxed)
+          end
+
+          {% if pad_after == c[:key] %}
+            @{{ c[:name] }}_pad = StaticArray(UInt8, 64).new(0_u8)
+          {% end %}
+        {% end %}
       {% end %}
       {% for c in rates %}
         {{ c[:ivar] }} = StatColumn({{ c[:type] }}).new({{ c[:type] }}.zero)
@@ -113,9 +164,15 @@ module LavinMQ
         sampled = size > 0 && cap > 1
 
         {% for c in tracked %}
-          count = @{{ c[:name] }}_count.get(:relaxed)
-          {{ c[:name] }}_delta = count - @{{ c[:name] }}_count_prev
-          @{{ c[:name] }}_count_prev = count unless {{ c[:name] }}_delta.zero? # idle objects must not dirty their cache lines
+          count = {{ c[:name] }}_count()
+          prev = @{{ c[:name] }}_count_prev
+          if count >= prev
+            {{ c[:name] }}_delta = count - prev
+            @{{ c[:name] }}_count_prev = count unless {{ c[:name] }}_delta.zero? # idle objects must not dirty their cache lines
+          else
+            {{ c[:name] }}_delta = 0_u64
+            @{{ c[:name] }}_count_prev = count
+          end
         {% end %}
         {% for c in rates %}
           {% parts = c[:parts] %}
@@ -152,7 +209,7 @@ module LavinMQ
       @[AlwaysInline]
       private def _stats_idle? : Bool
         {% for c in tracked %}
-          return false unless @{{ c[:name] }}_count.get(:relaxed) == @{{ c[:name] }}_count_prev
+          return false unless {{ c[:name] }}_count() == @{{ c[:name] }}_count_prev
         {% end %}
         {% for c in rates %}
           return false unless {{ c[:ivar] }}.last.zero?

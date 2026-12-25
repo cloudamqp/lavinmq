@@ -23,7 +23,7 @@ module LavinMQ
       delegate snapshot, to: @tree
 
       def deliver_to_matches(packet : Protocol::Publish, ctx : PublishContext) : UInt32
-        @publish_in_count.add(1, :relaxed)
+        publish_in_count_add!
         @vhost.count_mqtt_published(packet.qos)
 
         timestamp = RoughTime.unix_ms
@@ -40,8 +40,8 @@ module LavinMQ
             msg.body_io.rewind
           end
         end
-        @unroutable_count.add(1, :relaxed) if count.zero?
-        @publish_out_count.add(count, :relaxed)
+        unroutable_count_add! if count.zero?
+        publish_out_count_add!(count)
         count
       end
 
