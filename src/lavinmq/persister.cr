@@ -32,17 +32,43 @@ module LavinMQ
     # A confirm covers all lower ids for the same target.
     module ConfirmTarget
       abstract def enqueue_confirm_ack(msgid : UInt64) : Nil
+    end
 
-      # Confirms can arrive out of order. Keep the highest id.
-      def self.offer(mailbox : ::Channel(UInt64)?, msgid : UInt64) : Nil
-        mailbox = mailbox || return
+    # Keeps the highest offered id in an atomic and signals the 1-slot channel
+    # only when the reader had drained the previous id, so the Persister's
+    # thread never spins on a SpinLock.
+    class ConfirmSignal
+      @ready = ::Channel(Bool).new(1)
+      @pending = Atomic(UInt64).new(0_u64)
+
+      def offer(id : UInt64) : Nil
+        cur = @pending.get(:acquire)
         loop do
-          return if mailbox.try_send(msgid)
-          if queued = mailbox.try_receive?
-            msgid = Math.max(msgid, queued)
+          return if id <= cur
+          prev, swapped = @pending.compare_and_set(cur, id, :acquire_release, :acquire)
+          if swapped
+            @ready.try_send(true) if cur.zero?
+            return
           end
+          cur = prev
         end
       rescue ::Channel::ClosedError
+      end
+
+      def receive? : UInt64?
+        while @ready.receive?
+          id = @pending.swap(0_u64, :acquire_release)
+          return id unless id.zero?
+        end
+        nil
+      end
+
+      def closed? : Bool
+        @ready.closed?
+      end
+
+      def close : Nil
+        @ready.close
       end
     end
 
@@ -57,6 +83,10 @@ module LavinMQ
       getter paths = Set(String).new
       getter? syncfs = false
       property? depends_on_unmarked = false
+      # Whether the loop has been signalled about this batch. The signal
+      # channel is a SpinLock, so it's taken once per batch, not per ack;
+      # the batch is swapped out, flag and all, by the drain the signal wakes.
+      property? requested = false
       # Callers of #sync, released by the drain that synced for them
       getter waiters = Array(::Channel(Bool)).new
       # Emptied segments to unlink once this batch is synced, and the callers
@@ -131,10 +161,17 @@ module LavinMQ
 
     # A separate path for sync=false could reorder confirms when sync changes at runtime.
     def enqueue_ack(target : ConfirmTarget, id : UInt64) : Bool
-      @pending.lock do |batch|
+      signal = @pending.lock do |batch|
         batch.acks[target] = Math.max(id, batch.acks[target]? || 0u64)
+        first = !batch.requested?
+        batch.requested = true
+        first
       end
-      @publish_confirm_requested.try_send true
+      if signal
+        @publish_confirm_requested.try_send true
+      elsif @publish_confirm_requested.closed?
+        return false
+      end
       true
     rescue ::Channel::ClosedError
       false
@@ -190,8 +227,13 @@ module LavinMQ
     def sync : Nil
       # Gets true once synced, or is closed when it wasn't
       waiter = ::Channel(Bool).new(1)
-      @pending.lock &.waiters.push(waiter)
+      @pending.lock do |batch|
+        batch.waiters.push(waiter)
+        batch.requested = true
+      end
       begin
+        # Always signalled, even if the batch already was: the closed error
+        # below is how a sync after shutdown finds out the loop is gone.
         @publish_confirm_requested.try_send true
       rescue ::Channel::ClosedError
         raise_if_fenced
@@ -236,6 +278,7 @@ module LavinMQ
         end
         unlinking(dir)
         batch.unlinks.push(unlink)
+        batch.requested = true
       end
       @publish_confirm_requested.try_send true
     rescue ::Channel::ClosedError
@@ -252,7 +295,10 @@ module LavinMQ
     # only syncs the whole filesystem when there can be unmarked writes.
     def sync_marked : Nil
       waiter = ::Channel(Nil).new
-      @pending.lock &.unlink_waiters.push(waiter)
+      @pending.lock do |batch|
+        batch.unlink_waiters.push(waiter)
+        batch.requested = true
+      end
       begin
         @publish_confirm_requested.try_send true
       rescue ::Channel::ClosedError
@@ -353,6 +399,7 @@ module LavinMQ
           batch = current
           Batch.new
         else
+          current.requested = false
           current
         end
       end

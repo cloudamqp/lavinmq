@@ -73,11 +73,26 @@ describe LavinMQ::Persister do
     end
   end
 
-  it "keeps the highest id in a full confirm mailbox when a lower id is offered" do
-    mailbox = Channel(UInt64).new(1)
-    LavinMQ::Persister::ConfirmTarget.offer(mailbox, 11u64)
-    LavinMQ::Persister::ConfirmTarget.offer(mailbox, 10u64)
-    mailbox.receive.should eq 11u64
+  it "keeps the highest id in ConfirmSignal when a lower id is offered" do
+    signal = LavinMQ::Persister::ConfirmSignal.new
+    signal.offer(11u64)
+    signal.offer(10u64)
+    signal.receive?.should eq 11u64
+    signal.offer(5u64)
+    signal.offer(12u64)
+    signal.receive?.should eq 12u64
+    signal.close
+    signal.receive?.should be_nil
+  end
+
+  it "returns false from enqueue_ack after close even when the batch was already requested" do
+    with_datadir do |data_dir|
+      persister = LavinMQ::Persister.new(data_dir)
+      persister.close
+      target = RecordingConfirmTarget.new
+      persister.@pending.lock(&.requested=(true))
+      persister.enqueue_ack(target, 1u64).should be_false
+    end
   end
 
   it "neither confirms nor reports a sync as done once leadership is lost" do

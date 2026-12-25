@@ -74,7 +74,7 @@ module LavinMQ
       @awaiting_pubrel = Hash(UInt16, UInt32).new
       @generation = 0u32
       @packet_id_log : PacketIdLog?
-      @durable_mailbox : ::Channel(UInt64)?
+      @durable_signal : Persister::ConfirmSignal?
       @durable_seq = 0u64
       @batch = Array(Delivery).new
       @persister_stopped = false
@@ -111,7 +111,7 @@ module LavinMQ
           Digest::SHA1.hexdigest(@name)
         )
         @replicator = durable? ? @vhost.@replicator : nil
-        @durable_mailbox = durable? ? ::Channel(UInt64).new(1) : nil
+        @durable_signal = durable? ? Persister::ConfirmSignal.new : nil
         @metadata_file = File.join(@data_dir, ".metadata")
         @paused_file = File.join(@data_dir, "paused")
         @permission_context = PermissionService::Context.new(nil, @client_id)
@@ -237,7 +237,7 @@ module LavinMQ
         @msg_store_lock.synchronize do
           @msg_store.try &.close
         end
-        @durable_mailbox.try &.close
+        @durable_signal.try &.close
         @packet_id_log.try &.close
         true
       end
@@ -697,19 +697,19 @@ module LavinMQ
       end
 
       private def wait_until_durable(client : Client) : Bool
-        mailbox = @durable_mailbox || return false
+        signal = @durable_signal || return false
         # A previous batch may still be in the socket buffer.
         client.flush
         seq = @durable_seq &+= 1
         return false unless @vhost.enqueue_ack(self, seq)
-        while confirmed = mailbox.receive?
+        while confirmed = signal.receive?
           return !closed? if confirmed >= seq
         end
         false
       end
 
       def enqueue_confirm_ack(msgid : UInt64) : Nil
-        Persister::ConfirmTarget.offer(@durable_mailbox, msgid)
+        @durable_signal.try &.offer(msgid)
       end
 
       # A restart loses the redelivery flag. A reused id still requires DUP.
