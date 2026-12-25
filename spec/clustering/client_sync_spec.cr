@@ -1240,7 +1240,8 @@ module ClientSyncSpec
       it "keeps reading the stream however much arrives during the full-sync syncfs" do
         with_datadir do |data_dir|
           client = make_client(data_dir)
-          client.sync_delay = 1.second
+          sync_gate = Channel(Nil).new
+          client.sync_gate = sync_gate
           server_io, client_io = UNIXSocket.pair
           leader_done = Channel(Nil).new
           spawn do
@@ -1265,6 +1266,8 @@ module ClientSyncSpec
           rescue IO::Error
           end
 
+          wait_for { client.syncs_started == 1 }
+
           filename = "vhost/queue/msgs.0000000001"
           appends = 10_000
           spawn(name: "leader appends") do
@@ -1281,11 +1284,14 @@ module ClientSyncSpec
           client.syncs_started.should eq 1
           acked.get.should eq 0
 
+          sync_gate.close
           expected = appends * record_size(filename, 1) + record_size("$#{filename}")
           wait_for { acked.get == expected }
           client.fsynced_paths.should contain path
-          client_socket.close
-          leader_io.close
+        ensure
+          sync_gate.try &.close
+          client_socket.try &.close
+          leader_io.try &.close
         end
       end
 

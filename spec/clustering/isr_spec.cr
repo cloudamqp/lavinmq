@@ -794,6 +794,7 @@ describe LavinMQ::Clustering::Replication::Server do
       end
       server.all_followers.should be_empty
       worst.should be < 5.seconds
+      wait_for(2.seconds) { !server.follower_address?("127.0.0.1") }
     ensure
       io.try &.close
       server.try &.close

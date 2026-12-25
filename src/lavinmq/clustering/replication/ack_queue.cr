@@ -16,11 +16,14 @@ module LavinMQ
       end
 
       def fsync(path : String) : Nil
-        add { @fsync_paths << path }
+        add { @fsync_paths << path unless @syncfs }
       end
 
       def syncfs : Nil
-        add { @syncfs = true }
+        add do
+          @syncfs = true
+          @fsync_paths.clear
+        end
       end
 
       # Waits for something to be added and takes all of it: adds the paths to

@@ -122,7 +122,7 @@ module LavinMQ
         # The ack deadline as write timeout while streaming; full_sync used
         # SYNC_WRITE_TIMEOUT. Not relaxed while catching up: Server#each_follower
         # writes with the server's lock held, stalling every publish.
-        @socket.write_timeout = ack_timeout
+        self.write_timeout = ack_timeout
         current_timeout = effective_ack_timeout(ack_timeout, sync_timeout)
         @socket.read_timeout = fallback_flush_interval # Wait for an ack max this time, otherwise flush the buffer to trigger acks
         # When data is outstanding and unacked, the time we first noticed it.
@@ -182,6 +182,10 @@ module LavinMQ
           done.close
         end
         done
+      end
+
+      def write_timeout=(timeout : Time::Span) : Nil
+        @write_lock.synchronize { @socket.write_timeout = timeout }
       end
 
       private def effective_ack_timeout(ack_timeout : Time::Span, sync_timeout : Time::Span) : Time::Span

@@ -453,6 +453,7 @@ module LavinMQ
             # tail if the cut landed mid-record (Follower#already_synced).
             cut = snapshot_sizes
             follower.full_sync(cut) # sync the last, capped at the cut
+            follower.write_timeout = @ack_timeout
             follower.capture_synced_baseline(cut)
             if follower.protocol_version < 2
               follower.mark_synced! # Change state to Synced
@@ -669,8 +670,8 @@ module LavinMQ
         # was lost
         return if fenced?
         dirty = false
+        broken = nil
         @lock.synchronize do
-          broken = nil
           @followers.each do |f|
             next unless f.streaming? # Performing a full sync
             yield f
@@ -687,6 +688,9 @@ module LavinMQ
           end
           broken.try &.each { |f| @followers.delete(f) }
           dirty = @dirty_isr
+        end
+        broken.try &.each do |f|
+          Fiber::ExecutionContext.default.spawn(name: "Close broken follower") { f.close }
         end
         return unless dirty
         begin
