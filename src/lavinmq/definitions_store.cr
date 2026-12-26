@@ -7,6 +7,7 @@ require "./queue_factory"
 require "./amqp/exchange/*"
 require "./amqp/queue"
 require "./mqtt/exchange"
+require "./persistent_map"
 
 module LavinMQ
   class DefinitionsStore
@@ -21,9 +22,11 @@ module LavinMQ
     getter mqtt_exchange : MQTT::Exchange
 
     def initialize(@vhost : VHost, @data_dir : String, @replicator : Clustering::Replication::Replicator?, @log : Logger)
-      @exchanges = Hash(String, Exchange).new
-      @queues = Hash(String, AMQP::Queue).new
-      @sessions = Hash(String, MQTT::Session).new
+      # Read without locks from any fiber or thread (e.g. `exchange?` on every
+      # publish). Writes only happen under @definitions_lock.
+      @exchanges = CowMap(String, Exchange).new
+      @queues = CowMap(String, AMQP::Queue).new
+      @sessions = CowMap(String, MQTT::Session).new
       @mqtt_exchange = MQTT::Exchange.new(@vhost, MQTT::EXCHANGE)
       @exchanges[MQTT::EXCHANGE] = @mqtt_exchange
       @definitions_lock = Mutex.new(:reentrant)
@@ -73,8 +76,9 @@ module LavinMQ
       @exchanges.each_value { |v| yield v }
     end
 
+    # Sorted by name, like RabbitMQ lists them (the map itself is unordered)
     def exchanges : Array(Exchange)
-      @exchanges.values
+      @exchanges.values.sort_by!(&.name)
     end
 
     def exchanges_size : Int32
@@ -114,7 +118,7 @@ module LavinMQ
     end
 
     def queues : Array(AMQP::Queue)
-      @queues.values
+      @queues.values.sort_by!(&.name)
     end
 
     def queues_size : Int32
@@ -137,7 +141,7 @@ module LavinMQ
     end
 
     def queues_clear : Nil
-      @queues.clear
+      @definitions_lock.synchronize { @queues.clear }
     end
 
     # Session accessors
@@ -180,7 +184,7 @@ module LavinMQ
     end
 
     def sessions : Array(MQTT::Session)
-      @sessions.values
+      @sessions.values.sort_by!(&.name)
     end
 
     def sessions_size : Int32
@@ -188,7 +192,7 @@ module LavinMQ
     end
 
     def sessions_clear : Nil
-      @sessions.clear
+      @definitions_lock.synchronize { @sessions.clear }
     end
 
     def declare_exchange(f : AMQP::Frame::Exchange::Declare, *, fsync = true) : Bool
@@ -465,7 +469,7 @@ module LavinMQ
 
     # Drops the exchanges, bindings, queues and sessions of a closed vhost. A
     # stale pointer to the vhost, a queue or an exchange would otherwise keep all
-    # of them from being garbage collected. The hashes are emptied, not replaced,
+    # of them from being garbage collected. The maps are emptied, not replaced,
     # as there can be stale pointers to them too. Call it after #close, or a
     # compaction could write the definitions file without them.
     def clear : Nil
@@ -518,18 +522,21 @@ module LavinMQ
         SchemaVersion.prefix(io, :definition)
         # Durable only, which is what keeps the MQTT exchange out: it's created
         # with the store, and `make_exchange` can't build its type from a frame.
-        @exchanges.each_value.select(&.durable?).each do |e|
+        @exchanges.each_value do |e|
+          next unless e.durable?
           f = AMQP::Frame::Exchange::Declare.new(0_u16, 0_u16, e.name, e.type,
             false, e.durable?, e.auto_delete?, e.internal?,
             false, e.arguments)
           io.write_bytes f
         end
-        @queues.each_value.select { |q| q.durable? && !q.internal? }.each do |q|
+        @queues.each_value do |q|
+          next if !q.durable? || q.internal?
           f = AMQP::Frame::Queue::Declare.new(0_u16, 0_u16, q.name, false, q.durable?, q.exclusive?,
             q.auto_delete?, false, q.arguments)
           io.write_bytes f
         end
-        @sessions.each_value.select(&.durable?).each do |s|
+        @sessions.each_value do |s|
+          next unless s.durable?
           f = AMQP::Frame::Queue::Declare.new(0_u16, 0_u16, s.name, false, s.durable?, s.exclusive?,
             s.auto_delete?, false, s.arguments)
           io.write_bytes f
