@@ -531,9 +531,9 @@ module LavinMQ
           return false if store_failed?
           msg_store.push(msg)
           drop_overflow
+          publish_count_add!
           ensure_deliver_loop
         end
-        @publish_count.add(1, :relaxed)
         true
       end
 
@@ -677,11 +677,11 @@ module LavinMQ
 
       private def count_delivery(env : Envelope, id : UInt16?) : Nil
         if env.redelivered
-          @redeliver_count.add(1, :relaxed)
+          redeliver_count_atomic_add!
         elsif id
-          @deliver_count.add(1, :relaxed)
+          deliver_count_atomic_add!
         else
-          @deliver_no_ack_count.add(1, :relaxed)
+          deliver_no_ack_count_atomic_add!
         end
       end
 
@@ -756,7 +756,7 @@ module LavinMQ
             @log.debug { "PUBACK for packet id '#{id}', which is not in flight" }
             return
           end
-          @ack_count.add(1, :relaxed)
+          ack_count_add!
           @unacked_count.sub(1, :relaxed)
           @unacked_bytesize.sub(sp.bytesize, :relaxed)
           refresh_capacity
@@ -813,7 +813,7 @@ module LavinMQ
         end
         @packet_ids.pubrec_done(id)
         msg_store.mark_delete_dirty(sp)
-        @ack_count.add(1, :relaxed)
+        ack_count_add!
         @unacked_count.sub(1, :relaxed)
         @unacked_bytesize.sub(sp.bytesize, :relaxed)
         @vhost.event_tick(EventType::ClientAck)
