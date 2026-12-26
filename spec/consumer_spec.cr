@@ -527,4 +527,96 @@ describe LavinMQ::Client::Channel::Consumer do
       end
     end
   end
+
+  # The queue wakes one consumer per message, so the consumers that stop
+  # taking messages must wake the next one, or messages are stranded
+  describe "wake one consumer per message" do
+    it "delivers every message when the consumers are parked without a prefetch limit" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("wake-one-no-prefetch")
+          received = Atomic(Int32).new(0)
+          4.times do
+            q.subscribe(no_ack: true) { |_| received.add(1) }
+          end
+          200.times { |i| q.publish "m#{i}" }
+          wait_for { received.get == 200 }
+          received.get.should eq 200
+        end
+      end
+    end
+
+    it "delivers every message when the consumers run out of prefetch in turn" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          ch.prefetch 1
+          q = ch.queue("wake-one-prefetch")
+          received = Atomic(Int32).new(0)
+          4.times do
+            q.subscribe(no_ack: false) do |msg|
+              received.add(1)
+              msg.ack
+            end
+          end
+          100.times { |i| q.publish "m#{i}" }
+          wait_for { received.get == 100 }
+          received.get.should eq 100
+        end
+      end
+    end
+
+    it "delivers to the other consumer when one is stopped by channel flow" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("wake-one-flow")
+          msgs = Channel(String).new(10)
+          q.subscribe(no_ack: true) { |msg| msgs.send msg.body_io.to_s }
+          ch.flow(false)
+          with_channel(s) do |ch2|
+            ch2.queue("wake-one-flow").subscribe(no_ack: true) { |msg| msgs.send msg.body_io.to_s }
+            3.times { |i| q.publish "m#{i}" }
+            3.times { msgs.receive.should start_with "m" }
+          end
+        end
+      end
+    end
+
+    it "wakes a consumer still waiting on empty when a paused queue resumes after the woken consumer cancels" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch1|
+          with_channel(s) do |ch2|
+            q1 = ch1.queue("wake-one-resume")
+            q2 = ch2.queue("wake-one-resume")
+            queue = s.vhosts["/"].queue("wake-one-resume").as(LavinMQ::AMQP::Queue)
+            msgs = Channel(String).new(10)
+            q1.subscribe(tag: "c1", no_ack: true) { |msg| msgs.send msg.body_io.to_s }
+            q2.subscribe(tag: "c2", no_ack: true) { |msg| msgs.send msg.body_io.to_s }
+            # Warm up so both consumers spawn deliver loops and park in empty.wait_until
+            q1.publish_confirm "warmup"
+            msgs.receive.should eq "warmup"
+            wait_for { queue.empty.@line_size.get(:acquire) == 2 }
+            queue.pause!
+            q1.publish_confirm "after-resume"
+            wait_for { queue.empty.@line_size.get(:acquire) == 1 }
+            parked_turn = queue.empty.@lock.synchronize { queue.empty.@line.first? }
+            parked_on_empty = queue.consumers.select(LavinMQ::AMQP::Consumer).find { |c| c.@capacity_turn.same?(parked_turn) }
+            parked_on_empty.should_not be_nil
+            if parked_on_empty.try(&.tag) == "c1"
+              ch2.basic_cancel("c2")
+            else
+              ch1.basic_cancel("c1")
+            end
+            wait_for { queue.consumers_size == 1 }
+            queue.resume!
+            select
+            when body = msgs.receive
+              body.should eq "after-resume"
+            when timeout(2.seconds)
+              fail "consumer waiting on empty was not woken when queue resumed"
+            end
+          end
+        end
+      end
+    end
+  end
 end

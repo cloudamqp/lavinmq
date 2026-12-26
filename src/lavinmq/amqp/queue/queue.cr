@@ -960,6 +960,7 @@ module LavinMQ::AMQP
       end
       return unless resumed
       @log.debug { "Resumed" }
+      @msg_store.empty.signal_one(false)
       ensure_expire_fiber
     end
 

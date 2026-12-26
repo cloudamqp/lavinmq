@@ -136,6 +136,7 @@ module LavinMQ
               @log.debug { "deliver loop idle, exiting fiber" }
               @deliver_loop_running.set(false, :release)
               @queue.release_idle_memory
+              pass_wake
               ensure_deliver_loop unless @queue.empty?
               return
             end
@@ -149,9 +150,11 @@ module LavinMQ
       rescue ex : ClosedError | Queue::ClosedError | AMQP::Channel::ClosedError | ::Channel::ClosedError | IO::Error
         @log.debug { "deliver loop exiting: #{ex.inspect}" }
         @deliver_loop_running.set(false, :release)
+        pass_wake
       rescue ex
         @log.debug { "deliver loop exiting unexpectedly: #{ex.inspect}" }
         @deliver_loop_running.set(false, :release)
+        pass_wake
         raise ex
       end
 
@@ -196,10 +199,10 @@ module LavinMQ
       private def wait_for_priority_consumers
         # single active consumer queues can't have priority consumers
         if @queue.has_priority_consumers? && @queue.single_active_consumer.nil?
-          @log.debug { "Waiting for higher priority consumers to not have capacity" }
-          flush
           higher_prio_consumers = @queue.consumers.select { |c| c.priority > @priority }
           return false unless higher_prio_consumers.any? &.accepts?
+          @log.debug { "Waiting for higher priority consumers to not have capacity" }
+          flush
           loop do
             # FIXME: doesnt take into account that new higher prio consumer might connect
             channels = higher_prio_consumers.map(&.has_capacity.when_false.as(::Channel(Nil)))
@@ -345,8 +348,13 @@ module LavinMQ
       end
 
       def flush
+        pass_wake
         @channel.flush
         Fiber.yield # We are waiting so might as well let other fibers run to improve fairness
+      end
+
+      private def pass_wake : Nil
+        @queue.empty.signal_one(false) if @queue.state.running?
       end
 
       class ClosedError < Error; end

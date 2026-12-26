@@ -37,7 +37,7 @@ module LavinMQ
     getter closed
     getter bytesize = 0u64
     getter size = 0u32
-    getter empty = BoolChannel.new(true)
+    getter empty = BoolChannel.new(true, wake_one: false)
 
     def initialize(@msg_dir : String, replicator : Clustering::Replication::Replicator?, durable : Bool = true,
                    metadata : ::Log::Metadata = ::Log::Metadata.empty, persister : Persister? = nil)
@@ -117,13 +117,21 @@ module LavinMQ
       raise ex
     end
 
+    protected def notify_not_empty(was_empty : Bool) : Nil
+      if was_empty
+        @empty.set false
+      elsif @empty.has_waiters?
+        @empty.signal_one(false)
+      end
+    end
+
     def push(msg) : SegmentPosition
       raise ClosedError.new if @closed
       sp = write_to_disk(msg)
       was_empty = @size.zero?
       @bytesize += sp.bytesize
       @size += 1
-      @empty.set false if was_empty
+      notify_not_empty(was_empty)
       sp
     end
 
@@ -133,7 +141,7 @@ module LavinMQ
       @requeued.insert(sp)
       @bytesize += sp.bytesize
       @size += 1
-      @empty.set false if was_empty
+      notify_not_empty(was_empty)
     end
 
     def first? : Envelope?
