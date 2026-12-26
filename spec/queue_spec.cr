@@ -2019,6 +2019,153 @@ describe LavinMQ::AMQP::Queue do
     end
   end
 
+  describe "batch consume_get" do
+    it "requeues the remaining deliveries of an acked batch when a recorded delivery raises" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("batch_requeue_ack")
+          5.times { |i| q.publish_confirm "m#{i}" }
+          queue = s.vhosts["/"].queue("batch_requeue_ack").as(LavinMQ::AMQP::Queue)
+          buf = Pointer(LavinMQ::Envelope).malloc(8).to_slice(8)
+          delivered = [] of String
+          expect_raises(Exception, "boom") do
+            queue.consume_get(false, buf) do |env|
+              # Whole batch is already accounted as unacked before yielding
+              queue.unacked_count.should eq 5
+              delivered << String.new(env.message.body)
+              raise "boom" if delivered.size == 2
+            end
+          end
+          delivered.should eq ["m0", "m1"]
+          # The one that raised is in the channel's unacked list by then
+          queue.unacked_count.should eq 2
+          queue.message_count.should eq 3
+          remaining = [] of String
+          3.times { queue.basic_get(true) { |env| remaining << String.new(env.message.body) } }
+          remaining.should eq ["m2", "m3", "m4"]
+        end
+      end
+    end
+
+    it "requeues the failed and remaining deliveries and releases unacked on ClosedError" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("batch_cancel_ack", args: AMQP::Client::Arguments.new({"x-delivery-limit" => 3}))
+          5.times { |i| q.publish_confirm "m#{i}" }
+          queue = s.vhosts["/"].queue("batch_cancel_ack").as(LavinMQ::AMQP::Queue)
+          buf = Pointer(LavinMQ::Envelope).malloc(8).to_slice(8)
+          delivered = [] of String
+          canceled_sp : LavinMQ::SegmentPosition? = nil
+          expect_raises(LavinMQ::AMQP::Consumer::ClosedError) do
+            queue.consume_get(false, buf) do |env|
+              if delivered.size == 2
+                canceled_sp = env.segment_position
+                raise LavinMQ::AMQP::Consumer::ClosedError.new("cancelled")
+              end
+              delivered << String.new(env.message.body)
+            end
+          end
+          delivered.should eq ["m0", "m1"]
+          queue.unacked_count.should eq 2
+          queue.message_count.should eq 3
+          queue.@deliveries.fetch(canceled_sp.should_not(be_nil), 0).should eq 0
+          remaining = [] of String
+          3.times { queue.basic_get(true) { |env| remaining << String.new(env.message.body) } }
+          remaining.should eq ["m2", "m3", "m4"]
+        end
+      end
+    end
+
+    it "requeues the failed and the remaining deliveries of a no-ack batch" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("batch_requeue_no_ack")
+          5.times { |i| q.publish_confirm "m#{i}" }
+          queue = s.vhosts["/"].queue("batch_requeue_no_ack").as(LavinMQ::AMQP::Queue)
+          buf = Pointer(LavinMQ::Envelope).malloc(8).to_slice(8)
+          delivered = [] of String
+          expect_raises(Exception, "boom") do
+            queue.consume_get(true, buf) do |env|
+              delivered << String.new(env.message.body)
+              raise "boom" if delivered.size == 2
+            end
+          end
+          delivered.should eq ["m0", "m1"]
+          queue.unacked_count.should eq 0
+          queue.message_count.should eq 4
+          remaining = [] of {String, Bool}
+          4.times { queue.basic_get(true) { |env| remaining << {String.new(env.message.body), env.redelivered} } }
+          remaining.should eq [{"m1", true}, {"m2", true}, {"m3", true}, {"m4", true}]
+        end
+      end
+    end
+
+    it "marks no-ack batch deliveries with x-delivery-count on delayed-retry queues as redelivered" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          args = AMQP::Client::Arguments.new({"x-delayed-retry-min" => 100})
+          q = ch.queue("batch_no_ack_retry", args: args)
+          q.publish_confirm "retried"
+          wait_for { q.get(no_ack: false) }.reject(requeue: true)
+          queue = s.vhosts["/"].queue("batch_no_ack_retry").as(LavinMQ::AMQP::Queue)
+          wait_for(timeout: 5.seconds) { queue.message_count == 1 }
+          buf = Pointer(LavinMQ::Envelope).malloc(4).to_slice(4)
+          flags = [] of Bool
+          queue.consume_get(true, buf) { |env| flags << env.redelivered }.should be_true
+          flags.should eq [true]
+        end
+      end
+    end
+
+    it "delivers a batch and takes the rest of the queue in the next one" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("batch_consume")
+          5.times { |i| q.publish_confirm "m#{i}" }
+          queue = s.vhosts["/"].queue("batch_consume").as(LavinMQ::AMQP::Queue)
+          buf = Pointer(LavinMQ::Envelope).malloc(3).to_slice(3)
+          delivered = [] of String
+          queue.consume_get(true, buf) { |env| delivered << String.new(env.message.body) }.should be_true
+          delivered.should eq ["m0", "m1", "m2"]
+          queue.consume_get(true, buf) { |env| delivered << String.new(env.message.body) }.should be_true
+          delivered.should eq ["m0", "m1", "m2", "m3", "m4"]
+          queue.consume_get(true, buf) { |env| delivered << String.new(env.message.body) }.should be_false
+          queue.message_count.should eq 0
+          queue.deliver_get_count.should eq 5
+        end
+      end
+    end
+
+    it "rolls back remaining messages and releases unacked when prepare_envelope raises mid-batch" do
+      with_amqp_server do |s|
+        queue = PrepareFailQueue.create(s.vhosts["/"], "batch_prepare_fail")
+        begin
+          5.times { |i| queue.publish(LavinMQ::Message.new("", "batch_prepare_fail", "m#{i}")) }
+          queue.fail_on_prepare = 3
+          buf = Pointer(LavinMQ::Envelope).malloc(8).to_slice(8)
+          delivered = [] of String
+          delivered_bytes = 0_u64
+          expect_raises(Exception, "prepare boom") do
+            queue.consume_get(false, buf) do |env|
+              delivered << String.new(env.message.body)
+              delivered_bytes += env.segment_position.bytesize
+            end
+          end
+          delivered.should eq ["m0", "m1"]
+          queue.unacked_count.should eq 2
+          queue.unacked_bytesize.should eq delivered_bytes
+          queue.deliver_get_count.should eq 2
+          queue.message_count.should eq 3
+          remaining = [] of String
+          3.times { queue.basic_get(true) { |env| remaining << String.new(env.message.body) } }
+          remaining.should eq ["m2", "m3", "m4"]
+        ensure
+          queue.close
+        end
+      end
+    end
+  end
+
   describe "Consumers concurrency" do
     it "admits at most one exclusive consumer when added concurrently", tags: "slow" do
       with_amqp_server do |s|
@@ -2176,5 +2323,20 @@ describe LavinMQ::AMQP::DurableQueue do
       restart_server(s)
       File.read(path).should eq "dotqueue_empty"
     end
+  end
+end
+
+private class PrepareFailQueue < LavinMQ::AMQP::Queue
+  property fail_on_prepare : Int32 = 0
+  @prepare_calls = 0
+
+  def self.create(vhost : LavinMQ::VHost, name : String) : self
+    new(vhost, name)
+  end
+
+  private def prepare_envelope(env : LavinMQ::Envelope, settings : Settings, no_ack : Bool) : LavinMQ::Envelope
+    @prepare_calls += 1
+    raise "prepare boom" if @prepare_calls == @fail_on_prepare
+    super
   end
 end
