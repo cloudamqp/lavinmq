@@ -383,7 +383,8 @@ describe LavinMQ::Server do
       config.channel_max = 0
       with_amqp_server(config: config) do |s|
         AMQP::Client.new(port: amqp_port(s), channel_max: 0).connect
-        s.connections.first.as(LavinMQ::AMQP::Client).channel_max.should eq 0
+        # The server adds the connection after it has sent Connection.OpenOk
+        wait_for { s.connections.first? }.as(LavinMQ::AMQP::Client).channel_max.should eq 0
       end
     end
 
@@ -522,7 +523,8 @@ describe LavinMQ::Server do
       config.frame_max = 0
       with_amqp_server(config: config) do |s|
         AMQP::Client.new(port: amqp_port(s), frame_max: 0).connect
-        s.connections.first.as(LavinMQ::AMQP::Client).max_frame_size.should eq 0
+        # The server adds the connection after it has sent Connection.OpenOk
+        wait_for { s.connections.first? }.as(LavinMQ::AMQP::Client).max_frame_size.should eq 0
       end
     end
 
@@ -567,6 +569,32 @@ describe LavinMQ::Server do
             break
           end
           frames.should be > 0
+          client.closed?.should be_true
+        end
+      end
+    end
+
+    it "closes the connection when flushing times out" do
+      LavinMQ::Config.instance.tcp_send_timeout = 1
+      with_amqp_server do |s|
+        with_raw_amqp_connection(s) do |io, _stream|
+          client = s.connections.find! do |c|
+            c.as(LavinMQ::AMQP::Client).connection_info.remote_address.port == io.local_address.port
+          end.as(LavinMQ::AMQP::Client)
+          socket = client.@socket.as(TCPSocket)
+          socket.write_timeout = 100.milliseconds
+          [64 * 1024, 1024, 1].each do |size|
+            chunk = Bytes.new(size)
+            loop do
+              socket.send(chunk)
+            rescue IO::TimeoutError
+              break
+            end
+          end
+          socket.write_timeout = 300.milliseconds
+          socket.sync = false
+          socket.write(Bytes[0])
+          expect_raises(IO::TimeoutError) { client.flush }
           client.closed?.should be_true
         end
       end

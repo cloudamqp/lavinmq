@@ -21,8 +21,9 @@ module LavinMQ
       @unacked = Atomic(UInt32).new(0_u32)
       getter has_capacity : BoolChannel
       @deliver_loop_running = Atomic(Bool).new(false)
+      @started : Atomic(Bool)
 
-      def initialize(@channel : AMQP::Channel, @queue : Queue, frame : AMQP::Frame::Basic::Consume)
+      def initialize(@channel : AMQP::Channel, @queue : Queue, frame : AMQP::Frame::Basic::Consume, started : Bool = true)
         @tag = frame.consumer_tag
         @no_ack = frame.no_ack
         @exclusive = frame.exclusive
@@ -33,6 +34,7 @@ module LavinMQ
         @log = Logger.new(Log, @metadata)
         @flow_change = BoolChannel.new(@flow)
         @has_capacity = BoolChannel.new(true)
+        @started = Atomic(Bool).new(started)
       end
 
       def close
@@ -56,8 +58,14 @@ module LavinMQ
         io << ", @prefetch_count=" << @prefetch_count << ">"
       end
 
+      def start : Nil
+        @started.swap(true, :sequentially_consistent)
+        ensure_deliver_loop if @queue.deliver_to?(self) && !@queue.empty?
+      end
+
       def ensure_deliver_loop
         return if @closed
+        return unless @started.get(:acquire)
         return if @deliver_loop_running.swap(true, :acquire_release)
         fiber_name = "Consumer vhost=#{@queue.vhost.name} queue=#{@queue.name}"
         @queue.deliver_loop_wg.spawn(name: fiber_name) { deliver_loop }
