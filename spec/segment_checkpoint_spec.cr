@@ -34,6 +34,22 @@ private class AppendRecorder < NoOpReplicator
   end
 end
 
+# Counts messages that aren't there
+private class OvercountingStore < LavinMQ::MessageStore
+  def overcount(seg : UInt32) : Nil
+    @segment_msg_count[seg] += 1
+    @size += 1
+  end
+end
+
+private class FailingAppendReplicator < NoOpReplicator
+  property? failing = false
+
+  def append(path : String, pos : Int, length : Int)
+    raise IO::Error.new("disk full") if failing?
+  end
+end
+
 private def message(body : String) : LavinMQ::Message
   LavinMQ::Message.new("ex", "rk", body)
 end
@@ -351,6 +367,138 @@ describe LavinMQ::SegmentCheckpoint do
       store.@segments.keys.should eq [3u32]
       store.@segment_checkpoint_bytes.keys.should eq [3u32]
       store.close
+    end
+  end
+
+  it "truncates a finished segment whose first message is damaged" do
+    with_datadir do |dir|
+      store = LavinMQ::MessageStore.new(dir, nil)
+      damaged = store.push(message("damaged"))
+      2.times { store.push(large_message) }
+      store.close
+      write_at(segment(dir, 1), damaged.position + damaged.bytesize - 5, 'X'.ord.to_u8)
+      2.times do
+        store = LavinMQ::MessageStore.new(dir, nil)
+        store.failed?.should be_false
+        store.size.should eq 1
+        File.size(segment(dir, 1)).should eq 4
+        store.close
+      end
+    end
+  end
+
+  it "is dropped when a crash left it half written" do
+    with_datadir do |dir|
+      store = LavinMQ::MessageStore.new(dir, nil)
+      store.push(message("first"))
+      2.times { store.push(large_message) }
+      store.close
+      sizes = {1, 2}.map { |seg| File.size(segment(dir, seg)) }
+      {1, 2}.each do |seg|
+        File.open(segment(dir, seg), "a") do |f|
+          f.write_bytes LavinMQ::SegmentCheckpoint::MARKER
+          f.write Bytes.new(LavinMQ::SegmentCheckpoint::BYTESIZE - 8)
+        end
+      end
+      store = LavinMQ::MessageStore.new(dir, nil)
+      store.size.should eq 3
+      last_checkpoint(segment(dir, 1)).should_not be_nil
+      File.size(segment(dir, 1)).should eq sizes[0] + LavinMQ::SegmentCheckpoint::BYTESIZE
+      store.@wfile.size.should eq sizes[1]
+      store.close
+    end
+  end
+
+  it "is skipped when it's damaged but has messages after it" do
+    LavinMQ::Config.instance.sync = false
+    with_datadir do |dir|
+      store = LavinMQ::MessageStore.new(dir, nil)
+      store.push(message("before"))
+      pos = store.@wfile.size
+      store.close
+      store = LavinMQ::MessageStore.new(dir, nil)
+      store.push(message("after"))
+      store.close
+      write_at(segment(dir, 1), pos + 20, 0xffu8)
+      File.open(segment(dir, 1), "r+") { |f| f.truncate(f.size - 44) }
+      store = LavinMQ::MessageStore.new(dir, nil)
+      bodies(store).should eq %w[before after]
+      store.close
+    end
+  end
+
+  it "stays last in a segment that is finished without new messages" do
+    LavinMQ::Config.instance.sync = false
+    with_datadir do |dir|
+      store = LavinMQ::MessageStore.new(dir, nil)
+      store.push(large_message)
+      store.close
+      size = File.size(segment(dir, 1))
+      store = LavinMQ::MessageStore.new(dir, nil)
+      store.push(large_message)
+      store.@segments.size.should eq 2
+      File.size(segment(dir, 1)).should eq size
+      last_checkpoint(segment(dir, 1)).should_not be_nil
+      store.close
+    end
+  end
+
+  it "waits for the sync of a segment that is recounted before it" do
+    with_datadir do |dir|
+      with_persister(dir) do |persister|
+        store = OvercountingStore.new(dir, nil, persister: persister)
+        with_drain_held do
+          3.times { store.push(large_message) }
+          store.overcount(1u32)
+          while store.shift?
+          end
+          store.@segment_msg_count[1u32].should eq 1
+          last_checkpoint(segment(dir, 1)).should be_nil
+          store.@awaiting_checkpoint.should contain 1u32
+        end
+        close_cleanly(store, persister)
+        last_checkpoint(segment(dir, 1)).should_not(be_nil).count.should eq 1
+      end
+    end
+  end
+
+  it "fits in a last segment that is larger than the segment size" do
+    with_datadir do |dir|
+      store = LavinMQ::MessageStore.new(dir, nil)
+      store.push(message("x" * LavinMQ::Config.instance.segment_size))
+      store.close
+      with_persister(dir) do |persister|
+        store = LavinMQ::MessageStore.new(dir, nil, persister: persister)
+        close_cleanly(store, persister)
+      end
+      last_checkpoint(segment(dir, store.@wfile_id)).should_not be_nil
+    end
+  end
+
+  it "doesn't stop the store from closing when it can't be written" do
+    LavinMQ::Config.instance.sync = false
+    with_datadir do |dir|
+      replicator = FailingAppendReplicator.new
+      store = LavinMQ::MessageStore.new(dir, replicator)
+      store.push(message("m"))
+      replicator.failing = true
+      store.close
+      store.@wfile.closed?.should be_true
+    end
+  end
+
+  it "doesn't need another sync at a clean stop when everything is synced" do
+    with_datadir do |dir|
+      with_persister(dir) do |persister|
+        store = LavinMQ::MessageStore.new(dir, nil, persister: persister)
+        store.push(message("m"))
+        persister.mark_dirty(store.@wfile)
+        persister.sync
+        store.prepare_close
+        persister.@pending.lock(&.files.empty?).should be_true
+        store.close
+        last_checkpoint(segment(dir, 1)).should_not be_nil
+      end
     end
   end
 end

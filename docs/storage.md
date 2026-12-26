@@ -20,7 +20,7 @@ If a message in a segment doesn't match its checksum, LavinMQ logs an error and 
 
 A segment ends with a checkpoint: a 44 byte record with the number of messages in the segment, their size and, for streams, offsets and timestamps. LavinMQ writes it when the segment is full and synced to disk, and to the segments that are still being written when the broker stops cleanly. A segment that ends with a checkpoint isn't read when LavinMQ starts, so the start time doesn't depend on how much data the queues hold.
 
-After a crash, LavinMQ reads the segments that have no checkpoint, normally only the last one of each queue. Checkpoints aren't written at a clean stop if `sync = false`.
+After a crash, LavinMQ reads the segments that have no checkpoint, normally only the last one of each queue. With `sync = false` checkpoints are written without waiting for a sync, so after a power loss a segment can end with a checkpoint although messages before it were lost.
 
 ### Upgrading from an older segment format
 

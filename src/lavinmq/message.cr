@@ -134,7 +134,7 @@ module LavinMQ
       sz = format.decode(UInt64, bytes[pos, 8]); pos += 8
       body = bytes[pos, sz]
       return BytesMessage.new(ts, ex, rk, pr, sz, body) unless crc
-      raise IndexError.new if bytes.size - pos - sz < MessageCRC::BYTESIZE
+      raise IndexError.new if bytes.size - pos - body.size < MessageCRC::BYTESIZE
       BytesMessage.new(ts, ex, rk, pr, sz, body, MessageCRC::BYTESIZE.to_u8)
     end
   end

@@ -92,7 +92,7 @@ module LavinMQ::AMQP
           @log.info { "Migrating #{msg_count} message" }
           i = 0u32
           while env = old_store.shift?
-            push env.message.with_crc
+            push env.message
             Fiber.yield if ((i &+= 1) % 8096).zero?
           end
           if size != msg_count

@@ -250,6 +250,20 @@ class File
 end
 
 describe LavinMQ::MessageStore do
+  it "counts the CRC of a message that was read from a v4 segment" do
+    with_datadir do |dir|
+      write_v4_segments(File.join(dir, "v4"), [[LavinMQ::Message.new("ex", "rk", "body")]])
+      from = LavinMQ::MessageStore.new(File.join(dir, "v4"), nil)
+      store = LavinMQ::MessageStore.new(dir, nil)
+      store.push(from.shift?.should_not(be_nil).message)
+      store.bytesize.should eq store.@wfile.size - 4
+      store.shift?.should_not(be_nil).message.body.should eq "body".to_slice
+      store.bytesize.should eq 0
+      store.close
+      from.close
+    end
+  end
+
   # Regression: avg_bytesize is read without the queue's lock (HTTP API,
   # stats), so the store can become empty between its zero check and the
   # division, which turned into Infinity and raised OverflowError

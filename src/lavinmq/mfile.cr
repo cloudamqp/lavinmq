@@ -440,6 +440,8 @@ class MFile < IO
     raise ArgumentError.new("Can't expand file larger than capacity, use truncate") if new_size > @capacity
     @size = new_size.to_i64
     @pos = new_size.to_i64 if @pos > new_size
+    # What's written from here on isn't synced yet
+    @synced_size.set(@size, :release) if synced_size > @size
   end
 
   # Read from a specific position in the file

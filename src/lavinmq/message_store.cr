@@ -533,9 +533,9 @@ module LavinMQ
       persister = @persister || return
       return if @closed || failed?
       @awaiting_checkpoint.each do |seg|
-        @segments[seg]?.try { |mfile| persister.mark_dirty(mfile) }
+        @segments[seg]?.try { |mfile| persister.mark_dirty(mfile) unless synced?(mfile) }
       end
-      persister.mark_dirty(@wfile) if wfile_needs_checkpoint?
+      persister.mark_dirty(@wfile) if wfile_needs_checkpoint? && !synced?(@wfile)
     end
 
     private def checkpoint_synced_segments : Nil
@@ -546,6 +546,9 @@ module LavinMQ
       end
       @awaiting_checkpoint.clear
       append_checkpoint(@wfile_id, @wfile) if wfile_needs_checkpoint? && synced?(@wfile)
+    rescue ex : IO::Error | Clustering::Coordinator::StaleLeadership
+      # The next start only has to read more, so the rest is still closed
+      @log.error(exception: ex) { "Failed to write segment checkpoints" }
     end
 
     private def close_store : Nil
@@ -615,6 +618,7 @@ module LavinMQ
     end
 
     private def write_to_disk(msg) : SegmentPosition
+      msg = msg.with_crc if msg.is_a?(BytesMessage) # it can be from a v4 segment
       # Its publishers are refused before this, see Queue#publish_internal
       raise UnreadableError.new(@wfile) if failed?
       write_pending_checkpoints unless @awaiting_checkpoint.empty?
@@ -686,7 +690,9 @@ module LavinMQ
     # msync, so there the bound doesn't hold, and the readahead made stops
     # and starts after a crash slower on macOS.
     private def open_last_segment(path : String) : MFile
-      mfile = open_segment(path, Config.instance.segment_size)
+      # Also with room for a checkpoint if it's larger than that
+      capacity = Math.max(Config.instance.segment_size.to_i64, File.size(path) + SegmentCheckpoint::BYTESIZE)
+      mfile = open_segment(path, capacity)
       {% if flag?(:linux) %}
         length = Math.min(mfile.size, mfile.allocated_size)
         unless length.zero? || SegmentCheckpoint.last?(mfile)
@@ -714,8 +720,11 @@ module LavinMQ
 
     private def open_new_segment(next_msg_size = 0) : MFile
       finished_id, finished = @wfile_id, @wfile
-      if crc?(finished_id)
+      needs_checkpoint = @durable && wfile_needs_checkpoint?
+      if needs_checkpoint
         finished.truncate(Math.min(finished.capacity, finished.size + SegmentCheckpoint::BYTESIZE))
+      elsif crc?(finished_id)
+        finished.truncate(finished.size)
       else
         write_metadata_file(finished_id, finished)
         @persister.try &.mark_dirty(meta_file_name(finished))
@@ -728,7 +737,7 @@ module LavinMQ
       capacity = Math.max(Config.instance.segment_size, 4 + next_msg_size + 2 * SegmentCheckpoint::BYTESIZE)
       wfile = create_segment(next_id, capacity)
       readahead_for_writes(wfile)
-      @awaiting_checkpoint << finished_id if @durable && wfile_needs_checkpoint?
+      @awaiting_checkpoint << finished_id if needs_checkpoint
       @wfile_checkpointed_at = 0i64
       @wfile_id = next_id
       @wfile = @segments[next_id] = wfile
@@ -797,28 +806,30 @@ module LavinMQ
       (@segments[seg].size - 4 - @segment_checkpoint_bytes[seg]).to_u32
     end
 
-    # Its last checkpoint counts wrong, so it needs another one
+    # Its last checkpoint is wrong, so it needs another one. One that's still
+    # to get its first gets that once it's synced.
     private def checkpoint_miscounted(seg : UInt32) : Nil
       if seg == @wfile_id
         @wfile_checkpointed_at = 0i64
-      elsif crc?(seg)
-        @awaiting_checkpoint.delete(seg)
+      elsif crc?(seg) && !@awaiting_checkpoint.includes?(seg)
         @scanned_segments << seg
       end
     end
 
     # Finished segments that had to be read are given a checkpoint, so they
     # don't have to be read again. They're mapped read only and without room
-    # for one, so they're mapped again.
+    # for one, so they're mapped again. One that no message was left in is only
+    # truncated.
     private def checkpoint_scanned_segments : Nil
       return unless @durable
       while seg = @scanned_segments.shift?
         scanned = @segments[seg]? || next
-        next if scanned.size == 4
+        next if scanned.capacity == 4
         size = scanned.size
-        mfile = open_segment(scanned.path, size + SegmentCheckpoint::BYTESIZE)
+        capacity = size == 4 ? size : size + SegmentCheckpoint::BYTESIZE
+        mfile = open_segment(scanned.path, capacity)
         mfile.resize(size)
-        mfile.truncate(size + SegmentCheckpoint::BYTESIZE) # what the scan dropped
+        mfile.truncate(capacity) # what the scan dropped
         mfile.pos = scanned.pos
         @segments[seg] = mfile
         @rfile = mfile if seg == @rfile_id
@@ -826,6 +837,7 @@ module LavinMQ
         @replicator.try &.register_file(mfile)
         mfile.fsync if Config.instance.sync?
         append_checkpoint(seg, mfile)
+        unmap_finished_segment(seg, mfile)
       end
     end
 
@@ -1076,10 +1088,16 @@ module LavinMQ
       @segment_checkpoint_bytes[seg] = (mfile.size - 4 - checkpoint.msg_bytes).to_u32
       add_stats(seg, mfile, checkpoint.count, "Checkpoint of #{mfile.path}")
       @wfile_checkpointed_at = mfile.size if seg == @wfile_id
+      checkpoint_miscounted(seg) if checkpoint_outdated?(seg, checkpoint)
     end
 
     private def read_checkpoint_fields(checkpoint : SegmentCheckpoint, seg : UInt32)
       # Used in subclasses of MessageStore to read additional metadata fields
+    end
+
+    # Overridden by streams, whose offsets can change
+    private def checkpoint_outdated?(seg : UInt32, checkpoint : SegmentCheckpoint) : Bool
+      false
     end
 
     # Overridden by specs, like #read_checkpoint
@@ -1202,6 +1220,10 @@ module LavinMQ
         ts = IO::ByteFormat::SystemEndian.decode(Int64, mfile.to_slice(pos, 8))
         break end_of_messages(seg, mfile, pos) if ts.zero?
         if ts == SegmentCheckpoint::MARKER
+          if unfinished_checkpoint?(mfile, pos)
+            drop_unfinished_checkpoint(seg, mfile, pos)
+            break
+          end
           checkpoint_bytes += mfile.skip(SegmentCheckpoint::BYTESIZE)
           next
         end
@@ -1258,6 +1280,20 @@ module LavinMQ
     private def drop_incomplete_message(seg : UInt32, mfile : MFile, pos : Int64) : Nil
       @log.warn { "Dropping incomplete trailing message in segment #{seg} at pos #{pos}" }
       cut_segment(seg, mfile, pos)
+    end
+
+    # A crash can leave half a checkpoint last in a segment. One that's damaged
+    # but has something after it is skipped, as the messages have their own CRCs.
+    private def unfinished_checkpoint?(mfile : MFile, pos : Int64) : Bool
+      rest = mfile.to_slice(pos, mfile.size - pos)
+      return false if SegmentCheckpoint.from_bytes?(rest)
+      rest.size < SegmentCheckpoint::BYTESIZE || rest[SegmentCheckpoint::BYTESIZE..].all?(&.zero?)
+    end
+
+    private def drop_unfinished_checkpoint(seg : UInt32, mfile : MFile, pos : Int64) : Nil
+      @log.warn { "Dropping incomplete checkpoint in segment #{seg} at pos #{pos}" }
+      cut_segment(seg, mfile, pos)
+      @replicator.try &.replace_file(mfile) # followers append at their own end
     end
 
     # In the segment that's written to, what's left of the message is zeroed.

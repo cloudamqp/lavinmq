@@ -23,6 +23,20 @@ module LavinMQ
     end
 
     def to_io(io : IO, format = IO::ByteFormat::SystemEndian) : Nil
+      buf = encode(format)
+      io.write buf.to_slice
+    end
+
+    # To a segment the marker is written last, like the timestamp of a message
+    def to_io(io : MFile, format = IO::ByteFormat::SystemEndian) : Nil
+      buf = encode(format)
+      pos = io.size
+      io.write_bytes 0i64, format
+      io.write buf.to_slice[8..]
+      io.write_at(pos, MARKER, format)
+    end
+
+    private def encode(format) : StaticArray(UInt8, BYTESIZE)
       buf = uninitialized UInt8[BYTESIZE]
       bytes = buf.to_slice
       format.encode(MARKER, bytes)
@@ -32,7 +46,7 @@ module LavinMQ
       format.encode(@first_ts, bytes + 24)
       format.encode(@last_ts, bytes + 32)
       format.encode(CRC32C.update(bytes[0, 40]), bytes + 40)
-      io.write bytes
+      buf
     end
 
     # Nil unless *bytes* starts with a whole checkpoint

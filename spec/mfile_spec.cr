@@ -246,4 +246,18 @@ describe MFile do
       end
     end
   end
+
+  it "doesn't count what is written after a #resize as synced" do
+    path = File.tempname("mfile_spec")
+    mfile = MFile.new(path, 100)
+    mfile.write(Bytes.new(50))
+    mfile.synced_size = 50i64
+    mfile.resize(20)
+    mfile.synced_size.should eq 20
+    mfile.write(Bytes.new(10))
+    mfile.synced_size.should eq 20
+  ensure
+    mfile.try &.close
+    File.delete?(path) if path
+  end
 end

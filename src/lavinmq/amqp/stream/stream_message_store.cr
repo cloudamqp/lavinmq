@@ -532,6 +532,11 @@ module LavinMQ::AMQP
       @segment_first_offset[seg] = first_offset_from_stored(seg, checkpoint.first_offset)
     end
 
+    # Its offsets moved if messages before it were lost
+    private def checkpoint_outdated?(seg : UInt32, checkpoint : SegmentCheckpoint) : Bool
+      checkpoint.first_offset != @segment_first_offset[seg]
+    end
+
     private def read_extra_metadata_fields(file : File, seg : UInt32)
       stored_offset = file.read_bytes(Int64)
       @segment_first_ts[seg] = file.read_bytes(Int64)

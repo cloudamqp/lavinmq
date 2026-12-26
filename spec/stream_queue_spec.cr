@@ -1886,6 +1886,54 @@ describe LavinMQ::AMQP::Stream do
       end
     end
 
+    it "stores the offsets again when a damaged segment before them moved them" do
+      LavinMQ::Config.instance.sync = false
+      with_datadir do |data_dir|
+        paths = (1..3).map { |seg| File.join(data_dir, "msgs.000000000#{seg}") }
+        body = "x" * (LavinMQ::Config.instance.segment_size // 3)
+        store = LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil)
+        lost = Array.new(5) { store.push(LavinMQ::Message.new("ex", "rk", body)) }[1]
+        store.close
+        paths.map { |path| last_checkpoint(path).try &.first_offset }.should eq [1, 3, 5]
+
+        # Without the checkpoint at the end of the first segment it's read
+        File.open(paths[0], "r+") { |f| f.truncate(f.size - 44) }
+        write_at(paths[0], lost.position + 100, 'y'.ord.to_u8)
+        store = LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil)
+        store.@segment_first_offset.values.should eq [1, 2, 4]
+        store.close
+        paths.map { |path| last_checkpoint(path).try &.first_offset }.should eq [1, 2, 4]
+
+        # As retention does
+        File.delete(paths[0])
+        store = LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil)
+        store.@segment_first_offset.values.should eq [2, 4]
+        store.last_offset.should eq 4
+        store.close
+      end
+    end
+
+    it "stores the first offset again when a crash left it half written" do
+      LavinMQ::Config.instance.sync = false
+      with_datadir do |data_dir|
+        body = "x" * (LavinMQ::Config.instance.segment_size // 2)
+        store = LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil)
+        2.times { store.push(LavinMQ::Message.new("ex", "rk", body)) }
+        store.close
+        path = File.join(data_dir, "msgs.0000000002")
+        File.open(path, "r+") do |f|
+          f.truncate(4 + 8)
+          f.truncate(4 + 44)
+        end
+        store = LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil)
+        store.last_offset.should eq 1
+        last_checkpoint(path).should be_nil # the file is at its capacity
+        cp = LavinMQ::SegmentCheckpoint.from_bytes?(store.@wfile.to_slice(4, 44)).should_not be_nil
+        cp.first_offset.should eq 2
+        store.close
+      end
+    end
+
     it "takes offsets and timestamps from a checkpoint, and reads across the checkpoints in a segment" do
       LavinMQ::Config.instance.sync = false # checkpoints don't wait for a sync
       with_datadir do |data_dir|
