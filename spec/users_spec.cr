@@ -257,6 +257,8 @@ describe LavinMQ::Auth::UserStore do
     {
       {"lavinmq_bcrypt", "$2a$10$#{"*" * 53}"},
       {"lavinmq_bcrypt", "$2a$99$PuoK2zgHy/NHRU3CRUCidOKaSTwFkv97Sm.zTspKZRWJkn6l37YOe"},
+      {"lavinmq_bcrypt", "$2a$xx$PuoK2zgHy/NHRU3CRUCidOKaSTwFkv97Sm.zTspKZRWJkn6l37YOe"},
+      {"lavinmq_bcrypt", "$2a$10$short"},
       {"rabbit_password_hashing_sha256", "invalid_hash"},
     }.each do |algorithm, hash|
       it "keeps #{hash} (#{algorithm}), warns and refuses password logins" do

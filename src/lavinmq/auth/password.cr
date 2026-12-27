@@ -16,7 +16,7 @@ module LavinMQ
 
         def initialize(raw_hash : String)
           super
-        rescue ex : Crypto::Bcrypt::Error
+        rescue ex : Crypto::Bcrypt::Error | ArgumentError | IndexError # the latter two from Crystal < 1.22.3
           raise InvalidPasswordHash.new("Invalid password hash: #{ex.message}")
         end
 
