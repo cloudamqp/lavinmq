@@ -960,6 +960,16 @@ describe LavinMQ::HTTP::Server do
         reason.should contain("Invalid password hash")
       end
     end
+
+    it "should return 400 for a bcrypt hash with an invalid salt" do
+      with_http_server do |http, s|
+        body = {users: [{name: "testuser", password_hash: "$2a$10$#{"*" * 53}", hashing_algorithm: "lavinmq_bcrypt", tags: ""}]}.to_json
+        response = http.post("/api/definitions", body: body)
+        response.status_code.should eq 400
+        JSON.parse(response.body)["reason"].as_s.should eq "Invalid password hash: Invalid salt"
+        s.users["testuser"]?.should be_nil
+      end
+    end
   end
 
   describe "GET /api/definitions" do
