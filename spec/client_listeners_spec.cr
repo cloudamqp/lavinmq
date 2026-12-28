@@ -272,6 +272,123 @@ describe LavinMQ::ClientListeners do
     new_leader.try &.close
   end
 
+  it "keeps forwarded connections flowing while the rest of the process doesn't yield" do
+    config = listener_config
+    config.amqps_port = -1
+    leader = TCPServer.new("127.0.0.1", 0)
+    listeners = LavinMQ::ClientListeners.new(config)
+    listeners.bind(nil, nil, nil)
+    forward_trusted(listeners, leader_at("127.0.0.1", {"amqp" => leader.local_address.port}))
+    client = TCPSocket.new("127.0.0.1", config.amqp_port)
+    client.read_timeout = 5.seconds
+    upstream = leader.accept
+    upstream.gets # the PROXY header
+    # The leader and the client run on threads of their own, so only the
+    # forwarding could be held up by the busy default execution context
+    Fiber::ExecutionContext::Isolated.new("spec leader") do
+      buf = Bytes.new(4)
+      upstream.read_fully buf
+      upstream.write buf
+    rescue IO::Error
+    end
+    reply = Atomic(Int32).new(0) # 0: waiting, 1: echoed, -1: failed
+    Fiber::ExecutionContext::Isolated.new("spec client") do
+      client.write "ping".to_slice
+      buf = Bytes.new(4)
+      client.read_fully buf
+      reply.set(String.new(buf) == "ping" ? 1 : -1)
+    rescue IO::Error
+      reply.set(-1)
+    end
+    # Like a CPU bound follower fiber, e.g. one hashing or decompressing
+    deadline = Time.instant + 5.seconds
+    while reply.get.zero? && Time.instant < deadline
+    end
+    reply.get.should eq 1
+  ensure
+    client.try &.close
+    upstream.try &.close
+    listeners.try &.close
+    leader.try &.close
+  end
+
+  it "terminates TLS with the contexts of the latest reload" do
+    config = listener_config
+    leader = TCPServer.new("127.0.0.1", 0)
+    listeners = forward_trusted(LavinMQ::ClientListeners.new(config), leader_at("127.0.0.1", {"amqp" => leader.local_address.port}))
+    listeners.bind(tls_context, nil, nil)
+    reloaded = OpenSSL::SSL::Context::Server.new
+    reloaded.certificate_chain = "spec/resources/foobar_localhost_certificate.pem"
+    reloaded.private_key = "spec/resources/foobar_localhost_key.pem"
+    listeners.reload_tls(reloaded, nil, nil)
+    client = OpenSSL::SSL::Socket::Client.new(TCPSocket.new("127.0.0.1", config.amqps_port), tls_client, sync_close: true)
+    client.peer_certificate.try(&.subject.to_a.to_h["CN"]?).should eq "foobar.localhost"
+  ensure
+    client.try &.close rescue nil
+    listeners.try &.close
+    leader.try &.close
+  end
+
+  it "swaps TLS contexts and closes old keylog files while forwarded handshakes run" do
+    keylog_path = File.tempname("listener-keylog", ".txt")
+    certs = [
+      {"spec/resources/server_certificate.pem", "spec/resources/server_key.pem", "anders"},
+      {"spec/resources/foobar_localhost_certificate.pem", "spec/resources/foobar_localhost_key.pem", "foobar.localhost"},
+    ]
+    make_ctx = ->(i : Int32) do
+      cert, key, _ = certs[i % 2]
+      ctx = OpenSSL::SSL::Context::Server.new
+      ctx.certificate_chain = cert
+      ctx.private_key = key
+      ctx.keylog_file = keylog_path
+      ctx
+    end
+    config = listener_config
+    leader = TCPServer.new("127.0.0.1", 0)
+    spawn do
+      while upstream = leader.accept?
+        spawn { upstream.close rescue nil }
+      end
+    end
+    active = make_ctx.call(0)
+    listeners = forward_trusted(LavinMQ::ClientListeners.new(config), leader_at("127.0.0.1", {"amqp" => leader.local_address.port}))
+    listeners.bind(active, nil, nil)
+
+    cns = Set(String).new
+    clients_done = Channel(Exception?).new(1)
+    Fiber::ExecutionContext::Isolated.new("spec-forward-tls-clients") do
+      40.times do
+        client = OpenSSL::SSL::Socket::Client.new(TCPSocket.new("127.0.0.1", config.amqps_port), tls_client, sync_close: true)
+        cn = client.peer_certificate.try(&.subject.to_a.to_h["CN"]?)
+        raise "Missing CN" unless cn
+        cns << cn
+        client.close
+      end
+      clients_done.send nil
+    rescue ex
+      clients_done.send ex
+    end
+
+    30.times do |i|
+      next_ctx = make_ctx.call(i + 1)
+      listeners.reload_tls(next_ctx, nil, nil)
+      active.close_keylog
+      active = next_ctx
+      Fiber.yield
+    end
+
+    if ex = clients_done.receive
+      raise ex
+    end
+    cns.all? { |cn| cn == "anders" || cn == "foobar.localhost" }.should be_true
+    File.read(keylog_path).should contain("CLIENT_HANDSHAKE_TRAFFIC_SECRET")
+  ensure
+    listeners.try &.close
+    leader.try &.close
+    active.try &.close_keylog
+    keylog_path.try { |p| File.delete?(p) }
+  end
+
   it "pauses a client while the leader doesn't read, and still closes it when forwarding to another leader" do
     config = listener_config
     config.amqps_port = -1

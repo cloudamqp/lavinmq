@@ -1,4 +1,5 @@
 require "openssl"
+require "../stdlib/openssl_keylog"
 
 module LavinMQ
   # Configuration for a specific SNI hostname. Only the certificate and mTLS
@@ -73,6 +74,15 @@ module LavinMQ
         pick(@http_tls_keylog_file, @tls_keylog_file),
         ciphers, ciphersuites
       )
+    rescue ex
+      close_keylogs
+      raise ex
+    end
+
+    def close_keylogs : Nil
+      @amqp_tls_context.try &.close_keylog
+      @mqtt_tls_context.try &.close_keylog
+      @http_tls_context.try &.close_keylog
     end
 
     def tls_context(protocol : Symbol) : OpenSSL::SSL::Context::Server
@@ -165,6 +175,11 @@ module LavinMQ
       if dot_idx = hostname.index('.')
         @wildcard_hosts[hostname[dot_idx..]]?
       end
+    end
+
+    def close_keylogs : Nil
+      @hosts.each_value &.close_keylogs
+      @wildcard_hosts.each_value &.close_keylogs
     end
 
     def empty?
