@@ -652,6 +652,7 @@ module LavinMQ
       return if pending.empty?
       sync
       pending.each &.record_pending_receipts
+      sync
     rescue ex : Clustering::Coordinator::StaleLeadership
       @log.info { "Not recording pending QoS 2 receipts: #{ex.message}" }
     rescue ex : IO::Error

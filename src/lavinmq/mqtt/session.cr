@@ -52,7 +52,7 @@ module LavinMQ
       @deleted = Atomic(Bool).new(false)
       # Closed once a delete has removed the session from the vhost
       @deletion_done = ::Channel(Nil).new
-      @client : MQTT::Client? = nil
+      @client = Atomic(MQTT::Client?).new(nil)
       @client_lock = Mutex.new
       @permission_service : PermissionService
       @client_id : String
@@ -213,7 +213,7 @@ module LavinMQ
       end
 
       def consumer_count : UInt32
-        @client.nil? ? 0u32 : 1u32
+        client.nil? ? 0u32 : 1u32
       end
 
       def message_count : UInt32
@@ -230,7 +230,7 @@ module LavinMQ
 
       def close : Bool
         return false if @closed.swap(true)
-        @client.try &.force_close
+        client.try &.force_close
         @has_capacity.close
         @has_client.close
         @paused.close
@@ -246,13 +246,13 @@ module LavinMQ
         return false if @deleted.swap(true)
         begin
           # Waiting for the read fiber here can deadlock on the definitions lock.
-          if client = @client
-            @log.info { "Session deleted, disconnecting client '#{client.name}'" }
-            client.force_close
+          if c = client
+            @log.info { "Session deleted, disconnecting client '#{c.name}'" }
+            c.force_close
           end
           close
           # An attach can replace the client while close waits for the store lock.
-          if (late = @client) && !late.same?(client)
+          if (late = client) && !late.same?(c)
             @log.info { "Session deleted, disconnecting client '#{late.name}'" }
             late.force_close
           end
@@ -300,12 +300,12 @@ module LavinMQ
         loop do
           break if done_delivering?
           # Assign first so rescue cannot close the previous iteration's client.
-          client = @client
+          client = self.client
           if msg_store.empty?
             client.try &.flush
             next msg_store.empty.when_false.receive?
           end
-          next wait_for_client if client.nil?
+          next @has_client.when_true.receive? if client.nil?
           unless @has_capacity.value
             client.flush
             next @has_capacity.when_true.receive?
@@ -339,15 +339,6 @@ module LavinMQ
       private def done_delivering? : Bool
         # Once fenced another node leads, and may have older messages to deliver first
         closed? || @vhost.replicator.try(&.fenced?) || false
-      end
-
-      # A detach clears @client before @has_client. Yield so it can finish on this thread.
-      private def wait_for_client : Nil
-        if @has_client.value
-          Fiber.yield
-        else
-          @has_client.when_true.receive?
-        end
       end
 
       # Only an operator's pause survives a restart.
@@ -390,7 +381,7 @@ module LavinMQ
       end
 
       def client : MQTT::Client?
-        @client
+        @client.get(:acquire)
       end
 
       def client=(client : MQTT::Client?)
@@ -399,13 +390,16 @@ module LavinMQ
 
       def detach(client : MQTT::Client) : Nil
         @client_lock.synchronize do
-          attach(nil) if @client.same?(client)
+          attach(nil) if self.client.same?(client)
         end
       end
 
       private def attach(client : MQTT::Client?)
         # Session#delete still needs the client to close its connection.
-        return @client = client if closed?
+        if closed?
+          @client.set(client)
+          return
+        end
         @last_get_time = RoughTime.instant
         pubrels = Array(UInt16).new
         @msg_store_lock.synchronize do
@@ -417,8 +411,10 @@ module LavinMQ
           @unacked_count.set(0, :release)
           @unacked_bytesize.set(0, :release)
           refresh_capacity
+          # Clear @has_client before @client on detach so deliver_loop parks instead of spinning.
+          @has_client.set(false) unless client
           # Collect PUBRELs under the same lock so drops target the right client.
-          @client = client
+          @client.set(client)
           @packet_ids.each_pubrel { |id| pubrels << id } if client
           @packet_id_log.try &.release_mapping unless client
         end
@@ -426,7 +422,7 @@ module LavinMQ
           @log.info { "resending #{pubrels.size} PUBREL" }
           pubrels.each { |id| client.queue_ack(Client::PendingAck::PacketType::PubRel, id) }
         end
-        @has_client.set(!client.nil?)
+        @has_client.set(true) if client
         if client && (username = client.user.name) != @permission_context.username
           @permission_context = PermissionService::Context.new(username, @client_id)
         end
@@ -528,7 +524,7 @@ module LavinMQ
           @log.debug { "Message refused: no topic permission rule allows user '#{@permission_context.username}' to read topic '#{msg.routing_key}'" }
           return false
         end
-        return true if msg.properties.delivery_mode == 0 && @client.nil?
+        return true if msg.properties.delivery_mode == 0 && client.nil?
         return false if deleting? || closed?
         @msg_store_lock.synchronize do
           # The session can close while we wait for the lock.
@@ -561,7 +557,7 @@ module LavinMQ
         batch = @batch
         processed = 0
         begin
-          @msg_store_lock.synchronize { prepare_batch(batch) }
+          @msg_store_lock.synchronize { prepare_batch(batch, client) }
           return if batch.empty?
 
           requires_sync = requires_durability?(batch.first.envelope)
@@ -581,7 +577,7 @@ module LavinMQ
                 rollback(batch, processed)
                 return
               end
-              reserved = @msg_store_lock.synchronize { @client.same?(client) && @packet_ids.reserved?(id, sp) }
+              reserved = @msg_store_lock.synchronize { self.client.same?(client) && @packet_ids.reserved?(id, sp) }
               unless reserved
                 processed += 1
                 next
@@ -600,7 +596,8 @@ module LavinMQ
         end
       end
 
-      private def prepare_batch(batch : Array(Delivery)) : Nil
+      private def prepare_batch(batch : Array(Delivery), client : Client) : Nil
+        return unless self.client.same?(client)
         env = msg_store.shift_leased? || return
         qos = delivery_qos(env)
         if qos.zero?
@@ -882,14 +879,14 @@ module LavinMQ
               @awaiting_pubrel[id] = 0u32
             end
           ensure
-            log.release_mapping unless @client
+            log.release_mapping unless client
           end
         end
       end
 
       # A client that still reads can hold an id it hasn't routed yet.
       def pending_receipts? : Bool
-        return false if closed? || @client.try { |client| !client.read_loop_done? }
+        return false if closed? || client.try { |c| !c.read_loop_done? }
         @msg_store_lock.synchronize { @awaiting_pubrel.each_value.any?(&.positive?) }
       end
 
@@ -932,7 +929,7 @@ module LavinMQ
       end
 
       private def send_pubrel(id : UInt16) : Nil
-        @client.try &.queue_ack(Client::PendingAck::PacketType::PubRel, id)
+        client.try &.queue_ack(Client::PendingAck::PacketType::PubRel, id)
       end
 
       private def delete_message(sp : SegmentPosition) : Nil
@@ -1081,7 +1078,7 @@ module LavinMQ
       end
 
       def in_use? : Bool
-        !(message_count.zero? && @client.nil?)
+        !(message_count.zero? && client.nil?)
       end
 
       def match?(durable, exclusive, auto_delete, arguments) : Bool
