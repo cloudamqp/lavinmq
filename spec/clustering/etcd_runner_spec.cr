@@ -71,6 +71,14 @@ private class HangingRevokeEtcd < LavinMQ::Etcd
   end
 end
 
+# Drops the winner from the ISR as it wins the election
+private class DroppedFromISRCoordinator < LavinMQ::Clustering::EtcdCoordinator
+  def campaign(uri, id) : Nil
+    super
+    @etcd.put("lavinmq/isr", (id + 1).to_s(36))
+  end
+end
+
 # Records the exit code instead of exiting, from whichever fiber exits, and
 # parks that fiber like a real exit would
 private class ExitRecordingRunner < LavinMQ::Clustering::EtcdRunner
@@ -468,6 +476,23 @@ describe LavinMQ::Clustering::EtcdRunner, tags: "etcd" do
         # take for a lost lease
         receive_within(candidate.exit_codes, 1.second).should be_nil
         candidate.leader_lost_hook_ran?.should be_false
+      end
+    end
+
+    it "exits when it steps down for not being in the ISR and etcd doesn't answer the lease release" do
+      with_datadir do |data_dir|
+        config = lease_spec_config(data_dir, 5699, ttl: 30)
+        etcd = HangingRevokeEtcd.new(config.clustering_etcd_endpoints)
+        coordinator = DroppedFromISRCoordinator.new(etcd, config.clustering_etcd_prefix)
+        runner = ExitRecordingRunner.new(config, etcd, coordinator)
+        runner.bind
+        spawn(name: "unreleased lease winner") { runner.run(runner.service) }
+        begin
+          receive_within(runner.exit_codes, 5.seconds).should eq 3
+        ensure
+          etcd.answer.close
+          runner.shutdown(runner.service) rescue nil
+        end
       end
     end
 
