@@ -189,4 +189,22 @@ describe "LavinMQ::AMQP::Channel basic.recover" do
       end
     end
   end
+
+  it "enforces global Config.instance.consumer_timeout on queues without x-consumer-timeout" do
+    prev = LavinMQ::Config.instance.consumer_timeout
+    begin
+      LavinMQ::Config.instance.consumer_timeout = 100_u64
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          q = ch.queue("", exclusive: true)
+          q.publish_confirm("a")
+          expect_raises(AMQP::Client::Channel::ClosedException, /PRECONDITION_FAILED.*(consumer timeout|timed out)/) do
+            q.subscribe(no_ack: false, tag: "c", block: true) { }
+          end
+        end
+      end
+    ensure
+      LavinMQ::Config.instance.consumer_timeout = prev
+    end
+  end
 end
