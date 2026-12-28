@@ -43,10 +43,10 @@ module MqttHelpers
     socket.try &.close
   end
 
-  def with_server(clean_dir = true, & : LavinMQ::Server -> Nil)
+  def with_server(clean_dir = true, replicator = nil, & : LavinMQ::Server -> Nil)
     mqtt_server = TCPServer.new("localhost", 0)
     amqp_server = TCPServer.new("localhost", 0)
-    s = LavinMQ::Server.new(LavinMQ::Config.instance, nil)
+    s = LavinMQ::Server.new(LavinMQ::Config.instance, replicator)
     amqp = s.amqp_server
     mqtt = s.mqtt_server
     begin

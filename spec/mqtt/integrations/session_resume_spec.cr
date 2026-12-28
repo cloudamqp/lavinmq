@@ -37,6 +37,11 @@ class LavinMQ::MQTT::SessionMessageStore
   end
 end
 
+# Fenced on demand, as once leadership is lost
+private class FenceableReplicator < NoOpReplicator
+  property? fenced = false
+end
+
 module SessionResumeHelpers
   include MqttHelpers
 
@@ -675,6 +680,29 @@ module MqttSpecs
       end
     ensure
       LavinMQ::Config.instance.max_inflight_messages = UInt16::MAX
+    end
+
+    # The new leader may have older messages to deliver first
+    {true, false}.each do |clean_session|
+      it "delivers nothing once leadership is lost with clean_session=#{clean_session} [MQTT-4.6.0-6]" do
+        replicator = FenceableReplicator.new
+        with_server(replicator: replicator) do |server|
+          with_client_io(server) do |sub|
+            connect(sub, client_id: "resumer", clean_session: clean_session)
+            subscribe(sub, topic_filters: mk_topic_filters({"a/b", 1u8}))
+            publish_from(server, "a/b", ["before"])
+            String.new(read_publish(sub).payload).should eq "before"
+
+            replicator.fenced = true
+            with_client_io(server) do |pub|
+              connect(pub, client_id: "publisher")
+              publish(pub, expect_response: false, topic: "a/b", payload: "after".to_slice, qos: 1u8)
+              expect_no_packet(sub)
+              server.vhosts["/"].session("mqtt.resumer").message_count.should eq 1
+            end
+          end
+        end
+      end
     end
   end
 end
