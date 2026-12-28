@@ -904,6 +904,11 @@ module LavinMQ
         @msg_store_lock.synchronize { @awaiting_pubrel.each_value.any?(&.positive?) }
       end
 
+      # Includes receipts that an ack writer has logged but not synced yet.
+      def awaiting_pubrel? : Bool
+        durable? && @msg_store_lock.synchronize { !@awaiting_pubrel.empty? }
+      end
+
       # The routed messages must be durable first, see #publish_received.
       def record_pending_receipts : Nil
         @msg_store_lock.synchronize do

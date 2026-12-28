@@ -67,16 +67,19 @@ module LavinMQ
         include Persister::ConfirmTarget
 
         getter receipts = Array(PendingAck).new
-        @done = ::Channel(Nil).new(1)
+        @done = ::Channel(Bool).new(1)
 
         def sync(vhost : VHost) : Bool
           return false unless vhost.enqueue_ack(self, 0u64)
-          @done.receive
-          true
+          @done.receive? || false
         end
 
         def enqueue_confirm_ack(msgid : UInt64) : Nil
-          @done.try_send(nil)
+          @done.try_send(true)
+        end
+
+        def confirm_discarded : Nil
+          @done.close
         end
       end
 
@@ -353,6 +356,10 @@ module LavinMQ
 
       def enqueue_confirm_ack(msgid : UInt64) : Nil
         Persister::ConfirmTarget.offer(@ack_mailbox, msgid)
+      end
+
+      def confirm_discarded : Nil
+        @ack_mailbox.try &.close
       end
 
       private def confirm_receipts(batch : ReceiptBatch, first : PendingAck, seq : UInt64) : Bool

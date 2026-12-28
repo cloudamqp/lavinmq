@@ -657,10 +657,16 @@ module LavinMQ
     # confirms the last QoS 2 packet ids. Their publishers may be long gone.
     private def record_pending_receipts : Nil
       pending = Array(MQTT::Session).new
-      each_session { |session| pending << session if session.pending_receipts? }
-      return if pending.empty?
-      sync
-      pending.each &.record_pending_receipts
+      unsynced = false
+      each_session do |session|
+        pending << session if session.pending_receipts?
+        unsynced ||= session.awaiting_pubrel?
+      end
+      return unless unsynced
+      unless pending.empty?
+        sync
+        pending.each &.record_pending_receipts
+      end
       sync
     rescue ex : Clustering::Coordinator::StaleLeadership
       @log.info { "Not recording pending QoS 2 receipts: #{ex.message}" }
