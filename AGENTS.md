@@ -17,6 +17,7 @@ LavinMQ: message queue and streaming server (AMQP 0-9-1, MQTT 3.1.1) in Crystal.
 - No allocations, per-message fibers, or polling in hot paths (publish, delivery, MessageStore).
 - Message data is mmap'd segments exposed as raw Pointers; reading after the mmap closes segfaults rather than raising.
 - New code and refactors must be thread safe: avoid unprotected shared mutable state. Do not copy the single-thread assumptions that some existing code still has.
+- A call on an `IO`-typed value is a type switch. Per-byte code (JSON, metrics, frames) formats into an `IO::Memory`, or at least writes to `context.response.output` rather than `context.response` (one switch, not two, and no slice per byte); IO wrappers forward `read_byte`/`write_byte`.
 
 ## Specs
 - `make test` runs examples in several processes at once: use port 0 and `with_datadir` or the per-example data dir, never fixed ports or paths. `unused_port` picks one for a process that can't take port 0.
