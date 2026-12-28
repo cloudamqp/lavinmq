@@ -20,6 +20,7 @@ module LavinMQ
       @metadata : ::Log::Metadata
       @unacked = Atomic(UInt32).new(0_u32)
       getter has_capacity : BoolChannel
+      getter flow_change : BoolChannel
       @deliver_loop_running = Atomic(Bool).new(false)
 
       def initialize(@channel : AMQP::Channel, @queue : Queue, frame : AMQP::Frame::Basic::Consume)
@@ -74,7 +75,7 @@ module LavinMQ
 
       def prefetch_count=(prefetch_count : UInt16)
         @prefetch_count = prefetch_count
-        @has_capacity.set(@prefetch_count > @unacked.get(:relaxed))
+        @has_capacity.set(@prefetch_count.zero? || @prefetch_count > @unacked.get(:relaxed))
       end
 
       def unacked
@@ -155,11 +156,18 @@ module LavinMQ
         if @queue.has_priority_consumers? && @queue.single_active_consumer.nil?
           @log.debug { "Waiting for higher priority consumers to not have capacity" }
           flush
-          higher_prio_consumers = @queue.consumers.select { |c| c.priority > @priority }
-          return false unless higher_prio_consumers.any? &.accepts?
+          higher_prio_consumers = @queue.consumers.select { |c| c.priority > @priority && c.accepts? }
+          return false if higher_prio_consumers.empty?
           loop do
             # FIXME: doesnt take into account that new higher prio consumer might connect
-            channels = higher_prio_consumers.map(&.has_capacity.when_false.as(::Channel(Nil)))
+            channels = Array(::Channel(Nil)).new(higher_prio_consumers.size + 1)
+            higher_prio_consumers.each do |c|
+              channels << c.has_capacity.when_false
+              if c.is_a?(AMQP::Consumer)
+                channels << c.channel.has_capacity.when_false
+                channels << c.flow_change.when_false
+              end
+            end
             # Also wake up when this consumer is closed, as an idle higher
             # priority consumer may never run out of capacity
             channels << @notify_closed
@@ -167,7 +175,7 @@ module LavinMQ
             break
           rescue ::Channel::ClosedError
             break if @closed # the deliver loop exits on its next closed check
-            higher_prio_consumers = @queue.consumers.select { |c| c.priority > @priority }
+            higher_prio_consumers = @queue.consumers.select { |c| c.priority > @priority && c.accepts? }
             break if higher_prio_consumers.empty?
             next
           end
@@ -224,9 +232,10 @@ module LavinMQ
       end
 
       def accepts? : Bool
+        return false if @closed
         return false unless @flow
         return false if @prefetch_count > 0 && @unacked.get(:relaxed) >= @prefetch_count
-        return false if @channel.global_prefetch_count > 0 && @channel.unacked.size >= @channel.global_prefetch_count
+        return false unless @channel.has_capacity?
         true
       end
 
