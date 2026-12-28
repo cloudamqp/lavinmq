@@ -226,7 +226,7 @@ module LavinMQPerf
       end
 
       private def pub(id : Int32, connected) # ameba:disable Metrics/CyclomaticComplexity
-        discard_publisher_session(id) if @qos == 2
+        discard_publisher_session(id) if @qos > 0
         socket, io = create_client(id, "publisher")
 
         data = Bytes.new(@size) { |i| ((i % 27 + 64)).to_u8 }

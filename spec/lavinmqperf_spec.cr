@@ -189,22 +189,24 @@ describe "LavinMQPerf" do
       end
     end
 
-    it "should publish every QoS 2 message after a publisher stopped mid-handshake" do
-      MqttServer.with_server do |server|
-        MqttServer.with_client_io(server) do |client|
-          MqttServer.connect(client, client_id: "publisher-0", clean_session: false)
-          MqttServer.publish(client, topic: "other", qos: 2u8, packet_id: 1u16)
+    {1, 2}.each do |qos|
+      it "should publish every QoS #{qos} message after a publisher stopped mid-handshake" do
+        MqttServer.with_server do |server|
+          MqttServer.with_client_io(server) do |client|
+            MqttServer.connect(client, client_id: "publisher-0", clean_session: false)
+            MqttServer.publish(client, topic: "other", qos: 2u8, packet_id: 1u16)
+          end
+
+          port = server.mqtt_server.@listeners.select(TCPServer).first.local_address.port
+          io = IO::Memory.new
+          LavinMQPerf::MQTT::Throughput.new(io).run([
+            "--uri=mqtt://localhost:#{port}", "--qos=#{qos}", "--quiet", "--json",
+            "-C", "50", "-D", "50", "-z", "5",
+          ])
+
+          summary = JSON.parse(io.to_s.lines.find!(&.starts_with?('{')))
+          summary["total_consumed"].should eq 50
         end
-
-        port = server.mqtt_server.@listeners.select(TCPServer).first.local_address.port
-        io = IO::Memory.new
-        LavinMQPerf::MQTT::Throughput.new(io).run([
-          "--uri=mqtt://localhost:#{port}", "--qos=2", "--quiet", "--json",
-          "-C", "50", "-D", "50", "-z", "5",
-        ])
-
-        summary = JSON.parse(io.to_s.lines.find!(&.starts_with?('{')))
-        summary["total_consumed"].should eq 50
       end
     end
 
