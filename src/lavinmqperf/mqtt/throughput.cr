@@ -41,7 +41,7 @@ module LavinMQPerf
         @parser.on("-V", "--verify", "Verify the message body") do
           @verify = true
         end
-        @parser.on("--qos=level", "QoS level (0 or 1)") do |v|
+        @parser.on("--qos=level", "QoS level (0, 1 or 2)") do |v|
           @qos = v.to_i
         end
         @parser.on("-t topic", "--topic=name", "Topic name (default perf-test)") do |v|
@@ -86,7 +86,7 @@ module LavinMQPerf
       @consumes = Atomic(UInt64).new(0_u64)
       @stopped = false
 
-      private def create_client(id : Int32, role : String) : {IO, LavinMQ::MQTT::Protocol::IO}
+      private def create_client(id : Int32, role : String, clean_session = @clean_session) : {IO, LavinMQ::MQTT::Protocol::IO}
         if @uri.host == @uri.port == nil
           @uri = URI.parse("mqtt://#{@uri.scheme}:#{@uri.path}")
         end
@@ -103,7 +103,7 @@ module LavinMQPerf
         client_id = "#{role}-#{id}"
         connect_packet = LavinMQ::MQTT::Protocol::Connect.new(
           client_id: client_id,
-          clean_session: @clean_session,
+          clean_session: clean_session,
           keepalive: 0,
           username: user,
           password: password.to_slice,
@@ -226,6 +226,7 @@ module LavinMQPerf
       end
 
       private def pub(id : Int32, connected) # ameba:disable Metrics/CyclomaticComplexity
+        discard_publisher_session(id) if @qos > 0
         socket, io = create_client(id, "publisher")
 
         data = Bytes.new(@size) { |i| ((i % 27 + 64)).to_u8 }
@@ -250,12 +251,7 @@ module LavinMQPerf
           publish.to_io(io)
           io.flush
 
-          if @qos > 0
-            ack = LavinMQ::MQTT::Protocol::Packet.from_io(io)
-            unless ack.is_a?(LavinMQ::MQTT::Protocol::PubAck)
-              raise "Expected PUBACK but got #{ack.inspect}"
-            end
-          end
+          wait_for_ack(io, packet_id) if packet_id
 
           pubs = @pubs.add(1, :relaxed) + 1
           break if @pmessages > 0 && pubs >= @pmessages
@@ -277,6 +273,67 @@ module LavinMQPerf
         socket.try &.close rescue nil
       end
 
+      # The broker drops a PUBLISH whose id an interrupted handshake still holds
+      private def discard_publisher_session(id : Int32) : Nil
+        socket, io = create_client(id, "publisher", clean_session: true)
+        LavinMQ::MQTT::Protocol::Disconnect.new.to_io(io)
+      ensure
+        socket.try &.close rescue nil
+      end
+
+      private def wait_for_ack(io, packet_id : UInt16) : Nil
+        if @qos == 2
+          expect_ack(io, LavinMQ::MQTT::Protocol::PubRec)
+          LavinMQ::MQTT::Protocol::PubRel.new(packet_id).to_io(io)
+          io.flush
+          expect_ack(io, LavinMQ::MQTT::Protocol::PubComp)
+        else
+          expect_ack(io, LavinMQ::MQTT::Protocol::PubAck)
+        end
+      end
+
+      private def expect_ack(io, type : T.class) : Nil forall T
+        ack = LavinMQ::MQTT::Protocol::Packet.from_io(io)
+        raise "Expected #{T.name.split("::").last.upcase} but got #{ack.inspect}" unless ack.is_a?(T)
+      end
+
+      # A resumed session can deliver before it answers the SUBSCRIBE
+      private def wait_for_suback(io, data) : Nil
+        loop do
+          case packet = LavinMQ::MQTT::Protocol::Packet.from_io(io)
+          when LavinMQ::MQTT::Protocol::SubAck
+            break
+          when LavinMQ::MQTT::Protocol::Publish, LavinMQ::MQTT::Protocol::PubRel
+            @consumes.add(1, :relaxed) if received?(packet, io, data)
+          else
+            raise "Expected SUBACK but got #{packet.inspect}"
+          end
+        end
+      end
+
+      # A QoS 2 message counts once its PUBREL arrives, a PUBLISH can be a resend
+      private def received?(packet : LavinMQ::MQTT::Protocol::PubRel, io, data) : Bool
+        LavinMQ::MQTT::Protocol::PubComp.new(packet.packet_id).to_io(io)
+        io.flush
+        true
+      end
+
+      private def received?(packet : LavinMQ::MQTT::Protocol::Publish, io, data) : Bool
+        if @verify
+          raise "Invalid data: #{packet.payload}" if packet.payload != data
+        end
+
+        if packet.qos > 0 && (packet_id = packet.packet_id)
+          if packet.qos == 2
+            LavinMQ::MQTT::Protocol::PubRec.new(packet_id).to_io(io)
+          else
+            LavinMQ::MQTT::Protocol::PubAck.new(packet_id).to_io(io)
+          end
+          io.flush
+        end
+        packet.qos < 2
+      end
+
       # ameba:disable Metrics/CyclomaticComplexity
       private def consume(id : Int32, connected)
         socket, io = create_client(id, "consumer")
@@ -290,32 +347,18 @@ module LavinMQPerf
         LavinMQ::MQTT::Protocol::Subscribe.new([topic_filter], packet_id: 1_u16).to_io(io)
         io.flush
 
-        suback = LavinMQ::MQTT::Protocol::Packet.from_io(io)
-        unless suback.is_a?(LavinMQ::MQTT::Protocol::SubAck)
-          raise "Expected SUBACK but got #{suback.inspect}"
-        end
+        wait_for_suback(io, data)
         individual_consumes = 0
         wait_until_all_are_connected(connected)
-        until @stopped
+        until @stopped || (@cmessages > 0 && @consumes.get(:relaxed) >= @cmessages)
           begin
             packet = LavinMQ::MQTT::Protocol::Packet.from_io(io)
             case packet
-            when LavinMQ::MQTT::Protocol::Publish
-              consumes = @consumes.add(1, :relaxed) + 1
+            when LavinMQ::MQTT::Protocol::Publish, LavinMQ::MQTT::Protocol::PubRel
+              next unless received?(packet, io, data)
+
+              @consumes.add(1, :relaxed)
               individual_consumes += 1
-
-              if @verify
-                raise "Invalid data: #{packet.payload}" if packet.payload != data
-              end
-
-              if packet.qos > 0 && (packet_id = packet.packet_id)
-                LavinMQ::MQTT::Protocol::PubAck.new(packet_id).to_io(io)
-                io.flush
-              end
-
-              if @cmessages > 0 && consumes >= @cmessages
-                break
-              end
 
               if !@consume_rate.zero?
                 consumes_this_second += 1

@@ -55,7 +55,8 @@ module LavinMQ
         while line = @index_file.gets(chomp: false)
           lines += 1
           torn = !line.ends_with?('\n')
-          topic = line.chomp
+          # Not chomp, which also removes a \r that belongs to the topic
+          topic = line.rchop('\n').gsub('\0', '\n')
           if topic.bytesize > MAX_TOPIC_BYTESIZE
             Log.warn { "dropping retained message, topic is #{topic.bytesize} bytes, max #{MAX_TOPIC_BYTESIZE}" }
             next
@@ -113,7 +114,7 @@ module LavinMQ
         @index_file.close
         f = File.new("#{@index_file_name}.tmp", "w")
         @index.each do |topic|
-          f.puts topic
+          f << index_line(topic)
         end
         FileSystem.durable_rename(f, @index_file_name)
         @replicator.try &.replace_file(@index_file_name)
@@ -123,12 +124,17 @@ module LavinMQ
 
       private def add_to_index(topic : String, file_name : String) : Nil
         # A failed append must leave the topic new for a retry.
-        line = "#{topic}\n".to_slice
+        line = index_line(topic).to_slice
         offset = @index_file.size.to_i64
         @index_file.write line
         @index_file.flush
         @replicator.try &.append_bytes(@index_file_name, line, offset)
         @index.insert topic, file_name
+      end
+
+      # One topic per line, with \0 for \n as MQTT doesn't allow \0 in a topic
+      private def index_line(topic : String) : String
+        "#{topic.gsub('\n', '\0')}\n"
       end
 
       private def delete_from_index(topic : String) : Nil

@@ -105,6 +105,8 @@ Each node controls its own disk synchronization. Setting `sync = false` in `[mai
 
 With the builtin backend, a leader that steps down disconnects followers to stop confirms, disconnects clients and continues as a follower. If stopping the broker fails or takes more than 60 seconds, the node exits with code 3. Clients should reconnect after a leadership change.
 
+During a rolling upgrade from 2.12 or older, a failover from an upgraded node to one that isn't upgraded loses the retained MQTT messages stored since the upgraded node took over. See [Upgrading a cluster from 2.12 or older](mqtt.md#upgrading-a-cluster-from-212-or-older) for the upgrade order.
+
 ### Builtin elections
 
 The leader sends heartbeats every `heartbeat_interval` (default 250 ms, at most half the election timeout). After `election_timeout` (default 1500 ms) without a heartbeat, voters start an election. A leader that loses contact with a majority for that long steps down. Nodes must also authenticate each other's connections within an election timeout (at least one second), so raise it above the round-trip time between nodes for slow links. LavinMQ warns about an election timeout below 500 ms, where short stalls such as a slow fsync can start elections, or above 30 s, since a failover takes at least that long.

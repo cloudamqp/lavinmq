@@ -146,6 +146,14 @@ Retained messages are stored per topic and delivered to new subscribers upon sub
 - Publishing a retained message with an empty payload clears the retained message for that topic
 - Retained messages are replicated across cluster nodes
 
+### Upgrading a cluster from 2.12 or older
+
+Versions 2.12 and older cannot read the retained messages that 2.13 and newer store. This matters in a cluster during a rolling upgrade: if a node that still runs the old version takes over after an upgraded node has led, it drops every retained message that was published or updated under the upgraded leader. The earlier value of an updated topic is lost too, and upgrading the last node doesn't bring the messages back. To avoid this:
+
+- Upgrade the followers first and the leader last, so that leadership moves to an upgraded node only once
+- Upgrade all nodes without long pauses. If an upgraded node already leads, don't restart it until every other node is upgraded
+- If an old node did take over from an upgraded leader, publish the affected retained messages again when all nodes are upgraded
+
 ## Topic Matching
 
 MQTT topics use `/` as a level separator. LavinMQ supports the standard MQTT wildcards:

@@ -593,10 +593,16 @@ module LavinMQ
         end
       end
 
+      # Fences without disconnecting the followers, for a process about to exit.
+      # Doesn't take @lock: an ISR update holds it for as long as etcd doesn't answer.
+      def stop_confirming : Nil
+        @fenced.set(true)
+      end
+
       # Disconnects the followers, so nothing more is confirmed, without
       # storing the checksums: later writes still change them, see #close
       def fence : Nil
-        @fenced.set(true)
+        stop_confirming
         @lock.synchronize do
           @followers.each &.close
           @followers.clear

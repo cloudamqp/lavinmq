@@ -293,6 +293,67 @@ module MqttSpecs
         new_index.@leafs.has_key?("a").should be_true
       end
 
+      it "restores topics with line breaks" do
+        topics = {"a\nb", "a\r", "a\r\n", "\n", "a\\nb", "a", "b"}
+        store = LavinMQ::MQTT::RetainStore.new(retain_dir, nil)
+        topics.each { |topic| store.retain(publish_packet(topic: topic, payload: topic.to_slice, retain: true)) }
+        store.close
+
+        # The second restart reads the index that the delete made close compact
+        2.times do
+          store = LavinMQ::MQTT::RetainStore.new(retain_dir, nil)
+          seen = Array(Tuple(String, String)).new
+          store.each("#") { |topic, io, size| seen << {topic, io.read_string(size)} }
+          seen.sort.should eq topics.map { |topic| {topic, topic} }.to_a.sort!
+          store.retain(publish_packet(topic: "x", payload: "x".to_slice, retain: true))
+          store.retain(publish_packet(topic: "x", payload: Bytes.empty, retain: true))
+          store.close
+        end
+      ensure
+        store.try &.close
+      end
+
+      it "drops a torn topic with a newline and keeps the others" do
+        dir = retain_dir
+        store = LavinMQ::MQTT::RetainStore.new(dir, nil)
+        store.retain(publish_packet(topic: "a", payload: "body".to_slice, retain: true))
+        store.retain(publish_packet(topic: "a\nb", payload: "body".to_slice, retain: true))
+        store.close
+        index_path = File.join(dir, "index")
+        File.write(index_path, File.read(index_path).rchop("b\n"))
+
+        store = LavinMQ::MQTT::RetainStore.new(dir, nil)
+        store.retain(publish_packet(topic: "c\nd", payload: "body".to_slice, retain: true))
+        store.@index_file.close # a crash, no compaction on close
+        store = LavinMQ::MQTT::RetainStore.new(dir, nil)
+        seen = Array(String).new
+        store.each("#") { |topic, _io, _size| seen << topic }
+        seen.sort.should eq ["a", "c\nd"]
+      ensure
+        store.try &.close
+      end
+
+      it "restores an index written by an older version" do
+        dir = retain_dir
+        Dir.mkdir_p dir
+        topics = ["a\\nb", "a\\0b", "a\\", "a\rb", "a\r", "é/1", "a"]
+        index_path = File.join(dir, "index")
+        old_index = topics.join { |topic| "#{topic}\n" }
+        File.write(index_path, old_index)
+        topics.each { |topic| File.write(File.join(dir, Digest::MD5.hexdigest(topic) + ".msg"), topic) }
+
+        2.times do
+          store = LavinMQ::MQTT::RetainStore.new(dir, nil)
+          seen = Array(Tuple(String, String)).new
+          store.each("#") { |topic, io, size| seen << {topic, io.read_string(size)} }
+          seen.sort.should eq topics.map { |topic| {topic, topic} }.sort!
+          store.close
+          File.read(index_path).should eq old_index
+        ensure
+          store.try &.close
+        end
+      end
+
       it "drops topics longer than 255 bytes and their msg files on restore" do
         dir = retain_dir
         Dir.mkdir_p dir
