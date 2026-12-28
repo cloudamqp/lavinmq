@@ -589,6 +589,24 @@ describe LavinMQ::HTTP::Server do
       end
     end
 
+    it "imports exchanges without the internal key as not internal" do
+      with_http_server do |http, s|
+        body = %({ "exchanges": [{ "name": "import_x2", "type": "direct", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {} }] })
+        response = http.post("/api/definitions", body: body)
+        response.status_code.should eq 200
+        s.vhosts["/"].exchange("import_x2").internal?.should be_false
+      end
+    end
+
+    it "refuses exchanges with a non-boolean internal value" do
+      with_http_server do |http, s|
+        body = %({ "exchanges": [{ "name": "import_x3", "type": "direct", "vhost": "/", "durable": true, "internal": "true", "auto_delete": false, "arguments": {} }] })
+        response = http.post("/api/definitions", body: body)
+        response.status_code.should eq 400
+        s.vhosts["/"].exchange?("import_x3").should be_nil
+      end
+    end
+
     it "imports bindings" do
       with_http_server do |http, s|
         s.vhosts["/"].declare_exchange("import_x1", "topic", false, true)

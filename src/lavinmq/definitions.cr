@@ -115,7 +115,7 @@ module LavinMQ
             name = e["name"].as_s
             type = e["type"].as_s
             durable = e["durable"].as_bool
-            internal = e["internal"].as_bool
+            internal = e["internal"]?.try(&.as_bool) || false
             auto_delete = e["auto_delete"].as_bool
             arguments = AMQP::Table.new(e["arguments"].as_h)
             v.declare_exchange(name, type, durable, auto_delete, internal, arguments, fsync: false)
