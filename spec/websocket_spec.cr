@@ -314,6 +314,27 @@ describe "Websocket support" do
       end
     end
 
+    {
+      "mqttv3.1, mqtt" => "mqtt",
+      "mqtt, mqttv3.1" => "mqtt",
+      "mqttv3.1"       => "mqttv3.1",
+      "amqp, mqtt"     => "amqp",
+    }.each do |offered, selected|
+      it "should select '#{selected}' from '#{offered}'" do
+        with_http_server do |http, _|
+          headers = ::HTTP::Headers{
+            "Upgrade"                => "websocket",
+            "Connection"             => "Upgrade",
+            "Sec-WebSocket-Version"  => "13",
+            "Sec-WebSocket-Protocol" => offered,
+            "Sec-WebSocket-Key"      => "random",
+          }
+          response = http.get("/", headers)
+          response.headers["Sec-WebSocket-Protocol"]?.should eq selected
+        end
+      end
+    end
+
     describe "is set to 'invalid'" do
       header = "invalid"
 
