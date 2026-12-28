@@ -505,7 +505,7 @@ describe LavinMQ::Clustering::Replication::Client, tags: "slow" do
 
       pub1 = MQTT::Protocol::Publish.new(topic: "topic1", payload: "body1".to_slice,
         packet_id: nil, dup: false, qos: 0u8, retain: true)
-      pub2 = MQTT::Protocol::Publish.new(topic: "topic2", payload: "body2".to_slice,
+      pub2 = MQTT::Protocol::Publish.new(topic: "topic\n2", payload: "body2".to_slice,
         packet_id: 7u16, dup: false, qos: 2u8, retain: true)
       retain_store.retain(pub1)
       retain_store.retain(pub2)
@@ -518,7 +518,7 @@ describe LavinMQ::Clustering::Replication::Client, tags: "slow" do
       follower_retain_store.each("#") do |topic, io, size, qos|
         messages << {topic, io.read_string(size), qos}
       end
-      messages.sort!.should eq [{"topic1", "body1", 0u8}, {"topic2", "body2", 2u8}]
+      messages.sort!.should eq [{"topic\n2", "body2", 2u8}, {"topic1", "body1", 0u8}]
       follower_retain_store.@index.size.should eq(2)
     ensure
       follower_retain_store.try &.close
