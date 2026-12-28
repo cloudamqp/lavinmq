@@ -3,6 +3,7 @@ require "../src/lavinmqperf/perf"
 require "../src/lavinmqperf/ticker"
 require "../src/lavinmqperf/amqp/*"
 require "../src/lavinmqperf/mqtt/*"
+require "./mqtt/spec_helper"
 
 # Monkey-patch to redirect output to captured IO
 module LavinMQPerf
@@ -15,6 +16,10 @@ module LavinMQPerf
       @io.print(*args)
     end
   end
+end
+
+private module MqttServer
+  extend MqttHelpers
 end
 
 describe "LavinMQPerf" do
@@ -145,6 +150,30 @@ describe "LavinMQPerf" do
       # abort writes to err_io and calls exit, which raises SpecExit in tests
       expect_raises(SpecExit) do
         throughput.run(["--invalid-flag"])
+      end
+    end
+
+    {0, 1, 2}.each do |qos|
+      it "should publish and consume at QoS #{qos}" do
+        # A window of one packet id stops the flow at the first unfinished handshake
+        LavinMQ::Config.instance.max_inflight_messages = 1_u16
+        LavinMQ::Config.instance.max_awaiting_pubrel = 1_u16
+        MqttServer.with_server do |server|
+          port = server.mqtt_server.@listeners.select(TCPServer).first.local_address.port
+          io = IO::Memory.new
+          LavinMQPerf::MQTT::Throughput.new(io).run([
+            "--uri=mqtt://localhost:#{port}",
+            "--qos=#{qos}", "--verify", "--quiet", "--json",
+            "-C", "50", "-D", "50", "-z", "5",
+          ])
+
+          summary = JSON.parse(io.to_s.lines.find!(&.starts_with?('{')))
+          summary["total_published"].should eq 50
+          summary["total_consumed"].should eq 50
+        end
+      ensure
+        LavinMQ::Config.instance.max_inflight_messages = UInt16::MAX
+        LavinMQ::Config.instance.max_awaiting_pubrel = UInt16::MAX
       end
     end
   end
