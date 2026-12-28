@@ -133,12 +133,6 @@ Retained messages written by older versions have no recorded publish QoS. LavinM
 
 Downgrading a data directory after using this version is unsupported. Older brokers cannot read the new retained files or complete pending QoS 2 exchanges. Reusing an old packet ID during a downgrade can cause a subsequent upgrade to suppress a new publish. A retained message that an older broker replaces during a downgrade goes back to its earlier value after the next upgrade.
 
-The same applies to a cluster during a rolling upgrade from 2.12 or older. If a node that still runs the old version takes over after an upgraded node has led, it drops every retained message that was published or updated under the upgraded leader. The earlier value of an updated topic is lost too, and upgrading the last node doesn't bring the messages back. To avoid this:
-
-- Upgrade the followers first and the leader last, so that leadership moves to an upgraded node only once
-- Upgrade all nodes without long pauses. If an upgraded node already leads, don't restart it until every other node is upgraded
-- If an old node did take over from an upgraded leader, publish the affected retained messages again when all nodes are upgraded
-
 ## Connection Limits
 
 The `max-connections` vhost limit applies to MQTT connections as well as AMQP ones. When the vhost is at its cap, a CONNECT is answered with a CONNACK carrying return code 3 (server unavailable) and the socket is closed. A client reconnecting with a client ID that already has an active connection is still accepted, because [session takeover](#session-takeover) replaces that connection instead of adding one. See [Connections](connections.md#connection-limits).
@@ -151,6 +145,14 @@ Retained messages are stored per topic and delivered to new subscribers upon sub
 - When a client subscribes to a topic, any matching retained message is delivered immediately
 - Publishing a retained message with an empty payload clears the retained message for that topic
 - Retained messages are replicated across cluster nodes
+
+### Upgrading a cluster from 2.12 or older
+
+Versions 2.12 and older cannot read the retained messages that 2.13 and newer store. This matters in a cluster during a rolling upgrade: if a node that still runs the old version takes over after an upgraded node has led, it drops every retained message that was published or updated under the upgraded leader. The earlier value of an updated topic is lost too, and upgrading the last node doesn't bring the messages back. To avoid this:
+
+- Upgrade the followers first and the leader last, so that leadership moves to an upgraded node only once
+- Upgrade all nodes without long pauses. If an upgraded node already leads, don't restart it until every other node is upgraded
+- If an old node did take over from an upgraded leader, publish the affected retained messages again when all nodes are upgraded
 
 ## Topic Matching
 
