@@ -14,6 +14,12 @@ module LavinMQ
       class BcryptPassword < Crypto::Bcrypt::Password
         include Password
 
+        def initialize(raw_hash : String)
+          super
+        rescue ex : Crypto::Bcrypt::Error | ArgumentError | IndexError # the latter two from Crystal < 1.22.3
+          raise InvalidPasswordHash.new("Invalid password hash: #{ex.message}")
+        end
+
         def hash_algorithm : String
           "lavinmq_bcrypt"
         end
@@ -24,6 +30,32 @@ module LavinMQ
           hashed_password = Crypto::Bcrypt.new(passwordb, saltb, cost)
           hashed_password_digest = Crypto::Bcrypt::Base64.encode(hashed_password.digest, hashed_password.digest.size - 1)
           Crypto::Subtle.constant_time_compare(@digest, hashed_password_digest)
+        end
+      end
+
+      # Keeps a stored hash that can't be parsed, no password matches it
+      class UnusablePassword
+        include Password
+
+        getter hash_algorithm : String
+
+        def initialize(@raw_hash : String, @hash_algorithm : String)
+        end
+
+        def verify(password : Bytes) : Bool
+          false
+        end
+
+        def to_s(io : IO) : Nil
+          io << @raw_hash
+        end
+
+        def to_json(json : JSON::Builder)
+          @raw_hash.to_json(json)
+        end
+
+        def inspect(io : IO) : Nil
+          to_s(io)
         end
       end
 
