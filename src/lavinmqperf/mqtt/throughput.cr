@@ -86,7 +86,7 @@ module LavinMQPerf
       @consumes = Atomic(UInt64).new(0_u64)
       @stopped = false
 
-      private def create_client(id : Int32, role : String) : {IO, LavinMQ::MQTT::Protocol::IO}
+      private def create_client(id : Int32, role : String, clean_session = @clean_session) : {IO, LavinMQ::MQTT::Protocol::IO}
         if @uri.host == @uri.port == nil
           @uri = URI.parse("mqtt://#{@uri.scheme}:#{@uri.path}")
         end
@@ -103,7 +103,7 @@ module LavinMQPerf
         client_id = "#{role}-#{id}"
         connect_packet = LavinMQ::MQTT::Protocol::Connect.new(
           client_id: client_id,
-          clean_session: @clean_session,
+          clean_session: clean_session,
           keepalive: 0,
           username: user,
           password: password.to_slice,
@@ -226,6 +226,7 @@ module LavinMQPerf
       end
 
       private def pub(id : Int32, connected) # ameba:disable Metrics/CyclomaticComplexity
+        discard_publisher_session(id) if @qos == 2
         socket, io = create_client(id, "publisher")
 
         data = Bytes.new(@size) { |i| ((i % 27 + 64)).to_u8 }
@@ -272,6 +273,14 @@ module LavinMQPerf
         socket.try &.close rescue nil
       end
 
+      # The broker drops a PUBLISH whose id an interrupted handshake still holds
+      private def discard_publisher_session(id : Int32) : Nil
+        socket, io = create_client(id, "publisher", clean_session: true)
+        LavinMQ::MQTT::Protocol::Disconnect.new.to_io(io)
+      ensure
+        socket.try &.close rescue nil
+      end
+
       private def wait_for_ack(io, packet_id : UInt16) : Nil
         if @qos == 2
           expect_ack(io, LavinMQ::MQTT::Protocol::PubRec)
@@ -286,6 +295,20 @@ module LavinMQPerf
       private def expect_ack(io, type : T.class) : Nil forall T
         ack = LavinMQ::MQTT::Protocol::Packet.from_io(io)
         raise "Expected #{T.name.split("::").last.upcase} but got #{ack.inspect}" unless ack.is_a?(T)
+      end
+
+      # A resumed session can deliver before it answers the SUBSCRIBE
+      private def wait_for_suback(io, data) : Nil
+        loop do
+          case packet = LavinMQ::MQTT::Protocol::Packet.from_io(io)
+          when LavinMQ::MQTT::Protocol::SubAck
+            break
+          when LavinMQ::MQTT::Protocol::Publish, LavinMQ::MQTT::Protocol::PubRel
+            @consumes.add(1, :relaxed) if received?(packet, io, data)
+          else
+            raise "Expected SUBACK but got #{packet.inspect}"
+          end
+        end
       end
 
       # A QoS 2 message counts once its PUBREL arrives, a PUBLISH can be a resend
@@ -324,25 +347,18 @@ module LavinMQPerf
         LavinMQ::MQTT::Protocol::Subscribe.new([topic_filter], packet_id: 1_u16).to_io(io)
         io.flush
 
-        suback = LavinMQ::MQTT::Protocol::Packet.from_io(io)
-        unless suback.is_a?(LavinMQ::MQTT::Protocol::SubAck)
-          raise "Expected SUBACK but got #{suback.inspect}"
-        end
+        wait_for_suback(io, data)
         individual_consumes = 0
         wait_until_all_are_connected(connected)
-        until @stopped
+        until @stopped || (@cmessages > 0 && @consumes.get(:relaxed) >= @cmessages)
           begin
             packet = LavinMQ::MQTT::Protocol::Packet.from_io(io)
             case packet
             when LavinMQ::MQTT::Protocol::Publish, LavinMQ::MQTT::Protocol::PubRel
               next unless received?(packet, io, data)
 
-              consumes = @consumes.add(1, :relaxed) + 1
+              @consumes.add(1, :relaxed)
               individual_consumes += 1
-
-              if @cmessages > 0 && consumes >= @cmessages
-                break
-              end
 
               if !@consume_rate.zero?
                 consumes_this_second += 1

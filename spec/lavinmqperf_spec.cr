@@ -20,6 +20,18 @@ end
 
 private module MqttServer
   extend MqttHelpers
+
+  # Leaves a QoS 2 delivery to consumer-0 without its PUBCOMP
+  def self.interrupt_consumer(server, publisher)
+    with_client_io(server) do |client|
+      connect(client, client_id: "consumer-0", clean_session: false)
+      subscribe(client, topic_filters: mk_topic_filters({"perf-test", 2u8}))
+      publish(publisher, topic: "perf-test", qos: 2u8, packet_id: 1u16)
+      id = read_packet(client).as(MQTT::Protocol::Publish).packet_id.should_not be_nil
+      MQTT::Protocol::PubRec.new(id).to_io(client)
+      read_packet(client).should be_a(MQTT::Protocol::PubRel)
+    end
+  end
 end
 
 describe "LavinMQPerf" do
@@ -174,6 +186,65 @@ describe "LavinMQPerf" do
       ensure
         LavinMQ::Config.instance.max_inflight_messages = UInt16::MAX
         LavinMQ::Config.instance.max_awaiting_pubrel = UInt16::MAX
+      end
+    end
+
+    it "should publish every QoS 2 message after a publisher stopped mid-handshake" do
+      MqttServer.with_server do |server|
+        MqttServer.with_client_io(server) do |client|
+          MqttServer.connect(client, client_id: "publisher-0", clean_session: false)
+          MqttServer.publish(client, topic: "other", qos: 2u8, packet_id: 1u16)
+        end
+
+        port = server.mqtt_server.@listeners.select(TCPServer).first.local_address.port
+        io = IO::Memory.new
+        LavinMQPerf::MQTT::Throughput.new(io).run([
+          "--uri=mqtt://localhost:#{port}", "--qos=2", "--quiet", "--json",
+          "-C", "50", "-D", "50", "-z", "5",
+        ])
+
+        summary = JSON.parse(io.to_s.lines.find!(&.starts_with?('{')))
+        summary["total_consumed"].should eq 50
+      end
+    end
+
+    it "should resume the session of a consumer that stopped mid-handshake" do
+      MqttServer.with_server do |server|
+        MqttServer.with_client_io(server) do |publisher|
+          MqttServer.connect(publisher, client_id: "other")
+          MqttServer.interrupt_consumer(server, publisher)
+          MqttServer.publish(publisher, topic: "perf-test", qos: 2u8, packet_id: 2u16)
+        end
+
+        port = server.mqtt_server.@listeners.select(TCPServer).first.local_address.port
+        io = IO::Memory.new
+        LavinMQPerf::MQTT::Throughput.new(io).run([
+          "--uri=mqtt://localhost:#{port}", "--qos=2", "--quiet", "--json",
+          "-C", "50", "-D", "52", "-z", "5",
+        ])
+
+        summary = JSON.parse(io.to_s.lines.find!(&.starts_with?('{')))
+        summary["total_consumed"].should eq 52
+      end
+    end
+
+    it "should stop at the consume limit when a resumed session reaches it" do
+      MqttServer.with_server do |server|
+        MqttServer.with_client_io(server) do |publisher|
+          MqttServer.connect(publisher, client_id: "other")
+          MqttServer.interrupt_consumer(server, publisher)
+        end
+
+        port = server.mqtt_server.@listeners.select(TCPServer).first.local_address.port
+        io = IO::Memory.new
+        LavinMQPerf::MQTT::Throughput.new(io).run([
+          "--uri=mqtt://localhost:#{port}", "--qos=2", "--quiet", "--json",
+          "-x", "0", "-D", "1", "-z", "8",
+        ])
+
+        summary = JSON.parse(io.to_s.lines.find!(&.starts_with?('{')))
+        summary["total_consumed"].should eq 1
+        summary["elapsed_seconds"].as_f.should be < 5
       end
     end
   end
