@@ -131,7 +131,7 @@ A message is now delivered at the lower of its publish QoS and the subscription 
 
 Retained messages written by older versions have no recorded publish QoS. LavinMQ replays them at QoS 0 until the publisher replaces them. New retained files store the QoS and payload together.
 
-Downgrading a data directory after using this version is unsupported. Older brokers cannot read the new retained files or complete pending QoS 2 exchanges. Reusing an old packet ID during a downgrade can cause a subsequent upgrade to suppress a new publish. A retained message that an older broker replaces during a downgrade goes back to its earlier value after the next upgrade.
+Downgrading a data directory after using this version is unsupported. Older brokers cannot read the new retained files or complete pending QoS 2 exchanges. Reusing an old packet ID during a downgrade can cause a subsequent upgrade to suppress a new publish.
 
 ## Connection Limits
 
