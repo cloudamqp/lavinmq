@@ -573,6 +573,21 @@ module MqttSpecs
       end
     end
 
+    {false, true}.each do |clean_session|
+      it "describes the session as a queue with auto_delete=#{clean_session} (clean_session=#{clean_session})" do
+        with_server do |server|
+          with_client_io(server) do |io|
+            connect(io, client_id: "sub", clean_session: clean_session)
+            subscribe(io, topic_filters: [subtopic("a/b", 0u8)])
+            details = server.vhosts["/"].session("mqtt.sub").details_tuple
+            details[:auto_delete].should eq clean_session
+            details[:durable].should eq !clean_session
+            disconnect(io)
+          end
+        end
+      end
+    end
+
     it "creates the segment at SUBSCRIBE and starts delivering on the first message" do
       with_server do |server|
         with_client_io(server) do |sub|

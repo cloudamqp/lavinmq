@@ -23,8 +23,8 @@ module LavinMQ
         @vhost.session?(name).try { |s| s unless s.deleting? }
       end
 
-      def build(client_id : String, clean_session : Bool) : Session
-        Session.new(@vhost, "#{SESSION_PREFIX}#{client_id}", clean_session, registered: false)
+      def build(client_id : String, expiry_interval : UInt32) : Session
+        Session.new(@vhost, "#{SESSION_PREFIX}#{client_id}", expiry_interval, registered: false)
       end
 
       def name_taken?(client_id : String) : Bool
