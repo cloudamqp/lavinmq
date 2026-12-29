@@ -176,15 +176,15 @@ module MqttSpecs
         replay.call(Bytes[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 9, 9, 'x'.ord]).should eq [{"x", 1u8}]
       end
 
-      it "skips a file it can't read, and keeps it" do
-        {
-          "empty"                       => Bytes.empty,
-          "unknown version"             => Bytes[2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'x'.ord],
-          "truncated header"            => Bytes[1, 1, 0, 0],
-          "invalid QoS"                 => Bytes[1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'x'.ord],
-          "no payload"                  => Bytes[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-          "properties longer than file" => Bytes[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 'x'.ord],
-        }.each do |_reason, content|
+      {
+        "that is empty"                        => Bytes.empty,
+        "with an unknown version"              => Bytes[2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'x'.ord],
+        "with a truncated header"              => Bytes[1, 1, 0, 0],
+        "with an invalid QoS"                  => Bytes[1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'x'.ord],
+        "without a payload"                    => Bytes[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "with properties longer than the file" => Bytes[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 'x'.ord],
+      }.each do |description, content|
+        it "skips a file #{description}, and keeps it" do
           replay.call(content).should be_empty
           File.exists?(File.join(retain_dir, Digest::SHA1.hexdigest("a") + ".msg")).should be_true
         end
