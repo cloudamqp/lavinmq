@@ -1,4 +1,5 @@
 require "../amqp/destination"
+require "./subscription_options"
 
 module LavinMQ
   module MQTT
@@ -9,10 +10,10 @@ module LavinMQ
       getter exchanges = Set(AMQP::Exchange).new
       getter outcomes = Hash(AMQP::Exchange, Outcome).new
 
-      getter(matches) { Array({Subscriber, UInt8, String}).new }
+      getter(matches) { Array({Subscriber, SubscriptionOptions, String}).new }
 
-      def add_match(subscriber : Subscriber, qos : UInt8, filter : String) : Nil
-        matches << {subscriber, qos, filter}
+      def add_match(subscriber : Subscriber, options : SubscriptionOptions, filter : String) : Nil
+        matches << {subscriber, options, filter}
       end
 
       def reset : self

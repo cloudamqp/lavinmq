@@ -1,5 +1,5 @@
 require "../amqp"
-require "./consts"
+require "./subscription_options"
 
 module LavinMQ
   module MQTT
@@ -11,15 +11,15 @@ module LavinMQ
     # MQTT decoupled from the AMQP binding key type.
     #
     # The subscription topic filter is carried in `topic_filter` (also exposed as
-    # `routing_key` for interface parity); the QoS is carried in `qos`. `arguments`
-    # exposes the QoS as the `AMQP::Table` the rest of the system expects, see
-    # `MQTT.qos_arguments`. It is nilable only for parity with
+    # `routing_key` for interface parity); the rest of the subscription is carried in
+    # `options`. `arguments` exposes the options as the `AMQP::Table` the rest of the
+    # system expects. It is nilable only for parity with
     # `AMQP::BindingKey#arguments`; it never is.
     struct SubscriptionKey
       getter topic_filter : String
-      getter qos : UInt8
+      getter options : SubscriptionOptions
 
-      def initialize(@topic_filter : String, @qos : UInt8 = 0u8)
+      def initialize(@topic_filter : String, @options : SubscriptionOptions)
       end
 
       # Kept for parity with `LavinMQ::AMQP::BindingKey#routing_key` (duck typing).
@@ -28,12 +28,12 @@ module LavinMQ
       end
 
       def arguments : AMQP::Table?
-        MQTT.qos_arguments(@qos)
+        @options.arguments
       end
 
       def properties_key
         return "~" if topic_filter.empty?
-        "#{topic_filter}~#{@qos}"
+        "#{topic_filter}~#{@options.qos}"
       end
     end
   end

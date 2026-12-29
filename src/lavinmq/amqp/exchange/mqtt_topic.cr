@@ -1,5 +1,6 @@
 require "./exchange"
 require "../../mqtt/subscriber"
+require "../../mqtt/subscription_options"
 require "../../mqtt/topic_filter"
 
 module LavinMQ
@@ -64,7 +65,7 @@ module LavinMQ
         destinations = @bindings[routing_key]
         first_for_filter = destinations.empty?
         return false unless destinations.add?({destination, binding_key})
-        @vhost.mqtt_subscription_tree.subscribe(routing_key, self, 1u8) if first_for_filter
+        @vhost.mqtt_subscription_tree.subscribe(routing_key, self, MQTT::SubscriptionOptions.new(1u8)) if first_for_filter
         data = BindingDetails.new(name, vhost.name, binding_key, destination)
         upstreams_bound(data)
         true

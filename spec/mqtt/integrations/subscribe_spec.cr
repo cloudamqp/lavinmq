@@ -192,7 +192,7 @@ module MqttSpecs
         end
       end
       with_server do |server|
-        server.vhosts["/"].session("mqtt.sub").@subscriptions.should eq({"a/b" => 2u8})
+        server.vhosts["/"].session("mqtt.sub").@subscriptions.transform_values(&.qos).should eq({"a/b" => 2u8})
       end
     end
 
@@ -208,7 +208,7 @@ module MqttSpecs
         File.open(path, "r+") { |f| f.truncate(f.size - 1) }
       end
       with_server(clean_dir: false) do |server|
-        server.vhosts["/"].session("mqtt.sub").@subscriptions.should eq({"a/b" => 1u8})
+        server.vhosts["/"].session("mqtt.sub").@subscriptions.transform_values(&.qos).should eq({"a/b" => 1u8})
         with_client_io(server) do |io|
           connect(io, client_id: "sub")
           subscribe(io, topic_filters: mk_topic_filters({"c/d", 2}))
@@ -216,7 +216,7 @@ module MqttSpecs
         end
       end
       with_server do |server|
-        server.vhosts["/"].session("mqtt.sub").@subscriptions.should eq({"a/b" => 1u8, "c/d" => 2u8})
+        server.vhosts["/"].session("mqtt.sub").@subscriptions.transform_values(&.qos).should eq({"a/b" => 1u8, "c/d" => 2u8})
       end
     end
 
@@ -241,23 +241,23 @@ module MqttSpecs
           connect(io, client_id: "sub")
           session = client_session(server, "sub")
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 1}, {"c/#", 1}))
-          session.@subscriptions.should eq({"a/b" => 1u8, "c/#" => 1u8})
-          exchange.bindings_details.find!(&.binding_key.routing_key.==("a/b")).binding_key.qos.should eq 1u8
+          session.@subscriptions.transform_values(&.qos).should eq({"a/b" => 1u8, "c/#" => 1u8})
+          exchange.bindings_details.find!(&.binding_key.routing_key.==("a/b")).binding_key.options.qos.should eq 1u8
 
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 2}))
           exchange.bindings_details.size.should eq 2
-          exchange.bindings_details.find!(&.binding_key.routing_key.==("a/b")).binding_key.qos.should eq 2u8
-          session.@subscriptions.should eq({"a/b" => 2u8, "c/#" => 1u8})
+          exchange.bindings_details.find!(&.binding_key.routing_key.==("a/b")).binding_key.options.qos.should eq 2u8
+          session.@subscriptions.transform_values(&.qos).should eq({"a/b" => 2u8, "c/#" => 1u8})
           session.bindings.compact_map(&.as?(LavinMQ::MQTT::SubscriptionDetails)).map { |b| {b.routing_key, LavinMQ::MQTT.qos(b.arguments)} }
             .sort!.should eq [{"a/b", 2u8}, {"c/#", 1u8}]
           exchange.binding_count.should eq 2
 
           subscribe(io, topic_filters: mk_topic_filters({"a/b", 1}))
           exchange.bindings_details.size.should eq 2
-          exchange.bindings_details.find!(&.binding_key.routing_key.==("a/b")).binding_key.qos.should eq 1u8
+          exchange.bindings_details.find!(&.binding_key.routing_key.==("a/b")).binding_key.options.qos.should eq 1u8
 
           unsubscribe(io, topics: ["c/#"])
-          session.@subscriptions.should eq({"a/b" => 1u8})
+          session.@subscriptions.transform_values(&.qos).should eq({"a/b" => 1u8})
           disconnect(io)
         end
       end
@@ -298,7 +298,7 @@ module MqttSpecs
           suback.return_codes.should eq [MQTT::Protocol::SubAck::ReturnCode::QoS2]
 
           binding = exchange.bindings_details.first
-          binding.binding_key.qos.should eq 2u8
+          binding.binding_key.options.qos.should eq 2u8
           binding.arguments.should eq LavinMQ::MQTT::QOS2_ARGUMENTS
 
           # A follow up subscribe with the qos we granted is the same

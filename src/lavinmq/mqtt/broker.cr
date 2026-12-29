@@ -181,20 +181,20 @@ module LavinMQ
       end
 
       def grant(session : Session, tf) : Protocol::SubAck::ReturnCode
-        qos = tf.qos
+        options = SubscriptionOptions.new(tf.qos)
         return Protocol::SubAck::ReturnCode::Failure if tf.topic.bytesize > MAX_TOPIC_BYTESIZE
         @retain_store.lock do |store|
-          return Protocol::SubAck::ReturnCode::Failure unless session.subscribe(tf.topic, qos)
+          return Protocol::SubAck::ReturnCode::Failure unless session.subscribe(tf.topic, options)
           ts = RoughTime.unix_ms
           store.each(tf.topic) do |topic, body_io, body_bytesize, published_qos|
-            delivery_qos = Math.min(qos, published_qos) # [MQTT-3.8.4-6]
+            delivery_qos = Math.min(options.qos, published_qos) # [MQTT-3.8.4-6]
             props = AMQP::Properties.new(headers: RETAIN_HEADERS, delivery_mode: delivery_qos)
             msg = Message.new(ts, EXCHANGE, topic, props, body_bytesize, body_io)
             msg.needs_sync = delivery_qos > 0
             session.publish(msg)
           end
         end
-        Protocol::SubAck::ReturnCode.from_int(qos)
+        Protocol::SubAck::ReturnCode.from_int(options.qos)
       end
 
       def unsubscribe(client, topics)

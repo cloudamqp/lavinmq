@@ -54,7 +54,7 @@ module MqttSpecs
         with_client_io(server) do |pub|
           connect(pub, client_id: "pub")
           gate = RetainedDeliveryGate.new
-          server.vhosts["/"].mqtt_subscription_tree.subscribe("a/b", gate, 0u8)
+          server.vhosts["/"].mqtt_subscription_tree.subscribe("a/b", gate, LavinMQ::MQTT::SubscriptionOptions.new(0u8))
           with_client_io(server) do |sub|
             connect(sub, client_id: "sub")
             publish(pub, topic: "a/b", qos: 0u8, payload: "early".to_slice)
@@ -77,7 +77,7 @@ module MqttSpecs
           connect(pub, client_id: "pub")
           publish(pub, topic: "a/b", qos: 1u8, retain: true, payload: "old".to_slice)
           gate = RetainedDeliveryGate.new
-          server.vhosts["/"].mqtt_subscription_tree.subscribe("a/b", gate, 1u8)
+          server.vhosts["/"].mqtt_subscription_tree.subscribe("a/b", gate, LavinMQ::MQTT::SubscriptionOptions.new(1u8))
           with_client_io(server) do |sub|
             connect(sub, client_id: "sub")
             publish(pub, topic: "a/b", qos: 2u8, packet_id: 7u16, retain: true,

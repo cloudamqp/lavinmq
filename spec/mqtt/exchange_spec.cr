@@ -61,7 +61,7 @@ module MqttSpecs
           LavinMQ::AMQP::Table.new({LavinMQ::MQTT::QOS_HEADER => 2}))
 
         binding = exchange.bindings_details.first
-        binding.binding_key.qos.should eq 2u8
+        binding.binding_key.options.qos.should eq 2u8
         binding.arguments.should eq LavinMQ::MQTT::QOS2_ARGUMENTS
 
         # bind and unbind must read the QoS the same way, or the unbind wouldn't
