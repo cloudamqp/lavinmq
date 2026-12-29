@@ -139,19 +139,18 @@ module LavinMQ
 
       # Returns false, without storing or routing the packet, during a disk alarm
       def publish(packet : Protocol::Publish, ctx : PublishContext) : Bool
-        topic = packet.topic
-        if topic.bytesize > MAX_TOPIC_BYTESIZE
-          raise TopicTooLong.new("topic is #{topic.bytesize} bytes, max #{MAX_TOPIC_BYTESIZE}")
+        if packet.topic.bytesize > MAX_TOPIC_BYTESIZE
+          raise TopicTooLong.new("topic is #{packet.topic.bytesize} bytes, max #{MAX_TOPIC_BYTESIZE}")
         end
         return false unless @vhost.flow?
         # Share the lock with retained replay to avoid duplicate live delivery.
         if packet.retain?
           @retain_store.lock do |store|
             store.retain(packet)
-            @exchange.snapshot(topic, ctx)
+            @exchange.snapshot(packet.topic, ctx)
           end
         else
-          @exchange.snapshot(topic, ctx)
+          @exchange.snapshot(packet.topic, ctx)
         end
         @exchange.deliver_to_matches(packet, ctx)
         true
