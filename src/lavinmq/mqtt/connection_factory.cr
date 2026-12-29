@@ -22,13 +22,8 @@ module LavinMQ
         logger = Logger.new(Log, metadata)
         begin
           io = Protocol::IO.new(socket, @config.mqtt_max_packet_size)
-          packet = io.read_connect
+          packet = read_connect(io)
           logger.trace { "recv #{packet.inspect}" }
-          if packet.version.v5?
-            # The IO now writes MQTT 5, but the refusal is a 3.1.1 CONNACK [MQTT-3.1.2-2]
-            io = Protocol::IO.v3(socket)
-            raise Protocol::Error::UnacceptableProtocolVersion.new("MQTT 5.0 is not supported")
-          end
           if (will = packet.will) && will.topic.bytesize > MAX_TOPIC_BYTESIZE
             # No CONNACK return code fits in MQTT 3.1.1, so refuse without one
             raise TopicTooLong.new("will topic is #{will.topic.bytesize} bytes, max #{MAX_TOPIC_BYTESIZE}")
@@ -47,6 +42,8 @@ module LavinMQ
         rescue ex : Protocol::Error::Connect
           logger.warn { "Connect error #{ex.inspect}" }
           if io
+            # An MQTT 5 client is refused with a 3.1.1 CONNACK [MQTT-3.1.2-2]
+            io = Protocol::IO.v3(socket) if io.version.v5?
             connack io, false, ex.reason_code
           end
           socket.close
@@ -56,6 +53,16 @@ module LavinMQ
           logger.warn { "Received invalid Connect packet: #{ex.inspect}" }
           socket.close
         end
+      end
+
+      # MQTT 5 is refused for its protocol level, even if the rest can't be decoded.
+      private def read_connect(io : Protocol::IO) : Protocol::Connect
+        packet = io.read_connect
+        raise Protocol::Error::UnacceptableProtocolVersion.new("MQTT 5.0 is not supported") if packet.version.v5?
+        packet
+      rescue ex : Protocol::Error::PacketDecode
+        raise ex unless io.version.v5?
+        raise Protocol::Error::UnacceptableProtocolVersion.new("MQTT 5.0 is not supported")
       end
 
       private def connack(io : Protocol::IO, session_present : Bool, reason_code : Protocol::Connack::ReasonCode)

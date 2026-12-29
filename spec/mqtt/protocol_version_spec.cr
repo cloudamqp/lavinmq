@@ -46,5 +46,18 @@ module MqttSpecs
         end
       end
     end
+
+    it "refuses MQTT 5.0 even if the rest of the CONNECT can't be decoded [MQTT-3.1.2-2]" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect = MQTT::Protocol::Connect.new("client_id", version: MQTT::Protocol::Version::V3_1_1).to_slice
+          connect[8] = 5u8 # protocol level, without the properties that MQTT 5 requires
+          io.write_bytes_raw connect
+          connack = read_packet(io).should be_a(MQTT::Protocol::Connack)
+          connack.reason_code.should eq MQTT::Protocol::Connack::ReasonCode::UnsupportedProtocolVersion
+          io.should be_closed
+        end
+      end
+    end
   end
 end
