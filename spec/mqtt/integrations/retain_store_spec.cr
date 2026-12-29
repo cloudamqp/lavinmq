@@ -142,6 +142,75 @@ module MqttSpecs
       end
     end
 
+    describe "file format" do
+      # Writes a .msg2 file for topic "a" and returns what the store replays
+      replay = ->(content : Bytes) do
+        dir = retain_dir
+        Dir.mkdir_p(dir)
+        File.write(File.join(dir, "index"), "a\n")
+        File.write(File.join(dir, Digest::SHA1.hexdigest("a") + ".msg2"), content)
+        store = LavinMQ::MQTT::RetainStore.new(dir, nil)
+        seen = [] of Tuple(String, UInt8)
+        store.each("a") { |_, io, size, qos| seen << {io.read_string(size), qos} }
+        store.close
+        seen
+      end
+
+      it "writes the version, QoS, publish time and an empty properties section before the payload" do
+        store = LavinMQ::MQTT::RetainStore.new(retain_dir, nil)
+        before = RoughTime.unix_ms
+        store.retain(publish_packet(topic: "a", payload: "body".to_slice, retain: true, qos: 2u8))
+        after = RoughTime.unix_ms
+
+        file = IO::Memory.new(File.read(File.join(retain_dir, Digest::SHA1.hexdigest("a") + ".msg2")))
+        file.read_byte.should eq 3
+        file.read_byte.should eq 2
+        (before..after).should contain file.read_bytes(Int64, IO::ByteFormat::LittleEndian)
+        file.read_bytes(UInt32, IO::ByteFormat::LittleEndian).should eq 0
+        file.gets_to_end.should eq "body"
+      ensure
+        store.try &.close
+      end
+
+      it "skips a properties section" do
+        replay.call(Bytes[3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 9, 9, 'x'.ord]).should eq [{"x", 1u8}]
+      end
+
+      it "reads the QoS and payload layout of 2.13.0-beta.1" do
+        3u8.times do |qos|
+          # A payload that starts like a version 3 header
+          replay.call(Bytes[qos, 3, 1, 0]).should eq [{String.new(Bytes[3, 1, 0]), qos}]
+        end
+      end
+
+      it "replaces a 2.13.0-beta.1 file" do
+        replay.call(Bytes[1, 'o'.ord]).should eq [{"o", 1u8}]
+        store = LavinMQ::MQTT::RetainStore.new(retain_dir, nil)
+        store.retain(publish_packet(topic: "a", payload: "new".to_slice, retain: true, qos: 2u8))
+        seen = [] of Tuple(String, UInt8)
+        store.each("a") { |_, io, size, qos| seen << {io.read_string(size), qos} }
+        seen.should eq [{"new", 2u8}]
+        Dir.children(retain_dir).size.should eq 2
+      ensure
+        store.try &.close
+      end
+
+      it "skips a file it can't read, and keeps it" do
+        {
+          "empty"                       => Bytes.empty,
+          "no payload, beta layout"     => Bytes[1],
+          "unknown version"             => Bytes[4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'x'.ord],
+          "truncated header"            => Bytes[3, 1, 0, 0],
+          "invalid QoS"                 => Bytes[3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'x'.ord],
+          "no payload"                  => Bytes[3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+          "properties longer than file" => Bytes[3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 'x'.ord],
+        }.each do |_reason, content|
+          replay.call(content).should be_empty
+          File.exists?(File.join(retain_dir, Digest::SHA1.hexdigest("a") + ".msg2")).should be_true
+        end
+      end
+    end
+
     describe "each" do
       it "can be called multiple times" do
         index = IndexTree.new

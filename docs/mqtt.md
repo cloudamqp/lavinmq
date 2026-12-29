@@ -129,7 +129,7 @@ If a message segment cannot be removed, LavinMQ keeps its acknowledgements for r
 
 A message is now delivered at the lower of its publish QoS and the subscription QoS. Older versions delivered at the subscription QoS: a QoS 0 publish to a QoS 1 subscription arrived at QoS 1 and was stored while the session was offline. It now arrives at QoS 0 and is not stored for an offline session. Publish at QoS 1 if offline sessions must get the message.
 
-Retained messages written by older versions have no recorded publish QoS. LavinMQ replays them at QoS 0 until the publisher replaces them. New retained files store the QoS and payload together.
+Retained messages written by older versions have no recorded publish QoS. LavinMQ replays them at QoS 0 until the publisher replaces them. New retained files store the QoS and the publish time with the payload.
 
 Downgrading a data directory after using this version is unsupported. Older brokers cannot read the new retained files or complete pending QoS 2 exchanges. Reusing an old packet ID during a downgrade can cause a subsequent upgrade to suppress a new publish. A retained message that an older broker replaces during a downgrade goes back to its earlier value after the next upgrade.
 
@@ -153,6 +153,10 @@ Versions 2.12 and older cannot read the retained messages that 2.13 and newer st
 - Upgrade the followers first and the leader last, so that leadership moves to an upgraded node only once
 - Upgrade all nodes without long pauses. If an upgraded node already leads, don't restart it until every other node is upgraded
 - If an old node did take over from an upgraded leader, publish the affected retained messages again when all nodes are upgraded
+
+### Upgrading from 2.13.0-beta.1
+
+Retained messages that 2.13.0-beta.1 stored are still read, and get the current file format when they are published again. If a node that runs 2.13.0-beta.1 takes over from an upgraded node, it skips the messages the upgraded node stored, but keeps the files. They are delivered again when an upgraded node leads.
 
 ## Topic Matching
 

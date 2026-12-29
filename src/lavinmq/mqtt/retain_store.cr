@@ -3,6 +3,7 @@ require "./consts"
 require "./topic_tree"
 require "./protocol"
 require "../persister"
+require "../rough_time"
 require "digest/md5"
 require "digest/sha1"
 
@@ -11,11 +12,26 @@ module LavinMQ
     class RetainStore
       Log = LavinMQ::Log.for("retainstore")
 
-      # Only .msg2 prefixes the payload with a QoS byte. .msg2 files are
-      # named by the SHA1 of their topic, legacy .msg files by its MD5.
+      # .msg2 files are named by the SHA1 of their topic, legacy .msg files,
+      # which hold only the payload, by its MD5.
       LEGACY_FILE_SUFFIX  = ".msg"
       MESSAGE_FILE_SUFFIX = ".msg2"
       INDEX_FILE_NAME     = "index"
+
+      # A .msg2 file is this header, little endian, and then the payload:
+      #
+      #   UInt8   format version
+      #   UInt8   publish QoS
+      #   Int64   publish time, unix ms
+      #   UInt32  length of the properties
+      #   Bytes   properties, reserved for MQTT 5, always empty in version 3
+      #           files written so far. Readers skip what they don't know.
+      #
+      # .msg2 files from before this header, first in 2.13.0-beta.1, are the QoS
+      # and the payload. Versions start at 3, as those files start with 0 to 2.
+      FORMAT_VERSION    = 3u8
+      FIXED_HEADER_SIZE =  14
+      FORMAT            = ::IO::ByteFormat::LittleEndian
 
       alias IndexTree = TopicTree(String)
 
@@ -92,7 +108,7 @@ module LavinMQ
           path = File.join(@dir, name)
           File.open("#{path}.tmp", "w") do |file|
             file.sync = true
-            file.write_byte(packet.qos)
+            write_header(file, packet.qos)
             file.write(packet.payload)
             file.rename(path)
           end
@@ -155,16 +171,45 @@ module LavinMQ
         @index.each(subscription) do |topic, name|
           File.open(File.join(@dir, name)) do |file|
             file.read_buffering = false
-            size = file.size
-            if name.ends_with?(LEGACY_FILE_SUFFIX)
-              block.call(topic, file, size.to_u64, 0u8)
-            elsif (qos = file.read_byte) && qos <= 2 && size > 1
-              block.call(topic, file, (size - 1).to_u64, qos)
+            qos = name.ends_with?(LEGACY_FILE_SUFFIX) ? 0u8 : read_header(file)
+            if qos
+              block.call(topic, file, (file.size - file.pos).to_u64, qos)
             else
               Log.warn { "Skipping invalid retained message for #{topic}" }
             end
           end
         end
+      end
+
+      private def write_header(file : File, qos : UInt8) : Nil
+        header = uninitialized UInt8[FIXED_HEADER_SIZE]
+        bytes = header.to_slice
+        bytes[0] = FORMAT_VERSION
+        bytes[1] = qos
+        FORMAT.encode(RoughTime.unix_ms, bytes[2, 8])
+        FORMAT.encode(0u32, bytes[10, 4])
+        file.write(bytes)
+      end
+
+      # Returns the publish QoS and leaves the file at its payload, or returns
+      # nil if the file can't be read. Skipping it, rather than raising, keeps
+      # one bad file from disconnecting every client that subscribes to it.
+      private def read_header(file : File) : UInt8?
+        first = file.read_byte || return
+        if first <= 2 # from before the header
+          qos = first
+        else
+          return unless first == FORMAT_VERSION
+          header = uninitialized UInt8[FIXED_HEADER_SIZE]
+          bytes = header.to_slice
+          file.read_fully(bytes[1..])
+          qos = bytes[1]
+          return if qos > 2
+          file.pos += FORMAT.decode(UInt32, bytes[10, 4])
+        end
+        qos if file.pos < file.size # an empty payload is never retained
+      rescue ::IO::EOFError
+        nil
       end
 
       # Not MD5, which OpenSSL doesn't offer in FIPS mode
