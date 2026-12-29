@@ -1,4 +1,5 @@
 require "../spec_helper"
+require "log/spec"
 
 module MqttSpecs
   extend MqttHelpers
