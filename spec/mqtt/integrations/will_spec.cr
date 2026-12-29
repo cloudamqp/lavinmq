@@ -81,6 +81,30 @@ module MqttSpecs
           end
         end
       end
+
+      it "when server closes the client" do
+        with_server do |server|
+          with_client_io(server) do |io|
+            connect(io)
+            subscribe(io, topic_filters: mk_topic_filters({"will/t", 0}))
+
+            with_client_io(server) do |io2|
+              will = MQTT::Protocol::Will.new(
+                topic: "will/t", payload: "dead".to_slice, qos: 0u8, retain: false)
+              connect(io2, client_id: "will_client", will: will)
+              client = server.mqtt_server.broker("/").@clients.lock(&.["will_client"])
+              client.close("bye")
+            end
+
+            pub = read_packet(io).should be_a(MQTT::Protocol::Publish)
+            pub.payload.should eq("dead".to_slice)
+            pub.topic.should eq("will/t")
+            io.should be_drained
+
+            disconnect(io)
+          end
+        end
+      end
     end
 
     it "can be retained [MQTT-3.1.2-17]" do

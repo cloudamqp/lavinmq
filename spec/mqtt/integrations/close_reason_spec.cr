@@ -1,4 +1,4 @@
-require "./spec_helper"
+require "../spec_helper"
 
 module MqttSpecs
   extend MqttHelpers
@@ -6,10 +6,10 @@ module MqttSpecs
 
   # Yields the server's client and the test's connection to it, and returns
   # the close reason once the connection has been removed.
-  def self.close_reason(server, keepalive = 30u16, will = nil, &)
+  def self.close_reason(server, keepalive = 30u16, &)
     vhost = server.vhosts["/"]
     with_client_io(server) do |io|
-      connect(io, client_id: "closing", keepalive: keepalive, will: will)
+      connect(io, client_id: "closing", keepalive: keepalive)
       client = wait_for { vhost.connections.find(&.as(LavinMQ::MQTT::Client).client_id.==("closing")) }
       client = client.as(LavinMQ::MQTT::Client)
       yield client, io
@@ -108,19 +108,6 @@ module MqttSpecs
           client.close("first", :quota_exceeded)
           client.close("second", :not_authorized)
         end.should eq LavinMQ::MQTT::CloseReason::QuotaExceeded
-      end
-    end
-
-    it "publishes the will when the server closes the connection" do
-      with_server do |server|
-        with_client_io(server) do |sub|
-          connect(sub, client_id: "sub")
-          subscribe(sub, topic_filters: mk_topic_filters({"will/t", 0u8}))
-          will = MQTT::Protocol::Will.new(topic: "will/t", payload: "dead".to_slice, qos: 0u8, retain: false)
-          close_reason(server, will: will) { |client, _| client.close("bye") }
-          read_packet(sub).should be_a(MQTT::Protocol::Publish)
-          sub.should be_drained
-        end
       end
     end
   end
