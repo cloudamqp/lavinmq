@@ -199,7 +199,7 @@ module LavinMQ
         publish_will
         disconnect(:keep_alive_timeout)
       rescue ex : ::IO::Error
-        @log.error { "Client unexpectedly closed connection: #{ex.message}" } unless closed_by_server?
+        @log.error { "Client unexpectedly closed connection: #{ex.message}" } unless closed?
         publish_will
       rescue ex : Clustering::Coordinator::StaleLeadership
         # Another node leads now, the client reconnects to it. A will
@@ -226,11 +226,6 @@ module LavinMQ
           # 50% grace period according to [MQTT-3.1.2-24]
           socket.read_timeout = @keepalive.zero? ? nil : (@keepalive * 1.5).seconds
         end
-      end
-
-      # A session delete can close the socket without a close reason.
-      private def closed_by_server? : Bool
-        closed? || @session.deleting?
       end
 
       private def duration
@@ -615,7 +610,7 @@ module LavinMQ
 
       # Every close with a reason ends up here. The first reason wins.
       # Doesn't wait for the read fiber, so the read fiber can use it too.
-      private def disconnect(reason : CloseReason, message : String? = nil) : Nil
+      protected def disconnect(reason : CloseReason, message : String? = nil) : Nil
         first = @state_lock.synchronize do
           next false if @close_reason
           @close_reason = reason

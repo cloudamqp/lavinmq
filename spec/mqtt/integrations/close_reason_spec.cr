@@ -48,6 +48,15 @@ module MqttSpecs
       end
     end
 
+    it "is administrative action when the client's session is deleted" do
+      with_server do |server|
+        close_reason(server) do |_, io|
+          subscribe(io, topic_filters: [subtopic("a/b", 0u8)])
+          server.vhosts["/"].delete_queue("mqtt.closing")
+        end.should eq LavinMQ::MQTT::CloseReason::AdministrativeAction
+      end
+    end
+
     it "is malformed packet when a packet can't be decoded" do
       with_server do |server|
         close_reason(server) { |_, io| publish(io, topic: "t", qos: 1u8, packet_id: 0u16, expect_response: false) }
