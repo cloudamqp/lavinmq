@@ -128,6 +128,9 @@ module LavinMQ
             break
           end
         end
+      rescue ex : UnexpectedPacket
+        @log.warn { "Closing connection: #{ex.message}" }
+        publish_will
       rescue ex : Protocol::Error::PacketDecode
         @log.warn(exception: ex) { "Packet decode error" }
         publish_will
@@ -179,7 +182,7 @@ module LavinMQ
         when Protocol::Unsubscribe then recieve_unsubscribe(packet)
         when Protocol::PingReq     then receive_pingreq(packet)
         when Protocol::Disconnect  then return packet
-        else                            raise "received unexpected packet: #{packet}"
+        else                            raise UnexpectedPacket.new("received unexpected packet: #{packet.class.name}")
         end
         packet
       end

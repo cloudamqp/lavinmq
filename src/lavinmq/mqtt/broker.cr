@@ -14,6 +14,9 @@ module LavinMQ
     # connection factory handle like a packet that can't be decoded
     class TopicTooLong < ::MQTT::Protocol::Error::PacketDecode; end
 
+    # A packet a connected client must not send, such as a second CONNECT [MQTT-3.1.0-2]
+    class UnexpectedPacket < Exception; end
+
     class Broker
       getter vhost, sessions
       Log = LavinMQ::Log.for "mqtt.broker"
