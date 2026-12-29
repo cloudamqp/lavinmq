@@ -354,7 +354,7 @@ module LavinMQ
       @[IniOpt(section: "main")]
       property memory_pressure_gc_min_reclaim : Int64 = 64_i64 * 1024**2 # bytes
 
-      # Not in the config file. How long an HTTP API close waits for the Close frame to reach the client
+      # Not in the config file. How long an HTTP API close waits for the client to confirm it
       property http_api_force_close_timeout : Time::Span = 5.seconds
 
       @[IniOpt(section: "amqp")]
