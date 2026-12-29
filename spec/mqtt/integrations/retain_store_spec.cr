@@ -37,7 +37,7 @@ module MqttSpecs
         index.@leafs.has_key?("a").should be_true
 
         entry = index["a"]?.should be_a String
-        entry.should eq Digest::SHA1.hexdigest("a") + ".msg2"
+        entry.should eq Digest::SHA1.hexdigest("a") + ".msg"
         File.exists?(File.join(retain_dir, entry)).should be_true
       ensure
         store.try &.close
@@ -72,7 +72,7 @@ module MqttSpecs
         store.retain(publish_packet(topic: "a", payload: "new".to_slice, retain: true, qos: 2u8))
         store.close
         legacy_path = File.join(dir, Digest::MD5.hexdigest("a") + ".msg")
-        tmp_path = File.join(dir, Digest::SHA1.hexdigest("a") + ".msg2.tmp")
+        tmp_path = File.join(dir, Digest::SHA1.hexdigest("a") + ".msg.tmp")
         File.write(legacy_path, "old")
         File.write(tmp_path, "incomplete")
         File.open(File.join(dir, "index"), "a", &.puts("a"))
@@ -143,12 +143,12 @@ module MqttSpecs
     end
 
     describe "file format" do
-      # Writes a .msg2 file for topic "a" and returns what the store replays
+      # Writes a .msg file for topic "a" and returns what the store replays
       replay = ->(content : Bytes) do
         dir = retain_dir
         Dir.mkdir_p(dir)
         File.write(File.join(dir, "index"), "a\n")
-        File.write(File.join(dir, Digest::SHA1.hexdigest("a") + ".msg2"), content)
+        File.write(File.join(dir, Digest::SHA1.hexdigest("a") + ".msg"), content)
         store = LavinMQ::MQTT::RetainStore.new(dir, nil)
         seen = [] of Tuple(String, UInt8)
         store.each("a") { |_, io, size, qos| seen << {io.read_string(size), qos} }
@@ -162,8 +162,8 @@ module MqttSpecs
         store.retain(publish_packet(topic: "a", payload: "body".to_slice, retain: true, qos: 2u8))
         after = RoughTime.unix_ms
 
-        file = IO::Memory.new(File.read(File.join(retain_dir, Digest::SHA1.hexdigest("a") + ".msg2")))
-        file.read_byte.should eq 3
+        file = IO::Memory.new(File.read(File.join(retain_dir, Digest::SHA1.hexdigest("a") + ".msg")))
+        file.read_byte.should eq 1
         file.read_byte.should eq 2
         (before..after).should contain file.read_bytes(Int64, IO::ByteFormat::LittleEndian)
         file.read_bytes(UInt32, IO::ByteFormat::LittleEndian).should eq 0
@@ -173,21 +173,20 @@ module MqttSpecs
       end
 
       it "skips a properties section" do
-        replay.call(Bytes[3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 9, 9, 'x'.ord]).should eq [{"x", 1u8}]
+        replay.call(Bytes[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 9, 9, 'x'.ord]).should eq [{"x", 1u8}]
       end
 
       it "skips a file it can't read, and keeps it" do
         {
           "empty"                       => Bytes.empty,
-          "no header"                   => Bytes[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'x'.ord],
-          "unknown version"             => Bytes[4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'x'.ord],
-          "truncated header"            => Bytes[3, 1, 0, 0],
-          "invalid QoS"                 => Bytes[3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'x'.ord],
-          "no payload"                  => Bytes[3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-          "properties longer than file" => Bytes[3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 'x'.ord],
+          "unknown version"             => Bytes[2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'x'.ord],
+          "truncated header"            => Bytes[1, 1, 0, 0],
+          "invalid QoS"                 => Bytes[1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'x'.ord],
+          "no payload"                  => Bytes[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+          "properties longer than file" => Bytes[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 'x'.ord],
         }.each do |_reason, content|
           replay.call(content).should be_empty
-          File.exists?(File.join(retain_dir, Digest::SHA1.hexdigest("a") + ".msg2")).should be_true
+          File.exists?(File.join(retain_dir, Digest::SHA1.hexdigest("a") + ".msg")).should be_true
         end
       end
     end

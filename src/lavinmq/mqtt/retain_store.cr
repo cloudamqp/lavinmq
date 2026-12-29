@@ -12,24 +12,21 @@ module LavinMQ
     class RetainStore
       Log = LavinMQ::Log.for("retainstore")
 
-      # .msg2 files are named by the SHA1 of their topic, legacy .msg files,
-      # which hold only the payload, by its MD5.
-      LEGACY_FILE_SUFFIX  = ".msg"
-      MESSAGE_FILE_SUFFIX = ".msg2"
-      INDEX_FILE_NAME     = "index"
+      # Message files are named by the SHA1 of their topic. Legacy ones, which
+      # hold only the payload, are named by its MD5, so by a shorter name.
+      MESSAGE_FILE_SUFFIX     = ".msg"
+      LEGACY_FILE_NAME_LENGTH = 32 + MESSAGE_FILE_SUFFIX.size
+      INDEX_FILE_NAME         = "index"
 
-      # A .msg2 file is this header, little endian, and then the payload:
+      # A message file is this header, little endian, and then the payload:
       #
       #   UInt8   format version
       #   UInt8   publish QoS
       #   Int64   publish time, unix ms
       #   UInt32  length of the properties
-      #   Bytes   properties, reserved for MQTT 5, always empty in version 3
+      #   Bytes   properties, reserved for MQTT 5, always empty in version 1
       #           files written so far. Readers skip what they don't know.
-      #
-      # Versions start at 3, as prereleases wrote files without a header that
-      # start with the QoS, 0 to 2. Those are skipped as an unknown version.
-      FORMAT_VERSION    = 3u8
+      FORMAT_VERSION    = 1u8
       FIXED_HEADER_SIZE =  14
       FORMAT            = ::IO::ByteFormat::LittleEndian
 
@@ -60,7 +57,7 @@ module LavinMQ
         lines = 0
         files = Set(String).new
         Dir.each_child(dir) do |name|
-          if name.ends_with?(MESSAGE_FILE_SUFFIX) || name.ends_with?(LEGACY_FILE_SUFFIX)
+          if name.ends_with?(MESSAGE_FILE_SUFFIX)
             files << name
           elsif name.ends_with?("#{MESSAGE_FILE_SUFFIX}.tmp")
             File.delete? File.join(dir, name)
@@ -104,7 +101,7 @@ module LavinMQ
           delete_from_index(topic)
         else
           previous = @index[topic]?
-          name = previous && previous.ends_with?(MESSAGE_FILE_SUFFIX) ? previous : make_file_name(topic)
+          name = previous && !legacy?(previous) ? previous : make_file_name(topic)
           path = File.join(@dir, name)
           File.open("#{path}.tmp", "w") do |file|
             file.sync = true
@@ -171,7 +168,7 @@ module LavinMQ
         @index.each(subscription) do |topic, name|
           File.open(File.join(@dir, name)) do |file|
             file.read_buffering = false
-            qos = name.ends_with?(LEGACY_FILE_SUFFIX) ? 0u8 : read_header(file)
+            qos = legacy?(name) ? 0u8 : read_header(file)
             if qos
               block.call(topic, file, (file.size - file.pos).to_u64, qos)
             else
@@ -179,6 +176,10 @@ module LavinMQ
             end
           end
         end
+      end
+
+      private def legacy?(file_name : String) : Bool
+        file_name.size == LEGACY_FILE_NAME_LENGTH
       end
 
       private def write_header(file : File, qos : UInt8) : Nil
@@ -217,13 +218,13 @@ module LavinMQ
       end
 
       # Removes the topic's msg file from files and returns its name. A crash
-      # during the first replacement can leave both versions, so .msg2 wins.
+      # during the first replacement can leave both versions, so the new one wins.
       # MD5 is only needed for a legacy file, so a node with OpenSSL in FIPS
       # mode starts, but drops retained messages it can't find without MD5.
       private def take_msg_file(topic : String, files : Set(String)) : String?
         name = make_file_name(topic)
         return name if files.delete(name)
-        legacy_name = "#{Digest::MD5.hexdigest(topic)}#{LEGACY_FILE_SUFFIX}"
+        legacy_name = "#{Digest::MD5.hexdigest(topic)}#{MESSAGE_FILE_SUFFIX}"
         legacy_name if files.delete(legacy_name)
       rescue OpenSSL::Digest::Error
         nil
