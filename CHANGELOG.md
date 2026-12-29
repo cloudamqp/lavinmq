@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.12.2] - 2026-12-29
+
+### Changed
+
+- A source queue deleted under a running shovel is declared again when the shovel reconnects, as a classic queue with default settings. Delete or pause the shovel first to keep the queue deleted [#2894](https://github.com/cloudamqp/lavinmq/pull/2894)
+- A shovel whose destination exchange is missing waits for it in `error` without consuming, instead of stopping [#2894](https://github.com/cloudamqp/lavinmq/pull/2894)
+- The release binary is smaller and builds faster [#2904](https://github.com/cloudamqp/lavinmq/pull/2904)
+
+### Fixed
+
+- A late etcd request from a stopped leader could replace the in-sync replica list after a failover [#2929](https://github.com/cloudamqp/lavinmq/pull/2929)
+- Since 2.11.0, some clients closed the connection for missed heartbeats while one of their consumers waited for messages [#2913](https://github.com/cloudamqp/lavinmq/pull/2913)
+- A shovel stopped for good when the source broker cancelled its consumer or a broker answered 404. It now reports the reason and reconnects [#2894](https://github.com/cloudamqp/lavinmq/pull/2894)
+- Queue federation stopped when the downstream consumers were busy, or when the link reconnected while they were connected [#2546](https://github.com/cloudamqp/lavinmq/pull/2546)
+- Closing a connection from the management UI or the HTTP API didn't release its exclusive queues and consumers when the client was gone [#2987](https://github.com/cloudamqp/lavinmq/pull/2987)
+- The search on the consumers page, and the `name` filter of `/api/consumers`, now match the consumer tag [#2908](https://github.com/cloudamqp/lavinmq/pull/2908)
+- Topic bindings with several `#` words match faster [#2918](https://github.com/cloudamqp/lavinmq/pull/2918)
+- HTTP API lists with `columns` that LavinMQ lacks are faster [#2923](https://github.com/cloudamqp/lavinmq/pull/2923)
+- Log lines for unexpected AMQP and MQTT packets, and for shovels and federation upstreams that fail to apply, are shorter [#2899](https://github.com/cloudamqp/lavinmq/pull/2899) [#2900](https://github.com/cloudamqp/lavinmq/pull/2900)
+
 ## [2.13.0-beta.1] - 2026-12-23
 
 This beta is about clusters without etcd and MQTT QoS 2.
