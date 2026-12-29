@@ -176,14 +176,14 @@ module MqttSpecs
         replay.call(Bytes[3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 9, 9, 'x'.ord]).should eq [{"x", 1u8}]
       end
 
-      it "reads the QoS and payload layout of 2.13.0-beta.1" do
+      it "reads a file without a header" do
         3u8.times do |qos|
           # A payload that starts like a version 3 header
           replay.call(Bytes[qos, 3, 1, 0]).should eq [{String.new(Bytes[3, 1, 0]), qos}]
         end
       end
 
-      it "replaces a 2.13.0-beta.1 file" do
+      it "replaces a file without a header" do
         replay.call(Bytes[1, 'o'.ord]).should eq [{"o", 1u8}]
         store = LavinMQ::MQTT::RetainStore.new(retain_dir, nil)
         store.retain(publish_packet(topic: "a", payload: "new".to_slice, retain: true, qos: 2u8))
@@ -198,7 +198,7 @@ module MqttSpecs
       it "skips a file it can't read, and keeps it" do
         {
           "empty"                       => Bytes.empty,
-          "no payload, beta layout"     => Bytes[1],
+          "no header, no payload"       => Bytes[1],
           "unknown version"             => Bytes[4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'x'.ord],
           "truncated header"            => Bytes[3, 1, 0, 0],
           "invalid QoS"                 => Bytes[3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'x'.ord],
