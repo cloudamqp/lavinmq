@@ -41,6 +41,13 @@ module MqttSpecs
       end
     end
 
+    it "is administrative action when the vhost is deleted" do
+      with_server do |server|
+        close_reason(server) { |_, _| server.vhosts.delete("/") }
+          .should eq LavinMQ::MQTT::CloseReason::AdministrativeAction
+      end
+    end
+
     it "is malformed packet when a packet can't be decoded" do
       with_server do |server|
         close_reason(server) { |_, io| publish(io, topic: "t", qos: 1u8, packet_id: 0u16, expect_response: false) }

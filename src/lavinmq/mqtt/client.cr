@@ -595,7 +595,7 @@ module LavinMQ
 
       # The vhost and the HTTP API close AMQP and MQTT clients alike, with only a message.
       private def default_close_reason : CloseReason
-        vhost.closed? ? CloseReason::ServerShuttingDown : CloseReason::AdministrativeAction
+        vhost.closed? && !vhost.deleting? ? CloseReason::ServerShuttingDown : CloseReason::AdministrativeAction
       end
 
       def state
