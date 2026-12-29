@@ -2,6 +2,7 @@ require "./spec_helper"
 
 module MqttSpecs
   extend MqttHelpers
+  extend MqttMatchers
   describe "MQTT protocol version" do
     it "reports MQTT 3.1.1 for protocol level 4" do
       with_server do |server|
@@ -33,12 +34,13 @@ module MqttSpecs
       end
     end
 
-    it "refuses MQTT 5.0 with Unsupported Protocol Version and closes the connection" do
+    it "refuses MQTT 5.0 with an MQTT 3.1.1 CONNACK and closes the connection [MQTT-3.1.2-2]" do
       with_server do |server|
         with_client_io(server, MQTT::Protocol::Version::V5) do |io|
-          connack = connect(io).should be_a(MQTT::Protocol::Connack)
-          connack.reason_code.should eq MQTT::Protocol::Connack::ReasonCode::UnsupportedProtocolVersion
-          connack.session_present?.should be_false
+          connect(io, expect_response: false)
+          connack = Bytes.new(4)
+          io.io.read_fully(connack)
+          connack.should eq Bytes[0x20, 2, 0, 1]
           io.should be_closed
           server.connections.should be_empty
         end

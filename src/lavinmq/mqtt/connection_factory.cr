@@ -25,6 +25,8 @@ module LavinMQ
           packet = io.read_connect
           logger.trace { "recv #{packet.inspect}" }
           if packet.version.v5?
+            # The IO now writes MQTT 5, but the refusal is a 3.1.1 CONNACK [MQTT-3.1.2-2]
+            io = Protocol::IO.v3(socket)
             raise Protocol::Error::UnacceptableProtocolVersion.new("MQTT 5.0 is not supported")
           end
           if (will = packet.will) && will.topic.bytesize > MAX_TOPIC_BYTESIZE
