@@ -39,6 +39,8 @@ module LavinMQ
       getter vhost : VHost
       getter? internal = false
       getter expiry_interval : UInt32
+      # Set once, as a session on disk must stay durable for its deletion to be recorded
+      getter? durable : Bool
 
       @max_length : Int64? = nil
       @max_length_bytes : Int64? = nil
@@ -101,6 +103,7 @@ module LavinMQ
                                @expiry_interval : UInt32 = NEVER_EXPIRES,
                                arguments : ::AMQ::Protocol::Table = AMQP::Table.new,
                                @registered = true)
+        @durable = @expiry_interval != EXPIRES_ON_DISCONNECT
         @client_id = @name.lchop(SESSION_PREFIX)
         @permission_service = @vhost.mqtt_permission_service
 
@@ -438,10 +441,6 @@ module LavinMQ
         persist_username if client
 
         @log.debug { "client set to '#{client.try &.name}'" }
-      end
-
-      def durable?
-        !expires_on_disconnect?
       end
 
       private def read_metadata_file : String?
