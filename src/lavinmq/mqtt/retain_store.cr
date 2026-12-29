@@ -27,7 +27,7 @@ module LavinMQ
       #   Bytes   properties, reserved for MQTT 5, always empty in version 3
       #           files written so far. Readers skip what they don't know.
       #
-      # .msg2 files written by 2.13 have no header, only the QoS and the payload.
+      # The first .msg2 files had no header, only the QoS and the payload.
       # Versions start at 3, as those files start with 0 to 2.
       FORMAT_VERSION    = 3u8
       FIXED_HEADER_SIZE =  14
