@@ -580,6 +580,23 @@ describe "LavinMQ::HTTP::PrometheusController counter monotonicity" do
     end
   end
 
+  it "keeps global_messages_published_total when the vhost is deleted" do
+    with_metrics_server do |http, s|
+      vhost = s.vhosts.create("published_vdel")
+      s.users.add_permission("guest", vhost.name, /.*/, /.*/, /.*/)
+      with_channel(s, vhost: vhost.name) do |ch|
+        q = ch.queue("q")
+        3.times { q.publish_confirm "m" }
+      end
+
+      prometheus_counter(http, "lavinmq_global_messages_published_total").should eq 3
+
+      s.vhosts.delete("published_vdel")
+
+      prometheus_counter(http, "lavinmq_global_messages_published_total").should eq 3
+    end
+  end
+
   it "counts a fan-out publish once, not once per bound queue" do
     with_metrics_server do |_, s|
       vhost = s.vhosts.create("fanout_publish")
@@ -636,7 +653,26 @@ describe "LavinMQ::HTTP::PrometheusController counter monotonicity" do
   end
 end
 
-describe LavinMQ::HTTP::FollowerPrometheusController do
+describe "LavinMQ::HTTP::PrometheusController without a broker" do
+  it "reports the broker's metrics while the node serves" do
+    with_amqp_server do |s|
+      metrics = LavinMQ::HTTP::MetricsServer.new(spec_runner)
+      addr = metrics.bind_tcp("127.0.0.1", 0)
+      spawn metrics.listen
+      begin
+        HTTP::Client.get("http://#{addr}/metrics").body.should_not contain "lavinmq_uptime"
+        # What BrokerService does once this node serves
+        metrics.broker = s
+        HTTP::Client.get("http://#{addr}/metrics").body.should contain "lavinmq_uptime"
+        # What BrokerService does when this node stops serving
+        metrics.broker = nil
+        HTTP::Client.get("http://#{addr}/metrics").body.should_not contain "lavinmq_uptime"
+      ensure
+        metrics.close
+      end
+    end
+  end
+
   it "returns gc metrics on /metrics" do
     with_follower_metrics_server do |http|
       response = http.get("/metrics")
@@ -654,28 +690,6 @@ describe LavinMQ::HTTP::FollowerPrometheusController do
       response.body.lines.any?(&.starts_with? "telemetry_scrape_duration_seconds").should be_true
       response.body.lines.any?(&.starts_with? "lavinmq_gc_heap_size_bytes").should be_false
       response.body.lines.any?(&.starts_with? "lavinmq_detailed_queue_messages_ready").should be_false
-    end
-  end
-end
-
-describe LavinMQ::HTTP::MetricsServer do
-  it "switches from follower to leader metrics on the same socket" do
-    with_amqp_server do |s|
-      h = LavinMQ::HTTP::MetricsServer.new
-      begin
-        addr = h.bind_tcp("127.0.0.1", 0)
-        spawn(name: "metrics listen") { h.listen }
-        Fiber.yield
-        http = HTTPSpecHelper.new(addr)
-        http.get("/metrics").body.should_not contain "lavinmq_identity_info"
-
-        h.leader = s
-        response = http.get("/metrics")
-        response.status_code.should eq 200
-        response.body.should contain "lavinmq_identity_info"
-      ensure
-        h.close
-      end
     end
   end
 end
@@ -840,6 +854,7 @@ module PrometheusMqttSpecs
           s.vhosts.delete("mqtt_gone")
           metric_value(http, "lavinmq_mqtt_connections").should eq 0
           metric_value(http, "lavinmq_global_mqtt_messages_published_total", {"qos" => "1"}).should eq 1
+          metric_value(http, "lavinmq_global_messages_published_total").should eq 1
         end
       end
     end

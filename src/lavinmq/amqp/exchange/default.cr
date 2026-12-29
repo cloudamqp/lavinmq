@@ -21,6 +21,9 @@ module LavinMQ
         0
       end
 
+      def clear_bindings : Nil
+      end
+
       protected def each_destination(routing_key : String, headers : AMQP::Table?, & : (LavinMQ::Queue | LavinMQ::Exchange) ->)
         if q = @vhost.queue?(routing_key)
           yield q

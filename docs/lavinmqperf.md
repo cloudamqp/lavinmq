@@ -126,7 +126,7 @@ Measures `basic.consume` / `basic.cancel` throughput. Uses `Benchmark.ips`. No s
 | `-y`, `--consumers=N` | Number of consumers (default 1) |
 | `-s`, `--size=BYTES` | Message body size (default 16) |
 | `-V`, `--verify` | Verify the message body on consume |
-| `-q`, `--qos=LEVEL` | QoS level: 0 or 1 |
+| `--qos=LEVEL` | QoS level: 0, 1 or 2 (default 0). At QoS 2 a message counts when its handshake is complete. |
 | `-t`, `--topic=NAME` | Topic name (default `perf-test`) |
 | `-r`, `--rate=N` | Max publish rate per publisher in msgs/s (default 0 = unlimited) |
 | `-R`, `--consumer-rate=N` | Max consume rate per consumer in msgs/s (default 0 = unlimited) |

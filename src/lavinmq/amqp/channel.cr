@@ -17,29 +17,40 @@ module LavinMQ
   module AMQP
     class Channel < LavinMQ::Client::Channel
       include Stats
-      include SortableJSON
       include Persister::ConfirmTarget
 
       getter id, name, client
       property? running = true
       getter? flow = true
-      @consumers = Array(AMQP::Consumer).new
+      @consumers = Hash(String, AMQP::Consumer).new
+      # Queue registration and cancellation can take this lock under the queue's
+      # consumers lock. Release it before calling back into a queue or doing IO.
+      @consumers_lock = Mutex.new
 
       def consumers : Array(AMQP::Consumer)
-        @consumers.dup
+        @consumers_lock.synchronize { @consumers.values }
       end
 
       def consumers_size : Int32
-        @consumers.size
+        @consumers_lock.synchronize { @consumers.size }
       end
 
-      def find_consumer(& : AMQP::Consumer -> Bool) : AMQP::Consumer?
-        @consumers.find { |c| yield c }
+      def consumer?(tag : String) : AMQP::Consumer?
+        @consumers_lock.synchronize { @consumers[tag]? }
+      end
+
+      private def consumer_tag_in_use?(tag : String) : Bool
+        @consumers_lock.synchronize { @consumers.has_key?(tag) || @direct_reply_consumer == tag }
       end
 
       def cancel_consumer(consumer : AMQP::Consumer) : Nil
-        send AMQP::Frame::Basic::Cancel.new(@id, consumer.tag, no_wait: true)
-        if @consumers.delete(consumer)
+        @consumers_lock.synchronize do
+          return unless @consumers[consumer.tag]?.same?(consumer)
+          @consumers.delete(consumer.tag)
+        end
+        begin
+          send AMQP::Frame::Basic::Cancel.new(@id, consumer.tag, no_wait: true)
+        ensure
           consumer.close
           consumer.queue.rm_consumer(consumer)
         end
@@ -91,7 +102,7 @@ module LavinMQ
           name:                    @name,
           vhost:                   @client.vhost.name,
           user:                    @client.user.name,
-          consumer_count:          @consumers.size,
+          consumer_count:          consumers_size,
           prefetch_count:          @prefetch_count,
           global_prefetch_count:   @global_prefetch_count,
           confirm:                 @confirm,
@@ -112,7 +123,7 @@ module LavinMQ
 
       def flow(active : Bool)
         @flow = active
-        @consumers.each &.flow(active)
+        consumers.each &.flow(active)
         send AMQP::Frame::Channel::FlowOk.new(@id, active)
       end
 
@@ -173,7 +184,7 @@ module LavinMQ
         raise LavinMQ::Error::UnexpectedFrame.new(frame) if frame.class_id != 60
         valid_expiration?(frame) || return
         if direct_reply_to?(frame.properties.reply_to)
-          if drc = @direct_reply_consumer
+          if drc = @consumers_lock.synchronize { @direct_reply_consumer }
             frame.properties.reply_to = "amq.direct.reply-to.#{drc}"
           else
             @client.send_precondition_failed(frame, "Direct reply consumer does not exist")
@@ -345,14 +356,8 @@ module LavinMQ
         send AMQP::Frame::Basic::Ack.new(@id, msgid, multiple)
       end
 
-      # Non-blocking; if the 1-slot mailbox is full, the stale msgid is dropped (acks are cumulative).
       def enqueue_confirm_ack(msgid : UInt64) : Nil
-        mailbox = @confirm_ack_mailbox || return
-        loop do
-          return if mailbox.try_send(msgid)
-          mailbox.try_receive?
-        end
-      rescue ::Channel::ClosedError
+        Persister::ConfirmTarget.offer(@confirm_ack_mailbox, msgid)
       end
 
       private def confirm_writer(mailbox : ::Channel(UInt64))
@@ -421,24 +426,18 @@ module LavinMQ
       end
 
       def consume(frame)
-        if @consumers.size >= Config.instance.max_consumers_per_channel > 0
+        if frame.consumer_tag.empty?
+          frame.consumer_tag = "amq.ctag-#{Random::Secure.urlsafe_base64(24)}"
+        elsif consumer_tag_in_use?(frame.consumer_tag)
+          @client.send_not_allowed(frame, "Consumer tag '#{frame.consumer_tag}' is already in use")
+          return
+        end
+        if consumers_size >= Config.instance.max_consumers_per_channel > 0
           @client.send_resource_error(frame, "Max #{Config.instance.max_consumers_per_channel} consumers per channel reached")
           return
         end
-        if frame.consumer_tag.empty?
-          frame.consumer_tag = "amq.ctag-#{Random::Secure.urlsafe_base64(24)}"
-        end
         if direct_reply_to?(frame.queue)
-          unless frame.no_ack
-            @client.send_precondition_failed(frame, "Direct replys must be consumed in no-ack mode")
-            return
-          end
-          @log.debug { "Saving direct reply consumer #{frame.consumer_tag}" }
-          @direct_reply_consumer = frame.consumer_tag
-          @client.vhost.direct_reply_consumer_set(frame.consumer_tag, self)
-          unless frame.no_wait
-            send AMQP::Frame::Basic::ConsumeOk.new(frame.channel, frame.consumer_tag)
-          end
+          add_direct_reply_consumer(frame) || return
         elsif q = @client.vhost.queue?(frame.queue)
           if @client.queue_exclusive_to_other_client?(q)
             @client.send_resource_locked(frame, "Exclusive queue")
@@ -454,28 +453,41 @@ module LavinMQ
                 AMQP::Consumer.new(self, q, frame)
               end
           return unless add_consumer(q, c, frame)
-          unless frame.no_wait
-            send AMQP::Frame::Basic::ConsumeOk.new(frame.channel, frame.consumer_tag)
-          end
         else
           @client.send_not_found(frame, "Queue '#{frame.queue}' not declared")
+          return
         end
+        send AMQP::Frame::Basic::ConsumeOk.new(frame.channel, frame.consumer_tag) unless frame.no_wait
         Fiber.yield # Notify :add_consumer observers
+      end
+
+      private def add_direct_reply_consumer(frame) : Bool
+        unless frame.no_ack
+          @client.send_precondition_failed(frame, "Direct replys must be consumed in no-ack mode")
+          return false
+        end
+        @consumers_lock.synchronize do
+          return false unless @running
+          @direct_reply_consumer = frame.consumer_tag
+          @client.vhost.direct_reply_consumer_set(frame.consumer_tag, self)
+        end
+        true
       end
 
       # The exclusivity check is made atomically with the add, so that
       # concurrent consumes on other connections can't both pass it
       private def add_consumer(q, c, frame) : Bool
-        @consumers.push(c)
-        if q.add_consumer(c)
-          true
-        else
-          @consumers.delete(c)
-          @client.send_access_refused(frame, "Queue '#{frame.queue}' in vhost '#{@client.vhost.name}' in exclusive use")
-          false
+        accepted = q.add_consumer(c) do
+          @consumers_lock.synchronize do
+            return false unless @running
+            @consumers[c.tag] = c
+          end
         end
+        unless accepted
+          @client.send_access_refused(frame, "Queue '#{frame.queue}' in vhost '#{@client.vhost.name}' in exclusive use")
+        end
+        accepted
       rescue Queue::ClosedError
-        @consumers.delete(c)
         @client.send_not_found(frame, "Queue '#{frame.queue}' not declared")
         false
       end
@@ -741,7 +753,7 @@ module LavinMQ
       end
 
       def prefetch_count=(value)
-        @consumers.each(&.prefetch_count = value)
+        consumers.each(&.prefetch_count = value)
         @prefetch_count = value
       end
 
@@ -823,17 +835,28 @@ module LavinMQ
       end
 
       def close : Bool
-        return false unless @running
-        @running = false
-        @confirm_ack_mailbox.try &.close
-        @consumers.each_with_index(1) do |consumer, i|
-          consumer.close
-          consumer.queue.rm_consumer(consumer)
-          Fiber.yield if (i % 128) == 0
+        to_close = @consumers_lock.synchronize do
+          return false unless @running
+          @running = false
+          if drc = @direct_reply_consumer
+            @client.vhost.direct_reply_consumer_delete(drc)
+            @direct_reply_consumer = nil
+          end
+          @consumers.values.tap { @consumers.clear }
         end
-        @consumers.clear
-        if drc = @direct_reply_consumer
-          @client.vhost.direct_reply_consumer_delete(drc)
+        @confirm_ack_mailbox.try &.close
+        # Every consumer must be closed even if a removal raises, e.g. deleting
+        # an auto-delete queue once replication is fenced: no longer in
+        # @consumers, a consumer left open keeps its queue from closing
+        error = nil
+        to_close.each_with_index(1) do |consumer, i|
+          consumer.close
+          begin
+            consumer.queue.rm_consumer(consumer)
+          rescue ex
+            error ||= ex
+          end
+          Fiber.yield if (i % 128) == 0
         end
         @unack_lock.synchronize do
           @unacked.each do |unack|
@@ -848,6 +871,7 @@ module LavinMQ
         @has_capacity.close
         @next_msg_body_file.try &.close
         @log.debug { "Closed" }
+        raise error if error
         true
       end
 
@@ -919,13 +943,16 @@ module LavinMQ
 
       def cancel_consumer(frame)
         @log.debug { "Cancelling consumer '#{frame.consumer_tag}'" }
-        if consumer = @consumers.find { |cons| cons.tag == frame.consumer_tag }
-          @consumers.delete(consumer)
+        consumer = @consumers_lock.synchronize do
+          if @direct_reply_consumer == frame.consumer_tag
+            @client.vhost.direct_reply_consumer_delete(frame.consumer_tag)
+            @direct_reply_consumer = nil
+          end
+          @consumers.delete(frame.consumer_tag)
+        end
+        if consumer
           consumer.close
           consumer.queue.rm_consumer(consumer)
-        elsif @direct_reply_consumer == frame.consumer_tag
-          @direct_reply_consumer = nil
-          @client.vhost.direct_reply_consumer_delete(frame.consumer_tag)
         end
         unless frame.no_wait
           send AMQP::Frame::Basic::CancelOk.new(frame.channel, frame.consumer_tag)

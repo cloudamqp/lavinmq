@@ -6,9 +6,14 @@ module LavinMQ
     abstract class Channel
       abstract class Consumer
         include SortableJSON
-        @name = ""
+
+        abstract def tag : String
 
         def ensure_deliver_loop; end
+
+        protected def search_value
+          tag
+        end
       end
     end
   end

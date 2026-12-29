@@ -44,7 +44,7 @@ module LavinMQ
         if hash.empty?
           @password = nil
         else
-          @password = parse_password(hash, hash_algo || "MD5", loc)
+          @password = load_password(name, hash, hash_algo || "MD5", loc)
         end
       end
 
@@ -70,6 +70,14 @@ module LavinMQ
           return ""
         end
         hash
+      end
+
+      # One bad hash in users.json must not stop the broker from starting
+      private def load_password(name, hash, hash_algorithm, loc)
+        parse_password(hash, hash_algorithm, loc)
+      rescue ex : InvalidPasswordHash
+        Log.warn { "Password login disabled for user=#{name}: #{ex.message}" }
+        Password::UnusablePassword.new(hash, hash_algorithm)
       end
 
       private def parse_password(hash, hash_algorithm, loc = nil)

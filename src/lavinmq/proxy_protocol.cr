@@ -46,15 +46,14 @@ module LavinMQ
 
     # Reads a PROXY header, v1 or v2, and returns it if the source may send
     # one: if *trusted* (e.g. a cluster follower), or if *remote_address* is
-    # one of the proxy_protocol_trusted_sources. An untrusted header is
-    # consumed and logged, and nil returned, as is a LOCAL header: the
-    # connection's own addresses are to be used then.
+    # one of the proxy_protocol_trusted_sources. Raises Error for an untrusted
+    # header, as the connection's own address isn't the client's. Nil for a
+    # LOCAL header: the connection's own addresses are to be used then.
     def self.read_trusted(io : IO, remote_address : Socket::IPAddress, config : Config,
-                          log : ::Log, trusted = false) : (V1 | V2)?
+                          trusted = false) : (V1 | V2)?
       header = read(io) || return
       unless trusted || config.trusted_proxy_source?(remote_address.address)
-        log.warn { "PROXY protocol from untrusted source #{remote_address}, ignoring header" }
-        return
+        raise Error.new("PROXY header from untrusted source #{remote_address}")
       end
       header unless header.local?
     end
@@ -81,10 +80,8 @@ module LavinMQ
       def self.from_io(io : IO, format = nil) : self
         header = io.gets('\n', 107, chomp: true) || raise IO::EOFError.new
 
-        src_addr = "127.0.0.1"
-        dst_addr = "127.0.0.1"
-        src_port = 0
-        dst_port = 0
+        src_addr = dst_addr = ""
+        src_port = dst_port = 0u16
 
         i = 0
         header.split(' ') do |v|
@@ -93,13 +90,26 @@ module LavinMQ
           when 1 then raise InvalidFamily.new(v) unless v.in?("TCP4", "TCP6")
           when 2 then src_addr = v
           when 3 then dst_addr = v
-          when 4 then src_port = v.to_i32
-          when 5 then dst_port = v.to_i32
+          when 4 then src_port = parse_port(v)
+          when 5 then dst_port = parse_port(v)
           else        break
           end
           i += 1
         end
-        new(Socket::IPAddress.new(src_addr, src_port), Socket::IPAddress.new(dst_addr, dst_port))
+        raise Error.new("Truncated header: #{header}") if i < 6
+        new(parse_address(src_addr, src_port), parse_address(dst_addr, dst_port))
+      end
+
+      # A malformed header is raised as an Error, like any other invalid
+      # header, not as the ArgumentError or Socket::Error of the conversions
+      private def self.parse_port(value : String) : UInt16
+        value.to_u16? || raise Error.new("Invalid port: #{value}")
+      end
+
+      private def self.parse_address(address : String, port : UInt16) : Socket::IPAddress
+        Socket::IPAddress.new(address, port.to_i32)
+      rescue ex : Socket::Error
+        raise Error.new(ex.message)
       end
 
       def to_conn_info : ConnectionInfo
@@ -129,7 +139,26 @@ module LavinMQ
       end
 
       # A type-length-value field, kept as read so that it's written back unchanged
-      record TLV, type : UInt8, value : Bytes
+      record TLV, type : UInt8, value : Bytes do
+        def ssl? : Bool
+          type == TLVType::SSL.value
+        end
+      end
+
+      # For a TLS session the sender terminated: the client connected over
+      # TLS, with *version* and *cipher*. No client certificate is vouched
+      # for, verify is non-zero.
+      def self.ssl_tlv(version : String, cipher : String) : TLV
+        value = IO::Memory.new(5 + 3 + version.bytesize + 3 + cipher.bytesize)
+        value.write_byte PP2_CLIENT_SSL
+        value.write_bytes 1u32, IO::ByteFormat::NetworkEndian
+        {SSLSubType::VERSION, SSLSubType::CIPHER}.zip({version, cipher}) do |type, str|
+          value.write_byte type.value
+          value.write_bytes str.bytesize.to_u16, IO::ByteFormat::NetworkEndian
+          value.write str.to_slice
+        end
+        TLV.new(TLVType::SSL.value, value.to_slice)
+      end
 
       getter command : Command
       # Nil when the address family is UNSPEC

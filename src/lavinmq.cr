@@ -35,4 +35,8 @@ end
 
 # config has to be loaded before we require vhost/queue, byte_format is a constant
 require "./lavinmq/launcher"
-LavinMQ::Launcher.new(config).run
+require "./lavinmq/memory_pressure_reclaimer"
+
+launcher = LavinMQ::Launcher.new(config)
+LavinMQ::MemoryPressureReclaimer.new(config).monitor
+launcher.run

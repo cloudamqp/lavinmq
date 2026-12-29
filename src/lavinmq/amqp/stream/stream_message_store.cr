@@ -252,9 +252,10 @@ module LavinMQ::AMQP
       begin
         msg = BytesMessage.from_bytes(rfile.to_slice + cursor.pos)
         sp = SegmentPosition.new(cursor.segment, cursor.pos, msg.bytesize.to_u32)
-        msg.properties.headers = add_offset_header(msg.properties.headers, cursor.offset)
+        current_offset = cursor.offset
         cursor.advance(sp.bytesize)
         return unless cursor.match?(msg.properties.headers)
+        msg.properties.headers = add_offset_header(msg.properties.headers, current_offset)
         Envelope.new(sp, msg, redelivered: false, segment: rfile)
       rescue ex
         raise read_failed(rfile, ex)

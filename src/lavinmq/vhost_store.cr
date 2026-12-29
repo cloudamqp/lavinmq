@@ -37,7 +37,7 @@ module LavinMQ
       @mqtt_client_connected.set(true, :relaxed)
     end
 
-    def initialize(@data_dir : String, @users : Auth::UserStore, @replicator : Clustering::Replicator?, @persister : Persister)
+    def initialize(@data_dir : String, @users : Auth::UserStore, @replicator : Clustering::Replication::Replicator?, @persister : Persister)
       @vhosts = Hash(String, VHost).new
       @save_lock = Mutex.new
       load!
@@ -109,7 +109,7 @@ module LavinMQ
       end
     end
 
-    def close
+    def stop_links : Nil
       # Stop outbound links (federation upstreams and shovels) on every vhost
       # before tearing any vhost down. A link holds an AMQP client connection to
       # another vhost, so force-closing one vhost's connections while another
@@ -124,6 +124,9 @@ module LavinMQ
           end
         end
       end
+    end
+
+    def close
       WaitGroup.wait do |wg|
         @vhosts.each_value do |vhost|
           wg.spawn { vhost.close }

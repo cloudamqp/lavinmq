@@ -1,17 +1,19 @@
+require "../../clustering"
+require "crypto/subtle"
 require "./file_index"
-require "../config"
-require "../rate_limiter"
+require "../../config"
+require "../../rate_limiter"
 require "socket"
 require "wait_group"
 
 module LavinMQ
-  module Clustering
+  module Clustering::Replication
     class Follower
       enum State
         Syncing
         Synced
       end
-      Log = LavinMQ::Log.for "clustering.follower"
+      Log = LavinMQ::Log.for "clustering.replication.follower"
 
       # Max time a connected follower may go without acking outstanding data
       # before it's disconnected from the replica set. Mirrors the
@@ -60,14 +62,40 @@ module LavinMQ
         @lz4 = Compress::LZ4::Writer.new(@socket, Compress::LZ4::CompressOptions.new(auto_flush: false, block_mode_linked: true))
       end
 
-      def negotiate!(password) : Nil
+      # The leader's answer to a version 3 challenge, see #authenticate_challenge!
+      @leader_proof : Bytes? = nil
+
+      # Reads the follower's start header and checks its password, raises
+      # AuthenticationError if it's wrong. The follower is told it's
+      # authenticated by #accept!.
+      def authenticate!(password, header : Bytes? = nil) : Nil
         @socket.read_timeout = 5.seconds # prevent idling non-authed sockets
-        validate_header!
-        authenticate!(password)
+        validate_header!(header)
+        if @protocol_version < 3
+          authenticate_password!(password)
+        else
+          authenticate_challenge!(password)
+        end
+      end
+
+      # Tells an authenticated follower so, reads its id, and checks whether
+      # to admit it. In version 3 the follower is told if it was refused.
+      def accept!(& : Int32 -> Bool) : Bool
+        @socket.write_byte 0u8
+        # Version 3 then proves the leader knows the password, see StartV3
+        @leader_proof.try { |proof| @socket.write proof }
         @id = @socket.read_bytes Int32, IO::ByteFormat::LittleEndian
+        admitted = yield @id
+        @socket.write_byte(admitted ? 0u8 : 2u8) if @protocol_version >= 3
+        return false unless admitted
         Config.instance.apply_tcp_keepalive(@socket)
         @socket.read_timeout = nil # assumed authed followers are well behaving
         Log.info { "Accepted ID #{@id.to_s(36)}" }
+        true
+      end
+
+      def accept! : Nil
+        accept! { true }
       end
 
       # `caps` (last sync of a joining follower) limits each file to the byte
@@ -83,7 +111,7 @@ module LavinMQ
 
       def ack_loop(ack_timeout : Time::Span = ACK_TIMEOUT, fallback_flush_interval : Time::Span = 100.milliseconds)
         @running.add
-        @running.spawn(name: "Clustering follower flush loop") { flush_loop }
+        @running.spawn(name: "Replication follower flush loop") { flush_loop }
         # The ack deadline as write timeout while streaming; full_sync used SYNC_WRITE_TIMEOUT
         @socket.write_timeout = ack_timeout
         @socket.read_timeout = fallback_flush_interval # Wait for an ack max this time, otherwise flush the buffer to trigger acks
@@ -192,28 +220,45 @@ module LavinMQ
         false
       end
 
-      private def validate_header! : Nil
+      private def validate_header!(header : Bytes?) : Nil
         buf = uninitialized UInt8[8]
-        slice = buf.to_slice
-        @socket.read_fully(slice)
+        slice = header || buf.to_slice
+        @socket.read_fully(slice) unless header
         case slice
+        when StartV3 then @protocol_version = 3
         when StartV2 then @protocol_version = 2
         when Start   then @protocol_version = 1
         else
-          @socket.write(StartV2)
+          @socket.write(StartV3)
           raise InvalidStartHeaderError.new(slice)
         end
       end
 
-      private def authenticate!(password) : Nil
+      # Versions 1 and 2 send the password
+      private def authenticate_password!(password) : Nil
         len = @socket.read_bytes UInt8, IO::ByteFormat::LittleEndian
         client_password = @socket.read_string(len)
-        if Crypto::Subtle.constant_time_compare(password, client_password)
-          @socket.write_byte 0u8
-        else
-          @socket.write_byte 1u8
-          raise AuthenticationError.new
-        end
+        authenticated!(Crypto::Subtle.constant_time_compare(password, client_password))
+      end
+
+      # The follower proves it knows the password, then the leader does, in
+      # #accept!, see StartV3
+      private def authenticate_challenge!(password) : Nil
+        nonce = Random::Secure.random_bytes(NONCE_SIZE)
+        @socket.write(StartV3 + nonce)
+        follower_nonce = Bytes.new(NONCE_SIZE)
+        @socket.read_fully(follower_nonce)
+        response = Bytes.new(MAC_SIZE)
+        @socket.read_fully(response)
+        expected = Clustering.challenge_response(password, :follower, nonce, follower_nonce)
+        authenticated!(Clustering.verify_mac(response, expected))
+        @leader_proof = Clustering.challenge_response(password, :leader, nonce, follower_nonce)
+      end
+
+      private def authenticated!(ok : Bool) : Nil
+        return if ok
+        @socket.write_byte 1u8
+        raise AuthenticationError.new
       end
 
       private def send_file_list(lz4 = @lz4, caps : Hash(String, Int64)? = nil)

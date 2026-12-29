@@ -400,6 +400,220 @@ describe LavinMQ::Federation::Upstream do
       end
     end
 
+    it "should keep federating when the downstream consumer is at its prefetch limit" do
+      with_amqp_server do |s|
+        vhost = s.vhosts["/"]
+        upstream = LavinMQ::Federation::Upstream.new(vhost, "qf test busy consumer", s.amqp_server.url, nil, "federation_q1")
+        msgs = [] of AMQP::Client::DeliverMessage
+
+        with_channel(s) do |ch|
+          x, q2 = UpstreamSpecHelpers.setup_qs ch
+          ch.prefetch(1)
+          q2.subscribe(no_ack: false) do |msg|
+            msgs << msg
+          end
+          upstream.link(vhost.queue("federation_q2"))
+          x.publish_confirm "m1", "federation_q1"
+          wait_for { msgs.size == 1 }
+          x.publish_confirm "m2", "federation_q1"
+          x.publish_confirm "m3", "federation_q1"
+          # The consumer is at its prefetch limit, so m2 waits in the downstream
+          # queue. (Regression: the link unsubscribed from the upstream queue
+          # instead, and only resubscribed once the downstream queue had lost
+          # all its consumers and got one again.)
+          wait_for { vhost.queue("federation_q2").message_count == 1 }
+          msgs[0].ack
+          wait_for { msgs.size == 2 }
+          msgs[1].ack
+          wait_for { msgs.size == 3 }
+          msgs.map(&.body_io.to_s).should eq ["m1", "m2", "m3"]
+          vhost.queue("federation_q1").message_count.should eq 0
+        end
+      ensure
+        upstream.try &.close
+      end
+    end
+
+    it "should hand back a message the downstream queue refuses even when empty" do
+      with_amqp_server do |s|
+        vhost = s.vhosts["/"]
+        upstream = LavinMQ::Federation::Upstream.new(vhost, "qf test refused", s.amqp_server.url, nil, "federation_q1")
+        msgs = [] of AMQP::Client::DeliverMessage
+
+        with_channel(s) do |ch|
+          x = ch.exchange("", "direct", passive: true)
+          ch.queue("federation_q1")
+          q2 = ch.queue("federation_q2", args: AMQP::Client::Arguments.new({
+            "x-overflow" => "reject-publish", "x-max-length-bytes" => 1000,
+          }))
+          ch.prefetch(1)
+          q2.subscribe(no_ack: false) do |msg|
+            msgs << msg
+          end
+          upstream.link(vhost.queue("federation_q2"))
+          x.publish_confirm "m1", "federation_q1"
+          wait_for { msgs.size == 1 }
+          # Larger than federation_q2's x-max-length-bytes, and its consumer is
+          # at its prefetch limit
+          x.publish_confirm "x" * 2000, "federation_q1"
+          upstream_q = vhost.queue("federation_q1")
+          wait_for { upstream_q.consumers_empty? && upstream_q.message_count == 1 }
+        end
+      ensure
+        upstream.try &.close
+      end
+    end
+
+    it "should retry a message the full downstream queue refuses once it has drained" do
+      with_amqp_server do |s|
+        vhost = s.vhosts["/"]
+        upstream = LavinMQ::Federation::Upstream.new(vhost, "qf test full", s.amqp_server.url, nil, "federation_q1")
+        msgs = [] of AMQP::Client::DeliverMessage
+
+        with_channel(s) do |ch|
+          x = ch.exchange("", "direct", passive: true)
+          ch.queue("federation_q1")
+          q2 = ch.queue("federation_q2", args: AMQP::Client::Arguments.new({
+            "x-overflow" => "reject-publish", "x-max-length" => 1,
+          }))
+          ch.prefetch(1)
+          q2.subscribe(no_ack: false) do |msg|
+            msgs << msg
+          end
+          upstream.link(vhost.queue("federation_q2"))
+          x.publish_confirm "m1", "federation_q1"
+          wait_for { msgs.size == 1 }
+          # Fill federation_q2 while its consumer is at its prefetch limit
+          x.publish_confirm "d1", "federation_q2"
+          x.publish_confirm "m2", "federation_q1"
+          # The link put m2 back upstream and got it redelivered, still subscribed
+          upstream_q = vhost.queue("federation_q1")
+          wait_for { upstream_q.@redeliver_count.get >= 1 }
+          msgs[0].ack
+          wait_for { msgs.size == 2 }
+          msgs[1].ack
+          wait_for { msgs.size == 3 }
+          msgs.map(&.body_io.to_s).should eq ["m1", "d1", "m2"]
+          upstream_q.message_count.should eq 0
+        end
+      ensure
+        upstream.try &.close
+      end
+    end
+
+    it "should hand back messages when a downstream stream's consumer is at its prefetch limit" do
+      with_amqp_server do |s|
+        vhost = s.vhosts["/"]
+        upstream = LavinMQ::Federation::Upstream.new(vhost, "qf test busy stream", s.amqp_server.url, nil, "federation_q1")
+        msgs = [] of AMQP::Client::DeliverMessage
+
+        with_channel(s) do |ch|
+          x = ch.exchange("", "direct", passive: true)
+          ch.queue("federation_q1")
+          q2 = ch.queue("federation_q2", args: AMQP::Client::Arguments.new({"x-queue-type" => "stream"}))
+          ch.prefetch(1)
+          q2.subscribe(no_ack: false, args: AMQP::Client::Arguments.new({"x-stream-offset" => "first"})) do |msg|
+            msgs << msg
+          end
+          upstream.link(vhost.queue("federation_q2"))
+          x.publish_confirm "m1", "federation_q1"
+          wait_for { msgs.size == 1 }
+          x.publish_confirm "m2", "federation_q1"
+          x.publish_confirm "m3", "federation_q1"
+          # A stream keeps what its consumers have read, so it doesn't get
+          # empty when they catch up. The link hands the messages back and
+          # unsubscribes, as when there are no consumers
+          upstream_q = vhost.queue("federation_q1")
+          wait_for { upstream_q.consumers_empty? && upstream_q.message_count == 2 }
+        end
+      ensure
+        upstream.try &.close
+      end
+    end
+
+    it "should hand back what it fetched when the busy downstream consumer leaves" do
+      with_amqp_server do |s|
+        vhost = s.vhosts["/"]
+        upstream = LavinMQ::Federation::Upstream.new(vhost, "qf test busy consumer leaves", s.amqp_server.url, nil, "federation_q1")
+        msgs = [] of AMQP::Client::DeliverMessage
+        publishing = true
+
+        with_channel(s) do |ch|
+          x, _ = UpstreamSpecHelpers.setup_qs ch
+          upstream.link(vhost.queue("federation_q2"))
+          with_channel(s) do |consumer_ch|
+            consumer_ch.prefetch(1)
+            consumer_ch.queue("federation_q2").subscribe(no_ack: false) do |msg|
+              msgs << msg
+            end
+            x.publish_confirm "m1", "federation_q1"
+            wait_for { msgs.size == 1 }
+            3.times { |i| x.publish_confirm "m#{i + 2}", "federation_q1" }
+            # m2 waits in the downstream queue, and the link waits holding m3 and m4
+            wait_for { vhost.queue("federation_q2").message_count == 1 }
+            # Keep publishing upstream while the consumer leaves, so that the
+            # upstream is delivering to the link when the link unsubscribes
+            spawn(name: "upstream publisher") do
+              with_channel(s) do |pub_ch|
+                while publishing
+                  pub_ch.basic_publish "p", "", "federation_q1"
+                  sleep 100.microseconds
+                end
+              end
+            end
+            sleep 20.milliseconds
+          end
+          sleep 20.milliseconds
+          publishing = false
+          # The consumer has left. (Regression: the link unsubscribed without
+          # waiting for the upstream to confirm, so a message the upstream
+          # delivered in between was dropped and stayed unacked upstream.)
+          upstream_q = vhost.queue("federation_q1")
+          wait_for { upstream_q.consumers_empty? && upstream_q.unacked_count == 0 }
+        end
+      ensure
+        upstream.try &.close
+      end
+    end
+
+    it "should resume federation after the upstream connection drops while downstream consumers stay" do
+      with_amqp_server do |s|
+        vhost = s.vhosts["/"]
+        upstream = LavinMQ::Federation::Upstream.new(vhost, "qf test link reconnect", s.amqp_server.url, nil, "federation_q1",
+          reconnect_delay: 1.millisecond)
+        msgs = [] of AMQP::Client::DeliverMessage
+
+        with_channel(s) do |ch|
+          x, q2 = UpstreamSpecHelpers.setup_qs ch
+          q2.subscribe do |msg|
+            msgs << msg
+          end
+          upstream.link(vhost.queue("federation_q2"))
+          x.publish_confirm "m1", "federation_q1"
+          wait_for { msgs.size == 1 }
+          conn_id = nil
+          vhost.each_connection do |conn|
+            next unless conn.client_name.starts_with?("Federation link")
+            conn_id = conn.object_id
+            conn.close
+          end
+          wait_for do
+            reconnected = false
+            vhost.each_connection do |c|
+              reconnected = true if c.client_name.starts_with?("Federation link") && c.object_id != conn_id
+            end
+            reconnected
+          end
+          x.publish_confirm "m2", "federation_q1"
+          # (Regression: after the reconnect the link waited for the downstream
+          # queue to get consumers after having none, so it never subscribed.)
+          wait_for { msgs.size == 2 }
+        end
+      ensure
+        upstream.try &.close
+      end
+    end
+
     it "should keep message properties" do
       with_amqp_server do |s|
         vhost = s.vhosts["/"]
@@ -511,8 +725,9 @@ describe LavinMQ::Federation::Upstream do
         us_queue.consumers_empty.when_true.should be_receiving nil
         ds_queue.consumers_empty.when_true.should be_receiving nil
 
-        ds_queue.empty.should be_true
-        ds_queue.message_count.should eq 0
+        # msg1 is still upstream, or waits downstream if the link forwarded it
+        # while the consumer was busy with msg0
+        (us_queue.message_count + ds_queue.message_count).should eq 1
 
         # resume consuming on downstream, federation should start again
         with_channel(s, vhost: ds_vhost.name) do |downstream_ch|
@@ -827,6 +1042,36 @@ describe LavinMQ::Federation::Upstream do
         link.stop
         # It consumed from the closed connection, which never returned
         wait_for { link.state.terminated? }
+      end
+    end
+
+    it "terminates when it's stopped while the downstream consumers are busy" do
+      with_amqp_server do |s|
+        vhost = s.vhosts["/"]
+        upstream = LavinMQ::Federation::Upstream.new(vhost, "stop while busy", s.amqp_server.url, nil, "federation_q1")
+        msgs = [] of AMQP::Client::DeliverMessage
+
+        with_channel(s) do |ch|
+          x, q2 = UpstreamSpecHelpers.setup_qs ch
+          ch.prefetch(1)
+          q2.subscribe(no_ack: false) do |msg|
+            msgs << msg
+          end
+          link = upstream.link(vhost.queue("federation_q2"))
+          x.publish_confirm "m1", "federation_q1"
+          wait_for { msgs.size == 1 }
+          3.times { |i| x.publish_confirm "m#{i + 2}", "federation_q1" }
+          # m2 waits in the downstream queue, and the link waits holding m3 and m4
+          wait_for { vhost.queue("federation_q2").message_count == 1 }
+          link.stop
+          # The consumer stays busy, so the downstream queue doesn't drain
+          wait_for { link.state.terminated? }
+          # m3 and m4 are handed back, not put in the downstream queue too
+          wait_for { vhost.queue("federation_q1").message_count == 2 }
+          vhost.queue("federation_q2").message_count.should eq 1
+        end
+      ensure
+        upstream.try &.close
       end
     end
 

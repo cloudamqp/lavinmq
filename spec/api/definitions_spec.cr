@@ -187,7 +187,7 @@ describe LavinMQ::GlobalDefinitions do
       begin
         with_amqp_server do |s|
           # Nothing has created an MQTT broker at this point, just like in
-          # Launcher#start where definitions are loaded before MQTT::Server
+          # BrokerService#start where definitions are loaded before MQTT::Server
           LavinMQ::GlobalDefinitions.import_from_file(tmpfile, s)
           exchange = s.vhosts["/"].mqtt_exchange
           exchange.bindings_details.map(&.binding_key.routing_key).should eq ["a/b"]
@@ -958,6 +958,16 @@ describe LavinMQ::HTTP::Server do
         reason = error_body["reason"].as_s
         reason.should_not contain("Negative count")
         reason.should contain("Invalid password hash")
+      end
+    end
+
+    it "should return 400 for a bcrypt hash with an invalid salt" do
+      with_http_server do |http, s|
+        body = {users: [{name: "testuser", password_hash: "$2a$10$#{"*" * 53}", hashing_algorithm: "lavinmq_bcrypt", tags: ""}]}.to_json
+        response = http.post("/api/definitions", body: body)
+        response.status_code.should eq 400
+        JSON.parse(response.body)["reason"].as_s.should eq "Invalid password hash: Invalid salt"
+        s.users["testuser"]?.should be_nil
       end
     end
   end

@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "log/spec"
 
 describe LavinMQ::Auth::User do
   describe "#update_password" do
@@ -15,6 +16,12 @@ describe LavinMQ::Auth::User do
       u.update_password("other")
       u.password.should_not eq password_hash_before
     end
+  end
+
+  it "prints its name, and inspects with its tags but without the password" do
+    u = LavinMQ::Auth::User.create("username", "password", "sha256", [LavinMQ::Tag::Monitoring])
+    u.to_s.should eq "username"
+    u.inspect.should eq %(#<LavinMQ::Auth::User: @name="username", @tags=[Monitoring]>)
   end
 
   describe "Permission cache" do
@@ -246,10 +253,56 @@ describe LavinMQ::Server do
 end
 
 describe LavinMQ::Auth::UserStore do
+  describe "loading a user with an invalid password hash" do
+    {
+      {"lavinmq_bcrypt", "$2a$10$#{"*" * 53}"},
+      {"lavinmq_bcrypt", "$2a$99$PuoK2zgHy/NHRU3CRUCidOKaSTwFkv97Sm.zTspKZRWJkn6l37YOe"},
+      {"lavinmq_bcrypt", "$2a$xx$PuoK2zgHy/NHRU3CRUCidOKaSTwFkv97Sm.zTspKZRWJkn6l37YOe"},
+      {"lavinmq_bcrypt", "$2a$10$short"},
+      {"rabbit_password_hashing_sha256", "invalid_hash"},
+    }.each do |algorithm, hash|
+      it "keeps #{hash} (#{algorithm}), warns and refuses password logins" do
+        with_datadir do |data_dir|
+          users_json = File.join(data_dir, "users.json")
+          File.write(users_json, [
+            {name: "locked", password_hash: hash, hashing_algorithm: algorithm, tags: "", permissions: {} of String => String},
+            {name: "other", password_hash: "VBxXlgu5l5QmVdFOO5YH+Q==", hashing_algorithm: nil, tags: "", permissions: {} of String => String},
+          ].to_json)
+
+          store = nil
+          Log.capture("lmq.user") do |logs|
+            store = LavinMQ::Auth::UserStore.new(data_dir, nil)
+            logs.check(:warn, /user=locked/)
+          end
+          store = store.should_not be_nil
+
+          password = store["locked"].password.should_not be_nil
+          password.verify("").should be_false
+          password.verify(hash).should be_false
+          store["other"].password.should_not(be_nil).verify("hej").should be_true
+
+          store.save!
+          saved = JSON.parse(File.read(users_json)).as_a.find! { |u| u["name"] == "locked" }
+          saved["password_hash"].as_s.should eq hash
+          saved["hashing_algorithm"].as_s.should eq algorithm
+        end
+      end
+    end
+
+    it "accepts logins again after the password is changed" do
+      with_datadir do |data_dir|
+        File.write(File.join(data_dir, "users.json"),
+          [{name: "locked", password_hash: "$2a$10$#{"*" * 53}", hashing_algorithm: "lavinmq_bcrypt", tags: ""}].to_json)
+        user = LavinMQ::Auth::UserStore.new(data_dir, nil)["locked"]
+        user.update_password("new")
+        user.password.should_not(be_nil).verify("new").should be_true
+      end
+    end
+  end
+
   describe "#delete" do
     it "should clear permissions cache when deleting a user" do
-      Dir.mkdir_p "/tmp/lavinmq-spec"
-      user_store = LavinMQ::Auth::UserStore.new("/tmp/lavinmq-spec", nil)
+      user_store = LavinMQ::Auth::UserStore.new(LavinMQ::Config.instance.data_dir, nil)
 
       # Create a user and add permissions
       user_store.create("testuser", "password")
@@ -269,13 +322,10 @@ describe LavinMQ::Auth::UserStore do
       # Verify the revision was incremented (cache was cleared)
       final_revision = user.@permission_revision.get
       final_revision.should eq(initial_revision + 1)
-    ensure
-      FileUtils.rm_rf "/tmp/lavinmq-spec"
     end
 
     it "should invalidate existing permission caches on delete" do
-      Dir.mkdir_p "/tmp/lavinmq-spec"
-      user_store = LavinMQ::Auth::UserStore.new("/tmp/lavinmq-spec", nil)
+      user_store = LavinMQ::Auth::UserStore.new(LavinMQ::Config.instance.data_dir, nil)
 
       # Create user with permissions
       user_store.create("testuser", "password")
@@ -295,13 +345,10 @@ describe LavinMQ::Auth::UserStore do
       # (if we could still access the deleted user)
       # The important thing is the user's revision was incremented
       user.@permission_revision.get.should eq(cache_revision_before + 1)
-    ensure
-      FileUtils.rm_rf "/tmp/lavinmq-spec"
     end
 
     it "should not clear cache when deleting non-existent user" do
-      Dir.mkdir_p "/tmp/lavinmq-spec"
-      user_store = LavinMQ::Auth::UserStore.new("/tmp/lavinmq-spec", nil)
+      user_store = LavinMQ::Auth::UserStore.new(LavinMQ::Config.instance.data_dir, nil)
 
       # Create a user
       user_store.create("testuser", "password")
@@ -314,8 +361,6 @@ describe LavinMQ::Auth::UserStore do
 
       # Original user's cache should not be affected
       user.@permission_revision.get.should eq(initial_revision)
-    ensure
-      FileUtils.rm_rf "/tmp/lavinmq-spec"
     end
   end
 end

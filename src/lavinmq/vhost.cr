@@ -83,7 +83,7 @@ module LavinMQ
     getter mqtt_permission_service : MQTT::PermissionService
     # Routing index for MQTT publishes. Owned by the vhost so that it exists
     # before definitions replay; entries are sessions and x-mqtt-topic exchanges.
-    getter mqtt_subscription_tree = MQTT::SubscriptionTree(MQTT::Subscriber).new
+    getter mqtt_subscription_tree = MQTT::Subscriptions.new
     getter closed = BoolChannel.new(true)
     getter max_connections : Int32?
     getter max_queues : Int32?
@@ -201,6 +201,10 @@ module LavinMQ
       definitions.session?(name)
     end
 
+    def register_session(session : MQTT::Session) : Bool
+      definitions.register_session(session)
+    end
+
     def session(name : String) : MQTT::Session
       definitions.session(name)
     end
@@ -248,9 +252,9 @@ module LavinMQ
       client.force_close if closed?
     end
 
+    # A takeover and the old client's exit can both remove the same connection.
     def rm_connection(client : Client)
-      event_tick(EventType::ConnectionClosed)
-      @connections.delete client
+      event_tick(EventType::ConnectionClosed) if @connections.delete client
     end
 
     # Direct reply consumer accessors
@@ -273,7 +277,7 @@ module LavinMQ
 
     Log = LavinMQ::Log.for "vhost"
 
-    def initialize(@name : String, @server_data_dir : String, @users : Auth::UserStore, @replicator : Clustering::Replicator?, @persister : Persister, @description = "", @tags = Array(String).new(0), mqtt_default_group = true)
+    def initialize(@name : String, @server_data_dir : String, @users : Auth::UserStore, @replicator : Clustering::Replication::Replicator?, @persister : Persister, @description = "", @tags = Array(String).new(0), mqtt_default_group = true)
       @log = Logger.new(Log, vhost: @name)
       @dir = Digest::SHA1.hexdigest(@name)
       @data_dir = File.join(@server_data_dir, @dir)
@@ -300,7 +304,9 @@ module LavinMQ
         when closed.when_true.receive?
           return
         end
-        each_connection do |c|
+        # A copy, as a timed out channel is closed by writing to its socket,
+        # which can block
+        connections.each do |c|
           c.each_channel do |ch|
             ch.check_consumer_timeout
           end
@@ -354,8 +360,14 @@ module LavinMQ
       @replicator.try &.replace_file(File.join(@data_dir, "limits.json"))
     end
 
-    def inspect(io : IO)
-      io << "#<" << self.class << ": " << "@name=" << @name << ">"
+    def to_s(io : IO) : Nil
+      io << @name
+    end
+
+    def inspect(io : IO) : Nil
+      io << "#<" << self.class << ": @name="
+      @name.inspect(io)
+      io << ">"
     end
 
     # Routes a message through the named exchange.
@@ -621,13 +633,29 @@ module LavinMQ
       # delete themselves when closed
       connections.each &.force_close
       Fiber.yield # yield so that Client read_loops can shutdown
+      record_pending_receipts
       each_queue &.close
       each_session &.close
       @mqtt_broker.try &.close
       each_exchange &.close
       Fiber.yield
       definitions.close
+      definitions.clear
       FileUtils.rm_rf File.join(@data_dir, "transient")
+    end
+
+    # At shutdown the persister stops before the connections, so no drain
+    # confirms the last QoS 2 packet ids. Their publishers may be long gone.
+    private def record_pending_receipts : Nil
+      pending = Array(MQTT::Session).new
+      each_session { |session| pending << session if session.pending_receipts? }
+      return if pending.empty?
+      sync
+      pending.each &.record_pending_receipts
+    rescue ex : Clustering::Coordinator::StaleLeadership
+      @log.info { "Not recording pending QoS 2 receipts: #{ex.message}" }
+    rescue ex : IO::Error
+      @log.error(exception: ex) { "Failed to record pending QoS 2 receipts" }
     end
 
     def delete

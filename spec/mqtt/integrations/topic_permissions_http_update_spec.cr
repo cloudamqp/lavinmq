@@ -6,8 +6,7 @@ module MqttSpecs
 
   def self.serve_http(server)
     h = server.http_server
-    addr = h.bind_tcp("127.0.0.1", 0)
-    spawn(name: "http listen") { h.listen }
+    addr = h.serve_for_specs("127.0.0.1", 0)
     Fiber.yield
     HTTPSpecHelper.new(addr)
   end

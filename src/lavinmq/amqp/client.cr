@@ -1,5 +1,6 @@
 require "openssl"
 require "socket"
+require "sync/exclusive"
 require "./channel"
 require "../client"
 require "../error"
@@ -18,7 +19,6 @@ module LavinMQ
   module AMQP
     class Client < LavinMQ::Client
       include Stats
-      include SortableJSON
       getter vhost, log, name
       getter user
       getter max_frame_size : UInt32
@@ -31,7 +31,7 @@ module LavinMQ
       @connected_at = RoughTime.unix_ms
       @channels = Hash(UInt16, Client::Channel).new
       @actual_channel_max : UInt16
-      @exclusive_queues = Array(Queue).new
+      @exclusive_queues = Sync::Exclusive(Set(Queue)).new(Set(Queue).new, :unchecked)
       @heartbeat_interval_ms : Int64?
       @running = true
       @last_recv_frame = RoughTime.instant
@@ -215,6 +215,10 @@ module LavinMQ
         rescue ex : IO::Error | OpenSSL::SSL::Error
           @log.debug(exception: ex) { "Lost connection, while reading (#{ex.inspect})" } unless closed?
           break
+        rescue ex : Clustering::Coordinator::StaleLeadership
+          @log.debug { ex.message }
+          send_connection_close(nil, ConnectionReplyCode::CONNECTION_FORCED, "Not the leader anymore")
+          break
         rescue ex : Exception
           @log.error(exception: ex) { "Unexpected error, while reading: #{ex.message}" }
           send_internal_error(ex.message)
@@ -299,8 +303,9 @@ module LavinMQ
           s = @socket
           s.write_bytes frame, IO::ByteFormat::NetworkEndian
           s.flush
+          @last_sent_frame = RoughTime.instant
+          @unflushed_deliveries = false
         end
-        @last_sent_frame = RoughTime.instant
         @send_oct_count.add(8_u64 + frame.bytesize, :relaxed)
         @vhost.add_send_bytes(8_u64 + frame.bytesize)
         if frame.is_a?(AMQP::Frame::Connection::CloseOk)
@@ -330,6 +335,8 @@ module LavinMQ
       end
 
       @write_lock = Mutex.new(:checked)
+      # Deliveries written but not flushed yet, guarded by @write_lock
+      @unflushed_deliveries = false
 
       def deliver(frame, msg, flush = true)
         return false if closed?
@@ -378,7 +385,12 @@ module LavinMQ
             pos += length
           end
           socket.flush if flush && !websocket # Websockets need to send one frame per WS frame
-          @last_sent_frame = RoughTime.instant if flush || websocket
+          if flush || websocket
+            @last_sent_frame = RoughTime.instant
+            @unflushed_deliveries = false
+          else
+            @unflushed_deliveries = true
+          end
         end
         true
       rescue ex : IO::Error | OpenSSL::SSL::Error
@@ -565,8 +577,8 @@ module LavinMQ
         close_channels
         # Iterate a snapshot because Queue#close deletes exclusive queues,
         # which calls back into #exclusive_queue_deleted.
-        @exclusive_queues.dup.each(&.close)
-        @exclusive_queues.clear
+        @exclusive_queues.lock(&.to_a).each(&.close)
+        @exclusive_queues.lock &.clear
         case user = @user
         when Auth::OAuthUser
           user.cleanup
@@ -689,13 +701,17 @@ module LavinMQ
         send_channel_close(frame, ChannelReplyCode::RESOURCE_LOCKED, text)
       end
 
+      def send_not_allowed(frame, text)
+        send_connection_close(frame, ConnectionReplyCode::NOT_ALLOWED, text)
+      end
+
       def send_precondition_failed(frame, text)
         @log.warn { "Precondition failed channel=#{frame.channel} reason=\"#{text}\"" }
         send_channel_close(frame, ChannelReplyCode::PRECONDITION_FAILED, text)
       end
 
       def send_not_implemented(frame, text = nil)
-        @log.error { "#{frame.inspect}, not implemented reason=\"#{text}\"" }
+        @log.error { "Not implemented frame=#{frame.class} channel=#{frame.channel} reason=\"#{text}\"" }
         send_channel_close(frame, ChannelReplyCode::NOT_IMPLEMENTED, text)
       end
 
@@ -814,18 +830,18 @@ module LavinMQ
         else
           size = q.message_count
           @vhost.delete_queue(frame)
-          @exclusive_queues.delete(q) if q.exclusive?
+          exclusive_queue_deleted(q) if q.exclusive?
           send AMQP::Frame::Queue::DeleteOk.new(frame.channel, size) unless frame.no_wait
         end
       end
 
       def queue_exclusive_to_other_client?(q)
-        q.exclusive? && !@exclusive_queues.includes?(q)
+        q.exclusive? && !@exclusive_queues.lock(&.includes?(q))
       end
 
       # Called by Queue#delete on the queue's exclusive owner
       def exclusive_queue_deleted(q : Queue) : Nil
-        @exclusive_queues.delete(q)
+        @exclusive_queues.lock &.delete(q)
       end
 
       private def declare_queue(frame)
@@ -889,7 +905,7 @@ module LavinMQ
         @last_queue_name = frame.queue_name
         if frame.exclusive
           q = @vhost.queue(frame.queue_name)
-          @exclusive_queues << q
+          @exclusive_queues.lock &.add(q)
           q.exclusive_owner = self
         end
         unless frame.no_wait
@@ -1097,11 +1113,16 @@ module LavinMQ
         with_channel frame, &.basic_get(frame)
       end
 
+      # Consumers flush whenever their deliver loop waits, also when they
+      # haven't written anything. Only a flush of deliveries sends data, and
+      # stamping an empty flush would hold back the heartbeats to a client
+      # whose own heartbeats keep the read from timing out.
       def flush
         @write_lock.synchronize do
           @socket.flush
+          @last_sent_frame = RoughTime.instant if @unflushed_deliveries
+          @unflushed_deliveries = false
         end
-        @last_sent_frame = RoughTime.instant
       end
     end
   end

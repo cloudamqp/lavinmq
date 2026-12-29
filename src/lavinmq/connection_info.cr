@@ -41,7 +41,7 @@ module LavinMQ
       protected getter? loopback : Bool
 
       def initialize(ip_address : Socket::IPAddress)
-        @address = unmap_ipv6(ip_address.address)
+        @address = IPAddress.unmap_ipv6(ip_address.address)
         @port = ip_address.port.to_u16!
         @loopback = ip_address.loopback?
       end
@@ -50,7 +50,9 @@ module LavinMQ
         io << @address << ':' << @port
       end
 
-      private def unmap_ipv6(address : String) : String
+      # An IPv4 address as a dual-stack listener reports it ("::ffff:10.0.0.2")
+      # as an IPv4 listener does ("10.0.0.2")
+      def self.unmap_ipv6(address : String) : String
         return address unless address.starts_with?(IPV4_MAPPED_IPV6_PREFIX)
 
         address.byte_slice(IPV4_MAPPED_IPV6_PREFIX.bytesize)

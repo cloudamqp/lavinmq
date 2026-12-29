@@ -14,6 +14,12 @@ describe LavinMQ::Auth::Context do
       ctx = LavinMQ::Auth::Context.new("user", "pass".to_slice)
       ctx.loopback?.should be_false
     end
+
+    it "inspects without the password" do
+      ctx = LavinMQ::Auth::Context.new("user", "pass".to_slice)
+      ctx.inspect.should_not contain "pass".to_slice.inspect
+      ctx.inspect.should contain "user"
+    end
   end
 
   describe "initialization with Socket::Address" do

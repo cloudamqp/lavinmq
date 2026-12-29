@@ -81,7 +81,7 @@
         <h3>Queue churn</h3>
         <div class="chart-container" id="queueChurnChart"></div>
       </section>
-      <section class="card">
+      <section class="card" id="followers-section" hidden>
         <div class="table-header">
           <h2 class="has-badge">
             Followers
@@ -98,6 +98,34 @@
                 <th class="right">Sent bytes</th>
                 <th class="right">Acked bytes</th>
                 <th class="right">Lag</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="card" id="cluster-section" hidden>
+        <div class="table-header">
+          <h2 class="has-badge">
+            Cluster members
+            <small class="tiny-badge" id="cluster-members-count"></small>
+          </h2>
+        </div>
+        <p id="cluster-summary"></p>
+        <div class="table-wrapper">
+          <div id="cluster-members-error"></div>
+          <table id="cluster-members" class="table">
+            <thead>
+              <tr>
+                <th class="left">Address</th>
+                <th class="left">ID</th>
+                <th class="left">Role</th>
+                <th class="left">Connected</th>
+                <th class="left">In sync</th>
+                <th class="right">Log index</th>
+                <th class="left">Caught up</th>
+                <th class="right">Lag</th>
+                <th class="right require-administrator"></th>
               </tr>
             </thead>
             <tbody></tbody>

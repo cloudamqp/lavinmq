@@ -123,7 +123,7 @@ module MqttSpecs
       end
     end
 
-    it "sends the whole payload when the session is closed during the send" do
+    it "stops the send before unmapping its payload when the session is closed during it" do
       with_server do |server|
         # Larger than the socket buffers, so the send blocks mid-payload
         payload = Bytes.new(32 * 1024 * 1024) { |i| (i % 251).to_u8 }
@@ -137,14 +137,13 @@ module MqttSpecs
           end
           session = server.vhosts["/"].session("mqtt.slow")
           # Published asynchronously, wait for it to be stored in its own segment
-          wait_for { session.@msg_store.@segments.last_value.size > payload.size }
-          segment = session.@msg_store.@segments.last_value
+          wait_for { session.@msg_store.try { |store| store.@segments.last_value.size > payload.size } }
+          store = session.@msg_store.should_not be_nil
+          segment = store.@segments.last_value
           # Shifted, and the send is blocked as the subscriber doesn't read
           wait_for { session.message_count.zero? }
           session.close
-          segment.closed?.should be_false
-          packet = read_packet(sub).as(MQTT::Protocol::Publish)
-          packet.payload.should eq payload
+          sub.should be_closed
           wait_for { segment.closed? }
         end
       end
@@ -172,7 +171,7 @@ module MqttSpecs
           received.should eq payload
           # Still connected, and the message was acked
           pingpong(sub)
-          server.vhosts["/"].session("mqtt.fast").@unacked.should be_empty
+          server.vhosts["/"].session("mqtt.fast").@packet_ids.in_window.should eq 0
           disconnect(sub)
         end
       end
@@ -196,7 +195,7 @@ module MqttSpecs
           session = s
           packet_id, _ = read_publish_up_to_packet_id(sub.io)
           puback(sub, packet_id)
-          wait_for { s.@unacked.empty? }
+          wait_for { s.@packet_ids.in_window.zero? }
           # Gone without reading the payload, so the send fails
         end
         s = session.should_not be_nil
@@ -278,6 +277,59 @@ module MqttSpecs
             break
           end
           packets.should be > 0
+        end
+      end
+    end
+
+    it "doesn't block other fibers when a publisher that doesn't read its PUBACKs times out" do
+      LavinMQ::Config.instance.tcp_send_timeout = 1
+      LavinMQ::Config.instance.tcp_send_buffer_size = 4096
+      with_server do |server|
+        with_client_io(server) do |sub|
+          connect(sub, client_id: "sub")
+          subscribe(sub, topic_filters: mk_topic_filters({"t", 1u8}))
+          disconnect(sub)
+        end
+        session = server.vhosts["/"].session("mqtt.sub")
+        wait_for { session.client.nil? }
+
+        address = server.mqtt_server.@listeners.select(TCPServer).first.local_address
+        socket = TCPSocket.new(address.family)
+        socket.recv_buffer_size = 4096 # before connect, so the PUBACK write blocks
+        socket.connect(address)
+        begin
+          pub = MQTT::Protocol::IO.new(socket)
+          connect(pub, client_id: "pub")
+          client = server.mqtt_server.broker("/").@clients.lock(&.["pub"])
+          packet = publish_packet(topic: "t", qos: 1u8)
+          acks = 100_000
+          with_drain_held do |gate|
+            acks.times { packet.to_io(pub) }
+            pub.flush
+            wait_for { client.@pending_acks.lock(&.size) == acks }
+
+            # Closing the socket yields to a read fiber that waits in a read, so park it on the store lock
+            session.@msg_store_lock.synchronize do
+              received = client.recv_oct_count
+              packet.to_io(pub)
+              pub.flush
+              wait_for { client.recv_oct_count > received }
+              release_drain(gate)
+
+              longest_pause = Time::Span.zero
+              last = Time.instant
+              until client.@pending_acks.lock(&.empty?)
+                sleep 1.millisecond
+                now = Time.instant
+                longest_pause = Math.max(longest_pause, now - last)
+                last = now
+              end
+              client.@io.closed?.should be_true # by the timed out PUBACK
+              longest_pause.should be < 1.second
+            end
+          end
+        ensure
+          socket.close
         end
       end
     end

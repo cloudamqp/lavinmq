@@ -131,9 +131,26 @@ lint-js:
 lint-openapi:
 	npx --yes --package=@stoplight/spectral-cli --package=@stoplight/spectral-rulesets@1.22.2 spectral --ruleset openapi/.spectral.json lint static/docs/openapi.yaml
 
+SPEC_SOURCES := $(shell find spec -name '*.cr' 2> /dev/null)
+# How many processes `make test` splits the suite over, SPEC_JOBS=1 for one. More
+# than the cores is faster, as the specs mostly wait, but then the specs that
+# depend on timing start to fail.
+SPEC_JOBS ?= $(shell getconf _NPROCESSORS_ONLN)
+
+bin/lavinmq-spec: $(SPEC_SOURCES) $(SOURCES) $(VIEW_TARGETS) lib $(LIBGC) | bin
+	find spec -name '*_spec.cr' | sort | sed 's|.*|require "../&"|' > $@.cr
+	crystal build $@.cr -o $@ $(SPEC_FLAGS)
+
+# The whole suite is compiled once, kept until a source changes, and run in
+# parallel. With SPEC only those specs are compiled, and run in one process.
 .PHONY: test
+ifeq ($(SPEC),)
+test: bin/lavinmq-spec
+	spec/run_parallel.sh $(SPEC_JOBS) $< --verbose $(if $(TAGS),--tag '$(TAGS)')
+else
 test: lib views $(LIBGC)
 	crystal spec $(SPEC_FLAGS) --order random --verbose $(if $(TAGS),--tag '$(TAGS)') $(SPEC)
+endif
 
 .PHONY: format
 format:

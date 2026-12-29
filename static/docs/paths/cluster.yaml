@@ -1,0 +1,127 @@
+---
+"/cluster":
+  get:
+    tags:
+    - cluster
+    description: |
+      Returns the leader, members and replication progress for a builtin cluster.
+      Followers forward management requests to the leader.
+      Requires administrator permission.
+    summary: Cluster status
+    operationId: GetCluster
+    responses:
+      '200':
+        description: OK
+        content:
+          application/json:
+            schema:
+              "$ref": "../openapi.yaml#/components/schemas/cluster"
+      '400':
+        description: The node uses the etcd clustering backend.
+        content:
+          application/json:
+            schema:
+              "$ref": "../openapi.yaml#/components/schemas/ErrorResponse"
+      '404':
+        description: Clustering is not enabled.
+        content:
+          application/json:
+            schema:
+              "$ref": "../openapi.yaml#/components/schemas/ErrorResponse"
+      4XX:
+        description: Client Error
+        content:
+          application/json:
+            schema:
+              "$ref": "../openapi.yaml#/components/schemas/ErrorResponse"
+      5XX:
+        description: Server Error
+        content:
+          application/json:
+            schema:
+              "$ref": "../openapi.yaml#/components/schemas/ErrorResponse"
+"/cluster/members/{member}":
+  parameters:
+  - in: path
+    name: member
+    required: true
+    schema:
+      type: string
+      description: Clustering id (base 36) or cluster address (host:port, the colon may be URL encoded) of the member.
+  delete:
+    tags:
+    - cluster
+    description: |
+      Transfer leadership before removing the leader. Removal also clears the member from the in-sync replica set.
+      Shut down the removed node after the request returns and the change is committed.
+      Requires administrator permission.
+    summary: Remove a cluster member
+    operationId: RemoveClusterMember
+    responses:
+      '204':
+        description: The member was removed.
+      '404':
+        description: Not a member.
+        content:
+          application/json:
+            schema:
+              "$ref": "../openapi.yaml#/components/schemas/ErrorResponse"
+      '409':
+        description: Another membership change is pending, or the member is the leader.
+        content:
+          application/json:
+            schema:
+              "$ref": "../openapi.yaml#/components/schemas/ErrorResponse"
+      4XX:
+        description: Client Error
+        content:
+          application/json:
+            schema:
+              "$ref": "../openapi.yaml#/components/schemas/ErrorResponse"
+      5XX:
+        description: Server Error
+        content:
+          application/json:
+            schema:
+              "$ref": "../openapi.yaml#/components/schemas/ErrorResponse"
+"/cluster/transfer-leadership":
+  post:
+    tags:
+    - cluster
+    description: |
+      The leader responds before stepping down and becoming a follower.
+      To confirm the transfer, poll `GET /api/cluster` over management HTTP until `leader` identifies the target.
+      Requires administrator permission.
+    summary: Transfer leadership
+    operationId: TransferLeadership
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            "$ref": "../openapi.yaml#/components/schemas/cluster-TransferLeadershipRequestBody"
+    responses:
+      '202':
+        description: The leader is stepping down.
+        content:
+          application/json:
+            schema:
+              "$ref": "../openapi.yaml#/components/schemas/cluster-TransferLeadershipResponse"
+      '409':
+        description: The target isn't a voter in the in-sync replica set, or there is no such voter.
+        content:
+          application/json:
+            schema:
+              "$ref": "../openapi.yaml#/components/schemas/ErrorResponse"
+      4XX:
+        description: Client Error
+        content:
+          application/json:
+            schema:
+              "$ref": "../openapi.yaml#/components/schemas/ErrorResponse"
+      5XX:
+        description: Server Error
+        content:
+          application/json:
+            schema:
+              "$ref": "../openapi.yaml#/components/schemas/ErrorResponse"

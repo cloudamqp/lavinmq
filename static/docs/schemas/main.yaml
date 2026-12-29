@@ -4,6 +4,16 @@ overview:
   properties:
     lavinmq_version:
       type: string
+    clustering:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+        backend:
+          type: string
+          nullable: true
+          enum: [etcd, builtin, null]
+          description: The clustering backend in effect, null when not clustering
     exchange_types:
       type: array
       items:

@@ -29,6 +29,11 @@ class JumpConsistentHasher(T) < Hasher(T)
     rebuild_buckets
   end
 
+  def clear : Nil
+    @entries.clear
+    @buckets.clear
+  end
+
   def get(key : String) : T?
     return if @buckets.empty?
     return @buckets.first if @buckets.size == 1

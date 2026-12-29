@@ -65,6 +65,11 @@ module LavinMQ
         @bindings.each_value.sum(&.destinations.size)
       end
 
+      def clear_bindings : Nil
+        @bindings.each_value &.destinations.clear
+        @bindings.clear
+      end
+
       def bind(destination : Destination, routing_key, arguments)
         validate_delayed_binding!(destination)
         validate!(arguments)

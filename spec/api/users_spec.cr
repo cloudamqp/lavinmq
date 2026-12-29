@@ -165,6 +165,21 @@ describe LavinMQ::HTTP::UsersController do
       end
     end
 
+    {
+      "salt" => "$2a$10$#{"*" * 53}",
+      "cost" => "$2a$99$PuoK2zgHy/NHRU3CRUCidOKaSTwFkv97Sm.zTspKZRWJkn6l37YOe",
+    }.each do |part, hash|
+      it "should return 400 for a bcrypt hash with an invalid #{part}" do
+        with_http_server do |http, s|
+          body = {password_hash: hash, hashing_algorithm: "lavinmq_bcrypt"}.to_json
+          response = http.put("/api/users/alan", body: body)
+          response.status_code.should eq 400
+          JSON.parse(response.body)["reason"].as_s.should eq "Invalid password hash: Invalid #{part}"
+          s.users["alan"]?.should be_nil
+        end
+      end
+    end
+
     it "should create user with empty password_hash" do
       with_http_server do |http, _|
         body = <<-JSON

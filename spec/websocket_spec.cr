@@ -102,8 +102,7 @@ describe "Websocket support" do
       ctx = OpenSSL::SSL::Context::Server.new
       ctx.certificate_chain = "spec/resources/server_certificate.pem"
       ctx.private_key = "spec/resources/server_key.pem"
-      addr = s.http_server.bind_tls("127.0.0.1", 0, ctx)
-      spawn(name: "https listen") { s.http_server.listen }
+      addr = s.http_server.serve_for_specs("127.0.0.1", 0, ctx)
       Fiber.yield
       conn = AMQP::Client.new("wss://#{addr}?verify=none").connect
       wait_for { s.vhosts["/"].connections.any?(LavinMQ::AMQP::Client) }
@@ -120,8 +119,7 @@ describe "Websocket support" do
       ctx = OpenSSL::SSL::Context::Server.new
       ctx.certificate_chain = "spec/resources/server_certificate.pem"
       ctx.private_key = "spec/resources/server_key.pem"
-      addr = s.http_server.bind_tls("127.0.0.1", 0, ctx)
-      spawn(name: "https listen") { s.http_server.listen }
+      addr = s.http_server.serve_for_specs("127.0.0.1", 0, ctx)
       Fiber.yield
       conn = AMQP::Client.new("wss://#{addr}?verify=none").connect
       wait_for { s.vhosts["/"].connections.any?(LavinMQ::AMQP::Client) }
@@ -255,9 +253,12 @@ describe "Websocket support" do
     it "writes nothing more after a frame that failed mid-write" do
       with_websocket_io do |io, _, _, socket|
         socket.write_timeout = 50.milliseconds
-        # The peer doesn't read, so the frame is only partly written
-        expect_raises(IO::TimeoutError) { io.write(Bytes.new(8 * 1024 * 1024)) }
-        expect_raises(IO::Error, "Closed stream") { io.write(Bytes.new(8 * 1024 * 1024)) }
+        # The peer doesn't read, so with a small send buffer the frame is only
+        # partly written. A large allocation instead can hang the GC.
+        socket.send_buffer_size = 4096
+        frame = Bytes.new(256 * 1024)
+        expect_raises(IO::TimeoutError) { io.write(frame) }
+        expect_raises(IO::Error, "Closed stream") { io.write(frame) }
       end
     end
 

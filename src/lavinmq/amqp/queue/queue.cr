@@ -115,10 +115,11 @@ module LavinMQ::AMQP
     @exclusive_consumer = false
     @deliveries = Hash(SegmentPosition, Int32).new
     # Mutated, and decided on (exclusivity, auto-delete), under @consumers_lock
-    @consumers = Array(Client::Channel::Consumer).new
+    @consumers = Set(Client::Channel::Consumer).new
     @consumers_lock = Mutex.new
     # @consumers.size, readable without the lock (e.g. on the delivery path)
     @consumer_count = Atomic(Int32).new(0)
+    @priority_consumer_count = Atomic(Int32).new(0)
     # Set under @consumers_lock when the queue is going away (closed,
     # auto-deleted or expired), so no consumer can be added after that decision
     @consumers_closed = false
@@ -132,7 +133,7 @@ module LavinMQ::AMQP
     # Consumer accessors
 
     def consumers : Array(Client::Channel::Consumer)
-      @consumers_lock.synchronize { @consumers.dup }
+      @consumers_lock.synchronize { @consumers.to_a }
     end
 
     def consumers_size : Int32
@@ -359,15 +360,18 @@ module LavinMQ::AMQP
       @msg_store = init_msg_store(@data_dir)
       @empty = @msg_store.empty
       @dead_letter = Argument::DeadLettering::DeadLetterer.new(@vhost, @name, @log)
+      # Dispatch through Queue+ so the compiler instantiates these once, not per subclass
+      # The cast hides self from the ivar initialization check: keep this last
+      queue = self.as(Queue)
       begin
-        start
+        queue.start
       rescue ex
-        fresh ? delete : close
+        fresh ? queue.delete : queue.close
         raise ex
       end
     end
 
-    private def start : Nil
+    protected def start : Nil
       restore_state
       handle_arguments
       init_retry_queue if settings.delayed_retry_min
@@ -399,7 +403,7 @@ module LavinMQ::AMQP
       end
     end
 
-    private def start_message_expire_loop
+    protected def start_message_expire_loop
       return if @message_expire_fiber_active.swap(true)
       @log.debug { "Starting message expire loop" }
       spawn message_expire_loop, name: "Queue#message_expire_loop #{@vhost.name}/#{@name}"
@@ -459,7 +463,8 @@ module LavinMQ::AMQP
     # Ensure the expire fiber is running if there are messages that need expiring
     private def ensure_expire_fiber
       if !closed? && !@message_expire_fiber_active.get(:acquire)
-        start_message_expire_loop if should_start_expire_fiber?
+        # Through Queue+, or delayed queues get their own copies of the expire loop fiber
+        self.as(Queue).start_message_expire_loop if should_start_expire_fiber?
       end
     end
 
@@ -515,8 +520,16 @@ module LavinMQ::AMQP
       data_dir
     end
 
-    def inspect(io : IO)
-      io << "#<" << self.class << ": " << "@name=" << @name << " @vhost=" << @vhost.name << ">"
+    def to_s(io : IO) : Nil
+      io << @name
+    end
+
+    def inspect(io : IO) : Nil
+      io << "#<" << self.class << ": @name="
+      @name.inspect(io)
+      io << ", @vhost="
+      @vhost.name.inspect(io)
+      io << ", @state=" << state.to_s << ">"
     end
 
     def self.generate_name
@@ -980,7 +993,7 @@ module LavinMQ::AMQP
         @consumers.clear
         @consumer_count.set(0, :relaxed)
         @exclusive_consumer = false
-        @has_priority_consumers = false
+        @priority_consumer_count.set(0, :relaxed)
       end
       Fiber.yield           # Let deliver_loop fibers start and react to closed channels
       @deliver_loop_wg.wait # Wait for all deliver loops to exit before closing mmap:s
@@ -1166,14 +1179,14 @@ module LavinMQ::AMQP
       return false unless settings.reject_on_overflow?
       if ml = settings.max_length
         if @msg_store.size >= ml
-          @log.debug { "Overflow reject message msg=#{msg}" }
+          @log.debug { "Overflow reject message #{msg}" }
           return true
         end
       end
 
       if mlb = settings.max_length_bytes
         if @msg_store.bytesize + msg.bytesize >= mlb
-          @log.debug { " Overflow reject message msg=#{msg}" }
+          @log.debug { "Overflow reject message #{msg}" }
           return true
         end
       end
@@ -1609,18 +1622,24 @@ module LavinMQ::AMQP
     # with the add. Returns false if the consumer was refused for that reason,
     # raises ClosedError if the queue is closed or about to be deleted.
     def add_consumer(consumer : Client::Channel::Consumer) : Bool
-      raise ClosedError.new if closed?
+      add_consumer(consumer) { }
+    end
+
+    # Register on the channel after the queue accepts the consumer. A channel
+    # close can then always find it and remove it under this same queue lock.
+    def add_consumer(consumer : Client::Channel::Consumer, &) : Bool
       active = false
       consumers_size = @consumers_lock.synchronize do
         # close and delete set the state before tear_down clears the consumers
         # under this lock
         raise ClosedError.new if @consumers_closed || closed?
         return false if in_exclusive_use?(consumer.exclusive?)
+        yield
         was_empty = @consumers.empty?
-        @consumers << consumer
+        return true unless @consumers.add?(consumer)
         @consumer_count.set(@consumers.size, :relaxed)
         @exclusive_consumer = true if consumer.exclusive?
-        @has_priority_consumers = true unless consumer.priority.zero?
+        @priority_consumer_count.add(1, :relaxed) unless consumer.priority.zero?
         if was_empty
           @single_active_consumer = consumer if @single_active_consumer_queue
           notify_consumers_empty(false)
@@ -1635,16 +1654,17 @@ module LavinMQ::AMQP
       true
     end
 
-    getter? has_priority_consumers = false
+    def has_priority_consumers? : Bool
+      @priority_consumer_count.get(:relaxed) > 0
+    end
 
     def rm_consumer(consumer : Client::Channel::Consumer)
       return if closed?
       now_empty = delete_queue = false
       @consumers_lock.synchronize do
-        deleted = @consumers.delete consumer
-        @consumer_count.set(@consumers.size, :relaxed)
-        @has_priority_consumers = @consumers.any? { |c| !c.priority.zero? }
-        if deleted
+        if @consumers.delete(consumer)
+          @consumer_count.set(@consumers.size, :relaxed)
+          @priority_consumer_count.sub(1, :relaxed) unless consumer.priority.zero?
           @exclusive_consumer = false if consumer.exclusive?
           @log.debug { "Removing consumer with #{consumer.unacked} unacked messages (#{@consumers.size} consumers left)" }
           if @single_active_consumer == consumer

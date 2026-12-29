@@ -51,6 +51,11 @@ module LavinMQ
         @bindings.each_value.sum(&.size)
       end
 
+      def clear_bindings : Nil
+        @bindings.each_value &.clear
+        @bindings.clear
+      end
+
       def bind(destination : AMQP::Destination, routing_key, arguments = nil) : Bool
         unless MQTT::TopicFilter.valid_filter?(routing_key)
           raise LavinMQ::Error::PreconditionFailed.new("'#{routing_key}' is not a valid MQTT topic filter")

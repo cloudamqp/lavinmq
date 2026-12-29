@@ -11,10 +11,6 @@ module LavinMQ
         @connection_factory = ConnectionFactory.new(@server.authenticator, @server.vhosts, @config)
       end
 
-      def bind_tcp(bind : String = "::", port : Int = 1883)
-        super(bind, port)
-      end
-
       def broker(vhost : String) : Broker
         @server.vhosts[vhost].mqtt_broker
       end

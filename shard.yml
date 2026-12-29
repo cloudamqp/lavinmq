@@ -1,5 +1,5 @@
 name: lavinmq
-version: 2.12.0
+version: 2.13.0-beta.1
 
 authors:
   - Carl Hörberg <carl@cloudamqp.com>
@@ -37,7 +37,7 @@ dependencies:
     github: 84codes/lz4.cr
   mqtt-protocol:
     github: 84codes/mqtt-protocol.cr
-    commit: 698f65347a6c100c4654f7f1dd2ae07f60d66dd4
+    version: ">= 0.4.0"
 
 development_dependencies:
   ameba:

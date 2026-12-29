@@ -20,12 +20,21 @@
         </div>
         <div class="table-subheader">
           <span class="table-page-info"></span>
-        </div>
-        <div id="multiselect-controls" class="popup-card hide">
-          <a class="popup-close" href="#">&#x2715</a>
-          <h4 class="popup-header">Queue actions (<em><span id="multi-queue-count">0</span> selected</em>)</h4>
-          <button data-action="delete" class="btn-danger">Delete</button>
-          <button data-action="purge" class="btn-danger">Purge</button>
+          <div id="multiselect-controls" class="bulk-actions hide">
+            <div class="bulk-actions-selection">
+              <span class="bulk-actions-count"><span id="multi-queue-count">0</span><span class="bulk-actions-count-label"> selected</span></span>
+              <button type="button" id="multi-clear" class="btn-small btn-small-outlined bulk-actions-clear" aria-label="Clear selection" title="Clear selection">&#x2715;</button>
+            </div>
+            <span class="bulk-actions-divider"></span>
+            <button type="button" data-action="delete" class="btn-small btn-small-outlined">
+              <img src="img/icons/icon-delete-lg.svg" width="16" height="16" alt="">
+              Delete
+            </button>
+            <button type="button" data-action="purge" class="btn-small btn-small-outlined">
+              <img src="img/icons/icon-purge-lg.svg" width="16" height="16" alt="">
+              Purge
+            </button>
+          </div>
         </div>
 
         <div class="table-wrapper">
