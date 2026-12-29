@@ -115,6 +115,28 @@ module MqttSpecs
       end
     end
 
+    it "is unspecified error when a client that pings doesn't read the responses", tags: "slow" do
+      LavinMQ::Config.instance.tcp_send_timeout = 1
+      with_server do |server|
+        close_reason(server) do |_, io|
+          pings = Bytes.new(64 * 1024) { |i| i.even? ? 0xC0u8 : 0u8 }
+          # Fills the socket buffers with responses until the server gives up
+          expect_raises(IO::Error) { loop { io.write(pings) } }
+        end.should eq LavinMQ::MQTT::CloseReason::UnspecifiedError
+      end
+    end
+
+    it "is unspecified error when a publisher doesn't read its PUBACKs", tags: "slow" do
+      LavinMQ::Config.instance.tcp_send_timeout = 1
+      with_server do |server|
+        close_reason(server) do |_, io|
+          publishes = IO::Memory.new
+          5000.times { publish_packet(topic: "t", qos: 1u8, packet_id: 1u16).to_io(MQTT::Protocol::IO.new(publishes)) }
+          expect_raises(IO::Error) { loop { io.write(publishes.to_slice) } }
+        end.should eq LavinMQ::MQTT::CloseReason::UnspecifiedError
+      end
+    end
+
     it "is absent when the client disconnects" do
       with_server do |server|
         close_reason(server) { |_, io| disconnect(io) }.should be_nil

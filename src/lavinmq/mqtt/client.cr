@@ -195,7 +195,7 @@ module LavinMQ
         publish_will
         disconnect(:malformed_packet)
       rescue ex : ::IO::TimeoutError
-        @log.warn { "Keepalive timeout (keepalive:#{@keepalive}): #{ex.message}" }
+        @log.warn { "Connection timed out (keepalive:#{@keepalive}): #{ex.message}" }
         publish_will
         disconnect(:keep_alive_timeout)
       rescue ex : ::IO::Error
@@ -289,10 +289,16 @@ module LavinMQ
         when Protocol::PubAck, Protocol::PubRec
           vhost.event_tick(EventType::ClientPublishConfirm)
         end
+      rescue ex : ::IO::TimeoutError
+        disconnect(:unspecified_error) # or the read loop takes it for a keepalive timeout
+        raise ex
       end
 
       def flush
         @lock.synchronize { @io.flush }
+      rescue ex : ::IO::TimeoutError
+        disconnect(:unspecified_error)
+        raise ex
       end
 
       private def websocket?
