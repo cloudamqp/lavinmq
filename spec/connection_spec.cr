@@ -587,7 +587,7 @@ describe LavinMQ::Server do
               fail "close didn't complete within force_close_timeout"
             end
             client.closed?.should be_true
-            logs.check(:info, /Sending the Close frame didn't complete within 1.0s/)
+            logs.check(:info, /didn't confirm the close within 1.0s/)
           end
         end
       end
@@ -607,6 +607,33 @@ describe LavinMQ::Server do
             fail "DELETE /api/connections didn't complete within force_close_timeout"
           end
           client.closed?.should be_true
+        end
+      end
+    end
+
+    it "releases an exclusive consumer when a client never confirms a close with force_close_timeout" do
+      with_amqp_server do |s|
+        with_raw_amqp_connection(s) do |io, stream|
+          with_channel(s) do |ch|
+            q = ch.queue("force_close_unresponsive")
+            io.write_bytes AMQ::Protocol::Frame::Channel::Open.new(1_u16), IO::ByteFormat::NetworkEndian
+            io.write_bytes AMQ::Protocol::Frame::Basic::Consume.new(1_u16, 0_u16, q.name, "", false, true, true, false,
+              AMQ::Protocol::Table.new), IO::ByteFormat::NetworkEndian
+            io.flush
+            stream.next_frame.as(AMQ::Protocol::Frame::Channel::OpenOk)
+            stream.next_frame.as(AMQ::Protocol::Frame::Basic::ConsumeOk)
+            client = s.connections.find! do |c|
+              c.as(LavinMQ::AMQP::Client).connection_info.remote_address.port == io.local_address.port
+            end
+
+            # The connection stays open, but CloseOk is never sent. *timeout* is
+            # long so that a read timeout can't end the connection instead.
+            client.as(LavinMQ::AMQP::Client).close("Closed via management plugin", timeout: 30.seconds, force_close_timeout: 100.milliseconds)
+
+            wait_for { s.vhosts["/"].queue("force_close_unresponsive").consumer_count.zero? }
+            q.subscribe(exclusive: true) { }
+            wait_for { s.connections.none?(&.==(client)) }
+          end
         end
       end
     end

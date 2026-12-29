@@ -35,6 +35,8 @@ module LavinMQ
       @running = true
       @last_recv_frame = RoughTime.instant
       @last_sent_frame = RoughTime.instant
+      # Closed when the read loop ends
+      @read_loop_done = ::Channel(Nil).new
       rate_stats({"send_oct", "recv_oct"})
       DEFAULT_EX = "amq.default"
       Log        = LavinMQ::Log.for "amqp.client"
@@ -221,6 +223,7 @@ module LavinMQ
           break
         end
       ensure
+        @read_loop_done.close
         cleanup
         close_socket
         @log.info { "Connection disconnected for user=#{@user.name} duration=#{duration}" }
@@ -602,7 +605,9 @@ module LavinMQ
 
       # *timeout* applies to new socket writes, not to one already blocked on a
       # client that doesn't read. *force_close_timeout* shuts the socket down if
-      # the Close frame isn't confirmed by then, which aborts such a write.
+      # the client hasn't confirmed the close by then: a dead or stuck client
+      # never sends CloseOk, and its exclusive queues and consumers are only
+      # released when the read loop ends.
       def close(reason = nil, timeout : Time::Span = 5.seconds, force_close_timeout : Time::Span? = nil)
         reason ||= "Connection closed"
         @log.info { "Closing: #{reason}" }
@@ -613,28 +618,22 @@ module LavinMQ
           socket.read_timeout = timeout
         end
 
-        send_done = start_force_close_timer(force_close_timeout) if force_close_timeout
-        begin
-          code = ConnectionReplyCode::CONNECTION_FORCED
-          send AMQP::Frame::Connection::Close.new(code.value, ReplyText.build(code, reason), 0_u16, 0_u16)
-        ensure
-          send_done.try &.send(nil)
-        end
+        start_force_close_timer(force_close_timeout) if force_close_timeout
+        code = ConnectionReplyCode::CONNECTION_FORCED
+        send AMQP::Frame::Connection::Close.new(code.value, ReplyText.build(code, reason), 0_u16, 0_u16)
       ensure
         @running = false
       end
 
-      private def start_force_close_timer(force_close_timeout : Time::Span) : ::Channel(Nil)
-        send_done = ::Channel(Nil).new(1)
+      private def start_force_close_timer(force_close_timeout : Time::Span) : Nil
         spawn(name: "AMQP::Client#close force close timer") do
           select
-          when send_done.receive
+          when @read_loop_done.receive?
           when timeout(force_close_timeout)
-            @log.info { "Sending the Close frame didn't complete within #{force_close_timeout.total_seconds}s, shutting the connection down" }
+            @log.info { "The client didn't confirm the close within #{force_close_timeout.total_seconds}s, shutting the connection down" }
             close_socket
           end
         end
-        send_done
       end
 
       def force_close
