@@ -10,6 +10,7 @@ require "./protocol"
 require "../bool_channel"
 require "./consts"
 require "./publish_context"
+require "./publish_result"
 require "../stats"
 require "../persister"
 require "sync/exclusive"
@@ -285,20 +286,19 @@ module LavinMQ
           receive_qos2_publish(packet, id)
         else
           @session.check_inbound_id(id) if id
-          return refuse_publish_low_disk unless route(packet)
+          return refuse_publish_low_disk if route(packet).quota_exceeded?
           queue_ack(PendingAck::PacketType::PubAck, id) if id
         end
       end
 
-      private def route(packet : Protocol::Publish) : Bool
+      private def route(packet : Protocol::Publish) : PublishResult
         unless @broker.permission_service.can_write?(@permission_context, packet.topic)
           @log.debug { "Publish refused for user '#{@user.name}' on topic '#{packet.topic}'" }
-          # Keep the QoS 2 id so a retry after a permission change cannot deliver it.
-          return true
+          return PublishResult::NotAuthorized
         end
-        return false unless @broker.publish(packet, @publish_context)
-        vhost.event_tick(EventType::ClientPublish)
-        true
+        result = @broker.publish(packet, @publish_context)
+        vhost.event_tick(EventType::ClientPublish) unless result.quota_exceeded?
+        result
       end
 
       # MQTT 3.1.1 has no negative PUBACK or PUBREC.
@@ -433,14 +433,15 @@ module LavinMQ
         @broker.register_session(@session) if @session.durable? && !@session.registered?
         fresh, generation = @session.publish_received(packet_id)
         if fresh
-          published = begin
+          result = begin
             route(packet)
           rescue ex
             # The publisher must be able to retry this id.
             @session.forget_publish_received(packet_id)
             raise ex
           end
-          unless published
+          # NotAuthorized keeps the id so a retry after a permission change cannot deliver it.
+          if result.quota_exceeded?
             @session.forget_publish_received(packet_id)
             refuse_publish_low_disk
             return
@@ -535,7 +536,7 @@ module LavinMQ
             Log.debug { "Will publish refused: no topic permission rule allows user '#{@user.name}' (client '#{@client_id}') to write topic '#{will.topic}'" }
             return
           end
-          published = @broker.publish(Protocol::Publish.new(
+          result = @broker.publish(Protocol::Publish.new(
             topic: will.topic,
             payload: will.payload,
             packet_id: nil,
@@ -543,7 +544,7 @@ module LavinMQ
             retain: will.retain?,
             dup: false,
           ), @publish_context)
-          @log.warn { "Will publish refused, server low on disk space" } unless published
+          @log.warn { "Will publish refused, server low on disk space" } if result.quota_exceeded?
         end
       rescue ex
         @log.warn { "Failed to publish will: #{ex.message}" }

@@ -15,6 +15,17 @@ module MqttSpecs
     )
   end
 
+  def self.publish_packet(topic)
+    MQTT::Protocol::Publish.new(
+      topic: topic,
+      payload: "x".to_slice,
+      packet_id: nil,
+      qos: 0u8,
+      retain: false,
+      dup: false,
+    )
+  end
+
   describe LavinMQ::MQTT::Broker do
     it "serializes registry updates across client ids without blocking on another CONNACK" do
       with_server do |server|
@@ -256,6 +267,48 @@ module MqttSpecs
             fail "Session#delete waited on a client that waits on the lock it holds"
           end
         end
+      end
+    end
+
+    describe "#publish" do
+      it "tells whether any subscription matched" do
+        with_server do |server|
+          broker = server.mqtt_server.broker("/")
+          ctx = LavinMQ::MQTT::PublishContext.new
+          with_client_io(server) do |io|
+            connect(io, client_id: "sub")
+            subscribe(io, topic_filters: mk_topic_filters({"a/+", 0u8}))
+            broker.publish(publish_packet("a/b"), ctx).should eq LavinMQ::MQTT::PublishResult::Success
+            broker.publish(publish_packet("b"), ctx).should eq LavinMQ::MQTT::PublishResult::NoMatchingSubscribers
+            disconnect(io)
+          end
+        end
+      end
+
+      it "does not report a subscriber that refused the message as no match" do
+        with_server do |server|
+          broker = server.mqtt_server.broker("/")
+          with_client_io(server) do |io|
+            connect(io, client_id: "sub")
+            subscribe(io, topic_filters: mk_topic_filters({"a/+", 0u8}))
+            server.vhosts["/"].mqtt_permission_service.delete("default")
+            result = broker.publish(publish_packet("a/b"), LavinMQ::MQTT::PublishContext.new)
+            result.should eq LavinMQ::MQTT::PublishResult::Success
+            disconnect(io)
+          end
+        end
+      end
+
+      it "reports a disk alarm as quota exceeded" do
+        # Keeps the stats loop from starting flow again
+        LavinMQ::Config.instance.free_disk_min = Int64::MAX
+        with_server do |server|
+          server.flow(false)
+          result = server.mqtt_server.broker("/").publish(publish_packet("a"), LavinMQ::MQTT::PublishContext.new)
+          result.should eq LavinMQ::MQTT::PublishResult::QuotaExceeded
+        end
+      ensure
+        LavinMQ::Config.instance.free_disk_min = 0
       end
     end
   end

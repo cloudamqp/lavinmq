@@ -2,6 +2,7 @@ require "./client"
 require "./consts"
 require "./exchange"
 require "./protocol"
+require "./publish_result"
 require "./session"
 require "./sessions"
 require "./retain_store"
@@ -137,12 +138,12 @@ module LavinMQ
         @vhost.rm_connection(client)
       end
 
-      # Returns false, without storing or routing the packet, during a disk alarm
-      def publish(packet : Protocol::Publish, ctx : PublishContext) : Bool
+      # Returns QuotaExceeded, without storing or routing the packet, during a disk alarm
+      def publish(packet : Protocol::Publish, ctx : PublishContext) : PublishResult
         if packet.topic.bytesize > MAX_TOPIC_BYTESIZE
           raise TopicTooLong.new("topic is #{packet.topic.bytesize} bytes, max #{MAX_TOPIC_BYTESIZE}")
         end
-        return false unless @vhost.flow?
+        return PublishResult::QuotaExceeded unless @vhost.flow?
         # Share the lock with retained replay to avoid duplicate live delivery.
         if packet.retain?
           @retain_store.lock do |store|
@@ -153,7 +154,8 @@ module LavinMQ
           @exchange.snapshot(packet.topic, ctx)
         end
         @exchange.deliver_to_matches(packet, ctx)
-        true
+        # The delivery count is also zero when every matching subscriber refused the message
+        ctx.matches.empty? ? PublishResult::NoMatchingSubscribers : PublishResult::Success
       ensure
         ctx.reset
       end
