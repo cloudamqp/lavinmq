@@ -27,8 +27,8 @@ module LavinMQ
       #   Bytes   properties, reserved for MQTT 5, always empty in version 3
       #           files written so far. Readers skip what they don't know.
       #
-      # The first .msg2 files had no header, only the QoS and the payload.
-      # Versions start at 3, as those files start with 0 to 2.
+      # Versions start at 3, as prereleases wrote files without a header that
+      # start with the QoS, 0 to 2. Those are skipped as an unknown version.
       FORMAT_VERSION    = 3u8
       FIXED_HEADER_SIZE =  14
       FORMAT            = ::IO::ByteFormat::LittleEndian
@@ -195,18 +195,12 @@ module LavinMQ
       # nil if the file can't be read. Skipping it, rather than raising, keeps
       # one bad file from disconnecting every client that subscribes to it.
       private def read_header(file : File) : UInt8?
-        first = file.read_byte || return
-        if first <= 2 # from before the header
-          qos = first
-        else
-          return unless first == FORMAT_VERSION
-          header = uninitialized UInt8[FIXED_HEADER_SIZE]
-          bytes = header.to_slice
-          file.read_fully(bytes[1..])
-          qos = bytes[1]
-          return if qos > 2
-          file.pos += FORMAT.decode(UInt32, bytes[10, 4])
-        end
+        header = uninitialized UInt8[FIXED_HEADER_SIZE]
+        bytes = header.to_slice
+        file.read_fully(bytes)
+        qos = bytes[1]
+        return if bytes[0] != FORMAT_VERSION || qos > 2
+        file.pos += FORMAT.decode(UInt32, bytes[10, 4])
         qos if file.pos < file.size # an empty payload is never retained
       rescue ::IO::EOFError
         nil
