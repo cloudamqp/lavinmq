@@ -37,7 +37,7 @@ dependencies:
     github: 84codes/lz4.cr
   mqtt-protocol:
     github: 84codes/mqtt-protocol.cr
-    version: ">= 0.4.0"
+    commit: 6e2f8ad1ef3ef6f89c4ece6b327e3166cca56d1c
 
 development_dependencies:
   ameba:

@@ -12,6 +12,10 @@ module MqttMatchers
       false
     rescue IO::Error
       true
+    rescue ex : MQTT::Protocol::Error::PacketDecode
+      # The server can close the socket in the middle of a packet
+      raise ex unless ex.message == "truncated packet"
+      true
     end
 
     def failure_message(actual_value)

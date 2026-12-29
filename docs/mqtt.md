@@ -209,7 +209,7 @@ Every MQTT publish whose topic matches `sensors/+/temp` is delivered to `sensor-
 | `unix_path` | `[mqtt]` | (empty) | Unix socket path |
 | `max_inflight_messages` | `[mqtt]` | `65535` | Max outstanding packet IDs per session, must be at least `1`. A QoS 2 delivery holds its ID until PUBCOMP |
 | `max_awaiting_pubrel` | `[mqtt]` | `65535` | Max QoS 2 packet IDs a publisher may hold between PUBLISH and PUBREL, must be at least `1`. The default is every packet ID, so only a lower value can be exceeded. Going over it closes the connection, as MQTT 3.1.1 has no way to reject a single publish |
-| `max_packet_size` | `[mqtt]` | `268435455` | Max MQTT packet size in bytes |
+| `max_packet_size` | `[mqtt]` | `268435455` | Max MQTT packet size in bytes, including the fixed header |
 | `default_vhost` | `[mqtt]` | `/` | Default vhost for MQTT connections |
 | `client_id_validation` | `[mqtt]` | `none` | Validate client_id against the username: `none` or `username` |
 
@@ -348,7 +348,7 @@ Note that connecting with a client_id already in use takes over that session, so
 
 ## Limitations
 
-- Only MQTT 3.1.0 and 3.1.1 are supported. MQTT 5 features (session expiry interval, shared subscriptions, topic aliases, message expiry, user properties, response topics) are not available.
+- Only MQTT 3.1.0 and 3.1.1 are supported. MQTT 5 features (session expiry interval, shared subscriptions, topic aliases, message expiry, user properties, response topics) are not available. An MQTT 5 CONNECT is refused with reason code `0x84` (Unsupported Protocol Version).
 - QoS 2 state of a clean session is held in memory only, so it is lost with the session. For a durable session the packet IDs are persisted and replicated, see [QoS 2 exactly-once](#qos-2-exactly-once). The state is gone for a clean session and for a deleted session. In that case a re-sent PUBLISH is routed a second time and that message degrades to at-least-once. A re-sent PUBREL is always answered with PUBCOMP and completes normally.
 - A QoS 2 PUBLISH that was recorded but not yet sent when its subscriber reconnects is sent to the new connection with DUP=1, although it is its first send. Exactly-once still holds, since the subscriber dedupes on the packet ID. After a restart DUP=1 is correct: the broker cannot know whether a recorded PUBLISH went out.
 - A crash or failover between routing and persisting the incoming packet ID can cause a duplicate on retry. See [QoS 2 exactly-once](#qos-2-exactly-once).

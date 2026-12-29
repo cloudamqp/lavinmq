@@ -14,8 +14,8 @@ module MqttSpecs
         vhost.close
         client_end, server_end = UNIXSocket.pair
         begin
-          packet = MQTT::Protocol::Connect.new(client_id: "late", clean_session: true, keepalive: 30u16,
-            username: "guest", password: "guest".to_slice, will: nil)
+          packet = MQTT::Protocol::Connect.new(client_id: "late", clean_start: true, keep_alive: 30u16,
+            username: "guest", password: "guest".to_slice, version: MQTT::Protocol::Version::V3_1_1)
           added = Channel(Nil).new
           spawn do
             broker.run_client(MQTT::Protocol::IO.new(server_end), LavinMQ::ConnectionInfo.local,
@@ -251,12 +251,12 @@ module MqttSpecs
 
             with_client_io(server) do |io|
               connack = connect(io, client_id: "a", clean_session: false).as(MQTT::Protocol::Connack)
-              connack.return_code.should eq MQTT::Protocol::Connack::ReturnCode::ServerUnavailable
+              connack.reason_code.should eq MQTT::Protocol::Connack::ReasonCode::ServerUnavailable
             end
             vhost.delete_queue("mqtt.a")
             with_client_io(server) do |io|
               connack = connect(io, client_id: "a", clean_session: false).as(MQTT::Protocol::Connack)
-              connack.return_code.should eq MQTT::Protocol::Connack::ReturnCode::Accepted
+              connack.reason_code.should eq MQTT::Protocol::Connack::ReasonCode::Success
               connack.session_present?.should be_false
               disconnect(io)
             end
@@ -271,7 +271,7 @@ module MqttSpecs
               connack = connect(io)
               connack.should be_a(MQTT::Protocol::Connack)
               connack = connack.as(MQTT::Protocol::Connack)
-              connack.return_code.should eq(MQTT::Protocol::Connack::ReturnCode::Accepted)
+              connack.reason_code.should eq(MQTT::Protocol::Connack::ReasonCode::Success)
             end
           end
         end
@@ -284,7 +284,7 @@ module MqttSpecs
 
         #       connack.should be_a(MQTT::Protocol::Connack)
         #       connack = connack.as(MQTT::Protocol::Connack)
-        #       connack.return_code.should eq(MQTT::Protocol::Connack::ReturnCode::NotAuthorized)
+        #       connack.reason_code.should eq(MQTT::Protocol::Connack::ReasonCode::NotAuthorized)
         #       # Verify that connection is closed [MQTT-3.1.4-1]
         #       io.should be_closed
         #     end
@@ -295,7 +295,7 @@ module MqttSpecs
           with_server do |server|
             with_client_io(server) do |io|
               temp_io = IO::Memory.new
-              temp_mqtt_io = MQTT::Protocol::IO.new(temp_io)
+              temp_mqtt_io = MQTT::Protocol::IO.v3(temp_io)
               connect(temp_mqtt_io, expect_response: false)
               temp_io.rewind
               connect_pkt = temp_io.to_slice
@@ -307,7 +307,7 @@ module MqttSpecs
 
               connack.should be_a(MQTT::Protocol::Connack)
               connack = connack.as(MQTT::Protocol::Connack)
-              connack.return_code.should eq(MQTT::Protocol::Connack::ReturnCode::UnacceptableProtocolVersion)
+              connack.reason_code.should eq(MQTT::Protocol::Connack::ReasonCode::UnsupportedProtocolVersion)
               # Verify that connection is closed [MQTT-3.1.4-1]
               io.should be_closed
             end
@@ -319,11 +319,11 @@ module MqttSpecs
             with_client_io(server) do |io|
               connect = MQTT::Protocol::Connect.new(
                 client_id: "client_id",
-                clean_session: true,
-                keepalive: 30u16,
+                clean_start: true,
+                keep_alive: 30u16,
                 username: "valid_user",
                 password: "valid_password".to_slice,
-                will: nil
+                version: MQTT::Protocol::Version::V3_1_1
               ).to_slice
               connect[0] = 'x'.ord.to_u8
               io.write_bytes_raw connect
@@ -347,7 +347,7 @@ module MqttSpecs
               connack = connect(io, client_id: "", clean_session: true)
               connack.should be_a(MQTT::Protocol::Connack)
               connack = connack.as(MQTT::Protocol::Connack)
-              connack.return_code.should eq(MQTT::Protocol::Connack::ReturnCode::Accepted)
+              connack.reason_code.should eq(MQTT::Protocol::Connack::ReasonCode::Success)
               ping(io) # answered unless the connection is closed
               io.should_not be_closed
             end
@@ -360,7 +360,7 @@ module MqttSpecs
               connack = connect(io, client_id: "a" * 251, clean_session: false)
               connack.should be_a(MQTT::Protocol::Connack)
               connack = connack.as(MQTT::Protocol::Connack)
-              connack.return_code.should eq(MQTT::Protocol::Connack::ReturnCode::IdentifierRejected)
+              connack.reason_code.should eq(MQTT::Protocol::Connack::ReasonCode::ClientIdentifierNotValid)
               io.should be_closed
             end
             server.vhosts["/"].sessions_size.should eq 0
@@ -373,9 +373,9 @@ module MqttSpecs
               connack = connect(io, client_id: "a" * 250, clean_session: false)
               connack.should be_a(MQTT::Protocol::Connack)
               connack = connack.as(MQTT::Protocol::Connack)
-              connack.return_code.should eq(MQTT::Protocol::Connack::ReturnCode::Accepted)
+              connack.reason_code.should eq(MQTT::Protocol::Connack::ReasonCode::Success)
               suback = subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8}))
-              suback.as(MQTT::Protocol::SubAck).return_codes.should eq [MQTT::Protocol::SubAck::ReturnCode::QoS1]
+              suback.as(MQTT::Protocol::SubAck).reason_codes.should eq [MQTT::Protocol::SubAck::ReasonCode::GrantedQos1]
             end
             server.vhosts["/"].session?("mqtt.#{"a" * 250}").should_not be_nil
           end
@@ -389,7 +389,7 @@ module MqttSpecs
               connack = connect(io, client_id: "a")
               connack.should be_a(MQTT::Protocol::Connack)
               connack = connack.as(MQTT::Protocol::Connack)
-              connack.return_code.should eq(MQTT::Protocol::Connack::ReturnCode::IdentifierRejected)
+              connack.reason_code.should eq(MQTT::Protocol::Connack::ReasonCode::ClientIdentifierNotValid)
               io.should be_closed
             end
           end
@@ -401,7 +401,7 @@ module MqttSpecs
               connack = connect(io, client_id: "", clean_session: false)
               connack.should be_a(MQTT::Protocol::Connack)
               connack = connack.as(MQTT::Protocol::Connack)
-              connack.return_code.should eq(MQTT::Protocol::Connack::ReturnCode::IdentifierRejected)
+              connack.reason_code.should eq(MQTT::Protocol::Connack::ReasonCode::ClientIdentifierNotValid)
               io.should be_closed
             end
           end
@@ -412,14 +412,14 @@ module MqttSpecs
             with_client_io(server) do |io|
               connect = MQTT::Protocol::Connect.new(
                 client_id: "client_id",
-                clean_session: true,
-                keepalive: 30u16,
-                username: nil,
+                clean_start: true,
+                keep_alive: 30u16,
+                username: "valid_user",
                 password: "valid_password".to_slice,
-                will: nil
+                version: MQTT::Protocol::Version::V3_1_1
               ).to_slice
-              # Set password flag
-              connect[9] |= 0b0100_0000
+              # Clear username flag
+              connect[9] &= 0b0111_1111
               io.write_bytes_raw connect
 
               # Verify that connection is closed [MQTT-3.1.4-1]
@@ -456,11 +456,11 @@ module MqttSpecs
             with_client_io(server) do |io|
               MQTT::Protocol::Connect.new(
                 client_id: "client\u0000_id",
-                clean_session: true,
-                keepalive: 30u16,
+                clean_start: true,
+                keep_alive: 30u16,
                 username: "valid_user",
                 password: "valid_user".to_slice,
-                will: nil
+                version: MQTT::Protocol::Version::V3_1_1
               ).to_io(io)
 
               io.should be_closed
@@ -473,11 +473,11 @@ module MqttSpecs
             with_client_io(server) do |io|
               connect = MQTT::Protocol::Connect.new(
                 client_id: "client_id",
-                clean_session: true,
-                keepalive: 30u16,
+                clean_start: true,
+                keep_alive: 30u16,
                 username: "valid_user",
                 password: "valid_password".to_slice,
-                will: nil
+                version: MQTT::Protocol::Version::V3_1_1
               ).to_slice
 
               # This will overwrite the last "T" in MQTT
@@ -486,7 +486,7 @@ module MqttSpecs
 
               packet = MQTT::Protocol::Packet.from_io(io)
               packet.should be_a(MQTT::Protocol::Connack)
-              packet.as(MQTT::Protocol::Connack).return_code.should eq(MQTT::Protocol::Connack::ReturnCode::UnacceptableProtocolVersion)
+              packet.as(MQTT::Protocol::Connack).reason_code.should eq(MQTT::Protocol::Connack::ReasonCode::UnsupportedProtocolVersion)
               io.should be_closed
             end
           end
@@ -497,11 +497,11 @@ module MqttSpecs
             with_client_io(server) do |io|
               connect = MQTT::Protocol::Connect.new(
                 client_id: "client_id",
-                clean_session: true,
-                keepalive: 30u16,
+                clean_start: true,
+                keep_alive: 30u16,
                 username: "valid_user",
                 password: "valid_password".to_slice,
-                will: nil
+                version: MQTT::Protocol::Version::V3_1_1
               ).to_slice
               connect[9] |= 0b0000_0001
               io.write_bytes_raw connect

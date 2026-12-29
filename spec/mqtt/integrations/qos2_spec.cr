@@ -22,7 +22,7 @@ module MqttSpecs
       it "rejects invalid flags and lengths on acknowledgement #{header.to_s(16)}" do
         {Bytes[header ^ 2, 2, 0, 1], Bytes[header, 1, 0, 1], Bytes[header, 3, 0, 1, 0]}.each do |frame|
           expect_raises(MQTT::Protocol::Error::PacketDecode) do
-            MQTT::Protocol::Packet.from_io(IO::Memory.new(frame))
+            MQTT::Protocol::Packet.from_io(MQTT::Protocol::IO.v3(IO::Memory.new(frame)))
           end
         end
       end

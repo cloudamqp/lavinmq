@@ -52,7 +52,7 @@ module MqttSpecs
 
           temp_io = IO::Memory.new
           topic_filters = mk_topic_filters({"a/b", 0})
-          subscribe(MQTT::Protocol::IO.new(temp_io), topic_filters: topic_filters, expect_response: false)
+          subscribe(MQTT::Protocol::IO.v3(temp_io), topic_filters: topic_filters, expect_response: false)
           temp_io.rewind
           subscribe_pkt = temp_io.to_slice
           # This will overwrite the protocol level byte
@@ -72,7 +72,7 @@ module MqttSpecs
 
           topic_filters = mk_topic_filters({"a/b", 0})
           temp_io = IO::Memory.new
-          subscribe(MQTT::Protocol::IO.new(temp_io), topic_filters: topic_filters, expect_response: false)
+          subscribe(MQTT::Protocol::IO.v3(temp_io), topic_filters: topic_filters, expect_response: false)
           temp_io.rewind
           sub_pkt = temp_io.to_slice
           sub_pkt[1] = 2u8 # Override remaning length
@@ -91,7 +91,7 @@ module MqttSpecs
 
           topic_filters = mk_topic_filters({"a/b", 0})
           temp_io = IO::Memory.new
-          subscribe(MQTT::Protocol::IO.new(temp_io), topic_filters: topic_filters, expect_response: false)
+          subscribe(MQTT::Protocol::IO.v3(temp_io), topic_filters: topic_filters, expect_response: false)
           temp_io.rewind
           sub_pkt = temp_io.to_slice
           sub_pkt[sub_pkt.size - 1] |= 0b1010_0100u8
@@ -113,7 +113,7 @@ module MqttSpecs
           suback.should be_a(MQTT::Protocol::SubAck)
           suback = suback.as(MQTT::Protocol::SubAck)
           # Verify that we subscribed as qos0
-          suback.return_codes.first.should eq(MQTT::Protocol::SubAck::ReturnCode::QoS0)
+          suback.reason_codes.first.should eq(MQTT::Protocol::SubAck::ReasonCode::GrantedQos0)
 
           # Publish something to the topic we're subscribed to...
           publish(io, topic: "a/b", payload: "a".to_slice, qos: 1u8, expect_response: false)
@@ -128,7 +128,7 @@ module MqttSpecs
           suback.should be_a(MQTT::Protocol::SubAck)
           suback = suback.as(MQTT::Protocol::SubAck)
           # Verify that we subscribed as qos1
-          suback.return_codes.should eq([MQTT::Protocol::SubAck::ReturnCode::QoS1])
+          suback.reason_codes.should eq([MQTT::Protocol::SubAck::ReasonCode::GrantedQos1])
 
           # Publish something to the topic we're subscribed to...
           publish(io, topic: "a/b", payload: "a".to_slice, qos: 1u8, expect_response: false)
@@ -151,7 +151,7 @@ module MqttSpecs
           suback = subscribe(io, topic_filters: topic_filters)
           suback.should be_a(MQTT::Protocol::SubAck)
           suback = suback.as(MQTT::Protocol::SubAck)
-          suback.return_codes.should eq([MQTT::Protocol::SubAck::ReturnCode::QoS2])
+          suback.reason_codes.should eq([MQTT::Protocol::SubAck::ReasonCode::GrantedQos2])
 
           with_client_io(server) do |pub_io|
             connect(pub_io, client_id: "publisher")
@@ -295,7 +295,7 @@ module MqttSpecs
         with_client_io(server) do |io|
           connect(io)
           suback = subscribe(io, topic_filters: mk_topic_filters({"a/b", 2})).as(MQTT::Protocol::SubAck)
-          suback.return_codes.should eq [MQTT::Protocol::SubAck::ReturnCode::QoS2]
+          suback.reason_codes.should eq [MQTT::Protocol::SubAck::ReasonCode::GrantedQos2]
 
           binding = exchange.bindings_details.first
           binding.binding_key.qos.should eq 2u8
@@ -304,7 +304,7 @@ module MqttSpecs
           # A follow up subscribe with the qos we granted is the same
           # subscription, so it must not add a second binding
           suback = subscribe(io, topic_filters: mk_topic_filters({"a/b", 2})).as(MQTT::Protocol::SubAck)
-          suback.return_codes.should eq [MQTT::Protocol::SubAck::ReturnCode::QoS2]
+          suback.reason_codes.should eq [MQTT::Protocol::SubAck::ReasonCode::GrantedQos2]
           exchange.bindings_details.size.should eq 1
           exchange.binding_count.should eq 1
 
@@ -320,7 +320,7 @@ module MqttSpecs
         with_client_io(server) do |io|
           connect(io, client_id: "sub", clean_session: false)
           ack = subscribe(io, topic_filters: mk_topic_filters({"a/b", 1u8})).as(MQTT::Protocol::SubAck)
-          ack.return_codes.should eq [MQTT::Protocol::SubAck::ReturnCode::Failure]
+          ack.reason_codes.should eq [MQTT::Protocol::SubAck::ReasonCode::UnspecifiedError]
           pingpong(io).should be_a(MQTT::Protocol::PingResp)
           disconnect(io)
         end
@@ -338,7 +338,7 @@ module MqttSpecs
         broker = server.mqtt_server.broker("/")
         [0u8, 1u8, 2u8].each do |qos|
           broker.grant(session, subtopic("a/b", qos))
-            .should eq MQTT::Protocol::SubAck::ReturnCode::Failure
+            .should eq MQTT::Protocol::SubAck::ReasonCode::UnspecifiedError
         end
         vhost.mqtt_exchange.binding_count.should eq 0
       end
@@ -382,9 +382,9 @@ module MqttSpecs
           connect(io, client_id: "sub", clean_session: false)
           suback = subscribe(io, topic_filters: [subtopic("a/#{"x" * 300}"), subtopic("a/b")])
           suback.should be_a(MQTT::Protocol::SubAck)
-          suback.as(MQTT::Protocol::SubAck).return_codes.should eq [
-            MQTT::Protocol::SubAck::ReturnCode::Failure,
-            MQTT::Protocol::SubAck::ReturnCode::QoS0,
+          suback.as(MQTT::Protocol::SubAck).reason_codes.should eq [
+            MQTT::Protocol::SubAck::ReasonCode::UnspecifiedError,
+            MQTT::Protocol::SubAck::ReasonCode::GrantedQos0,
           ]
           pingpong(io).should be_a(MQTT::Protocol::PingResp)
           disconnect(io)
@@ -451,7 +451,7 @@ module MqttSpecs
             end
             read_packet(io).should be_a(MQTT::Protocol::Connack)
             suback = read_packet(io).as(MQTT::Protocol::SubAck)
-            suback.return_codes.should eq [MQTT::Protocol::SubAck::ReturnCode::QoS0]
+            suback.reason_codes.should eq [MQTT::Protocol::SubAck::ReasonCode::GrantedQos0]
             session = vhost.session("mqtt.reconnect")
             session.should_not be previous
             session.bindings.map(&.binding_key.routing_key).should contain "r/b"
