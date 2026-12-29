@@ -330,7 +330,7 @@ module LavinMQ
         rescue ex
           @log.error(exception: ex) { "Failed to deliver message in deliver_loop" }
           if client
-            client.close("Server force closed client")
+            client.close("Server force closed client", :unspecified_error)
             detach(client)
           end
         end

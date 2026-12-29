@@ -1,0 +1,113 @@
+require "./spec_helper"
+
+module MqttSpecs
+  extend MqttHelpers
+  extend MqttMatchers
+
+  # Yields the server's client and the test's connection to it, and returns
+  # the close reason once the connection has been removed.
+  def self.close_reason(server, keepalive = 30u16, will = nil, &)
+    vhost = server.vhosts["/"]
+    with_client_io(server) do |io|
+      connect(io, client_id: "closing", keepalive: keepalive, will: will)
+      client = wait_for { vhost.connections.find(&.as(LavinMQ::MQTT::Client).client_id.==("closing")) }
+      client = client.as(LavinMQ::MQTT::Client)
+      yield client, io
+      wait_for { vhost.connections.none?(&.same?(client)) }
+      client.close_reason
+    end
+  end
+
+  describe LavinMQ::MQTT::CloseReason do
+    it "is session taken over when the client id connects again" do
+      with_server do |server|
+        close_reason(server) do |_, _|
+          with_client_io(server) { |io| connect(io, client_id: "closing") }
+        end.should eq LavinMQ::MQTT::CloseReason::SessionTakenOver
+      end
+    end
+
+    it "is administrative action when closed with only a message" do
+      with_server do |server|
+        close_reason(server) { |client, _| client.close("Closed via management plugin") }
+          .should eq LavinMQ::MQTT::CloseReason::AdministrativeAction
+      end
+    end
+
+    it "is server shutting down when the vhost closes" do
+      with_server do |server|
+        close_reason(server) { |_, _| server.vhosts["/"].close }
+          .should eq LavinMQ::MQTT::CloseReason::ServerShuttingDown
+      end
+    end
+
+    it "is malformed packet when a packet can't be decoded" do
+      with_server do |server|
+        close_reason(server) { |_, io| publish(io, topic: "t", qos: 1u8, packet_id: 0u16, expect_response: false) }
+          .should eq LavinMQ::MQTT::CloseReason::MalformedPacket
+      end
+    end
+
+    it "is protocol error when a packet id awaiting PUBREL is reused" do
+      with_server do |server|
+        close_reason(server) do |_, io|
+          publish(io, topic: "t", qos: 2u8, packet_id: 1u16).should be_a(MQTT::Protocol::PubRec)
+          publish(io, topic: "t", qos: 1u8, packet_id: 1u16, expect_response: false)
+        end.should eq LavinMQ::MQTT::CloseReason::ProtocolError
+      end
+    end
+
+    it "is not authorized when the user may not publish" do
+      LavinMQ::Config.instance.mqtt_permission_check_enabled = true
+      with_server do |server|
+        close_reason(server) do |_, io|
+          server.users.add_permission("guest", "/", /.*/, /.*/, /^$/)
+          publish(io, topic: "t", qos: 0u8, expect_response: false)
+        end.should eq LavinMQ::MQTT::CloseReason::NotAuthorized
+      end
+    ensure
+      LavinMQ::Config.instance.mqtt_permission_check_enabled = false
+    end
+
+    it "is keep alive timeout when the client is silent", tags: "slow" do
+      with_server do |server|
+        close_reason(server, keepalive: 1u16) { |_, io| io.should be_closed }
+          .should eq LavinMQ::MQTT::CloseReason::KeepAliveTimeout
+      end
+    end
+
+    it "is absent when the client disconnects" do
+      with_server do |server|
+        close_reason(server) { |_, io| disconnect(io) }.should be_nil
+      end
+    end
+
+    it "is absent when the client drops the connection" do
+      with_server do |server|
+        close_reason(server) { |_, io| io.close }.should be_nil
+      end
+    end
+
+    it "keeps the first reason" do
+      with_server do |server|
+        close_reason(server) do |client, _|
+          client.close("first", :quota_exceeded)
+          client.close("second", :not_authorized)
+        end.should eq LavinMQ::MQTT::CloseReason::QuotaExceeded
+      end
+    end
+
+    it "publishes the will when the server closes the connection" do
+      with_server do |server|
+        with_client_io(server) do |sub|
+          connect(sub, client_id: "sub")
+          subscribe(sub, topic_filters: mk_topic_filters({"will/t", 0u8}))
+          will = MQTT::Protocol::Will.new(topic: "will/t", payload: "dead".to_slice, qos: 0u8, retain: false)
+          close_reason(server, will: will) { |client, _| client.close("bye") }
+          read_packet(sub).should be_a(MQTT::Protocol::Publish)
+          sub.should be_drained
+        end
+      end
+    end
+  end
+end
