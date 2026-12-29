@@ -6,10 +6,10 @@ module MqttSpecs
 
   # Yields the server's client and the test's connection to it, and returns
   # the close reason once the connection has been removed.
-  def self.close_reason(server, keepalive = 30u16, &)
+  def self.close_reason(server, clean_session = true, keepalive = 30u16, &)
     vhost = server.vhosts["/"]
     with_client_io(server) do |io|
-      connect(io, client_id: "closing", keepalive: keepalive)
+      connect(io, client_id: "closing", clean_session: clean_session, keepalive: keepalive)
       client = wait_for { vhost.connections.find(&.as(LavinMQ::MQTT::Client).client_id.==("closing")) }
       client = client.as(LavinMQ::MQTT::Client)
       yield client, io
@@ -81,6 +81,31 @@ module MqttSpecs
       end
     ensure
       LavinMQ::Config.instance.mqtt_permission_check_enabled = false
+    end
+
+    it "is quota exceeded when a publish is refused on low disk space" do
+      # Keeps the stats loop from starting flow again
+      LavinMQ::Config.instance.free_disk_min = Int64::MAX
+      with_server do |server|
+        close_reason(server) do |_, io|
+          server.flow(false)
+          publish(io, topic: "t", qos: 1u8, expect_response: false)
+        end.should eq LavinMQ::MQTT::CloseReason::QuotaExceeded
+      end
+    ensure
+      LavinMQ::Config.instance.free_disk_min = 0
+    end
+
+    it "is quota exceeded when the queue limit refuses the client's session" do
+      with_server do |server|
+        vhost = server.vhosts["/"]
+        vhost.declare_queue("q", false, false)
+        vhost.max_queues = 1
+        # Only a durable session has to become a queue to publish at QoS 2
+        close_reason(server, clean_session: false) do |_, io|
+          publish(io, topic: "t", qos: 2u8, packet_id: 1u16, expect_response: false)
+        end.should eq LavinMQ::MQTT::CloseReason::QuotaExceeded
+      end
     end
 
     it "is keep alive timeout when the client is silent", tags: "slow" do
