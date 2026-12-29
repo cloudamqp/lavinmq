@@ -57,6 +57,13 @@ module MqttSpecs
       end
     end
 
+    it "is protocol error when the client sends a second CONNECT" do
+      with_server do |server|
+        close_reason(server) { |_, io| connect(io, client_id: "closing", expect_response: false) }
+          .should eq LavinMQ::MQTT::CloseReason::ProtocolError
+      end
+    end
+
     it "is not authorized when the user may not publish" do
       LavinMQ::Config.instance.mqtt_permission_check_enabled = true
       with_server do |server|

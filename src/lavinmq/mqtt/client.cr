@@ -265,7 +265,7 @@ module LavinMQ
         when Protocol::Unsubscribe then receive_unsubscribe(packet)
         when Protocol::PingReq     then receive_pingreq(packet)
         when Protocol::Disconnect  then return packet
-        else                            raise "received unexpected packet: #{packet}"
+        else                            raise Session::ProtocolViolation.new("received unexpected packet: #{packet}")
         end
         packet
       end
