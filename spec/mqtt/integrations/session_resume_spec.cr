@@ -4,7 +4,7 @@ require "log/spec"
 # A connection replaced mid-delivery: its send swaps the session over to the
 # replacement, as a takeover does, then fails like the replaced socket.
 private class ReplacedClient < LavinMQ::MQTT::Client
-  getter closed_reason : String?
+  getter closed_message : String?
   @owner : LavinMQ::MQTT::Session
   @replacement : LavinMQ::MQTT::Client
 
@@ -19,8 +19,8 @@ private class ReplacedClient < LavinMQ::MQTT::Client
     raise IO::Error.new("Closed stream")
   end
 
-  def close(reason = "")
-    @closed_reason = reason
+  def close(message = "", reason : LavinMQ::MQTT::CloseReason = :administrative_action)
+    @closed_message = message
   end
 end
 
@@ -130,7 +130,7 @@ module MqttSpecs
           session.client = replaced
 
           publish_from(server, "a/b", ["first"])
-          wait_for { replaced.closed_reason }
+          wait_for { replaced.closed_message }
           session.client.should be(replacement)
 
           publish_from(server, "a/b", ["second"])

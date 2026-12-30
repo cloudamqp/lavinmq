@@ -62,7 +62,7 @@ module LavinMQ
         if prev_client = @clients.lock(&.[client_id]?)
           prev_client.close(
             "New client #{connection_info.remote_address} " \
-            "(username=#{packet.username}) connected as #{client_id}")
+            "(username=#{packet.username}) connected as #{client_id}", :session_taken_over)
           remove_client_locked(prev_client)
         end
         existing = sessions[client_id]?

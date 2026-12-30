@@ -30,6 +30,21 @@ module LavinMQ
       end
     end
 
+    # Why the server closed a connection, with the reason codes from MQTT 5.
+    # MQTT 3.1 and 3.1.1 have no way to tell the client.
+    enum CloseReason : UInt8
+      UnspecifiedError       = 0x80
+      MalformedPacket        = 0x81
+      ProtocolError          = 0x82
+      NotAuthorized          = 0x87
+      ServerShuttingDown     = 0x8B
+      KeepAliveTimeout       = 0x8D
+      SessionTakenOver       = 0x8E
+      ReceiveMaximumExceeded = 0x93
+      QuotaExceeded          = 0x97
+      AdministrativeAction   = 0x98
+    end
+
     class Client < LavinMQ::Client
       include Stats
       include Persister::ConfirmTarget
@@ -67,10 +82,10 @@ module LavinMQ
 
       getter log, name, user, client_id, socket, connection_info, session
       @connected_at = RoughTime.unix_ms
-      # Guards @started and @closed, so a takeover either waits for the read fiber or stops it from starting.
+      # Guards @started and @close_reason, so a takeover either waits for the read fiber or stops it from starting.
       @state_lock = Mutex.new
       @started = false
-      getter? closed = false
+      @close_reason : CloseReason?
       @channels = Hash(UInt16, Client::Channel).new
       @publish_context = PublishContext.new
       @protocol : String
@@ -123,13 +138,13 @@ module LavinMQ
       def run : Nil
         # A takeover must wait for this fiber even if the session attach blocks.
         @state_lock.synchronize do
-          return if @closed
+          return if @close_reason
           @started = true
         end
         case user = @user
         when Auth::OAuthUser
           user.on_expiration do
-            close("token expired")
+            close("token expired", :not_authorized)
           end
         end
         read_loop
@@ -170,25 +185,39 @@ module LavinMQ
       rescue ex : Sessions::LimitReached | Sessions::NameTaken | Sessions::NotPermitted
         @log.warn { "Closing connection, its session cannot become a queue: #{ex.message}" }
         publish_will
+        disconnect(session_refused_reason(ex))
       rescue ex : Session::ProtocolViolation | Session::AwaitingPubrelLimitReached
         @log.warn { "Closing connection: #{ex.message}" }
         publish_will
+        disconnect(ex.is_a?(Session::ProtocolViolation) ? CloseReason::ProtocolError : CloseReason::ReceiveMaximumExceeded)
       rescue ex : Protocol::Error::PacketDecode
         @log.warn(exception: ex) { "Packet decode error" }
         publish_will
+        disconnect(:malformed_packet)
       rescue ex : ::IO::TimeoutError
-        @log.warn { "Keepalive timeout (keepalive:#{@keepalive}): #{ex.message}" }
+        @log.warn { "Connection timed out (keepalive:#{@keepalive}): #{ex.message}" }
         publish_will
+        disconnect(:keep_alive_timeout)
       rescue ex : ::IO::Error
-        @log.error { "Client unexpectedly closed connection: #{ex.message}" } unless closed_by_server?
+        @log.error { "Client unexpectedly closed connection: #{ex.message}" } unless closed?
         publish_will
       rescue ex : Clustering::Coordinator::StaleLeadership
         # Another node leads now, the client reconnects to it. A will
         # published here couldn't be made durable either.
         @log.info { "Closing connection: #{ex.message}" }
+        disconnect(:server_shutting_down)
       rescue ex
         @log.error(exception: ex) { "Read Loop error" }
         publish_will
+        disconnect(:unspecified_error)
+      end
+
+      private def session_refused_reason(ex : MQTT::Error) : CloseReason
+        case ex
+        when Sessions::NotPermitted then CloseReason::NotAuthorized
+        when Sessions::LimitReached then CloseReason::QuotaExceeded
+        else                             CloseReason::UnspecifiedError
+        end
       end
 
       private def set_keepalive_timeout : Nil
@@ -197,11 +226,6 @@ module LavinMQ
           # 50% grace period according to [MQTT-3.1.2-24]
           socket.read_timeout = @keepalive.zero? ? nil : (@keepalive * 1.5).seconds
         end
-      end
-
-      # A session delete can close the socket without setting @closed.
-      private def closed_by_server? : Bool
-        @closed || @session.deleting?
       end
 
       private def duration
@@ -260,10 +284,16 @@ module LavinMQ
         when Protocol::PubAck, Protocol::PubRec
           vhost.event_tick(EventType::ClientPublishConfirm)
         end
+      rescue ex : ::IO::TimeoutError
+        disconnect(:unspecified_error) # or the read loop takes it for a keepalive timeout
+        raise ex
       end
 
       def flush
         @lock.synchronize { @io.flush }
+      rescue ex : ::IO::TimeoutError
+        disconnect(:unspecified_error)
+        raise ex
       end
 
       private def websocket?
@@ -277,7 +307,7 @@ module LavinMQ
       def receive_publish(packet : Protocol::Publish)
         if Config.instance.mqtt_permission_check_enabled? && !user.can_write?(@broker.vhost.name, EXCHANGE)
           Log.debug { "Access refused: user '#{user.name}' does not have permissions" }
-          disconnect
+          disconnect(:not_authorized)
           return
         end
         id = packet.packet_id
@@ -304,7 +334,7 @@ module LavinMQ
       # MQTT 3.1.1 has no negative PUBACK or PUBREC.
       private def refuse_publish_low_disk : Nil
         @log.warn { "Publish refused, server low on disk space" }
-        disconnect
+        disconnect(:quota_exceeded)
       end
 
       # Assign and enqueue each sequence under one lock because confirms are cumulative.
@@ -363,7 +393,7 @@ module LavinMQ
         end
       rescue ex
         @log.error(exception: ex) { "Ack writer failed" }
-        close("ack writer failed")
+        close("ack writer failed", :unspecified_error)
       end
 
       # A partial write would corrupt the next packet, so any failure closes the connection.
@@ -475,7 +505,7 @@ module LavinMQ
         if Config.instance.mqtt_permission_check_enabled?
           unless user.can_read?(@broker.vhost.name, EXCHANGE) && user.can_write?(@broker.vhost.name, "mqtt.#{client_id}")
             Log.debug { "Access refused: user '#{user.name}' does not have permissions" }
-            disconnect
+            disconnect(:not_authorized)
             return
           end
         end
@@ -550,30 +580,43 @@ module LavinMQ
       end
 
       # A takeover must wait for the read fiber even if the socket has already closed.
-      def close(reason = "")
-        first = false
-        started = @state_lock.synchronize do
-          first = !@closed
-          @closed = true
-          @started
-        end
-        if first
-          @log.info { "Closing connection: #{reason}" }
-          close_socket
-        end
-        @waitgroup.wait if started
+      def close(message = "", reason : CloseReason = default_close_reason)
+        disconnect(reason, message)
+        # Client#run can't start once there is a close reason
+        @waitgroup.wait if @state_lock.synchronize { @started }
+      end
+
+      def closed? : Bool
+        !close_reason.nil?
+      end
+
+      def close_reason : CloseReason?
+        @state_lock.synchronize { @close_reason }
+      end
+
+      # The vhost and the HTTP API close AMQP and MQTT clients alike, with only a message.
+      private def default_close_reason : CloseReason
+        vhost.closed? && !vhost.deleting? ? CloseReason::ServerShuttingDown : CloseReason::AdministrativeAction
       end
 
       def state
-        @closed ? "closed" : (@broker.vhost.flow? ? "running" : "flow")
+        closed? ? "closed" : (@broker.vhost.flow? ? "running" : "flow")
       end
 
+      # Only closes the socket, for when the caller can't wait and has no reason to give.
       def force_close
         close_socket
       end
 
-      private def disconnect : Nil
-        @state_lock.synchronize { @closed = true }
+      # Every close with a reason ends up here. The first reason wins.
+      # Doesn't wait for the read fiber, so the read fiber can use it too.
+      protected def disconnect(reason : CloseReason, message : String? = nil) : Nil
+        first = @state_lock.synchronize do
+          next false if @close_reason
+          @close_reason = reason
+          true
+        end
+        @log.info { "Closing connection: #{message}" } if first && message
         close_socket
       end
 

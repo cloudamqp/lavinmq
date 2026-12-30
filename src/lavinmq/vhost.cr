@@ -90,6 +90,7 @@ module LavinMQ
 
     # Set by the server's disk space monitor, read by every publishing client
     @flow = Atomic(Bool).new(true)
+    @deleting = Atomic(Bool).new(false)
     @policy_snapshot_lock = Mutex.new
     @policy_generation = 0_u64
     @direct_reply_consumers = DirectReplyConsumerStore.new
@@ -658,7 +659,12 @@ module LavinMQ
       @log.error(exception: ex) { "Failed to record pending QoS 2 receipts" }
     end
 
+    def deleting? : Bool
+      @deleting.get(:acquire)
+    end
+
     def delete
+      @deleting.set(true, :release)
       close(reason: "VHost deleted")
       Fiber.yield
       @replicator.try &.delete_dir(@data_dir)

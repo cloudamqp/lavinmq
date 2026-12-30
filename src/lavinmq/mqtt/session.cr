@@ -248,13 +248,13 @@ module LavinMQ
           # Waiting for the read fiber here can deadlock on the definitions lock.
           if client = @client
             @log.info { "Session deleted, disconnecting client '#{client.name}'" }
-            client.force_close
+            client.disconnect(:administrative_action)
           end
           close
           # An attach can replace the client while close waits for the store lock.
           if (late = @client) && !late.same?(client)
             @log.info { "Session deleted, disconnecting client '#{late.name}'" }
-            late.force_close
+            late.disconnect(:administrative_action)
           end
           # An imported queue may own this directory.
           return true unless @registered
@@ -330,7 +330,7 @@ module LavinMQ
         rescue ex
           @log.error(exception: ex) { "Failed to deliver message in deliver_loop" }
           if client
-            client.close("Server force closed client")
+            client.close("Server force closed client", :unspecified_error)
             detach(client)
           end
         end
