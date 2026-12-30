@@ -158,7 +158,7 @@ module LavinMQ
         loop do
           @log.trace { "waiting for packet" }
           packet = read_and_handle_packet
-          if (received_bytes &+= packet.bytesize) > Config.instance.yield_each_received_bytes
+          if (received_bytes &+= @io.bytesize(packet)) > Config.instance.yield_each_received_bytes
             received_bytes = 0_u32
             Fiber.yield
           end
@@ -174,7 +174,8 @@ module LavinMQ
         @log.warn { "Closing connection: #{ex.message}" }
         publish_will
       rescue ex : Protocol::Error::PacketDecode
-        @log.warn(exception: ex) { "Packet decode error" }
+        # Closing the socket in the middle of a packet is also a decode error
+        @log.warn(exception: ex) { "Packet decode error" } unless closed_by_server?
         publish_will
       rescue ex : ::IO::TimeoutError
         @log.warn { "Keepalive timeout (keepalive:#{@keepalive}): #{ex.message}" }
@@ -213,18 +214,9 @@ module LavinMQ
       def read_and_handle_packet
         packet = @io.read_packet
         @log.trace { "Received packet:  #{packet.inspect}" }
-        @recv_oct_count.add(packet.bytesize, :relaxed)
-        vhost.add_recv_bytes(packet.bytesize.to_u64)
-
-        # Packet id 0 is illegal [MQTT-2.3.1-1]. Handled like a packet that
-        # can't be decoded, as there is nothing valid to acknowledge.
-        case packet
-        when Protocol::Publish, Protocol::Subscribe, Protocol::Unsubscribe,
-             Protocol::PubAck, Protocol::PubRec, Protocol::PubRel, Protocol::PubComp
-          if packet.packet_id == 0
-            raise Protocol::Error::PacketDecode.new("#{packet.class.name} with packet id 0")
-          end
-        end
+        bytesize = @io.bytesize(packet)
+        @recv_oct_count.add(bytesize, :relaxed)
+        vhost.add_recv_bytes(bytesize.to_u64)
 
         case packet
         when Protocol::Publish     then receive_publish(packet)
@@ -246,8 +238,9 @@ module LavinMQ
         @lock.synchronize do
           @io.write_packet(packet)
           @io.flush if flush || websocket?
-          @send_oct_count.add(packet.bytesize, :relaxed)
-          vhost.add_send_bytes(packet.bytesize.to_u64)
+          bytesize = @io.bytesize(packet)
+          @send_oct_count.add(bytesize, :relaxed)
+          vhost.add_send_bytes(bytesize.to_u64)
         end
         case packet
         when Protocol::Publish
@@ -486,8 +479,9 @@ module LavinMQ
 
       def receive_unsubscribe(packet : Protocol::Unsubscribe)
         @session.check_inbound_id(packet.packet_id)
-        @broker.unsubscribe(self, packet.topics)
-        send(Protocol::UnsubAck.new(packet.packet_id))
+        @broker.unsubscribe(self, packet.topic_filters)
+        reason_codes = packet.topic_filters.map { Protocol::UnsubAck::ReasonCode::Success }
+        send(Protocol::UnsubAck.new(reason_codes, packet.packet_id))
       end
 
       def details_tuple

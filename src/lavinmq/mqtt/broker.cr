@@ -66,7 +66,7 @@ module LavinMQ
           remove_client_locked(prev_client)
         end
         existing = sessions[client_id]?
-        if existing && (packet.clean_session? || existing.clean_session?)
+        if existing && (packet.clean_start? || existing.clean_session?)
           existing.delete
           existing = nil
         end
@@ -77,15 +77,15 @@ module LavinMQ
           raise Protocol::Error::IdentifierRejected.new(
             "queue \"#{SESSION_PREFIX}#{client_id}\" in vhost \"#{@vhost.name}\" is not an MQTT session")
         end
-        session = existing || sessions.build(client_id, packet.clean_session?)
+        session = existing || sessions.build(client_id, packet.clean_start?)
         client = MQTT::Client.new(io,
           connection_info,
           user,
           self,
           session,
           client_id,
-          ProtocolVersion.from_value(packet.version),
-          packet.keepalive,
+          ProtocolVersion.from_value(packet.version.value),
+          packet.keep_alive,
           packet.will)
         @clients.lock { |clients| clients[client_id] = client }
         @vhost.add_connection client
@@ -158,13 +158,13 @@ module LavinMQ
         ctx.reset
       end
 
-      def subscribe(client, topics) : Array(Protocol::SubAck::ReturnCode)
+      def subscribe(client, topics) : Array(Protocol::SubAck::ReasonCode)
         session = client.session
         begin
           register_session(session)
         rescue ex : MQTT::Error
           client.log.warn { "Rejecting SUBSCRIBE, its session cannot become a queue: #{ex.message}" }
-          return topics.map { Protocol::SubAck::ReturnCode::Failure }
+          return topics.map { Protocol::SubAck::ReasonCode::UnspecifiedError }
         end
         topics.map { |tf| grant(session, tf) }
       end
@@ -180,11 +180,11 @@ module LavinMQ
         sessions.register(session)
       end
 
-      def grant(session : Session, tf) : Protocol::SubAck::ReturnCode
+      def grant(session : Session, tf) : Protocol::SubAck::ReasonCode
         qos = tf.qos
-        return Protocol::SubAck::ReturnCode::Failure if tf.topic.bytesize > MAX_TOPIC_BYTESIZE
+        return Protocol::SubAck::ReasonCode::UnspecifiedError if tf.topic.bytesize > MAX_TOPIC_BYTESIZE
         @retain_store.lock do |store|
-          return Protocol::SubAck::ReturnCode::Failure unless session.subscribe(tf.topic, qos)
+          return Protocol::SubAck::ReasonCode::UnspecifiedError unless session.subscribe(tf.topic, qos)
           ts = RoughTime.unix_ms
           store.each(tf.topic) do |topic, body_io, body_bytesize, published_qos|
             delivery_qos = Math.min(qos, published_qos) # [MQTT-3.8.4-6]
@@ -194,7 +194,7 @@ module LavinMQ
             session.publish(msg)
           end
         end
-        Protocol::SubAck::ReturnCode.from_int(qos)
+        Protocol::SubAck::ReasonCode.from_value(qos)
       end
 
       def unsubscribe(client, topics)

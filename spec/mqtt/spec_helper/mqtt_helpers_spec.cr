@@ -62,24 +62,19 @@ module MqttHelpers
 
   def with_client_io(server)
     socket = with_client_socket(server)
-    MQTT::Protocol::IO.new(socket)
+    MQTT::Protocol::IO.v3(socket)
   end
 
-  def with_client_io(server, &)
+  def with_client_io(server, version = MQTT::Protocol::Version::V3_1_1, &)
     with_client_socket(server) do |io|
-      with MqttHelpers yield MQTT::Protocol::IO.new(io)
+      with MqttHelpers yield MQTT::Protocol::IO.for(version, io)
     end
   end
 
-  def connect(io, expect_response = true, **args)
-    MQTT::Protocol::Connect.new(**{
-      client_id:     "client_id",
-      clean_session: false,
-      keepalive:     30u16,
-      username:      "guest",
-      password:      "guest".to_slice,
-      will:          nil,
-    }.merge(args)).to_io(io)
+  def connect(io, expect_response = true, *, client_id = "client_id", clean_session = false, keepalive = 30u16,
+              username : String? = "guest", password : Bytes? = "guest".to_slice, will = nil)
+    MQTT::Protocol::Connect.new(client_id, clean_start: clean_session, keep_alive: keepalive, username: username,
+      password: password, will: will, version: io.version).to_io(io)
     read_packet(io) if expect_response
   end
 

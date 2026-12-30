@@ -47,7 +47,7 @@ module MqttSpecs
             pingpong(io)
             socket = client.@io.io
             counter = FlushCountingIO.new(socket, socket, sync_close: true)
-            pointerof(client.@io).value = MQTT::Protocol::IO.new(counter)
+            pointerof(client.@io).value = MQTT::Protocol::IO.v3(counter)
             step_drain(gate)
             2.times { |i| read_packet(io).as(MQTT::Protocol::PubAck).packet_id.should eq i + 1 }
             counter.flushes.get.should eq 1
@@ -122,7 +122,7 @@ module MqttSpecs
           session = client_session(server, "pub")
           wait_for { session.client }
           client = session.client.should_not be_nil
-          pointerof(client.@io).value = MQTT::Protocol::IO.new(WriteFailingIO.new(client.@io.io))
+          pointerof(client.@io).value = MQTT::Protocol::IO.v3(WriteFailingIO.new(client.@io.io))
           publish(io, topic: "a/b", payload: "a".to_slice, qos: 1u8, packet_id: 1u16, expect_response: false)
           io.should be_closed
         end

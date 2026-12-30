@@ -102,7 +102,7 @@ module MqttSpecs
             connect(pub, client_id: "pub")
             packet = publish_packet(topic: "a/b", payload: payload, qos: 1u8)
             buf = IO::Memory.new
-            packet.to_io(MQTT::Protocol::IO.new(buf))
+            packet.to_io(MQTT::Protocol::IO.v3(buf))
             bytes = buf.to_slice
             # Split after the type byte, in the remaining length, in the topic
             # and in the payload, with a pause so the server reads each part
@@ -275,6 +275,10 @@ module MqttSpecs
             packets += 1
           rescue IO::EOFError
             break
+          rescue ex : MQTT::Protocol::Error::PacketDecode
+            # The server can close the socket in the middle of a packet
+            raise ex unless ex.message == "truncated packet"
+            break
           end
           packets.should be > 0
         end
@@ -298,7 +302,7 @@ module MqttSpecs
         socket.recv_buffer_size = 4096 # before connect, so the PUBACK write blocks
         socket.connect(address)
         begin
-          pub = MQTT::Protocol::IO.new(socket)
+          pub = MQTT::Protocol::IO.v3(socket)
           connect(pub, client_id: "pub")
           client = server.mqtt_server.broker("/").@clients.lock(&.["pub"])
           packet = publish_packet(topic: "t", qos: 1u8)
