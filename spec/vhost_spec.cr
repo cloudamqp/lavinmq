@@ -25,6 +25,7 @@ describe LavinMQ::VHost do
       exchanges = vhost.exchanges
       tree = vhost.mqtt_subscription_tree.@tree.lock(&.itself)
       vhost.close
+      VHostSpec.clear_stack
       wait_for do
         GC.collect
         refs.count(&.value.nil?) > 450 # conservative GC: a few may be kept
@@ -373,5 +374,14 @@ module VHostSpec
         WeakRef(LavinMQ::Queue).new(session)
       end
     end
+  end
+
+  # Overwrites dead -O0 stack frames below sp before GC.collect so stale
+  # pointers left by declare_queues_and_sessions or VHost#close to the
+  # replaced immutable maps aren't scanned when libgc grows the stack.
+  @[NoInline]
+  def self.clear_stack : Nil
+    buf = uninitialized StaticArray(UInt8, 32_768)
+    Intrinsics.memset(buf.to_unsafe.as(Void*), 0_u8, 32_768_u64, true)
   end
 end
