@@ -115,7 +115,7 @@ private class TCPRaftCluster
     node.should_not(be_nil)
   end
 
-  # Leadership may change during the 100 ms timeout. Return the leader that
+  # Leadership may change before the ISR is committed. Return the leader that
   # actually committed the ISR.
   def propose_isr(isr : Set(Int32)) : Raft::Node
     node = nil
@@ -129,11 +129,9 @@ private class TCPRaftCluster
   end
 end
 
-# For specs that need the same leader throughout: with the default 100 ms a
-# stall on a loaded runner is enough to lose the leadership.
-private STABLE_ELECTION_TIMEOUT = 1.second
-
-private def with_raft_cluster(size = 3, election_timeout = 100.milliseconds, heartbeat = 20.milliseconds, &)
+# Most specs need the same leader throughout, and with a shorter election
+# timeout a stall on a loaded runner is enough to lose the leadership.
+private def with_raft_cluster(size = 3, election_timeout = 1.second, heartbeat = 20.milliseconds, &)
   cluster = TCPRaftCluster.new(size, election_timeout: election_timeout, heartbeat: heartbeat)
   yield cluster
 ensure
@@ -241,7 +239,7 @@ describe Raft::Node do
   end
 
   it "joins through a follower, waits for the ISR and can resume promotion" do
-    with_raft_cluster(election_timeout: STABLE_ELECTION_TIMEOUT) do |c|
+    with_raft_cluster do |c|
       leader = c.wait_for_leader
       follower = c.nodes.values.find! { |n| n != leader }
       wait_for { follower.leader_uri }
@@ -259,7 +257,7 @@ describe Raft::Node do
   end
 
   it "waits for the ISR in its own log instead of asking the leader while it syncs" do
-    with_raft_cluster(election_timeout: STABLE_ELECTION_TIMEOUT) do |c|
+    with_raft_cluster do |c|
       leader = c.wait_for_leader
       requests = Atomic(Int32).new(0)
       proxy = delay_proxy(c.nodes.key_for(leader), Time::Span.zero, -> { requests.add(1); nil })
@@ -443,7 +441,7 @@ describe Raft::Node do
   end
 
   it "removes the member a follower asks the leader to remove, for lavinmqctl" do
-    with_raft_cluster(election_timeout: STABLE_ELECTION_TIMEOUT) do |c|
+    with_raft_cluster do |c|
       leader = c.wait_for_leader
       follower = c.nodes.values.find! { |n| n != leader }
       removed = c.nodes.keys.find! { |a| c.nodes[a] != leader && c.nodes[a] != follower }
@@ -456,8 +454,7 @@ describe Raft::Node do
   end
 
   it "refuses a follower's command while another membership change is pending, as the API does" do
-    # Long enough for the leader to keep its lease while a voter is down
-    with_raft_cluster(election_timeout: 1.second) do |c|
+    with_raft_cluster do |c|
       leader = c.wait_for_leader
       asking, down = c.nodes.keys.reject { |a| c.nodes[a] == leader }
       asking_id = c.nodes[asking].status.should_not(be_nil).id
