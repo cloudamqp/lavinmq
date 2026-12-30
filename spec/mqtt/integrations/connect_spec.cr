@@ -411,6 +411,37 @@ module MqttSpecs
           end
         end
 
+        {256, 65535}.each do |size|
+          it "for a client id of #{size} bytes [MQTT-3.1.3-9]" do
+            with_server do |server|
+              with_client_io(server) do |io|
+                connack = connect(io, client_id: "a" * size).as(MQTT::Protocol::Connack)
+                connack.return_code.should eq(MQTT::Protocol::Connack::ReturnCode::IdentifierRejected)
+                io.should be_closed
+              end
+            end
+          end
+        end
+
+        {3u8, 4u8}.each do |version|
+          it "for a protocol level #{version} CONNECT with all fields, sent together with the next packet" do
+            with_server do |server|
+              with_client_io(server) do |io|
+                will = MQTT::Protocol::Will.new(topic: "w", payload: Bytes.empty, qos: 1u8, retain: true)
+                bytes = IO::Memory.new
+                bytes_io = MQTT::Protocol::IO.new(bytes)
+                connect(bytes_io, expect_response: false, will: will, version: version)
+                ping(bytes_io)
+                io.write_bytes_raw bytes.to_slice
+
+                connack = read_packet(io).as(MQTT::Protocol::Connack)
+                connack.return_code.should eq(MQTT::Protocol::Connack::ReturnCode::Accepted)
+                read_packet(io).should be_a(MQTT::Protocol::PingResp)
+              end
+            end
+          end
+        end
+
         it "for the longest client id that can name its session" do
           with_server do |server|
             with_client_io(server) do |io|
@@ -550,6 +581,48 @@ module MqttSpecs
               connect[9] |= 0b0000_0001
               io.write_bytes_raw connect
 
+              io.should be_closed
+            end
+          end
+        end
+
+        it "for bytes left after the payload" do
+          with_server do |server|
+            with_client_io(server) do |io|
+              bytes = IO::Memory.new
+              bytes_io = MQTT::Protocol::IO.new(bytes)
+              connect(bytes_io, expect_response: false)
+              ping(bytes_io)
+              packet = bytes.to_slice
+              packet[1] += 2
+              io.write_bytes_raw packet
+              io.should be_closed
+            end
+          end
+        end
+
+        # In the password, in the client id and in the protocol name
+        {36, 20, 3}.each do |remaining_length|
+          it "for a remaining length of #{remaining_length} when the fields need 37" do
+            with_server do |server|
+              with_client_io(server) do |io|
+                bytes = IO::Memory.new
+                connect(MQTT::Protocol::IO.new(bytes), expect_response: false, client_id: "client_id__")
+                packet = bytes.to_slice
+                packet[1].should eq 37
+                packet[1] = remaining_length.to_u8
+                io.write_bytes_raw packet
+                io.should be_closed
+              end
+            end
+          end
+        end
+
+        it "for an empty will topic" do
+          with_server do |server|
+            with_client_io(server) do |io|
+              will = MQTT::Protocol::Will.new(topic: "", payload: "dead".to_slice, qos: 0u8, retain: false)
+              connect(io, expect_response: false, will: will)
               io.should be_closed
             end
           end

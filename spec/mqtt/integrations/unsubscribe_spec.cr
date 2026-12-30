@@ -41,6 +41,51 @@ module MqttSpecs
       end
     end
 
+    {"", "a/#/b", "a+", "a#"}.each do |filter|
+      it "closes the connection for the invalid filter #{filter.inspect} [MQTT-4.8.0-1]" do
+        with_server do |server|
+          with_client_io(server) do |io|
+            connect(io)
+            unsubscribe(io, topics: [filter, "a/b"], expect_response: false)
+            io.should be_closed
+          end
+        end
+      end
+    end
+
+    # The packet has a remaining length of 7. One that is too long by 3 or more
+    # reads into the PINGREQ that follows.
+    {4, 6, 8, 9, 10, 100}.each do |remaining_length|
+      it "closes the connection for a remaining length of #{remaining_length} instead of 7" do
+        with_server do |server|
+          with_client_io(server) do |io|
+            connect(io)
+            bytes = IO::Memory.new
+            bytes_io = MQTT::Protocol::IO.new(bytes)
+            unsubscribe(bytes_io, topics: ["a/b"], expect_response: false)
+            ping(bytes_io) if remaining_length > 9
+            packet = bytes.to_slice
+            packet[1] = remaining_length.to_u8
+            io.write_bytes_raw packet
+            io.should be_closed
+          end
+        end
+      end
+    end
+
+    it "accepts several filters with wildcards" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io)
+          filters = ["a/+/b", "#", "+", "/", "a/#"]
+          subscribe(io, topic_filters: filters.map { |filter| subtopic(filter) })
+          unsubscribe(io, topics: filters).should be_a(MQTT::Protocol::UnsubAck)
+          server.vhosts["/"].mqtt_exchange.bindings_details.should be_empty
+          pingpong(io)
+        end
+      end
+    end
+
     it "must stop adding any new messages for delivery to the Client, but completes delivery of previous messages [MQTT-3.10.4-2] and [MQTT-3.10.4-3]" do
       with_server do |server|
         with_client_io(server) do |pubio|
