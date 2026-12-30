@@ -37,7 +37,7 @@ module MqttSpecs
         index.@leafs.has_key?("a").should be_true
 
         entry = index["a"]?.should be_a String
-        entry.should eq Digest::SHA1.hexdigest("a") + ".msg2"
+        entry.should eq Digest::SHA1.hexdigest("a") + ".msg"
         File.exists?(File.join(retain_dir, entry)).should be_true
       ensure
         store.try &.close
@@ -72,7 +72,7 @@ module MqttSpecs
         store.retain(publish_packet(topic: "a", payload: "new".to_slice, retain: true, qos: 2u8))
         store.close
         legacy_path = File.join(dir, Digest::MD5.hexdigest("a") + ".msg")
-        tmp_path = File.join(dir, Digest::SHA1.hexdigest("a") + ".msg2.tmp")
+        tmp_path = File.join(dir, Digest::SHA1.hexdigest("a") + ".msg.tmp")
         File.write(legacy_path, "old")
         File.write(tmp_path, "incomplete")
         File.open(File.join(dir, "index"), "a", &.puts("a"))
@@ -139,6 +139,55 @@ module MqttSpecs
         File.exists?(File.join(retain_dir, entry)).should be_false
       ensure
         store.try &.close
+      end
+    end
+
+    describe "file format" do
+      # Writes a .msg file for topic "a" and returns what the store replays
+      replay = ->(content : Bytes) do
+        dir = retain_dir
+        Dir.mkdir_p(dir)
+        File.write(File.join(dir, "index"), "a\n")
+        File.write(File.join(dir, Digest::SHA1.hexdigest("a") + ".msg"), content)
+        store = LavinMQ::MQTT::RetainStore.new(dir, nil)
+        seen = [] of Tuple(String, UInt8)
+        store.each("a") { |_, io, size, qos| seen << {io.read_string(size), qos} }
+        store.close
+        seen
+      end
+
+      it "writes the version, QoS, publish time and an empty properties section before the payload" do
+        store = LavinMQ::MQTT::RetainStore.new(retain_dir, nil)
+        before = RoughTime.unix_ms
+        store.retain(publish_packet(topic: "a", payload: "body".to_slice, retain: true, qos: 2u8))
+        after = RoughTime.unix_ms
+
+        file = IO::Memory.new(File.read(File.join(retain_dir, Digest::SHA1.hexdigest("a") + ".msg")))
+        file.read_byte.should eq 1
+        file.read_byte.should eq 2
+        (before..after).should contain file.read_bytes(Int64, IO::ByteFormat::LittleEndian)
+        file.read_bytes(UInt32, IO::ByteFormat::LittleEndian).should eq 0
+        file.gets_to_end.should eq "body"
+      ensure
+        store.try &.close
+      end
+
+      it "skips a properties section" do
+        replay.call(Bytes[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 9, 9, 'x'.ord]).should eq [{"x", 1u8}]
+      end
+
+      {
+        "that is empty"                        => Bytes.empty,
+        "with an unknown version"              => Bytes[2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'x'.ord],
+        "with a truncated header"              => Bytes[1, 1, 0, 0],
+        "with an invalid QoS"                  => Bytes[1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'x'.ord],
+        "without a payload"                    => Bytes[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "with properties longer than the file" => Bytes[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 'x'.ord],
+      }.each do |description, content|
+        it "skips a file #{description}, and keeps it" do
+          replay.call(content).should be_empty
+          File.exists?(File.join(retain_dir, Digest::SHA1.hexdigest("a") + ".msg")).should be_true
+        end
       end
     end
 

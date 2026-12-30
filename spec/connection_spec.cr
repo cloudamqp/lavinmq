@@ -607,7 +607,7 @@ describe LavinMQ::Server do
               fail "close didn't complete within force_close_timeout"
             end
             client.closed?.should be_true
-            logs.check(:info, /Sending the Close frame didn't complete within 0.1s/)
+            logs.check(:info, /didn't confirm the close within 0.1s/)
           end
         end
       end
@@ -628,6 +628,33 @@ describe LavinMQ::Server do
             fail "DELETE /api/connections didn't complete within force_close_timeout"
           end
           client.closed?.should be_true
+        end
+      end
+    end
+
+    it "releases an exclusive consumer when a client closed through the HTTP API never confirms it" do
+      LavinMQ::Config.instance.http_api_force_close_timeout = 100.milliseconds
+      with_http_server do |http, s|
+        with_raw_amqp_connection(s) do |io, stream|
+          with_channel(s) do |ch|
+            q = ch.queue("force_close_unresponsive")
+            io.write_bytes AMQ::Protocol::Frame::Channel::Open.new(1_u16), IO::ByteFormat::NetworkEndian
+            io.write_bytes AMQ::Protocol::Frame::Basic::Consume.new(1_u16, 0_u16, q.name, "", false, true, true, false,
+              AMQ::Protocol::Table.new), IO::ByteFormat::NetworkEndian
+            io.flush
+            stream.next_frame.as(AMQ::Protocol::Frame::Channel::OpenOk)
+            stream.next_frame.as(AMQ::Protocol::Frame::Basic::ConsumeOk)
+            client = s.connections.find! do |c|
+              c.as(LavinMQ::AMQP::Client).connection_info.remote_address.port == io.local_address.port
+            end
+
+            # The connection stays open, but CloseOk is never sent
+            http.delete("/api/connections/#{URI.encode_path(client.name)}").status_code.should eq 204
+
+            wait_for { s.vhosts["/"].queue("force_close_unresponsive").consumer_count.zero? }
+            q.subscribe(exclusive: true) { }
+            wait_for { s.connections.none?(&.==(client)) }
+          end
         end
       end
     end
