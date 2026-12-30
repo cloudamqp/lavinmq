@@ -23,7 +23,7 @@ describe LavinMQ::VHost do
       vhost = s.vhosts.create("closed")
       refs = VHostSpec.declare_queues_and_sessions(vhost, 240)
       exchanges = vhost.exchanges
-      tree = vhost.mqtt_subscription_tree.@tree.lock(&.itself)
+      tree = vhost.mqtt_subscription_tree.@tree
       vhost.close
       VHostSpec.clear_stack
       wait_for do
