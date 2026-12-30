@@ -63,18 +63,15 @@ module LavinMQ
 
     private def pick_sub_protocol(context) : Protocol?
       return unless protocols = context.request.headers["Sec-WebSocket-Protocol"]?
-      protocols = protocols.split(",", remove_empty: true).map(&.strip)
-      protocols.each do |protocol|
+      protocols.split(",", remove_empty: true) do |protocol|
+        protocol = protocol.strip
         SUPPORTED_PROTOCOLS.each do |pattern, value|
           if pattern.matches?(protocol)
-            # Prefer the exact name over e.g. "mqttv3.1" [MQTT-6.0.0-4]
-            protocol = "mqtt" if value.mqtt? && protocols.includes?("mqtt")
             context.response.headers["Sec-WebSocket-Protocol"] = protocol
             return value
           end
         end
       end
-      nil
     end
 
     private def websocket_upgrade_request?(request)

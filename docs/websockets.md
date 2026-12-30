@@ -14,7 +14,7 @@ WebSocket upgrade requests are accepted on the management HTTP port. Protocol se
 
 1. If the `Sec-WebSocket-Protocol` header is set, the protocol is selected from it:
    - `amqp` (or any token starting with `amqp`, case-insensitive) — AMQP 0-9-1
-   - `mqtt` (or any token starting with `mqtt`, case-insensitive) — MQTT. If the client offers several of these, the response selects `mqtt` when it is one of them
+   - `mqtt` (or any token starting with `mqtt`, case-insensitive) — MQTT
 2. Otherwise, the path is used: `/mqtt` and `/ws/mqtt` route to MQTT; any other path routes to AMQP.
 
 Conventionally, clients use `/ws` for AMQP, but the path itself is not significant when the sub-protocol header is set.
