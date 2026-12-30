@@ -14,6 +14,11 @@ module LavinMQ
     # Session names are queue names, which are AMQP short strings
     MAX_CLIENT_ID_BYTESIZE = UInt8::MAX - SESSION_PREFIX.bytesize
 
+    # Session expiry intervals in seconds, with the values MQTT 5 gives them.
+    # Sessions can't expire after a delay yet, so these are the only two in use.
+    EXPIRES_ON_DISCONNECT = 0u32
+    NEVER_EXPIRES         = UInt32::MAX
+
     RETAIN_HEADERS = AMQP::Table.new({RETAIN_HEADER => true})
 
     QOS0_ARGUMENTS = AMQP::Table.new({QOS_HEADER => 0u8})

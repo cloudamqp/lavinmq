@@ -65,8 +65,11 @@ module LavinMQ
             "(username=#{packet.username}) connected as #{client_id}", :session_taken_over)
           remove_client_locked(prev_client)
         end
+        # MQTT 3.1.1 sets both with its one clean session flag
+        clean_start = packet.clean_session?
+        expiry_interval = packet.clean_session? ? EXPIRES_ON_DISCONNECT : NEVER_EXPIRES
         existing = sessions[client_id]?
-        if existing && (packet.clean_session? || existing.clean_session?)
+        if existing && (clean_start || existing.expires_on_disconnect?)
           existing.delete
           existing = nil
         end
@@ -77,7 +80,7 @@ module LavinMQ
           raise Protocol::Error::IdentifierRejected.new(
             "queue \"#{SESSION_PREFIX}#{client_id}\" in vhost \"#{@vhost.name}\" is not an MQTT session")
         end
-        session = existing || sessions.build(client_id, packet.clean_session?)
+        session = existing || sessions.build(client_id, expiry_interval)
         client = MQTT::Client.new(io,
           connection_info,
           user,
@@ -130,7 +133,7 @@ module LavinMQ
           session = client.session
           if session.client.nil? || (session.client == client)
             session.client = nil
-            session.delete if session.clean_session? || !session.registered?
+            session.delete if session.expires_on_disconnect? || !session.registered?
           end
         end
       ensure

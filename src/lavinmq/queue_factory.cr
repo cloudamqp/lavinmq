@@ -8,7 +8,8 @@ module LavinMQ
   class QueueFactory
     def self.make(vhost : VHost, frame : AMQP::Frame)
       if mqtt_session?(frame)
-        MQTT::Session.new(vhost, frame.queue_name, frame.auto_delete, frame.arguments)
+        expiry_interval = frame.auto_delete ? MQTT::EXPIRES_ON_DISCONNECT : MQTT::NEVER_EXPIRES
+        MQTT::Session.new(vhost, frame.queue_name, expiry_interval, frame.arguments)
       else
         if frame.durable
           make_durable(vhost, frame)

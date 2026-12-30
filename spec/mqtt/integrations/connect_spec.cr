@@ -148,6 +148,20 @@ module MqttSpecs
           end
         end
 
+        it "no session present when a leftover clean session is taken over by a non-clean session [MQTT-3.1.2-6]" do
+          with_server do |server|
+            vhost = server.vhosts["/"]
+            vhost.declare_queue("mqtt.sub", false, true, LavinMQ::MQTT::Session::ARGUMENTS)
+            leftover = vhost.session("mqtt.sub")
+            with_client_io(server) do |io|
+              connack = connect(io, client_id: "sub", clean_session: false).as(MQTT::Protocol::Connack)
+              connack.session_present?.should be_false
+              leftover.deleting?.should be_true
+              disconnect(io)
+            end
+          end
+        end
+
         it "no session present when reconnecting a clean session [MQTT-3.1.2-6]" do
           with_server do |server|
             with_client_io(server) do |io|
@@ -599,6 +613,21 @@ module MqttSpecs
             disconnect(io)
           end
           vhost.sessions_size.should eq 0
+        end
+      end
+    end
+
+    {false, true}.each do |clean_session|
+      it "describes the session as a queue with auto_delete=#{clean_session} (clean_session=#{clean_session})" do
+        with_server do |server|
+          with_client_io(server) do |io|
+            connect(io, client_id: "sub", clean_session: clean_session)
+            subscribe(io, topic_filters: [subtopic("a/b", 0u8)])
+            details = server.vhosts["/"].session("mqtt.sub").details_tuple
+            details[:auto_delete].should eq clean_session
+            details[:durable].should eq !clean_session
+            disconnect(io)
+          end
         end
       end
     end

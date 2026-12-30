@@ -38,7 +38,9 @@ module LavinMQ
       getter name : String
       getter vhost : VHost
       getter? internal = false
-      getter? auto_delete
+      getter expiry_interval : UInt32
+      # Set once, as a session on disk must stay durable for its deletion to be recorded
+      getter? durable : Bool
 
       @max_length : Int64? = nil
       @max_length_bytes : Int64? = nil
@@ -98,9 +100,10 @@ module LavinMQ
 
       protected def initialize(@vhost : VHost,
                                @name : String,
-                               @auto_delete = false,
+                               @expiry_interval : UInt32 = NEVER_EXPIRES,
                                arguments : ::AMQ::Protocol::Table = AMQP::Table.new,
                                @registered = true)
+        @durable = @expiry_interval != EXPIRES_ON_DISCONNECT
         @client_id = @name.lchop(SESSION_PREFIX)
         @permission_service = @vhost.mqtt_permission_service
 
@@ -286,8 +289,13 @@ module LavinMQ
         @deletion_done.receive?
       end
 
-      def clean_session?
-        @auto_delete
+      def expires_on_disconnect? : Bool
+        @expiry_interval == EXPIRES_ON_DISCONNECT
+      end
+
+      # The definitions file and the HTTP API describe a session as a queue
+      def auto_delete? : Bool
+        expires_on_disconnect?
       end
 
       protected def registered! : Nil
@@ -409,7 +417,7 @@ module LavinMQ
         @last_get_time = RoughTime.instant
         pubrels = Array(UInt16).new
         @msg_store_lock.synchronize do
-          if clean_session?
+          if expires_on_disconnect?
             @packet_ids.clear
           else
             @packet_ids.requeue_all { |sp| msg_store.requeue(sp) }
@@ -433,10 +441,6 @@ module LavinMQ
         persist_username if client
 
         @log.debug { "client set to '#{client.try &.name}'" }
-      end
-
-      def durable?
-        !clean_session?
       end
 
       private def read_metadata_file : String?
@@ -1085,7 +1089,7 @@ module LavinMQ
       end
 
       def match?(durable, exclusive, auto_delete, arguments) : Bool
-        durable? == durable && @auto_delete == auto_delete
+        durable? == durable && auto_delete? == auto_delete
       end
 
       def unacked_messages
@@ -1118,7 +1122,7 @@ module LavinMQ
           name:                         @name,
           durable:                      durable?,
           exclusive:                    false,
-          auto_delete:                  @auto_delete,
+          auto_delete:                  auto_delete?,
           arguments:                    NamedTuple.new, # "empty" AMQP::Table
           consumers:                    consumer_count,
           vhost:                        @vhost.name,
