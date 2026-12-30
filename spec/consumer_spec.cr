@@ -1,4 +1,11 @@
 require "./spec_helper"
+
+class LavinMQ::AMQP::Consumer
+  def spec_wait_for_priority_consumers
+    wait_for_priority_consumers
+  end
+end
+
 require "./../src/lavinmq/amqp/queue"
 
 describe LavinMQ::Client::Channel::Consumer do
@@ -378,6 +385,129 @@ describe LavinMQ::Client::Channel::Consumer do
           end
           # Closing the low priority consumer's channel must end that wait
           wait_for { !low.@deliver_loop_running.get }
+        end
+      end
+    end
+
+    it "does not busy-spin when one higher priority consumer is busy and another is idle" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch1|
+          with_channel(s) do |ch2|
+            with_channel(s) do |ch_low|
+              q1 = ch1.queue("prio-no-spin")
+              ch1.prefetch 1
+              ch2.prefetch 1
+              ch_low.prefetch 1
+
+              got1 = Channel(AMQP::Client::DeliverMessage).new(1)
+              got2 = Channel(AMQP::Client::DeliverMessage).new(1)
+              got_low = Channel(AMQP::Client::DeliverMessage).new(1)
+
+              q1.subscribe(no_ack: false) { |m| got1.send m }
+              ch2.queue("prio-no-spin").subscribe(no_ack: false) { |m| got2.send m }
+              ch_low.queue("prio-no-spin").subscribe(no_ack: false, args: AMQP::Client::Arguments.new({"x-priority" => -1})) { |m| got_low.send m }
+
+              srv_q = s.vhosts["/"].queue("prio-no-spin")
+              wait_for { srv_q.consumers_size == 3 }
+              low_consumer = srv_q.consumers.find! { |c| c.priority == -1 }.as(LavinMQ::AMQP::Consumer)
+
+              # Saturate one higher-priority consumer while leaving the second idle
+              q1.publish_confirm("m1")
+              m1 = select
+              when m = got1.receive then m
+              when m = got2.receive then m
+              end
+
+              # Probe wait_for_priority_consumers directly: with the old bug, the
+              # already-saturated consumer caused Channel.receive_first to return
+              # immediately on every iteration (100% CPU spin). It must park until
+              # the second higher-priority consumer also loses capacity.
+              wait_returned = Channel(Bool?).new(1)
+              spawn { wait_returned.send(low_consumer.spec_wait_for_priority_consumers) }
+              50.times { Fiber.yield }
+              wait_returned.try_receive?.should be_nil
+
+              # Once the second higher-priority consumer is also saturated, the wait unblocks
+              # and the lower-priority consumer receives m3
+              q1.publish_confirm("m2")
+              m2 = select
+              when m = got1.receive then m
+              when m = got2.receive then m
+              end
+              await(wait_returned, "expected wait_for_priority_consumers to unblock when second consumer saturated").should be_true
+              q1.publish_confirm("m3")
+              m3 = await(got_low, "expected lower-priority consumer to receive m3").should_not be_nil
+              m3.body_io.to_s.should eq "m3"
+              m1.ack
+              m2.ack
+              m3.ack
+            end
+          end
+        end
+      end
+    end
+
+    it "wakes lower-priority consumer when higher-priority channel dynamically enables global prefetch" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch_hi|
+          with_channel(s) do |ch_low|
+            q_hi = ch_hi.queue("prio-dyn-global")
+            got_hi = Channel(AMQP::Client::DeliverMessage).new(2)
+            got_low = Channel(AMQP::Client::DeliverMessage).new(2)
+
+            q_hi.subscribe(no_ack: false) { |m| got_hi.send m }
+            ch_low.queue("prio-dyn-global").subscribe(no_ack: false, args: AMQP::Client::Arguments.new({"x-priority" => -1})) { |m| got_low.send m }
+
+            srv_q = s.vhosts["/"].queue("prio-dyn-global")
+            wait_for { srv_q.consumers_size == 2 }
+            low_consumer = srv_q.consumers.find! { |c| c.priority == -1 }.as(LavinMQ::AMQP::Consumer)
+
+            # Park low_consumer while ch_hi has global_prefetch_count == 0
+            wait_returned = Channel(Bool?).new(1)
+            spawn { wait_returned.send(low_consumer.spec_wait_for_priority_consumers) }
+            50.times { Fiber.yield }
+            wait_returned.try_receive?.should be_nil
+
+            # Dynamically enable global prefetch=1 on ch_hi and saturate it
+            ch_hi.prefetch(1, global: true)
+            q_hi.publish_confirm("m1")
+            m1 = await(got_hi, "expected higher-priority consumer to receive m1").should_not be_nil
+            await(wait_returned, "expected dynamic global prefetch saturation to wake lower-priority consumer").should be_true
+
+            q_hi.publish_confirm("m2")
+            m2 = await(got_low, "expected lower-priority consumer to receive m2").should_not be_nil
+            m2.body_io.to_s.should eq "m2"
+            m1.ack
+            m2.ack
+          end
+        end
+      end
+    end
+
+    it "wakes lower priority consumer when higher priority consumer hits global prefetch" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch_high|
+          with_channel(s) do |ch_low|
+            ch_high.prefetch 1, global: true
+            ch_low.prefetch 1
+            q_high = ch_high.queue("prio-global-prefetch")
+            q_low = ch_low.queue("prio-global-prefetch")
+
+            got_high = Channel(AMQP::Client::DeliverMessage).new(2)
+            got_low = Channel(AMQP::Client::DeliverMessage).new(2)
+            q_high.subscribe(no_ack: false) { |m| got_high.send m }
+            q_low.subscribe(no_ack: false, args: AMQP::Client::Arguments.new({"x-priority" => -1})) { |m| got_low.send m }
+
+            q_high.publish_confirm("m1")
+            q_high.publish_confirm("m2")
+
+            m1 = got_high.receive
+            m2 = got_low.receive
+            m1.body_io.to_s.should eq "m1"
+            m2.body_io.to_s.should eq "m2"
+            m1.ack
+            m2.ack
+          end
         end
       end
     end
