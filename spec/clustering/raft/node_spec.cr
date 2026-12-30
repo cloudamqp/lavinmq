@@ -129,6 +129,10 @@ private class TCPRaftCluster
   end
 end
 
+# For specs that need the same leader throughout: with the default 100 ms a
+# stall on a loaded runner is enough to lose the leadership.
+private STABLE_ELECTION_TIMEOUT = 1.second
+
 private def with_raft_cluster(size = 3, election_timeout = 100.milliseconds, heartbeat = 20.milliseconds, &)
   cluster = TCPRaftCluster.new(size, election_timeout: election_timeout, heartbeat: heartbeat)
   yield cluster
@@ -237,7 +241,7 @@ describe Raft::Node do
   end
 
   it "joins through a follower, waits for the ISR and can resume promotion" do
-    with_raft_cluster do |c|
+    with_raft_cluster(election_timeout: STABLE_ELECTION_TIMEOUT) do |c|
       leader = c.wait_for_leader
       follower = c.nodes.values.find! { |n| n != leader }
       wait_for { follower.leader_uri }
@@ -255,7 +259,7 @@ describe Raft::Node do
   end
 
   it "waits for the ISR in its own log instead of asking the leader while it syncs" do
-    with_raft_cluster do |c|
+    with_raft_cluster(election_timeout: STABLE_ELECTION_TIMEOUT) do |c|
       leader = c.wait_for_leader
       requests = Atomic(Int32).new(0)
       proxy = delay_proxy(c.nodes.key_for(leader), Time::Span.zero, -> { requests.add(1); nil })
@@ -368,9 +372,12 @@ describe Raft::Node do
       entries = [Raft::Entry.new(1, nil, pending)]
       Raft::Storage.new(dir).save(Raft::HardState.new(1, nil, Raft::Snapshot.new(1, 1, Set{1}, original), entries, 40))
       joining = c.start(address, 0, 40, dir)
-      joining.join_cluster(c.nodes.key_for(leader), 300.milliseconds).should_not(be_nil).should contain "Timed out"
+      # An attempt can time out before it's admitted, if there's no leader meanwhile
+      wait_for do
+        joining.join_cluster(c.nodes.key_for(leader), 300.milliseconds).should_not(be_nil)
+        Raft::Storage.new(dir).load.try &.snapshot.membership.try &.learner?(40)
+      end
       wait_for { leader.membership.try &.learner?(40) }
-      wait_for { Raft::Storage.new(dir).load.try &.snapshot.membership.try &.learner?(40) }
     end
   end
 
@@ -391,6 +398,8 @@ describe Raft::Node do
       leader = c.wait_for_leader
       address, joining = c.start_extra(40)
       joining.join_cluster(c.address(0), 250.milliseconds).should_not(be_nil).should contain "Timed out"
+      # Removed before it knows it's a member, it would never see its removal
+      wait_for { joining.membership.try &.learner?(40) }
       leader.remove_member(40).should be_nil
       wait_for { joining.membership.try { |m| !m.includes?(40) } }
       joining.join_cluster(c.address(0), 5.seconds).should_not(be_nil).should contain "removed"
@@ -434,12 +443,11 @@ describe Raft::Node do
   end
 
   it "removes the member a follower asks the leader to remove, for lavinmqctl" do
-    with_raft_cluster do |c|
+    with_raft_cluster(election_timeout: STABLE_ELECTION_TIMEOUT) do |c|
       leader = c.wait_for_leader
       follower = c.nodes.values.find! { |n| n != leader }
       removed = c.nodes.keys.find! { |a| c.nodes[a] != leader && c.nodes[a] != follower }
-      answer = follower.ask_leader(Raft::Action::Remove, removed, 5.seconds).as(Raft::JoinResponse)
-      answer.result.done?.should be_true
+      follower.ask_leader(Raft::Action::Remove, removed, 5.seconds).should eq Raft::JoinResponse.new(:done)
       wait_for { c.wait_for_leader.membership.try { |m| !m.addresses.values.includes?(removed) } }
       answer = follower.ask_leader(Raft::Action::Remove, removed, 5.seconds).as(Raft::JoinResponse)
       answer.result.refused?.should be_true

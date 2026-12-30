@@ -596,7 +596,9 @@ describe LavinMQ::Clustering::RaftRunner do
   end
 
   it "stops serving and follows when it loses leadership", tags: "slow" do
-    with_runners do |cluster|
+    # A longer election timeout, so a loaded runner doesn't lose the
+    # leadership before it's cut off
+    with_runners(election_timeout: 1000) do |cluster|
       cluster.start_all
       first = cluster.next_leader
       first.coordinator.update_isr(cluster.runners.map(&.id).to_set)
