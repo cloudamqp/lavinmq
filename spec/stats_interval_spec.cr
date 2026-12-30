@@ -68,6 +68,8 @@ module LavinMQ
     it "keeps checking free disk space while out of file descriptors" do
       with_stats_interval(50) do
         with_amqp_server do |s|
+          # The stats loop opens a file when it starts
+          wait_for { s.stats_ticks > 0 }
           without_free_file_descriptors do
             # Publishers are stopped when the disk is about to fill up
             size = s.disk_free_log.size
