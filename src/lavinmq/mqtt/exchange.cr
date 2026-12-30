@@ -3,6 +3,7 @@ require "./consts"
 require "./subscription_tree"
 require "./session"
 require "./subscription_key"
+require "./subscription_options"
 require "./subscription_details"
 require "./publish_context"
 
@@ -33,8 +34,8 @@ module LavinMQ
         msg = Message.new(timestamp, EXCHANGE, packet.topic, AMQP::Properties.new, bodysize, body)
         msg.needs_sync = packet.qos > 0
         count = 0u32
-        ctx.matches.each do |subscriber, qos, filter|
-          msg.properties.delivery_mode = Math.min(packet.qos, qos)
+        ctx.matches.each do |subscriber, options, filter|
+          msg.properties.delivery_mode = Math.min(packet.qos, options.qos)
           if subscriber.deliver(msg, filter, ctx)
             count += 1
             msg.body_io.rewind
@@ -49,16 +50,16 @@ module LavinMQ
       # entries are this exchange's own bindings.
       def bindings_details : Array(SubscriptionDetails)
         result = Array(SubscriptionDetails).new
-        @tree.each_entry do |subscriber, qos, filter|
+        @tree.each_entry do |subscriber, options, filter|
           next unless session = subscriber.as?(MQTT::Session)
-          result << SubscriptionDetails.new(name, vhost.name, SubscriptionKey.new(filter, qos), session)
+          result << SubscriptionDetails.new(name, vhost.name, SubscriptionKey.new(filter, options), session)
         end
         result
       end
 
       def binding_count : Int32
         count = 0
-        @tree.each_entry do |subscriber, _qos, _filter|
+        @tree.each_entry do |subscriber, _options, _filter|
           count += 1 if subscriber.is_a?(MQTT::Session)
         end
         count
@@ -78,9 +79,9 @@ module LavinMQ
       end
 
       def bind(destination : MQTT::Session, routing_key : String, arguments = nil) : Bool
-        qos = MQTT.qos(arguments)
-        return false unless destination.subscription_bound(routing_key, qos)
-        @tree.subscribe(routing_key, destination, qos)
+        options = SubscriptionOptions.from_arguments(arguments)
+        return false unless destination.subscription_bound(routing_key, options)
+        @tree.subscribe(routing_key, destination, options)
         true
       end
 
@@ -94,7 +95,7 @@ module LavinMQ
       # For a session delete: walks the session's own filters rather than the
       # tree, and changes the session's hash only after the walk
       def unbind_all(session : MQTT::Session) : Nil
-        session.each_subscription { |filter, _qos| @tree.unsubscribe(filter, session) }
+        session.each_subscription { |filter, _options| @tree.unsubscribe(filter, session) }
         session.clear_subscriptions
         delete if @auto_delete && @tree.empty?
       end

@@ -12,6 +12,7 @@ require "./consts"
 require "./permission_service"
 require "./session_message_store"
 require "./subscriber"
+require "./subscription_options"
 require "./packet_id_log"
 require "./outbound_packet_ids"
 require "../persister"
@@ -70,7 +71,7 @@ module LavinMQ
       @store_error_logged = false
       @store_errors = Atomic(UInt32).new(0)
       @has_capacity = BoolChannel.new(true)
-      @subscriptions = Hash(String, UInt8).new
+      @subscriptions = Hash(String, SubscriptionOptions).new
       @packet_ids = OutboundPacketIds.new
       # Zero means no log write is pending. Other values identify the pending receipt.
       @awaiting_pubrel = Hash(UInt16, UInt32).new
@@ -473,12 +474,12 @@ module LavinMQ
         @vhost.persister.mark_dirty(File.dirname(@metadata_file))
       end
 
-      # A single bind replaces the QoS without a gap in the subscription.
-      def subscribe(tf, qos) : Bool
+      # A single bind replaces the options without a gap in the subscription.
+      def subscribe(tf, options : SubscriptionOptions) : Bool
         @vhost.synchronize_definitions do
           next false unless @vhost.session?(@name) == self
-          next true if @subscriptions[tf]? == qos
-          @vhost.bind_queue(@name, EXCHANGE, tf, MQTT.qos_arguments(qos))
+          next true if @subscriptions[tf]? == options
+          @vhost.bind_queue(@name, EXCHANGE, tf, options.arguments)
         end
       end
 
@@ -490,18 +491,18 @@ module LavinMQ
       def unsubscribe(tf)
         @vhost.synchronize_definitions do
           next unless @vhost.session?(@name) == self
-          if qos = @subscriptions[tf]?
-            unbind(tf, MQTT.qos_arguments(qos))
+          if options = @subscriptions[tf]?
+            unbind(tf, options.arguments)
           end
         end
       end
 
       # A bind or unbind would change @subscriptions during iteration.
-      def each_subscription(& : String, UInt8 ->) : Nil
-        @subscriptions.each { |filter, qos| yield filter, qos }
+      def each_subscription(& : String, SubscriptionOptions ->) : Nil
+        @subscriptions.each { |filter, options| yield filter, options }
       end
 
-      protected def subscription_bound(filter : String, qos : UInt8) : Bool
+      protected def subscription_bound(filter : String, options : SubscriptionOptions) : Bool
         unless closed?
           begin
             @msg_store_lock.synchronize { @msg_store ||= open_msg_store }
@@ -511,7 +512,7 @@ module LavinMQ
             return false
           end
         end
-        @subscriptions[filter] = qos
+        @subscriptions[filter] = options
         true
       end
 

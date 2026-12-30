@@ -1,14 +1,15 @@
 require "sync/exclusive"
 require "./session"
 require "./bytes_token_iterator"
+require "./subscription_options"
 
 module LavinMQ
   module MQTT
     class Subscriptions
       @tree = Sync::Exclusive(SubscriptionTree(Subscriber)).new(SubscriptionTree(Subscriber).new, :unchecked)
 
-      def subscribe(filter : String, subscriber : Subscriber, qos : UInt8)
-        @tree.lock(&.subscribe(filter, subscriber, qos))
+      def subscribe(filter : String, subscriber : Subscriber, options : SubscriptionOptions)
+        @tree.lock(&.subscribe(filter, subscriber, options))
       end
 
       def unsubscribe(filter : String, subscriber : Subscriber)
@@ -25,10 +26,10 @@ module LavinMQ
 
       # Release the tree lock before delivery can block on a subscriber.
       def snapshot(topic : String, ctx : PublishContext) : Nil
-        @tree.lock(&.each_entry(topic, &->ctx.add_match(Subscriber, UInt8, String)))
+        @tree.lock(&.each_entry(topic, &->ctx.add_match(Subscriber, SubscriptionOptions, String)))
       end
 
-      def each_entry(&block : Subscriber, UInt8, String -> _)
+      def each_entry(&block : Subscriber, SubscriptionOptions, String -> _)
         @tree.lock(&.each_entry(&block))
       end
     end
@@ -38,13 +39,13 @@ module LavinMQ
       HASH = "#".to_slice
       PLUS = "+".to_slice
 
-      @wildcard_rest = Hash(T, UInt8).new
+      @wildcard_rest = Hash(T, SubscriptionOptions).new
       @wildcard_rest_filter : String?
       @plus : SubscriptionTree(T)?
-      @leafs = Hash(T, UInt8).new
+      @leafs = Hash(T, SubscriptionOptions).new
       @leaf_filter : String?
-      @non_wildcards = Hash(String, Hash(T, UInt8)).new do |h, k|
-        h[k] = Hash(T, UInt8).new.compare_by_identity
+      @non_wildcards = Hash(String, Hash(T, SubscriptionOptions)).new do |h, k|
+        h[k] = Hash(T, SubscriptionOptions).new.compare_by_identity
       end
       # Store owned keys so lookups can use slices of the published topic.
       @sublevels = Hash(Bytes, SubscriptionTree(T)).new
@@ -54,33 +55,33 @@ module LavinMQ
         @leafs.compare_by_identity
       end
 
-      def subscribe(filter : String, session : T, qos : UInt8)
+      def subscribe(filter : String, session : T, options : SubscriptionOptions)
         if filter.index('#').nil? && filter.index('+').nil?
-          @non_wildcards[filter][session] = qos
+          @non_wildcards[filter][session] = options
           return
         end
-        subscribe(BytesTokenIterator.new(filter.to_slice), session, qos)
+        subscribe(BytesTokenIterator.new(filter.to_slice), session, options)
       end
 
-      protected def subscribe(filter : BytesTokenIterator, session : T, qos : UInt8)
+      protected def subscribe(filter : BytesTokenIterator, session : T, options : SubscriptionOptions)
         unless current = filter.next
           @leaf_filter = filter.to_s
-          @leafs[session] = qos
+          @leafs[session] = options
           return
         end
         if current == HASH
-          @wildcard_rest[session] = qos
+          @wildcard_rest[session] = options
           @wildcard_rest_filter = filter.to_s
           return
         end
         if current == PLUS
           plus = (@plus ||= SubscriptionTree(T).new)
-          plus.subscribe filter, session, qos
+          plus.subscribe filter, session, options
           return
         end
         # dup the token to own it as a persistent hash key (subscribe is cold)
         sublevel = @sublevels[current]? || (@sublevels[current.dup] = SubscriptionTree(T).new)
-        sublevel.subscribe filter, session, qos
+        sublevel.subscribe filter, session, options
         return
       end
 
@@ -162,9 +163,9 @@ module LavinMQ
         count
       end
 
-      def each_entry(topic : String, &block : (T, UInt8, String) -> _)
+      def each_entry(topic : String, &block : (T, SubscriptionOptions, String) -> _)
         if subs = @non_wildcards[topic]?
-          subs.each { |s, q| yield s, q, topic }
+          subs.each { |s, o| yield s, o, topic }
         end
         # Nothing to walk when there are no wildcard subscriptions.
         return if @wildcard_rest.empty? && @plus.nil? && @sublevels.empty?
@@ -179,19 +180,19 @@ module LavinMQ
         end
       end
 
-      protected def each_entry(topic : BytesTokenIterator, &block : (T, UInt8, String) -> _)
+      protected def each_entry(topic : BytesTokenIterator, &block : (T, SubscriptionOptions, String) -> _)
         unless current = topic.next
           if f = @leaf_filter
-            @leafs.each { |s, q| yield s, q, f }
+            @leafs.each { |s, o| yield s, o, f }
           end
           # "#" also matches its parent level, so "a/#" matches "a" (MQTT 3.1.1 §4.7.1.2)
           if f = @wildcard_rest_filter
-            @wildcard_rest.each { |s, q| yield s, q, f }
+            @wildcard_rest.each { |s, o| yield s, o, f }
           end
           return
         end
         if f = @wildcard_rest_filter
-          @wildcard_rest.each { |s, q| yield s, q, f }
+          @wildcard_rest.each { |s, o| yield s, o, f }
         end
         @plus.try &.each_entry topic, &block
         if sublevel = @sublevels[current]?
@@ -199,15 +200,15 @@ module LavinMQ
         end
       end
 
-      def each_entry(&block : (T, UInt8, String) -> _)
+      def each_entry(&block : (T, SubscriptionOptions, String) -> _)
         @non_wildcards.each do |filter, entries|
-          entries.each { |s, q| yield s, q, filter }
+          entries.each { |s, o| yield s, o, filter }
         end
         if f = @leaf_filter
-          @leafs.each { |s, q| yield s, q, f }
+          @leafs.each { |s, o| yield s, o, f }
         end
         if f = @wildcard_rest_filter
-          @wildcard_rest.each { |s, q| yield s, q, f }
+          @wildcard_rest.each { |s, o| yield s, o, f }
         end
         @plus.try &.each_entry &block
         @sublevels.each_value do |sublevel|
