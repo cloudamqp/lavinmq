@@ -206,7 +206,15 @@ module LavinMQ
           pass_hash = parse_user_password_hash(u)
           hash_algo = parse_user_hash_algo(u)
           parsed_tags = parse_user_tags(u)
-          @amqp_server.users.add(name, pass_hash, hash_algo, parsed_tags, save: false)
+          begin
+            @amqp_server.users.add(name, pass_hash, hash_algo, parsed_tags, save: false)
+          rescue ex : Auth::InvalidPasswordHash
+            # skip_existing is only set for load_definitions, where one bad hash
+            # must not stop the broker from starting. The user isn't created, as
+            # an existing user would hide a later correction of the file.
+            raise ex unless skip_existing
+            Log.warn { "Skipping user=#{name}: #{ex.message}" }
+          end
         end
         @amqp_server.users.save!
       end

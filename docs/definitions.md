@@ -54,6 +54,7 @@ Behavior:
 - The file is imported before listeners start accepting connections.
 - Existing users, permissions, vhosts, policies, and parameters are preserved. The file only adds to or updates state, never deletes. Queues and exchanges with mismatching properties return `precondition_failed` and skip without overwriting.
 - On a fresh data directory, the default vhost (`/`) and default user are not seeded if `load_definitions` is set; the file is expected to declare the desired bootstrap state.
+- A new user whose `password_hash` isn't valid for its `hashing_algorithm` is skipped, along with its permissions, and a warning names the user. Correct the hash in the file and restart the broker to create the user. List the user's permissions explicitly in `permissions`: a vhost created while the user was skipped doesn't grant it any.
 - If the file is missing, unreadable, or contains invalid JSON, the broker logs an error and exits with a non-zero status instead of starting.
 
 ## JSON Format

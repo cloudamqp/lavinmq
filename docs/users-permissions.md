@@ -92,7 +92,7 @@ The `hashing_algorithm` field for a passwordless user is `null` in the API respo
 
 ## Invalid Password Hashes
 
-The HTTP API and definitions import reject a `password_hash` that isn't valid for its `hashing_algorithm`. If `users.json` already contains such a hash, the broker keeps it, logs a warning that names the user at startup, and refuses password logins for that user until the password is changed.
+The HTTP API and definitions import reject a `password_hash` that isn't valid for its `hashing_algorithm`. If `users.json` already contains such a hash, the broker keeps it, logs a warning that names the user at startup, and refuses password logins for that user until the password is changed. A user with such a hash in the `load_definitions` file is skipped, see [Definitions](definitions.md#load-on-startup).
 
 ## Managing Users
 

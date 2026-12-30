@@ -1,4 +1,5 @@
 require "../spec_helper"
+require "log/spec"
 require "../../src/lavinmq/definitions"
 
 private def import_defs(s, defs)
@@ -191,6 +192,45 @@ describe LavinMQ::GlobalDefinitions do
           LavinMQ::GlobalDefinitions.import_from_file(tmpfile, s)
           exchange = s.vhosts["/"].mqtt_exchange
           exchange.bindings_details.map(&.binding_key.routing_key).should eq ["a/b"]
+        end
+      ensure
+        File.delete?(tmpfile)
+      end
+    end
+
+    it "skips a user with an invalid password hash until the file is corrected" do
+      valid_hash = "+pHuxkR9fCyrrwXjOD4BP4XbzO3l8LJr8YkThMgJ0yVHFRE+"
+      sha256 = "rabbit_password_hashing_sha256"
+      defs = ->(hash : String, algorithm : String) do
+        {
+          users: [
+            {name: "broken", password_hash: hash, hashing_algorithm: algorithm, tags: ""},
+            {name: "valid", password_hash: valid_hash, hashing_algorithm: sha256, tags: ""},
+          ],
+          vhosts:      [{name: "v1"}],
+          permissions: [{user: "broken", vhost: "v1", configure: ".*", read: ".*", write: ".*"}],
+          queues:      [{name: "q1", vhost: "v1", durable: true, auto_delete: false, arguments: {} of String => String}],
+        }.to_json
+      end
+      tmpfile = File.tempname("lavinmq-defs", ".json")
+      begin
+        with_amqp_server do |s|
+          { {"$2a$10$#{"*" * 53}", "lavinmq_bcrypt"}, {"invalid_hash", sha256} }.each do |hash, algorithm|
+            File.write(tmpfile, defs.call(hash, algorithm))
+            Log.capture("lmq.definitions") do |logs|
+              LavinMQ::GlobalDefinitions.import_from_file(tmpfile, s)
+              logs.check(:warn, /user=broken/)
+            end
+            s.users["broken"]?.should be_nil
+          end
+          s.users["valid"]?.should_not be_nil
+          s.vhosts["v1"].queue_exists?("q1").should be_true
+
+          File.write(tmpfile, defs.call(valid_hash, sha256))
+          LavinMQ::GlobalDefinitions.import_from_file(tmpfile, s)
+          user = s.users["broken"]
+          user.password.should_not(be_nil).verify("guest").should be_true
+          user.permissions.has_key?("v1").should be_true
         end
       ensure
         File.delete?(tmpfile)
