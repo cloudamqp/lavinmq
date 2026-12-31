@@ -129,16 +129,18 @@ module LavinMQ::AMQP
     private def restore_positions : Nil
       return if @mfile.size.zero?
 
+      valid_end = 0_i64
       loop do
         ctag = AMQ::Protocol::ShortString.from_io(@mfile)
         break if ctag.empty?
-        @positions[ctag] = @mfile.pos
+        offset_pos = @mfile.pos
         @mfile.skip(8)
+        @positions[ctag] = offset_pos
+        valid_end = @mfile.pos
       rescue IO::EOFError
         break
       end
-      @mfile.pos = 0 if @mfile.pos == 1
-      @mfile.resize(@mfile.pos)
+      @mfile.resize(valid_end)
     end
 
     # Encoded size of one {consumer_tag, offset} entry in the offsets file.

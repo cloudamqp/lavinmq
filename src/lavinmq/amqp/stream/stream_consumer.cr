@@ -28,7 +28,7 @@ module LavinMQ
       # see Stream#cursor. Only this channel is closed for it, not the client's
       # connection with its other channels.
       private def new_cursor(start, filter, stored_offset_tag) : StreamCursor
-        stream_queue.cursor(start, filter, stored_offset_tag)
+        stream_queue.cursor(start, filter, stored_offset_tag, @track_offset)
       rescue MessageStore::Error
         raise LavinMQ::Error::PreconditionFailed.new("Message data in stream '#{@queue.name}' can't be read, see its state")
       end
@@ -123,7 +123,7 @@ module LavinMQ
 
       def ack(sp)
         begin
-          stream_queue.store_consumer_offset(@tag, @cursor.offset) if @track_offset
+          stream_queue.ack_consumer_offset(@tag, @cursor, sp) if @track_offset
         rescue MessageStore::ClosedError
           # The queue was closed/deleted while this ack was in flight. Storing the
           # offset is now a no-op; don't let it tear down the connection read_loop.
@@ -138,6 +138,8 @@ module LavinMQ
           # requeued messages empty is woken up by the notification instead
           was_empty = stream_queue.requeue(@cursor, sp)
           @new_message_available.set(true) if was_empty
+        elsif @track_offset
+          stream_queue.discard_pending_offset(@cursor, sp)
         end
       end
 

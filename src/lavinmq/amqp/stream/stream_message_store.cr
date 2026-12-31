@@ -75,13 +75,13 @@ module LavinMQ::AMQP
     # A cursor at `start`, or at the offset stored for `stored_offset_tag` if
     # there is one, see StreamCursor
     def cursor(start : StreamOffset::Any, filter : ConsumerFilter? = nil,
-               stored_offset_tag : String? = nil) : StreamCursor
+               stored_offset_tag : String? = nil, track_offset : Bool = false) : StreamCursor
       raise ClosedError.new if @closed
       if stored_offset_tag && (stored = last_offset_by_consumer_tag(stored_offset_tag))
         start = StreamOffset::Absolute.new(stored)
       end
       offset, segment, pos = find_offset(start)
-      StreamCursor.new(self, offset, segment, pos, filter)
+      StreamCursor.new(self, offset, segment, pos, filter, track_offset)
     end
 
     private def pin(cursor : StreamCursor) : Nil
@@ -255,6 +255,7 @@ module LavinMQ::AMQP
         current_offset = cursor.offset
         cursor.advance(sp.bytesize)
         return unless cursor.match?(msg.properties.headers)
+        cursor.track_pending(sp, current_offset)
         msg.properties.headers = add_offset_header(msg.properties.headers, current_offset)
         Envelope.new(sp, msg, redelivered: false, segment: rfile)
       rescue ex
@@ -270,10 +271,13 @@ module LavinMQ::AMQP
             offset, _, _ = offset_at(sp.segment, sp.position)
             unmap_if_unused(sp.segment) if cursor.requeued.none? { |r| r.segment == sp.segment }
             msg.properties.headers = add_offset_header(msg.properties.headers, offset)
+            cursor.ensure_pending(sp, offset)
             return Envelope.new(sp, msg, redelivered: true, segment: segment)
           rescue ex
             raise read_failed(segment, ex)
           end
+        else
+          cursor.discard_pending(sp)
         end
       end
     end
