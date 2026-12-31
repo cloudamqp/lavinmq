@@ -900,7 +900,9 @@ module LavinMQ
           frame.queue_name = AMQP::Queue.generate_name
         end
         return unless queue_declare_allowed?(frame)
-        @vhost.declare_queue(frame)
+        if @vhost.declare_queue(frame) && !temporary?(frame.exclusive || frame.auto_delete, frame.arguments)
+          @log.info { "Created queue #{frame.queue_name.inspect} for user=#{@user.name}" }
+        end
         @last_queue_name = frame.queue_name
         if frame.exclusive
           q = @vhost.queue(frame.queue_name)
@@ -910,6 +912,11 @@ module LavinMQ
         unless frame.no_wait
           send AMQP::Frame::Queue::DeclareOk.new(frame.channel, frame.queue_name, 0_u32, 0_u32)
         end
+      end
+
+      # Clients can make these all the time, so they aren't logged
+      private def temporary?(exclusive_or_auto_delete, arguments) : Bool
+        exclusive_or_auto_delete || arguments.has_key?("x-expires")
       end
 
       private def queue_declare_allowed?(frame) : Bool
@@ -949,9 +956,14 @@ module LavinMQ
         elsif queue_exclusive_to_other_client?(q)
           send_resource_locked(frame, "Exclusive queue")
         else
-          @vhost.bind_queue(frame)
+          log_bound_queue(frame, q) if @vhost.bind_queue(frame)
           send AMQP::Frame::Queue::BindOk.new(frame.channel) unless frame.no_wait
         end
+      end
+
+      private def log_bound_queue(frame, q)
+        return if temporary?(q.exclusive? || q.auto_delete?, q.arguments)
+        @log.info { "Bound queue #{frame.queue_name.inspect} to exchange #{frame.exchange_name.inspect} with routing key #{frame.routing_key.inspect} for user=#{@user.name}" }
       end
 
       private def bindable_queue?(frame) : Queue?
@@ -1020,7 +1032,9 @@ module LavinMQ
         elsif source.default_exchange? || destination.default_exchange?
           send_access_refused(frame, "Not allowed to bind to the default exchange")
         else
-          @vhost.bind_exchange(frame)
+          if @vhost.bind_exchange(frame)
+            @log.info { "Bound exchange #{frame.destination.inspect} to exchange #{frame.source.inspect} with routing key #{frame.routing_key.inspect} for user=#{@user.name}" }
+          end
           send AMQP::Frame::Exchange::BindOk.new(frame.channel) unless frame.no_wait
         end
       end

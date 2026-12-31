@@ -101,6 +101,30 @@ describe LavinMQ::AMQP::Queue do
     end
   end
 
+  it "logs who creates queues and bindings that last, once" do
+    with_amqp_server do |s|
+      Log.capture("lmq.*", :info) do |logs|
+        with_channel(s) do |ch|
+          2.times do
+            q = ch.queue("lasting")
+            q.bind("amq.topic", "a.#\n")
+            ch.exchange("fanout", "fanout").bind("amq.topic", "b")
+          end
+          temporary = ch.queue("temporary", auto_delete: true)
+          temporary.bind("amq.topic", "a.#")
+          expiring = ch.queue("expiring", args: AMQP::Client::Arguments.new({"x-expires" => 60_000}))
+          expiring.bind("amq.topic", "a.#")
+        end
+        entries = logs.@entries.map(&.message).select(/queue|Bound/)
+        entries.should eq [
+          %q(Created queue "lasting" for user=guest),
+          %q(Bound queue "lasting" to exchange "amq.topic" with routing key "a.#\n" for user=guest),
+          %q(Bound exchange "fanout" to exchange "amq.topic" with routing key "b" for user=guest),
+        ]
+      end
+    end
+  end
+
   it "should expire itself after last consumer disconnects" do
     with_amqp_server do |s|
       with_channel(s) do |ch|
