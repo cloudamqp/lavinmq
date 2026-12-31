@@ -55,7 +55,7 @@ module LavinMQ::AMQP
     end
 
     def ack(sp : SegmentPosition) : Int64?
-      return if !@track_offset || @closed
+      return unless @track_offset
       discard_pending(sp)
       watermark = @pending_offsets.first?.try(&.[1]) || @offset
       return if (last = @last_stored_offset) && watermark <= last
@@ -76,7 +76,6 @@ module LavinMQ::AMQP
     def close : Nil
       return if @closed
       @closed = true
-      @pending_offsets.clear
       @store.unpin(self)
     end
 

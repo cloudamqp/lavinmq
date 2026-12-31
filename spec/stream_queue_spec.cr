@@ -1905,6 +1905,83 @@ describe LavinMQ::AMQP::Stream do
       end
     end
 
+    it "advances tracked offset when a message is acked after basic.cancel" do
+      queue_name = Random::Secure.hex
+      consumer_tag = Random::Secure.hex
+      c_args = AMQP::Client::Arguments.new({"x-stream-offset": 0, "x-stream-automatic-offset-tracking": "true"})
+
+      with_amqp_server do |s|
+        StreamSpecHelpers.publish(s, queue_name, 2)
+        stream = s.vhosts["/"].queue(queue_name).as(LavinMQ::AMQP::Stream)
+
+        with_channel(s) do |ch|
+          ch.prefetch 1
+          q = ch.queue(queue_name, args: stream_queue_args)
+          msgs = Channel(AMQP::Client::DeliverMessage).new(2)
+          q.subscribe(no_ack: false, tag: consumer_tag, args: c_args) do |msg|
+            msgs.send msg
+          end
+
+          msg1 = msgs.receive
+          StreamSpecHelpers.offset_from_headers(msg1.properties.headers).should eq 1
+
+          ch.basic_cancel(consumer_tag, no_wait: false)
+          wait_for { stream.consumers.empty? && stream.stream_msg_store.@segment_readers.empty? }
+
+          msg1.ack
+          wait_for do
+            stream.@msg_store_lock.synchronize do
+              stream.stream_msg_store.last_offset_by_consumer_tag(consumer_tag) == 2_i64
+            end
+          end
+        end
+
+        resumed = StreamSpecHelpers.consume_one(s, queue_name, consumer_tag, c_args)
+        StreamSpecHelpers.offset_from_headers(resumed.properties.headers).should eq 2
+      end
+    end
+
+    it "does not skip unacked messages when a late ack arrives after basic.cancel with prefetch > 1" do
+      queue_name = Random::Secure.hex
+      consumer_tag = Random::Secure.hex
+      c_args = AMQP::Client::Arguments.new({"x-stream-offset": 0, "x-stream-automatic-offset-tracking": "true"})
+
+      with_amqp_server do |s|
+        StreamSpecHelpers.publish(s, queue_name, 4)
+        stream = s.vhosts["/"].queue(queue_name).as(LavinMQ::AMQP::Stream)
+
+        with_channel(s) do |ch|
+          ch.prefetch 3
+          q = ch.queue(queue_name, args: stream_queue_args)
+          msgs = Channel(AMQP::Client::DeliverMessage).new(4)
+          q.subscribe(no_ack: false, tag: consumer_tag, args: c_args) do |msg|
+            msgs.send msg
+          end
+
+          msg1 = msgs.receive
+          msg2 = msgs.receive
+          msg3 = msgs.receive
+          StreamSpecHelpers.offset_from_headers(msg1.properties.headers).should eq 1
+          StreamSpecHelpers.offset_from_headers(msg2.properties.headers).should eq 2
+          StreamSpecHelpers.offset_from_headers(msg3.properties.headers).should eq 3
+
+          ch.basic_cancel(consumer_tag, no_wait: false)
+          wait_for { stream.consumers.empty? && stream.stream_msg_store.@segment_readers.empty? }
+
+          # Ack only the first message; offsets 2 and 3 remain unacked in flight.
+          msg1.ack
+          wait_for do
+            stream.@msg_store_lock.synchronize do
+              stream.stream_msg_store.last_offset_by_consumer_tag(consumer_tag) == 2_i64
+            end
+          end
+        end
+
+        resumed = StreamSpecHelpers.consume_one(s, queue_name, consumer_tag, c_args)
+        StreamSpecHelpers.offset_from_headers(resumed.properties.headers).should eq 2
+      end
+    end
+
     it "ConsumerOffsets#restore_positions ignores zero-filled sparse tail after crash" do
       with_datadir do |dir|
         path = File.join(dir, "consumer_offsets")
