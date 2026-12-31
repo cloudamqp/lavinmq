@@ -110,6 +110,7 @@ describe LavinMQ::AMQP::Queue do
             q.bind("amq.topic", "a.#\n")
             ch.exchange("fanout", "fanout").bind("amq.topic", "b")
           end
+          ch.exchange("temporary", "fanout", auto_delete: true).bind("amq.topic", "c")
           temporary = ch.queue("temporary", auto_delete: true)
           temporary.bind("amq.topic", "a.#")
           expiring = ch.queue("expiring", args: AMQP::Client::Arguments.new({"x-expires" => 60_000}))

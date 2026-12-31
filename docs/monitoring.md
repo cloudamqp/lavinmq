@@ -216,6 +216,8 @@ The HTTP API exposes the retained samples as `*_log` arrays and `*_details.log` 
 | `log_level` | `[main]` | Log level: `trace`, `debug`, `info`, `notice`, `warn`, `error`, `fatal`, `none` |
 | `log_file` | `[main]` | Log file path (stdout if not set) |
 
+At `info`, the log shows which user created a queue or a binding over AMQP. Redeclarations aren't logged, nor are exclusive and auto-delete queues, queues with `x-expires`, auto-delete exchanges, and the bindings to those.
+
 ## Log Streaming
 
 The management API provides live log streaming via Server-Sent Events at `GET /api/livelog`. The `GET /api/logs` endpoint downloads recent server logs as a plain text file.

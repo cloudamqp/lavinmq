@@ -1032,7 +1032,7 @@ module LavinMQ
         elsif source.default_exchange? || destination.default_exchange?
           send_access_refused(frame, "Not allowed to bind to the default exchange")
         else
-          if @vhost.bind_exchange(frame)
+          if @vhost.bind_exchange(frame) && !destination.auto_delete?
             @log.info { "Bound exchange #{frame.destination.inspect} to exchange #{frame.source.inspect} with routing key #{frame.routing_key.inspect} for user=#{@user.name}" }
           end
           send AMQP::Frame::Exchange::BindOk.new(frame.channel) unless frame.no_wait
