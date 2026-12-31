@@ -1456,6 +1456,58 @@ module ClientSyncSpec
           client_socket.close
         end
       end
+      it "unblocks stream_changes when send_ack_loop fails with a full ack channel" do
+        with_datadir do |data_dir|
+          client = make_client(data_dir)
+          entered = Channel(Nil).new(1)
+          gate = Channel(Nil).new
+          client.sync_entered = entered
+          client.sync_gate = gate
+          client_socket, leader_io = FakeSocket.pair
+          lz4_reader = Compress::LZ4::Reader.new(client_socket)
+          lz4_writer = Compress::LZ4::Writer.new(leader_io,
+            Compress::LZ4::CompressOptions.new(auto_flush: true, block_mode_linked: true))
+
+          stream_err = Channel(Exception?).new(1)
+          spawn(name: "client stream_changes") do
+            client.stream_changes_public(client_socket, lz4_reader)
+            stream_err.send(nil)
+          rescue ex
+            stream_err.send(ex)
+          end
+
+          # Trigger a syncfs so send_ack_loop blocks at the gate.
+          write_append(lz4_writer, "f", "a")
+          write_fsync_request(lz4_writer, "")
+          lz4_writer.flush
+          select
+          when entered.receive
+          when timeout(5.seconds)
+            fail "send_ack_loop never entered sync_data_dir"
+          end
+
+          # Fill the bounded ack channel so stream_changes blocks in @acks.send.
+          LavinMQ::Clustering::Replication::Client::ACK_BUFFER_CAPACITY.times do
+            client.@acks.send(0i64)
+          end
+          write_append(lz4_writer, "f", "b")
+          lz4_writer.flush
+
+          # Simulate leader disconnecting the slow follower, then release the sync gate.
+          leader_io.close
+          gate.close
+
+          err = select
+          when e = stream_err.receive
+            e
+          when timeout(5.seconds)
+            fail "stream_changes deadlocked after send_ack_loop exited"
+          end
+          err.should be_a(IO::Error)
+          client.log_loops_running.should eq 0
+          client_socket.close
+        end
+      end
     end
 
     describe "#close" do

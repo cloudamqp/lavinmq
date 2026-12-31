@@ -564,6 +564,8 @@ module LavinMQ
             replace(filename, len, lz4)
           end
         end
+      rescue Channel::ClosedError
+        raise IO::EOFError.new("Ack loop disconnected")
       ensure
         @acks.close
         log_loop_done.try &.close
@@ -758,6 +760,8 @@ module LavinMQ
       rescue Channel::ClosedError
       rescue IO::Error
         socket.close rescue nil
+      ensure
+        acks.close
       end
 
       # Make all replicated writes durable before acking the leader.

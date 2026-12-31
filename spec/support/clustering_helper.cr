@@ -62,6 +62,8 @@ module ClusteringSpecHelper
     # and record whether one ever ran against a closed data dir fd — the real
     # implementation would Log.fatal and exit 1 there.
     property sync_delay : Time::Span = Time::Span.zero
+    property sync_entered : Channel(Nil)? = nil
+    property sync_gate : Channel(Nil)? = nil
     getter syncs_started = 0
     getter? synced_on_closed_fd = false
 
@@ -97,6 +99,12 @@ module ClusteringSpecHelper
 
     private def sync_data_dir : Nil
       @syncs_started += 1
+      if entered = @sync_entered
+        entered.try_send(nil)
+      end
+      if gate = @sync_gate
+        gate.receive?
+      end
       sleep @sync_delay unless @sync_delay.zero?
       if LibC.fcntl(@data_dir_fd, LibC::F_GETFD, 0) == -1
         @synced_on_closed_fd = true
