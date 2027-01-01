@@ -30,6 +30,18 @@ private class FlushCountingIO < IO::Stapled
   end
 end
 
+private class LostLeadershipReplicator < NoOpReplicator
+  getter lost = Atomic(Bool).new(false)
+
+  def wait_for_followers : Nil
+    raise LavinMQ::Clustering::Coordinator::StaleLeadership.new("lost leadership") if @lost.get
+  end
+end
+
+private def log_size(log : LavinMQ::MQTT::PacketIdLog) : Int64
+  log.@lock.synchronize { log.@mfile.try(&.size) || 0i64 }
+end
+
 module MqttSpecs
   extend MqttHelpers
   extend MqttMatchers
@@ -93,6 +105,96 @@ module MqttSpecs
           client.queue_ack(LavinMQ::MQTT::Client::PendingAck::PacketType::PubRel, 3u16)
           client.@pending_acks.lock(&.empty?).should be_true
           client.@ack_mailbox.should_not(be_nil).closed?.should be_true
+        end
+      end
+    end
+
+    it "closes the ack mailbox and clears pending acks when the vhost closes with a pending receipt" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub", clean_session: false)
+          session = client_session(server, "pub")
+          client = wait_for { session.client }
+          with_drain_held do
+            publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16, expect_response: false)
+            pingpong(io)
+            server.persister.close
+            server.vhosts["/"].close
+            client.@pending_acks.lock(&.empty?).should be_true
+            client.@ack_mailbox.should_not(be_nil).closed?.should be_true
+            session.@awaiting_pubrel.should eq({7u16 => 0u32})
+          end
+        end
+      end
+    end
+
+    it "syncs again after recording pending QoS 2 receipts when the vhost closes" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub", clean_session: false)
+          session = client_session(server, "pub")
+          client = wait_for { session.client }
+          log = session.@packet_id_log.should_not be_nil
+          with_drain_held do |gate|
+            publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16, expect_response: false)
+            pingpong(io)
+            syncs_before = server.persister.syncs.size
+            close_done = Channel(Nil).new
+            spawn do
+              server.vhosts["/"].close
+              close_done.close
+            end
+            wait_for { server.persister.@pending.lock { |b| !b.waiters.empty? } }
+            client.@ack_mailbox.should_not(be_nil).closed?.should be_true
+            step_drain(gate)
+            wait_for { log_size(log) == 8 }
+            wait_for { server.persister.@pending.lock { |b| !b.waiters.empty? } }
+            close_done.closed?.should be_false
+            release_drain(gate)
+            close_done.receive?
+            (server.persister.syncs.size - syncs_before).should eq 2
+          end
+        end
+      end
+    end
+
+    it "syncs a receipt that the ack writer has logged but not synced when the vhost closes" do
+      with_server do |server|
+        with_client_io(server) do |io|
+          connect(io, client_id: "pub", clean_session: false)
+          session = client_session(server, "pub")
+          log = session.@packet_id_log.should_not be_nil
+          with_drain_held do |gate|
+            publish(io, topic: "a/b", payload: "1".to_slice, qos: 2u8, packet_id: 7u16, expect_response: false)
+            pingpong(io)
+            step_drain(gate)
+            wait_for { log_size(log) == 8 }
+            close_done = Channel(Nil).new
+            spawn do
+              server.vhosts["/"].close
+              close_done.close
+            end
+            wait_for { server.persister.@pending.lock { |b| !b.waiters.empty? } }
+            release_drain(gate)
+            close_done.receive?
+          end
+        end
+      end
+    end
+
+    {1u8, 2u8}.each do |qos|
+      it "stops the ack writer when leadership is lost before a QoS #{qos} publish is confirmed" do
+        replicator = LostLeadershipReplicator.new
+        with_server(replicator: replicator) do |server|
+          with_client_io(server) do |io|
+            connect(io, client_id: "pub", clean_session: false)
+            client = wait_for { client_session(server, "pub").client }
+            # Saves the session, which needs the followers too
+            subscribe(io, topic_filters: mk_topic_filters({"c/d", 0}))
+            replicator.lost.set(true)
+            publish(io, topic: "a/b", qos: qos, packet_id: 7u16, expect_response: false)
+            wait_for { client.@ack_mailbox.try(&.closed?) }
+          end
         end
       end
     end

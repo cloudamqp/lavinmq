@@ -33,6 +33,10 @@ module LavinMQ
     module ConfirmTarget
       abstract def enqueue_confirm_ack(msgid : UInt64) : Nil
 
+      # Leadership was lost, so no confirm will come.
+      def confirm_discarded : Nil
+      end
+
       # Confirms can arrive out of order. Keep the highest id.
       def self.offer(mailbox : ::Channel(UInt64)?, msgid : UInt64) : Nil
         mailbox = mailbox || return
@@ -441,6 +445,7 @@ module LavinMQ
     # replacements may be missing on the new leader. Full sync reconciles them.
     # Release #sync_marked callers so they don't wait for skipped unlinks.
     private def discard(batch : Batch) : Nil
+      batch.acks.each_key &.confirm_discarded
       batch.waiters.each &.close
       batch.unlinks.each do |unlink|
         unlink.file.close

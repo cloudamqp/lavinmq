@@ -67,16 +67,19 @@ module LavinMQ
         include Persister::ConfirmTarget
 
         getter receipts = Array(PendingAck).new
-        @done = ::Channel(Nil).new(1)
+        @done = ::Channel(Bool).new(1)
 
         def sync(vhost : VHost) : Bool
           return false unless vhost.enqueue_ack(self, 0u64)
-          @done.receive
-          true
+          @done.receive? || false
         end
 
         def enqueue_confirm_ack(msgid : UInt64) : Nil
-          @done.try_send(nil)
+          @done.try_send(true)
+        end
+
+        def confirm_discarded : Nil
+          @done.close
         end
       end
 
@@ -355,6 +358,10 @@ module LavinMQ
         Persister::ConfirmTarget.offer(@ack_mailbox, msgid)
       end
 
+      def confirm_discarded : Nil
+        @ack_mailbox.try &.close
+      end
+
       private def confirm_receipts(batch : ReceiptBatch, first : PendingAck, seq : UInt64) : Bool
         batch.receipts.clear
         batch.receipts << first
@@ -367,7 +374,10 @@ module LavinMQ
         # Release the ack lock first. PUBREL takes the store lock before the ack lock.
         @session.confirm_receipts(batch.receipts)
         # Another connection may have logged the receipt after our first sync.
-        batch.sync(vhost)
+        return true if batch.sync(vhost)
+        # The persister stopped after we wrote the log; flush it before exiting.
+        sync_on_shutdown
+        false
       end
 
       private def ack_writer(mailbox : ::Channel(UInt64))
@@ -426,15 +436,28 @@ module LavinMQ
       end
 
       # Pending receipts must reach the log even after the client disconnects.
+      # When the vhost or persister is closing, VHost#record_pending_receipts
+      # records them instead, so close the mailbox and let the ack writer exit.
       private def stop_ack_writer : Nil
         @pending_acks.lock do |pending|
           @read_loop_done.set(true, :release)
-          @ack_mailbox.try &.close if pending.none?(&.needs_receipt?)
+          if vhost.closed? || @ack_mailbox.try(&.closed?)
+            pending.clear
+            @ack_mailbox.try &.close
+          elsif pending.none?(&.needs_receipt?)
+            @ack_mailbox.try &.close
+          end
         end
       end
 
       def read_loop_done? : Bool
         @read_loop_done.get(:acquire)
+      end
+
+      private def sync_on_shutdown : Nil
+        vhost.sync
+      rescue ex : Clustering::Coordinator::StaleLeadership | IO::Error
+        @log.warn { "Failed to sync QoS 2 receipts on shutdown: #{ex.message}" }
       end
 
       private def ack_packet(pending : PendingAck) : Protocol::Packet
