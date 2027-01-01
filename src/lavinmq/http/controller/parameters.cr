@@ -186,7 +186,7 @@ module LavinMQ
             is_update = vhost.policies[name]?
             vhost.add_policy(name, pattern, apply_to, definition, priority.to_i8)
             log_change(context, "policy.set", vhost, name: name, pattern: pattern,
-              "apply-to": apply_to, definition: definition.to_json)
+              "apply-to": apply_to, priority: priority, definition: definition.to_json)
             context.response.status_code = is_update ? 204 : 201
           end
         end
@@ -243,7 +243,7 @@ module LavinMQ
             is_update = vhost.operator_policies[name]?
             vhost.add_operator_policy(name, pattern, apply_to, definition, priority.to_i8)
             log_change(context, "operator-policy.set", vhost, name: name, pattern: pattern,
-              "apply-to": apply_to, definition: definition.to_json)
+              "apply-to": apply_to, priority: priority, definition: definition.to_json)
             context.response.status_code = is_update ? 204 : 201
           end
         end

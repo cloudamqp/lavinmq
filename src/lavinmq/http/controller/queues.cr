@@ -177,7 +177,7 @@ module LavinMQ
               bad_request(context, "Count must be greater than 0") if count_i <= 0
               q.purge(count_i)
             end
-            log_change(context, "queue.purge", vhost, name: q.name)
+            log_change(context, "queue.purge", vhost, name: q.name, count: count.to_i?)
             context.response.status_code = 204
           end
         end
