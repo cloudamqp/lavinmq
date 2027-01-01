@@ -200,6 +200,9 @@ module LavinMQ
 
     private def import_users(body, skip_existing = false)
       if users = body["users"]?
+        # Parse and validate every user before adding any, so an invalid user
+        # later in the import leaves both memory and users.json untouched.
+        parsed = Array({String, String, String?, Array(Tag)}).new
         users.as_a.each do |u|
           name = u["name"].as_s
           next if skip_existing && @amqp_server.users[name]?
@@ -207,14 +210,19 @@ module LavinMQ
           hash_algo = parse_user_hash_algo(u)
           parsed_tags = parse_user_tags(u)
           begin
-            @amqp_server.users.add(name, pass_hash, hash_algo, parsed_tags, save: false)
+            Auth::User.new(name, pass_hash, hash_algo, parsed_tags)
           rescue ex : Auth::InvalidPasswordHash
             # skip_existing is only set for load_definitions, where one bad hash
             # must not stop the broker from starting. The user isn't created, as
             # an existing user would hide a later correction of the file.
             raise ex unless skip_existing
             Log.warn { "Skipping user=#{name}: #{ex.message}" }
+            next
           end
+          parsed << {name, pass_hash, hash_algo, parsed_tags}
+        end
+        parsed.each do |name, pass_hash, hash_algo, parsed_tags|
+          @amqp_server.users.add(name, pass_hash, hash_algo, parsed_tags, save: false)
         end
         @amqp_server.users.save!
       end
