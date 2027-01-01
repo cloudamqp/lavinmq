@@ -57,6 +57,12 @@ ensure
   LavinMQ::MessageStore.fail_next_requeue = false
 end
 
+class LavinMQ::AMQP::Channel
+  def record_unacked(queue : Queue) : Nil
+    next_delivery_tag(queue, LavinMQ::SegmentPosition.new(1u32, 4u32, 0u32), false, nil)
+  end
+end
+
 describe LavinMQ::AMQP::Channel do
   it "should respect consumer_max_per_channel config" do
     config = LavinMQ::Config.new
@@ -186,6 +192,32 @@ describe "LavinMQ::AMQP::Channel basic.recover" do
         sq.reject_count.should eq 2
       ensure
         LavinMQ::AMQP::Consumer.on_recover_deliver = nil
+      end
+    end
+  end
+
+  # An ack finds its message by binary search, so out of order the channel was
+  # closed with "unknown delivery tag"
+  it "records unacked messages in delivery tag order when delivering on several threads" do
+    with_amqp_server do |s|
+      with_channel(s) do |ch|
+        ch.queue("tag-order")
+        server_ch = s.connections.first.channels.first.as(LavinMQ::AMQP::Channel)
+        queue = s.vhosts["/"].queue("tag-order").as(LavinMQ::AMQP::Queue)
+        ctx = Fiber::ExecutionContext::Parallel.new("tag-order", 4)
+        wg = WaitGroup.new(4)
+        4.times do
+          ctx.spawn do
+            20_000.times { server_ch.record_unacked(queue) }
+          ensure
+            wg.done
+          end
+        end
+        wg.wait
+        tags = server_ch.@unacked.map(&.tag)
+        server_ch.@unacked.clear # they aren't real messages to requeue
+        tags.size.should eq 80_000
+        tags.each_cons_pair.all? { |a, b| a < b }.should be_true
       end
     end
   end

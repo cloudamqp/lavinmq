@@ -315,12 +315,12 @@ module LavinMQ
           return false
         end
         true
-      rescue ex : IO::Error | OpenSSL::SSL::Error
-        @log.debug { "Lost connection, while sending (#{ex.inspect})" } unless closed?
-        close_socket
-        false
       rescue ex : IO::TimeoutError
         @log.info { "Timeout while sending (#{ex.inspect})" }
+        close_socket
+        false
+      rescue ex : IO::Error | OpenSSL::SSL::Error
+        @log.debug { "Lost connection, while sending (#{ex.inspect})" } unless closed?
         close_socket
         false
       rescue ex
@@ -396,6 +396,10 @@ module LavinMQ
           end
         end
         true
+      rescue ex : IO::TimeoutError
+        @log.info { "Timeout while sending (#{ex.inspect})" }
+        close_socket
+        false
       rescue ex : IO::Error | OpenSSL::SSL::Error
         @log.debug { "Lost connection, while sending message (#{ex.inspect})" } unless closed?
         close_socket
@@ -403,10 +407,6 @@ module LavinMQ
         false
       rescue ex : AMQ::Protocol::Error::FrameEncode
         @log.warn { "Error encoding frame (#{ex.inspect})" }
-        close_socket
-        false
-      rescue ex : IO::TimeoutError
-        @log.info { "Timeout while sending (#{ex.inspect})" }
         close_socket
         false
       rescue ex
@@ -1117,11 +1117,20 @@ module LavinMQ
       # stamping an empty flush would hold back the heartbeats to a client
       # whose own heartbeats keep the read from timing out.
       def flush
+        return if closed?
         @write_lock.synchronize do
           @socket.flush
           @last_sent_frame = RoughTime.instant if @unflushed_deliveries
           @unflushed_deliveries = false
         end
+      rescue ex : IO::TimeoutError
+        @log.info { "Timeout while flushing (#{ex.inspect})" }
+        close_socket
+        raise ex
+      rescue ex : IO::Error | OpenSSL::SSL::Error
+        @log.debug { "Lost connection, while flushing (#{ex.inspect})" } unless closed?
+        close_socket
+        raise ex
       end
     end
   end
