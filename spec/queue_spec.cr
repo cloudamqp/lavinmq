@@ -1606,6 +1606,36 @@ describe LavinMQ::AMQP::Queue do
       end
     end
 
+    it "falls back to Config.instance.consumer_timeout without marking x-consumer-timeout effective" do
+      prev = LavinMQ::Config.instance.consumer_timeout
+      begin
+        LavinMQ::Config.instance.consumer_timeout = 1_800_000_u64
+        with_amqp_server do |s|
+          vhost = s.vhosts["/"]
+          vhost.declare_queue("q_default_ct", durable: true, auto_delete: false)
+          q_def = vhost.queue("q_default_ct")
+          q_def.consumer_timeout.should eq 1_800_000_u64
+          q_def.details_tuple[:effective_arguments].should_not contain "x-consumer-timeout"
+
+          vhost.declare_queue("q_override_ct", durable: true, auto_delete: false,
+            arguments: AMQP::Client::Arguments.new({"x-consumer-timeout": 500}))
+          q_ovr = vhost.queue("q_override_ct")
+          q_ovr.consumer_timeout.should eq 500_u64
+          q_ovr.details_tuple[:effective_arguments].should contain "x-consumer-timeout"
+
+          vhost.add_policy("ml_pol", "^q_default_ct$", "queues",
+            {"max-length" => JSON::Any.new(10_i64)}, 1_i8)
+          wait_for { q_def.policy.try(&.name) == "ml_pol" }
+          q_def.consumer_timeout.should eq 1_800_000_u64
+          vhost.delete_policy("ml_pol")
+          wait_for { q_def.policy.nil? }
+          q_def.consumer_timeout.should eq 1_800_000_u64
+        end
+      ensure
+        LavinMQ::Config.instance.consumer_timeout = prev
+      end
+    end
+
     invalid_arguments = {
       {"x-overflow": "drop-arm"},
       {"x-overflow": "reject-ack"},

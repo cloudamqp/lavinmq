@@ -96,7 +96,7 @@ module LavinMQ::AMQP
 
     # Published with release and read with acquire ordering, so that a reader
     # on another thread sees the fields as they were when it was published
-    @settings = Atomic(Settings).new(Settings.new(Config.instance.consumer_timeout))
+    @settings = Atomic(Settings).new(Settings.new)
     # Built by clear_policy_arguments/apply_policy_argument, published by
     # commit_policy_arguments
     @staged_settings = Settings.new
@@ -178,7 +178,7 @@ module LavinMQ::AMQP
     end
 
     def consumer_timeout : UInt64?
-      settings.consumer_timeout
+      settings.consumer_timeout || Config.instance.consumer_timeout
     end
 
     getter consumers_empty = BoolChannel.new(true)
