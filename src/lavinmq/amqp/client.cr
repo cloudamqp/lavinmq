@@ -767,7 +767,9 @@ module LavinMQ
           return
         end
         begin
-          @vhost.declare_exchange(frame)
+          if @vhost.declare_exchange(frame) && !frame.auto_delete
+            @log.info { "action=exchange.declare name=#{frame.exchange_name.inspect} type=#{frame.exchange_type.inspect} user=#{@user.name.inspect}" }
+          end
         rescue e : LavinMQ::Error::ExchangeTypeError
           send_precondition_failed(frame, e.message)
         end

@@ -101,7 +101,7 @@ describe LavinMQ::AMQP::Queue do
     end
   end
 
-  it "logs who creates queues and bindings that last, once" do
+  it "logs who creates queues, exchanges and bindings that last, once" do
     with_amqp_server do |s|
       Log.capture("lmq.*", :info) do |logs|
         with_channel(s) do |ch|
@@ -122,6 +122,7 @@ describe LavinMQ::AMQP::Queue do
           %q(action=queue.declare name="lasting" user="guest"),
           %q(action=queue.bind queue="lasting" exchange="amq.topic" binding-key="a.#\n" user="guest"),
           %q(action=queue.bind queue="lasting" exchange="amq.headers" binding-key="" arguments="{\"x-match\":\"any\",\"type\":\"order\"}" user="guest"),
+          %q(action=exchange.declare name="fanout" type="fanout" user="guest"),
           %q(action=exchange.bind destination="fanout" source="amq.topic" binding-key="b" user="guest"),
         ]
       end
