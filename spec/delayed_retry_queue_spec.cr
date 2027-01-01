@@ -34,6 +34,19 @@ class LavinMQ::AMQP::BlockingDeadLetterQueue < LavinMQ::AMQP::Queue
   end
 end
 
+{% if flag?(:linux) %}
+  class AdviceOnIndexStore < LavinMQ::AMQP::DelayedQueue::DelayedMessageStore
+    class_getter advice_on_index = Array({String, Array(String)}).new
+
+    private def with_advice(mfile : MFile, advice : MFile::Advice, &)
+      super(mfile, advice) do
+        @@advice_on_index << {mfile.path, vm_flags(mfile.path)}
+        yield
+      end
+    end
+  end
+{% end %}
+
 class LavinMQ::AMQP::DelayedQueue::DelayedMessageStore
   class_property? fail_next_push = false
   class_property? fail_next_purge = false
@@ -542,6 +555,69 @@ describe "Retry Queue" do
       io.write_bytes 1_u16 # property flags, an invalid bit
       io.write_bytes 0_u64 # body size
       io.to_slice
+    end
+
+    {% if flag?(:linux) %}
+      it "reads a segment with readahead when it builds its index and leaves it unmapped" do
+        with_datadir do |dir|
+          store = LavinMQ::AMQP::DelayedQueue::DelayedMessageStore.new(dir, nil)
+          headers = AMQ::Protocol::Table.new({"x-delay" => 1000})
+          props = AMQ::Protocol::Properties.new(headers: headers)
+          body = "x" * (LavinMQ::Config.instance.segment_size // 4)
+          5.times { store.push(LavinMQ::Message.new("ex", "rk", body, props)) }
+          path = store.@segments.first_value.path
+          store.close
+          AdviceOnIndexStore.advice_on_index.clear
+          store = AdviceOnIndexStore.new(dir, nil)
+          store.size.should eq 5
+          store.mapped?.should be_false
+          advice = AdviceOnIndexStore.advice_on_index.select { |p, _| p == path }.map(&.last)
+          advice.size.should eq 1
+          advice.first.should contain "sr"
+          store.@segments.each_value(&.unmapped?.should(be_true))
+          store.close
+        end
+      end
+    {% end %}
+
+    it "keeps a delayed message whose segment can't be mapped" do
+      with_datadir do |dir|
+        store = LavinMQ::AMQP::DelayedQueue::DelayedMessageStore.new(dir, nil)
+        headers = AMQ::Protocol::Table.new({"x-delay" => 1})
+        props = AMQ::Protocol::Properties.new(headers: headers)
+        store.push(LavinMQ::Message.new("ex", "rk", "delayed", props))
+        store.unmap_unused(force: true)
+        with_failing_mmap do
+          2.times { expect_raises(LavinMQ::MessageStore::Error) { store.shift_delayed? } }
+        end
+        store.failed?.should be_false
+        env = store.shift_delayed?.should_not be_nil
+        String.new(env.message.body).should eq "delayed"
+        store.shift_delayed?.should be_nil
+        store.close
+      end
+    end
+
+    it "requeues instantly when mapping the retry queue segment fails during delay" do
+      with_amqp_server do |s|
+        with_channel(s) do |ch|
+          args = AMQP::Client::Arguments.new({
+            "x-delivery-limit"    => 3,
+            "x-delayed-retry-min" => 60_000,
+          })
+          q = ch.queue("retry-mmap-error", args: args)
+          retry_q = s.vhosts["/"].queue("amq.retry-retry-mmap-error")
+          retry_q.@msg_store.unmap_unused(force: true)
+          q.publish_confirm "x"
+          msg = wait_for { q.get(no_ack: false) }
+          with_failing_mmap do
+            msg.reject(requeue: true)
+            redelivered = wait_for { q.get(no_ack: false) }
+            redelivered.body_io.to_s.should eq "x"
+          end
+          retry_q.message_count.should eq 0
+        end
+      end
     end
 
     it "loads as failed with a record that can't be decoded, and isn't read or written" do

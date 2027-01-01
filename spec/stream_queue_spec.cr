@@ -984,6 +984,87 @@ describe LavinMQ::AMQP::Stream do
     end
   end
 
+  it "keeps a requeued message whose segment can't be mapped" do
+    with_datadir do |dir|
+      store = LavinMQ::AMQP::StreamMessageStore.new(dir, nil)
+      StreamSpecHelpers.push(store, 2, 100)
+      cursor = store.cursor(LavinMQ::AMQP::StreamOffset::First.new)
+      sp = store.shift?(cursor).should_not(be_nil).segment_position
+      cursor.requeue(sp)
+      store.unmap_unused(force: true)
+      with_failing_mmap do
+        2.times { expect_raises(LavinMQ::MessageStore::Error) { store.shift?(cursor) } }
+      end
+      store.failed?.should be_false
+      cursor.requeued.to_a.should eq [sp]
+      env = store.shift?(cursor).should_not be_nil
+      env.redelivered.should be_true
+      env.segment_position.should eq sp
+      cursor.close
+      store.close
+    end
+  end
+
+  it "wraps mmap failures in find_offset and next_segment as MessageStore::Error" do
+    with_datadir do |dir|
+      store = LavinMQ::AMQP::StreamMessageStore.new(dir, nil)
+      msg_size = LavinMQ::Config.instance.segment_size // 2
+      3.times { StreamSpecHelpers.push(store, 1, msg_size) }
+      store.unmap_unused(force: true)
+      with_failing_mmap do
+        expect_raises(LavinMQ::MessageStore::Error) do
+          store.find_offset(LavinMQ::AMQP::StreamOffset::Absolute.new(1))
+        end
+      end
+      cursor = store.cursor(LavinMQ::AMQP::StreamOffset::First.new)
+      store.shift?(cursor).should_not be_nil
+      second = store.@segments.values[1]
+      second.unmapped?.should be_true
+      with_failing_mmap do
+        expect_raises(LavinMQ::MessageStore::Error) { store.shift?(cursor) }
+      end
+      store.failed?.should be_false
+      cursor.close
+      store.close
+    end
+  end
+
+  it "unmaps consumer_offsets when idle and remaps on lookup" do
+    with_datadir do |dir|
+      store = LavinMQ::AMQP::StreamMessageStore.new(dir, nil)
+      store.mapped?.should be_false
+      store.@consumer_offsets.@mfile.unmapped?.should be_true
+      StreamSpecHelpers.push(store, 2, 100)
+      store.store_consumer_offset("c1", 2i64)
+      store.@consumer_offsets.@mfile.unmapped?.should be_false
+      2.times { store.unmap_unused }
+      store.@consumer_offsets.@mfile.unmapped?.should be_true
+      store.mapped?.should be_false
+      store.last_offset_by_consumer_tag("c1").should eq 2i64
+      store.@consumer_offsets.@mfile.unmapped?.should be_false
+      store.close
+    end
+  end
+
+  {% if flag?(:linux) %}
+    it "closes its files when it can't be set up after its segments were loaded" do
+      with_datadir do |dir|
+        store = LavinMQ::AMQP::StreamMessageStore.new(dir, nil)
+        StreamSpecHelpers.push(store, 2, 100)
+        store.close
+        File.delete(File.join(dir, "consumer_offsets"))
+        Dir.mkdir(File.join(dir, "consumer_offsets"))
+        mapped = MFile.mmap_count
+        open_fds_in(dir).should eq 0
+        3.times do
+          expect_raises(File::Error) { LavinMQ::AMQP::StreamMessageStore.new(dir, nil) }
+        end
+        open_fds_in(dir).should eq 0
+        MFile.mmap_count.should eq mapped
+      end
+    end
+  {% end %}
+
   it "redelivers requeued messages with their offset, in any order" do
     queue_name = Random::Secure.hex
     data = "x" * 1000
@@ -1979,7 +2060,7 @@ describe LavinMQ::AMQP::Stream do
     it "store's unmap_if_unused is a no-op after the store is closed instead of raising" do
       # Regression: MessageStore#close closes each segment's MFile but leaves
       # them in @segments, so an unmap that runs after the store closed used
-      # to hit mfile.dontneed -> IO::Error: Closed mfile.
+      # to raise IO::Error: Closed mfile.
       with_datadir do |data_dir|
         store = LavinMQ::AMQP::StreamMessageStore.new(data_dir, nil)
         msg_size = LavinMQ::Config.instance.segment_size.to_u64 - (LavinMQ::BytesMessage::MIN_BYTESIZE + 5)
@@ -2151,10 +2232,14 @@ describe LavinMQ::AMQP::Stream do
             consumer.cursor.requeue(sp1)
             consumer.cursor.requeue(sp2)
 
+            first.unmapped?.should be_true
             stream.@msg_store_lock.synchronize { store.shift?(consumer.cursor) }
-            StreamSpecHelpers.mapped_rss_kb(first.path).should be > 0
+            first.unmapped?.should be_false
             stream.@msg_store_lock.synchronize { store.shift?(consumer.cursor) }
-            StreamSpecHelpers.mapped_rss_kb(first.path).should eq 0
+            # Unmapped on the next idle sweep since the returned envelope isn't leased yet
+            first.unmapped?.should be_false
+            stream.@msg_store_lock.synchronize { store.unmap_unused(force: true) }
+            first.unmapped?.should be_true
           end
         end
       end
@@ -2171,7 +2256,8 @@ describe LavinMQ::AMQP::Stream do
           end
           stream = s.vhosts["/"].queue(queue_name).as(LavinMQ::AMQP::Stream)
           first = stream.stream_msg_store.@segments.first_value
-          mapped_rss_kb(first.path).should eq 0
+          first.unmapped?.should be_true
+          mapped?(first.path).should be_false
         end
       end
 
@@ -2185,18 +2271,21 @@ describe LavinMQ::AMQP::Stream do
             store = s.vhosts["/"].queue(queue_name).as(LavinMQ::AMQP::Stream).stream_msg_store
             first, second, third = store.@segments.values
             third.should eq store.@wfile
-            store.@segments.each_value { |segment| vm_flags(segment.path).should contain "rr" }
+            store.@segments.each_value { |segment| access_flags(segment).should eq ["rr"] }
 
-            received = Channel(Nil).new(3)
+            received = Channel(AMQP::Client::DeliverMessage).new(3)
             ch.prefetch 1
             q.subscribe(no_ack: false, args: AMQP::Client::Arguments.new({"x-stream-offset": "first"})) do |msg|
-              msg.ack
-              received.send nil
+              received.send msg
             end
-            3.times { received.receive }
+            msg = received.receive
             vm_flags(first.path).should contain "rr" # no read before it to go by
+            msg.ack
+            msg = received.receive
             vm_flags(second.path).should_not contain "rr"
             vm_flags(second.path).should_not contain "sr"
+            msg.ack
+            received.receive.ack
             vm_flags(third.path).should contain "rr" # the write segment
           end
         end
@@ -2231,7 +2320,8 @@ describe LavinMQ::AMQP::Stream do
             stream = s.vhosts["/"].queue(queue_name).as(LavinMQ::AMQP::Stream)
             store = stream.stream_msg_store
             first = store.@segments.first_value
-            vm_flags(first.path).should contain "rr"
+            mapped?(first.path).should be_false
+            access_flags(first).should eq ["rr"]
             stream.@msg_store_lock.synchronize { store.find_offset(LavinMQ::AMQP::StreamOffset::Absolute.new(1)) }
             vm_flags(first.path).should_not contain "rr"
             vm_flags(first.path).should_not contain "sr"

@@ -16,7 +16,11 @@ Segment files are accessed via `mmap(MAP_SHARED)` rather than `read`/`write` sys
 
 This avoids the syscall and copy overhead of buffered I/O — hot data is served straight from the page cache as a memory access — and lets LavinMQ keep its memory footprint small while still benefiting from all the RAM the OS chooses to use as cache.
 
-Streams release a segment's resident pages as soon as its last reader leaves, for example when a consumer advances to another segment or is cancelled. The active write segment is excluded from this cleanup. Releasing pages does not delete the segment or its messages; a later reader can load them again from disk. This keeps memory usage during a stream replay from accumulating across all the segments already read.
+Only the segments in use stay mapped: for a queue the segment being written and the one being read, and for a stream the segment being written and those a consumer is positioned in. Other segments are unmapped when the writer or reader leaves them, and all segments, acknowledgment files, and stream consumer offset files are left unmapped at load. A periodic broker-wide sweep (every `stats_interval`, 5 seconds by default) unmaps any segment, acknowledgment file, or consumer offset file that was not read or written since the previous sweep, across queues, streams, and MQTT sessions.
+
+An unmapped file is mapped again automatically on its next read or write. Mappings are advised `MADV_RANDOM` when created or remapped, with readahead enabled only for fast readers, loading at startup, and the active write segment until a publish to the store is synced. Durable files close their file descriptor after mapping and reopen their path when remapped (no extra persistent file descriptors for durable queues or streams); non-durable segments and acknowledgment files are unlinked on creation and retain their file descriptor until closed so they can still be unmapped and remapped.
+
+Streams unmap a segment as soon as its last reader leaves, for example when a consumer advances to another segment or is cancelled. Unmapping does not delete the segment or its messages; a later reader can load them again from disk. This keeps memory usage and `vm.max_map_count` usage during a stream replay from accumulating across all the segments already read.
 
 ### Read Ahead
 
