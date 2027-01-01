@@ -88,6 +88,7 @@ module LavinMQ
               rescue ex : ArgumentError
                 bad_request(context, ex.message)
               end
+            log_change(context, "mqtt-permission-group.create", vhost, name: params["name"]) if created
             context.response.status = created ? ::HTTP::Status::CREATED : ::HTTP::Status::NO_CONTENT
           end
         end
@@ -97,6 +98,7 @@ module LavinMQ
           with_vhost(context, params) do |vhost|
             group = vhost.mqtt_permission_service.delete(params["name"])
             not_found(context) unless group
+            log_change(context, "mqtt-permission-group.delete", vhost, name: params["name"])
             context.response.status = ::HTTP::Status::NO_CONTENT
           end
         end
@@ -122,6 +124,7 @@ module LavinMQ
               MQTT::PermissionGroup.new(group.name, group.vhost, group.members + [member], group.rules)
             end
             not_found(context) unless found
+            log_change(context, "mqtt-permission-group.add-member", vhost, name: params["name"], member: member) if added
             context.response.status = added ? ::HTTP::Status::CREATED : ::HTTP::Status::NO_CONTENT
           end
         end
@@ -137,6 +140,7 @@ module LavinMQ
               MQTT::PermissionGroup.new(group.name, group.vhost, group.members - [member], group.rules)
             end
             not_found(context) unless removed
+            log_change(context, "mqtt-permission-group.remove-member", vhost, name: params["name"], member: member)
             context.response.status = ::HTTP::Status::NO_CONTENT
           end
         end
@@ -173,6 +177,8 @@ module LavinMQ
                 MQTT::PermissionGroup.new(group.name, group.vhost, group.members, rules)
               end
               not_found(context) unless found
+              log_change(context, "mqtt-permission-group.set-rule", vhost, name: params["name"], rule: rule.identifier,
+                pattern: rule.pattern, read: rule.read?, write: rule.write?)
               context.response.status = existing ? ::HTTP::Status::NO_CONTENT : ::HTTP::Status::CREATED
             rescue ex : ArgumentError
               bad_request(context, "Invalid rule: #{ex.message}")
@@ -192,6 +198,7 @@ module LavinMQ
               MQTT::PermissionGroup.new(group.name, group.vhost, group.members, rules)
             end
             not_found(context) unless removed
+            log_change(context, "mqtt-permission-group.delete-rule", vhost, name: params["name"], rule: identifier)
             context.response.status = ::HTTP::Status::NO_CONTENT
           end
         end

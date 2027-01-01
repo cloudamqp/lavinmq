@@ -216,6 +216,8 @@ The HTTP API exposes the retained samples as `*_log` arrays and `*_details.log` 
 | `log_level` | `[main]` | Log level: `trace`, `debug`, `info`, `notice`, `warn`, `error`, `fatal`, `none` |
 | `log_file` | `[main]` | Log file path (stdout if not set) |
 
+At `info`, the log also shows who changed something over the HTTP API (including the management UI and `lavinmqctl`), such as `action=permissions.set name="alice" configure=".*" read=".*" write=".*" user="admin"`, with the client's address. That covers queues, exchanges, bindings, users, permissions, vhosts, limits, policies, parameters, shovels, MQTT permission groups and imported definitions. Cluster members removed and leadership transferred are logged when the request goes to the leader. Passwords and the values of parameters are never logged, and an import is one line, written when it starts, without its contents.
+
 ## Log Streaming
 
 The management API provides live log streaming via Server-Sent Events at `GET /api/livelog`. The `GET /api/logs` endpoint downloads recent server logs as a plain text file.

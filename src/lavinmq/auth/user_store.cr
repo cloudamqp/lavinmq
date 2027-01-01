@@ -53,7 +53,7 @@ module LavinMQ
         end
         user = User.create(name, password, "SHA256", tags)
         @users[name] = user
-        Log.info { "Created user=#{name}" }
+        Log.info { "event=user.created name=#{name.inspect}" }
         save! if save
         user
       end
@@ -83,7 +83,7 @@ module LavinMQ
       def rm_permission(user, vhost)
         if perm = @users[user].permissions.delete vhost
           @users[user].clear_permissions_cache
-          Log.info { "Removed permissions for user=#{user} on vhost=#{vhost}" }
+          Log.info { "event=permissions.deleted name=#{user.inspect} vhost=#{vhost.inspect}" }
           save!
           perm
         end
@@ -102,7 +102,7 @@ module LavinMQ
         if user = @users.delete name
           user.permissions.clear
           user.clear_permissions_cache
-          Log.info { "Deleted user=#{name}" }
+          Log.info { "event=user.deleted name=#{name.inspect}" }
           save! if save
           user
         end

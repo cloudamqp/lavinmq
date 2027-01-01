@@ -255,6 +255,23 @@ module LavinMQ
         context
       end
 
+      # Logs a change made over the API as logfmt, with who made it. The values come from
+      # clients, so they are quoted and escaped. Don't pass secrets: parameter values can hold
+      # passwords.
+      private def log_change(context, action : String, vhost : VHost? = nil, **fields) : Nil
+        address = context.request.remote_address.to_s
+        logger = vhost ? Logger.new(Log, vhost: vhost.name, address: address) : Logger.new(Log, address: address)
+        logger.info do
+          String.build do |str|
+            str << "action=" << action
+            fields.each do |key, value|
+              str << ' ' << key << '=' << value.inspect unless value.nil?
+            end
+            str << " user=" << context.user.try(&.name).inspect
+          end
+        end
+      end
+
       private def user(context) : Auth::BaseUser
         unless user = context.user # Should it be possible to end up here with nil user?
           Log.warn { "No authorized user for request path=#{context.request.path}" }

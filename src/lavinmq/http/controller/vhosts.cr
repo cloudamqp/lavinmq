@@ -47,6 +47,7 @@ module LavinMQ
             bad_request(context, "Vhost name too long, can't exceed 255 characters")
           end
           @server.vhosts.create(name, u, description, tags)
+          log_change(context, "vhost.create", name: name) unless is_update
           context.response.status_code = is_update ? 204 : 201
           context
         end
@@ -55,6 +56,7 @@ module LavinMQ
           refuse_unless_administrator(context, user(context))
           with_vhost(context, params, vhost_key: "name") do |vhost|
             if @server.vhosts.delete(vhost.name)
+              log_change(context, "vhost.delete", name: vhost.name)
               context.response.status_code = 204
             else
               context.response.status_code = 404

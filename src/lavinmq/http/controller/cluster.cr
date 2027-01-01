@@ -29,6 +29,7 @@ module LavinMQ
             not_found(context, "#{member} is not a member of the cluster") if error.unknown_member?
             conflict(context, error.message)
           end
+          log_change(context, "cluster.remove-member", name: member)
           context.response.status_code = 204
           context
         end
@@ -43,6 +44,7 @@ module LavinMQ
             target = t.as_s?.presence || bad_request(context, "target must be a cluster address or clustering id")
           end
           error = @runner.transfer_leadership(target) do |plan|
+            log_change(context, "cluster.transfer-leadership", target: target)
             # Complete the response before stopping the broker and this connection.
             context.response.status_code = 202
             plan.to_json(context.response)
