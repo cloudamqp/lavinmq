@@ -963,7 +963,12 @@ module LavinMQ
 
       private def log_bound_queue(frame, q)
         return if temporary?(q.exclusive? || q.auto_delete?, q.arguments)
-        @log.info { "action=queue.bind name=#{frame.queue_name.inspect} exchange=#{frame.exchange_name.inspect} routing_key=#{frame.routing_key.inspect} user=#{@user.name.inspect}" }
+        @log.info { "action=queue.bind queue=#{frame.queue_name.inspect} exchange=#{frame.exchange_name.inspect} #{binding_fields(frame)}" }
+      end
+
+      private def binding_fields(frame) : String
+        arguments = " arguments=#{frame.arguments.to_json.inspect}" unless frame.arguments.empty?
+        "binding-key=#{frame.routing_key.inspect}#{arguments} user=#{@user.name.inspect}"
       end
 
       private def bindable_queue?(frame) : Queue?
@@ -1033,7 +1038,7 @@ module LavinMQ
           send_access_refused(frame, "Not allowed to bind to the default exchange")
         else
           if @vhost.bind_exchange(frame) && !destination.auto_delete?
-            @log.info { "action=exchange.bind name=#{frame.destination.inspect} exchange=#{frame.source.inspect} routing_key=#{frame.routing_key.inspect} user=#{@user.name.inspect}" }
+            @log.info { "action=exchange.bind destination=#{frame.destination.inspect} source=#{frame.source.inspect} #{binding_fields(frame)}" }
           end
           send AMQP::Frame::Exchange::BindOk.new(frame.channel) unless frame.no_wait
         end

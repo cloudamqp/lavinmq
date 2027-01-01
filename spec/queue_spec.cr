@@ -108,6 +108,7 @@ describe LavinMQ::AMQP::Queue do
           2.times do
             q = ch.queue("lasting")
             q.bind("amq.topic", "a.#\n")
+            q.bind("amq.headers", "", args: AMQP::Client::Arguments.new({"x-match" => "any", "type" => "order"}))
             ch.exchange("fanout", "fanout").bind("amq.topic", "b")
           end
           ch.exchange("temporary", "fanout", auto_delete: true).bind("amq.topic", "c")
@@ -119,8 +120,9 @@ describe LavinMQ::AMQP::Queue do
         entries = logs.@entries.map(&.message).select(/action=/)
         entries.should eq [
           %q(action=queue.declare name="lasting" user="guest"),
-          %q(action=queue.bind name="lasting" exchange="amq.topic" routing_key="a.#\n" user="guest"),
-          %q(action=exchange.bind name="fanout" exchange="amq.topic" routing_key="b" user="guest"),
+          %q(action=queue.bind queue="lasting" exchange="amq.topic" binding-key="a.#\n" user="guest"),
+          %q(action=queue.bind queue="lasting" exchange="amq.headers" binding-key="" arguments="{\"x-match\":\"any\",\"type\":\"order\"}" user="guest"),
+          %q(action=exchange.bind destination="fanout" source="amq.topic" binding-key="b" user="guest"),
         ]
       end
     end
