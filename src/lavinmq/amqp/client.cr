@@ -799,9 +799,15 @@ module LavinMQ
         elsif frame.if_unused && @vhost.exchange(frame.exchange_name).in_use?
           send_precondition_failed(frame, "Exchange '#{frame.exchange_name}' in use")
         else
-          @vhost.delete_exchange(frame)
+          exchange = @vhost.exchange?(frame.exchange_name)
+          log_deleted_exchange(frame, exchange) if @vhost.delete_exchange(frame)
           send AMQP::Frame::Exchange::DeleteOk.new(frame.channel) unless frame.no_wait
         end
+      end
+
+      private def log_deleted_exchange(frame, exchange)
+        return if exchange.nil? || exchange.auto_delete?
+        @log.info { "action=exchange.delete name=#{frame.exchange_name.inspect} user=#{@user.name.inspect}" }
       end
 
       # ameba:disable Metrics/CyclomaticComplexity
@@ -828,10 +834,15 @@ module LavinMQ
           send_access_refused(frame, "User '#{@user.name}' doesn't have permissions to delete queue '#{q.name}'")
         else
           size = q.message_count
-          @vhost.delete_queue(frame)
+          log_deleted_queue(frame, q) if @vhost.delete_queue(frame)
           exclusive_queue_deleted(q) if q.exclusive?
           send AMQP::Frame::Queue::DeleteOk.new(frame.channel, size) unless frame.no_wait
         end
+      end
+
+      private def log_deleted_queue(frame, q)
+        return if temporary?(q.exclusive? || q.auto_delete?, q.arguments)
+        @log.info { "action=queue.delete name=#{frame.queue_name.inspect} user=#{@user.name.inspect}" }
       end
 
       def queue_exclusive_to_other_client?(q)
@@ -956,14 +967,14 @@ module LavinMQ
         elsif queue_exclusive_to_other_client?(q)
           send_resource_locked(frame, "Exclusive queue")
         else
-          log_bound_queue(frame, q) if @vhost.bind_queue(frame)
+          log_queue_binding("queue.bind", frame, q) if @vhost.bind_queue(frame)
           send AMQP::Frame::Queue::BindOk.new(frame.channel) unless frame.no_wait
         end
       end
 
-      private def log_bound_queue(frame, q)
+      private def log_queue_binding(action, frame, q)
         return if temporary?(q.exclusive? || q.auto_delete?, q.arguments)
-        @log.info { "action=queue.bind queue=#{frame.queue_name.inspect} exchange=#{frame.exchange_name.inspect} #{binding_fields(frame)}" }
+        @log.info { "action=#{action} queue=#{frame.queue_name.inspect} exchange=#{frame.exchange_name.inspect} #{binding_fields(frame)}" }
       end
 
       private def binding_fields(frame) : String
@@ -1007,7 +1018,7 @@ module LavinMQ
         elsif queue_exclusive_to_other_client?(q)
           send_resource_locked(frame, "Exclusive queue")
         else
-          @vhost.unbind_queue(frame)
+          log_queue_binding("queue.unbind", frame, q) if @vhost.unbind_queue(frame)
           send AMQP::Frame::Queue::UnbindOk.new(frame.channel)
         end
       end
@@ -1037,11 +1048,14 @@ module LavinMQ
         elsif source.default_exchange? || destination.default_exchange?
           send_access_refused(frame, "Not allowed to bind to the default exchange")
         else
-          if @vhost.bind_exchange(frame) && !destination.auto_delete?
-            @log.info { "action=exchange.bind destination=#{frame.destination.inspect} source=#{frame.source.inspect} #{binding_fields(frame)}" }
-          end
+          log_exchange_binding("exchange.bind", frame, destination) if @vhost.bind_exchange(frame)
           send AMQP::Frame::Exchange::BindOk.new(frame.channel) unless frame.no_wait
         end
+      end
+
+      private def log_exchange_binding(action, frame, destination)
+        return if destination.auto_delete?
+        @log.info { "action=#{action} destination=#{frame.destination.inspect} source=#{frame.source.inspect} #{binding_fields(frame)}" }
       end
 
       private def unbind_exchange(frame)
@@ -1060,7 +1074,7 @@ module LavinMQ
         elsif source.default_exchange? || destination.default_exchange?
           send_access_refused(frame, "Not allowed to unbind from the default exchange")
         else
-          @vhost.unbind_exchange(frame)
+          log_exchange_binding("exchange.unbind", frame, destination) if @vhost.unbind_exchange(frame)
           send AMQP::Frame::Exchange::UnbindOk.new(frame.channel) unless frame.no_wait
         end
       end

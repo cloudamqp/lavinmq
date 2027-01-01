@@ -128,6 +128,46 @@ describe LavinMQ::AMQP::Queue do
     end
   end
 
+  it "logs who deletes queues, exchanges and bindings that last, once" do
+    with_amqp_server do |s|
+      with_channel(s) do |ch|
+        args = AMQP::Client::Arguments.new({"x-match" => "any", "type" => "order"})
+        q = ch.queue("lasting")
+        q.bind("amq.topic", "a.#")
+        q.bind("amq.headers", "", args: args)
+        x = ch.exchange("fanout", "fanout")
+        x.bind("amq.topic", "b")
+        temporary_x = ch.exchange("temporary", "fanout", auto_delete: true)
+        temporary_x.bind("amq.topic", "c")
+        temporary = ch.queue("temporary", auto_delete: true)
+        temporary.bind("amq.topic", "a.#")
+        Log.capture("lmq.*", :info) do |logs|
+          2.times do
+            q.unbind("amq.topic", "a.#")
+            q.unbind("amq.headers", "", args: args)
+            x.unbind("amq.topic", "b")
+          end
+          temporary.unbind("amq.topic", "a.#")
+          temporary_x.unbind("amq.topic", "c")
+          2.times do
+            ch.queue_delete("lasting")
+            ch.queue_delete("temporary")
+            ch.exchange_delete("fanout")
+            ch.exchange_delete("temporary")
+          end
+          entries = logs.@entries.map(&.message).select(/action=/)
+          entries.should eq [
+            %q(action=queue.unbind queue="lasting" exchange="amq.topic" binding-key="a.#" user="guest"),
+            %q(action=queue.unbind queue="lasting" exchange="amq.headers" binding-key="" arguments="{\"x-match\":\"any\",\"type\":\"order\"}" user="guest"),
+            %q(action=exchange.unbind destination="fanout" source="amq.topic" binding-key="b" user="guest"),
+            %q(action=queue.delete name="lasting" user="guest"),
+            %q(action=exchange.delete name="fanout" user="guest"),
+          ]
+        end
+      end
+    end
+  end
+
   it "should expire itself after last consumer disconnects" do
     with_amqp_server do |s|
       with_channel(s) do |ch|
