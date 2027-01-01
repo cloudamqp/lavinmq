@@ -116,11 +116,11 @@ describe LavinMQ::AMQP::Queue do
           expiring = ch.queue("expiring", args: AMQP::Client::Arguments.new({"x-expires" => 60_000}))
           expiring.bind("amq.topic", "a.#")
         end
-        entries = logs.@entries.map(&.message).select(/queue|Bound/)
+        entries = logs.@entries.map(&.message).select(/action=/)
         entries.should eq [
-          %q(Created queue "lasting" for user=guest),
-          %q(Bound queue "lasting" to exchange "amq.topic" with routing key "a.#\n" for user=guest),
-          %q(Bound exchange "fanout" to exchange "amq.topic" with routing key "b" for user=guest),
+          %q(action=queue.declare name="lasting" user="guest"),
+          %q(action=queue.bind name="lasting" exchange="amq.topic" routing_key="a.#\n" user="guest"),
+          %q(action=exchange.bind name="fanout" exchange="amq.topic" routing_key="b" user="guest"),
         ]
       end
     end

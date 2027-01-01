@@ -901,7 +901,7 @@ module LavinMQ
         end
         return unless queue_declare_allowed?(frame)
         if @vhost.declare_queue(frame) && !temporary?(frame.exclusive || frame.auto_delete, frame.arguments)
-          @log.info { "Created queue #{frame.queue_name.inspect} for user=#{@user.name}" }
+          @log.info { "action=queue.declare name=#{frame.queue_name.inspect} user=#{@user.name.inspect}" }
         end
         @last_queue_name = frame.queue_name
         if frame.exclusive
@@ -963,7 +963,7 @@ module LavinMQ
 
       private def log_bound_queue(frame, q)
         return if temporary?(q.exclusive? || q.auto_delete?, q.arguments)
-        @log.info { "Bound queue #{frame.queue_name.inspect} to exchange #{frame.exchange_name.inspect} with routing key #{frame.routing_key.inspect} for user=#{@user.name}" }
+        @log.info { "action=queue.bind name=#{frame.queue_name.inspect} exchange=#{frame.exchange_name.inspect} routing_key=#{frame.routing_key.inspect} user=#{@user.name.inspect}" }
       end
 
       private def bindable_queue?(frame) : Queue?
@@ -1033,7 +1033,7 @@ module LavinMQ
           send_access_refused(frame, "Not allowed to bind to the default exchange")
         else
           if @vhost.bind_exchange(frame) && !destination.auto_delete?
-            @log.info { "Bound exchange #{frame.destination.inspect} to exchange #{frame.source.inspect} with routing key #{frame.routing_key.inspect} for user=#{@user.name}" }
+            @log.info { "action=exchange.bind name=#{frame.destination.inspect} exchange=#{frame.source.inspect} routing_key=#{frame.routing_key.inspect} user=#{@user.name.inspect}" }
           end
           send AMQP::Frame::Exchange::BindOk.new(frame.channel) unless frame.no_wait
         end
