@@ -237,6 +237,30 @@ describe LavinMQ::GlobalDefinitions do
       end
     end
 
+    it "still skips existing users and invalid hashes when skip_existing is true" do
+      with_amqp_server do |s|
+        original_guest_hash = s.users["guest"].user_details["password_hash"].to_s
+        defs = {
+          users: [
+            {name: "guest", password_hash: "+pHuxkR9fCyrrwXjOD4BP4XbzO3l8LJr8YkThMgJ0yVHFRE+",
+             hashing_algorithm: "rabbit_password_hashing_sha256", tags: "administrator"},
+            {name: "broken_skip_3000", password_hash: "$2a$10$#{"*" * 53}",
+             hashing_algorithm: "lavinmq_bcrypt", tags: ""},
+            {name: "loaded_valid_3000", password_hash: "+pHuxkR9fCyrrwXjOD4BP4XbzO3l8LJr8YkThMgJ0yVHFRE+",
+             hashing_algorithm: "rabbit_password_hashing_sha256", tags: ""},
+          ],
+        }.to_json
+        Log.capture("lmq.definitions") do |logs|
+          LavinMQ::GlobalDefinitions.new(s).import(JSON.parse(defs), skip_existing: true)
+          logs.check(:warn, /user=broken_skip_3000/)
+        end
+        s.users["guest"].user_details["password_hash"].to_s.should eq original_guest_hash
+        s.users["broken_skip_3000"]?.should be_nil
+        s.users["loaded_valid_3000"]?.should_not be_nil
+        LavinMQ::Auth::UserStore.new(s.data_dir, nil)["loaded_valid_3000"]?.should_not be_nil
+      end
+    end
+
     it "raises if definitions file not found" do
       with_amqp_server do |s|
         expect_raises(File::NotFoundError) do
@@ -1008,6 +1032,50 @@ describe LavinMQ::HTTP::Server do
         response.status_code.should eq 400
         JSON.parse(response.body)["reason"].as_s.should eq "Invalid password hash: Invalid salt"
         s.users["testuser"]?.should be_nil
+      end
+    end
+
+    it "applies no users when a later user has an invalid password hash (issue #3000)" do
+      with_http_server do |http, s|
+        users_path = File.join(s.data_dir, "users.json")
+        on_disk = File.read(users_path)
+        original_guest_hash = s.users["guest"].user_details["password_hash"].to_s
+        body = {
+          users: [
+            {name: "early_valid_3000", password_hash: "+pHuxkR9fCyrrwXjOD4BP4XbzO3l8LJr8YkThMgJ0yVHFRE+",
+             hashing_algorithm: "rabbit_password_hashing_sha256", tags: ""},
+            {name: "guest", password_hash: "$2a$04$g5IMwYwvgDLACYdAQxCpCulKuK/Ym2I56Tz6T9Wi9DGdKQG.DE8Gi",
+             hashing_algorithm: "Bcrypt", tags: ""},
+            {name: "locked_bcrypt_3000", password_hash: "$2a$10$#{"*" * 53}",
+             hashing_algorithm: "lavinmq_bcrypt", tags: ""},
+          ],
+        }.to_json
+
+        response = http.post("/api/definitions", body: body)
+        response.status_code.should eq 400
+        s.users["early_valid_3000"]?.should be_nil
+        s.users["locked_bcrypt_3000"]?.should be_nil
+        s.users["guest"].user_details["password_hash"].to_s.should eq original_guest_hash
+        File.read(users_path).should eq on_disk
+        LavinMQ::Auth::UserStore.new(s.data_dir, nil)["early_valid_3000"]?.should be_nil
+      end
+    end
+
+    it "persists imported users to users.json when all users are valid" do
+      with_http_server do |http, s|
+        body = {
+          users: [
+            {name: "all_valid_one_3000", password_hash: "+pHuxkR9fCyrrwXjOD4BP4XbzO3l8LJr8YkThMgJ0yVHFRE+",
+             hashing_algorithm: "rabbit_password_hashing_sha256", tags: "administrator"},
+            {name: "all_valid_two_3000", password_hash: "", hashing_algorithm: nil, tags: ""},
+          ],
+        }.to_json
+
+        http.post("/api/definitions", body: body).status_code.should eq 200
+        s.users["all_valid_one_3000"]?.should_not be_nil
+        reloaded = LavinMQ::Auth::UserStore.new(s.data_dir, nil)
+        reloaded["all_valid_one_3000"]?.should_not be_nil
+        reloaded["all_valid_two_3000"]?.should_not be_nil
       end
     end
   end
