@@ -117,8 +117,7 @@ module LavinMQ
         delete "/api/users/:name" do |context, params|
           refuse_unless_administrator(context, user(context))
           u = user(context, params)
-          @server.users.delete(u.name)
-          log_change(context, "user.delete", name: u.name)
+          log_change(context, "user.delete", name: u.name) if @server.users.delete(u.name)
           context.response.status_code = 204
           context
         end

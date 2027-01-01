@@ -438,19 +438,21 @@ module LavinMQ
       }
     end
 
-    def declare_queue(name, durable, auto_delete, arguments = AMQP::Table.new, fsync = true)
-      declare_queue AMQP::Frame::Queue::Declare.new(0_u16, 0_u16, name, false, durable, false,
+    def declare_queue(name, durable, auto_delete, arguments = AMQP::Table.new, fsync = true) : Bool
+      created = declare_queue AMQP::Frame::Queue::Declare.new(0_u16, 0_u16, name, false, durable, false,
         auto_delete, false, arguments), fsync: fsync
-      @log.info { "Created queue: #{name} (durable=#{durable} auto_delete=#{auto_delete} arguments=#{arguments})" }
+      @log.info { "Created queue: #{name} (durable=#{durable} auto_delete=#{auto_delete} arguments=#{arguments})" } if created
+      created
     end
 
     def declare_queue(frame : AMQP::Frame::Queue::Declare, *, fsync = true) : Bool
       definitions.declare_queue(frame, fsync: fsync)
     end
 
-    def delete_queue(name : String)
-      delete_queue AMQP::Frame::Queue::Delete.new(0_u16, 0_u16, name, false, false, false)
-      @log.debug { "Deleted queue: #{name}" }
+    def delete_queue(name : String) : Bool
+      deleted = delete_queue AMQP::Frame::Queue::Delete.new(0_u16, 0_u16, name, false, false, false)
+      @log.debug { "Deleted queue: #{name}" } if deleted
+      deleted
     end
 
     def delete_queue(frame : AMQP::Frame::Queue::Delete) : Bool
@@ -458,19 +460,21 @@ module LavinMQ
     end
 
     def declare_exchange(name, type, durable, auto_delete, internal = false,
-                         arguments = AMQP::Table.new, fsync = true)
-      declare_exchange AMQP::Frame::Exchange::Declare.new(0_u16, 0_u16, name, type, false, durable,
+                         arguments = AMQP::Table.new, fsync = true) : Bool
+      created = declare_exchange AMQP::Frame::Exchange::Declare.new(0_u16, 0_u16, name, type, false, durable,
         auto_delete, internal, false, arguments), fsync: fsync
-      @log.info { "Created exchange: #{name} (type=#{type} durable=#{durable} auto_delete=#{auto_delete} arguments=#{arguments})" }
+      @log.info { "Created exchange: #{name} (type=#{type} durable=#{durable} auto_delete=#{auto_delete} arguments=#{arguments})" } if created
+      created
     end
 
     def declare_exchange(frame : AMQP::Frame::Exchange::Declare, *, fsync = true) : Bool
       definitions.declare_exchange(frame, fsync: fsync)
     end
 
-    def delete_exchange(name : String)
-      delete_exchange AMQP::Frame::Exchange::Delete.new(0_u16, 0_u16, name, false, false)
-      @log.info { "Deleted exchange: #{name}" }
+    def delete_exchange(name : String) : Bool
+      deleted = delete_exchange AMQP::Frame::Exchange::Delete.new(0_u16, 0_u16, name, false, false)
+      @log.info { "Deleted exchange: #{name}" } if deleted
+      deleted
     end
 
     def delete_exchange(frame : AMQP::Frame::Exchange::Delete) : Bool

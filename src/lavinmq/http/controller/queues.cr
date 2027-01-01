@@ -92,8 +92,9 @@ module LavinMQ
             elsif name.bytesize > UInt8::MAX
               bad_request(context, "Queue name too long, can't exceed 255 characters")
             else
-              vhost.declare_queue(name, durable, auto_delete, tbl)
-              log_change(context, "queue.declare", vhost, name: name)
+              if vhost.declare_queue(name, durable, auto_delete, tbl)
+                log_change(context, "queue.declare", vhost, name: name)
+              end
               context.response.status_code = 201
             end
           end
@@ -146,8 +147,7 @@ module LavinMQ
             if context.request.query_params["if-unused"]? == "true"
               bad_request(context, "Queue #{q.name} in vhost #{q.vhost.name} in use") if q.in_use?
             end
-            vhost.delete_queue(q.name)
-            log_change(context, "queue.delete", vhost, name: q.name)
+            log_change(context, "queue.delete", vhost, name: q.name) if vhost.delete_queue(q.name)
             context.response.status_code = 204
           end
         end
