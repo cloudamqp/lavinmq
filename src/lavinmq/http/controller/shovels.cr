@@ -44,6 +44,7 @@ module LavinMQ
                 next
               end
               current_shovel.pause
+              log_change(context, "shovel.pause", vhost, name: shovel_name)
               vhost.replicator.try &.wait_for_followers # the paused file, see QueueHelpers#wait_for_followers
               context.response.status_code = 204
             else
@@ -62,6 +63,7 @@ module LavinMQ
                 next
               end
               current_shovel.resume
+              log_change(context, "shovel.resume", vhost, name: shovel_name)
               vhost.replicator.try &.wait_for_followers # the paused file, see QueueHelpers#wait_for_followers
               context.response.status_code = 204
             else

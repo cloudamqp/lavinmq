@@ -28,9 +28,11 @@ module LavinMQ
                 case params["type"]
                 when "max-connections"
                   vhost.max_connections = value
+                  log_change(context, "vhost-limit.set", vhost, name: params["type"], value: value)
                   context.response.status_code = 204
                 when "max-queues"
                   vhost.max_queues = value
+                  log_change(context, "vhost-limit.set", vhost, name: params["type"], value: value)
                   context.response.status_code = 204
                 end
               end
@@ -47,9 +49,11 @@ module LavinMQ
             when "max-connections"
               context.response.status_code = 204
               vhost.max_connections = nil
+              log_change(context, "vhost-limit.delete", vhost, name: params["type"])
             when "max-queues"
               context.response.status_code = 204
               vhost.max_queues = nil
+              log_change(context, "vhost-limit.delete", vhost, name: params["type"])
             end
           end
           context

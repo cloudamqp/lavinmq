@@ -56,8 +56,9 @@ module LavinMQ
           unless users.all?(&.as_s?)
             bad_request(context, "Field 'users' must be array of user names")
           end
-          deleted = users.count { |u| @server.users.delete(u.as_s, save: false) }
-          @server.users.save! if deleted > 0
+          deleted = users.compact_map { |u| @server.users.delete(u.as_s, save: false) }
+          @server.users.save! unless deleted.empty?
+          deleted.each { |u| log_change(context, "user.delete", name: u.name) }
           context.response.status_code = 204
           context
         end
@@ -91,6 +92,9 @@ module LavinMQ
             end
             u.tags = tags if body["tags"]?
             @server.users.save!
+            log_change(context, "user.update", name: name,
+              "password-changed": !(password_hash || password).nil?,
+              tags: body["tags"]? ? tag_list(tags) : nil)
             context.response.status_code = 204
           else
             if password_hash
@@ -100,6 +104,7 @@ module LavinMQ
             else
               bad_request(context, "Field 'password_hash' or 'password' is required when creating new user")
             end
+            log_change(context, "user.create", name: name, tags: tag_list(tags))
             context.response.status_code = 201
           end
           context
@@ -113,6 +118,7 @@ module LavinMQ
           refuse_unless_administrator(context, user(context))
           u = user(context, params)
           @server.users.delete(u.name)
+          log_change(context, "user.delete", name: u.name)
           context.response.status_code = 204
           context
         end
@@ -138,6 +144,10 @@ module LavinMQ
             bad_request(context, "Field 'password' is required")
           end
         end
+      end
+
+      private def tag_list(tags : Array(Tag)) : String
+        tags.join(',', &.to_s.downcase)
       end
     end
   end

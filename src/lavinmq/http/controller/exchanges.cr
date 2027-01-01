@@ -76,6 +76,7 @@ module LavinMQ
               bad_request(context, "Exchange name too long, can't exceed 255 characters")
             else
               vhost.declare_exchange(name, type, durable, auto_delete, internal, tbl)
+              log_change(context, "exchange.declare", vhost, name: name, type: type)
               context.response.status_code = 201
             end
           rescue ex : Error::ExchangeTypeError
@@ -101,6 +102,7 @@ module LavinMQ
               bad_request(context, "Exchange #{e.name} in vhost #{e.vhost.name} in use") if e.in_use?
             end
             vhost.delete_exchange(e.name)
+            log_change(context, "exchange.delete", vhost, name: e.name)
             context.response.status_code = 204
           end
         end

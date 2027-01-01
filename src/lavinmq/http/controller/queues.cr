@@ -93,6 +93,7 @@ module LavinMQ
               bad_request(context, "Queue name too long, can't exceed 255 characters")
             else
               vhost.declare_queue(name, durable, auto_delete, tbl)
+              log_change(context, "queue.declare", vhost, name: name)
               context.response.status_code = 201
             end
           end
@@ -107,6 +108,7 @@ module LavinMQ
               access_refused(context, "User doesn't have permissions to pause queue '#{q.name}'")
             end
             q.pause!
+            log_change(context, "queue.pause", vhost, name: q.name)
             wait_for_followers(q)
             context.response.status_code = 204
           end
@@ -122,6 +124,7 @@ module LavinMQ
             end
             begin
               q.resume!
+              log_change(context, "queue.resume", vhost, name: q.name)
             ensure # a failed queue refuses the resume, but its pause is removed
               wait_for_followers(q)
             end
@@ -144,6 +147,7 @@ module LavinMQ
               bad_request(context, "Queue #{q.name} in vhost #{q.vhost.name} in use") if q.in_use?
             end
             vhost.delete_queue(q.name)
+            log_change(context, "queue.delete", vhost, name: q.name)
             context.response.status_code = 204
           end
         end
@@ -173,6 +177,7 @@ module LavinMQ
               bad_request(context, "Count must be greater than 0") if count_i <= 0
               q.purge(count_i)
             end
+            log_change(context, "queue.purge", vhost, name: q.name)
             context.response.status_code = 204
           end
         end

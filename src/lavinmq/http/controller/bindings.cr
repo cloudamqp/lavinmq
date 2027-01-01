@@ -66,6 +66,10 @@ module LavinMQ
               bad_request(context, "Field 'routing_key' is required")
             end
             ok = e.vhost.bind_queue(q.name, e.name, routing_key, arguments)
+            if ok
+              log_change(context, "queue.bind", vhost, queue: q.name, exchange: e.name,
+                "binding-key": routing_key, arguments: binding_arguments(arguments))
+            end
             props = AMQP::BindingKey.new(routing_key, arguments).properties_key
             context.response.headers["Location"] = q.name + "/" + props
             context.response.status_code = 201
@@ -104,8 +108,10 @@ module LavinMQ
             e.bindings_details.each do |binding|
               next unless binding.destination == q && binding.binding_key.properties_key == props
               arguments = binding.arguments || AMQP::Table.new
-              vhost.unbind_queue(q.name, e.name,
-                binding.routing_key, arguments)
+              if vhost.unbind_queue(q.name, e.name, binding.routing_key, arguments)
+                log_change(context, "queue.unbind", vhost, queue: q.name, exchange: e.name,
+                  "binding-key": binding.routing_key, arguments: binding_arguments(arguments))
+              end
               found = true
               Log.debug do
                 "exchange '#{e.name}' unbound from queue '#{q.name}' with " \
@@ -149,7 +155,10 @@ module LavinMQ
             unless routing_key
               bad_request(context, "Field 'routing_key' is required")
             end
-            source.vhost.bind_exchange(destination.name, source.name, routing_key, arguments)
+            if source.vhost.bind_exchange(destination.name, source.name, routing_key, arguments)
+              log_change(context, "exchange.bind", vhost, destination: destination.name, source: source.name,
+                "binding-key": routing_key, arguments: binding_arguments(arguments))
+            end
             props = AMQP::BindingKey.new(routing_key, arguments).properties_key
             context.response.headers["Location"] = context.request.path + "/" + props
             context.response.status_code = 201
@@ -188,8 +197,10 @@ module LavinMQ
               next unless binding.destination == destination &&
                           binding.binding_key.properties_key == props
               arguments = binding.arguments || AMQP::Table.new
-              vhost.unbind_exchange(destination.name,
-                source.name, binding.routing_key, arguments)
+              if vhost.unbind_exchange(destination.name, source.name, binding.routing_key, arguments)
+                log_change(context, "exchange.unbind", vhost, destination: destination.name, source: source.name,
+                  "binding-key": binding.routing_key, arguments: binding_arguments(arguments))
+              end
               found = true
               break
             end
@@ -213,6 +224,10 @@ module LavinMQ
             page(context, arr)
           end
         end
+      end
+
+      private def binding_arguments(arguments : AMQP::Table) : String?
+        arguments.to_json unless arguments.empty?
       end
     end
   end

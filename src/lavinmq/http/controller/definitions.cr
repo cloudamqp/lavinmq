@@ -16,6 +16,7 @@ module LavinMQ
           refuse_unless_administrator(context, user(context))
           body = parse_body(context)
           GlobalDefinitions.new(@server).import(body)
+          log_change(context, "definitions.import")
           context
         end
 
@@ -24,11 +25,13 @@ module LavinMQ
           if context.request.headers["Content-Type"] == "application/json"
             body = parse_body(context)
             GlobalDefinitions.new(@server).import(body)
+            log_change(context, "definitions.import")
           else
             ::HTTP::FormData.parse(context.request) do |part|
               if part.name == "file"
                 body = JSON.parse(part.body)
                 GlobalDefinitions.new(@server).import(body)
+                log_change(context, "definitions.import")
               end
             end
           end
@@ -48,6 +51,7 @@ module LavinMQ
             refuse_unless_administrator(context, user(context))
             body = parse_body(context)
             VHostDefinitions.new(@server, vhost).import(body)
+            log_change(context, "definitions.import", vhost)
           end
         end
 
@@ -58,6 +62,7 @@ module LavinMQ
               if part.name == "file"
                 body = JSON.parse(part.body)
                 VHostDefinitions.new(@server, vhost).import(body)
+                log_change(context, "definitions.import", vhost)
               end
             end
           end

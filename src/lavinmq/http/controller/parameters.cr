@@ -92,6 +92,7 @@ module LavinMQ
             p = Parameter.new(component, name, value)
             is_update = vhost.parameters[{component, name}]?
             vhost.add_parameter(p)
+            log_change(context, "parameter.set", vhost, component: component, name: name)
             context.response.status_code = is_update ? 204 : 201
           end
         end
@@ -103,6 +104,7 @@ module LavinMQ
             name = params["name"]
             param(context, vhost.parameters, {component, name})
             vhost.delete_parameter(component, name)
+            log_change(context, "parameter.delete", vhost, component: component, name: name)
             context.response.status_code = 204
           end
         end
@@ -131,6 +133,7 @@ module LavinMQ
           p = Parameter.new(nil, name, value)
           is_update = @server.parameters[{nil, name}]?
           @server.add_parameter(p)
+          log_change(context, "global-parameter.set", name: name)
           context.response.status_code = is_update ? 204 : 201
           context
         end
@@ -140,6 +143,7 @@ module LavinMQ
           name = params["name"]
           param(context, @server.parameters, {nil, name})
           @server.delete_parameter(nil, name)
+          log_change(context, "global-parameter.delete", name: name)
           context.response.status_code = 204
           context
         end
@@ -181,6 +185,8 @@ module LavinMQ
             validate_policy_definition(context, definition)
             is_update = vhost.policies[name]?
             vhost.add_policy(name, pattern, apply_to, definition, priority.to_i8)
+            log_change(context, "policy.set", vhost, name: name, pattern: pattern,
+              "apply-to": apply_to, definition: definition.to_json)
             context.response.status_code = is_update ? 204 : 201
           end
         end
@@ -191,6 +197,7 @@ module LavinMQ
             name = params["name"]
             policy(context, name, vhost)
             vhost.delete_policy(name)
+            log_change(context, "policy.delete", vhost, name: name)
             context.response.status_code = 204
           end
         end
@@ -235,6 +242,8 @@ module LavinMQ
             validate_policy_definition(context, definition)
             is_update = vhost.operator_policies[name]?
             vhost.add_operator_policy(name, pattern, apply_to, definition, priority.to_i8)
+            log_change(context, "operator-policy.set", vhost, name: name, pattern: pattern,
+              "apply-to": apply_to, definition: definition.to_json)
             context.response.status_code = is_update ? 204 : 201
           end
         end
@@ -245,6 +254,7 @@ module LavinMQ
             name = params["name"]
             operator_policy(context, name, vhost)
             vhost.delete_operator_policy(name)
+            log_change(context, "operator-policy.delete", vhost, name: name)
             context.response.status_code = 204
           end
         end

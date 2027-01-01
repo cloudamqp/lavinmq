@@ -58,6 +58,8 @@ module LavinMQ
             is_update = @server.users[u.name].permissions[vhost.name]?
             @server.users
               .add_permission(u.name, vhost.name, Regex.new(config), Regex.new(read), Regex.new(write))
+            log_change(context, "permissions.set", vhost, name: u.name,
+              configure: config, read: read, write: write)
             context.response.status_code = is_update ? 204 : 201
           rescue ArgumentError
             bad_request(context, "Permissions must be valid Regex")
@@ -68,7 +70,9 @@ module LavinMQ
           refuse_unless_administrator(context, user(context))
           with_vhost(context, params) do |vhost|
             u = user(context, params, "user")
-            @server.users.rm_permission(u.name, vhost.name)
+            if @server.users.rm_permission(u.name, vhost.name)
+              log_change(context, "permissions.delete", vhost, name: u.name)
+            end
             context.response.status_code = 204
           end
         end
