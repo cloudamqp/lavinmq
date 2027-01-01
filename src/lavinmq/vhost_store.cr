@@ -83,7 +83,7 @@ module LavinMQ
         return v
       end
       vhost = VHost.new(name, @data_dir, @users, @replicator, @persister, description, tags, mqtt_default_group)
-      Log.info { "Created vhost #{name}" }
+      Log.info { "event=vhost.created name=#{name.inspect}" }
       # Grant the creating user full permissions on the new vhost. Only local
       # users have stored permissions; OAuth users get theirs from token scopes.
       if local_user = @users[user.name]?
@@ -99,11 +99,11 @@ module LavinMQ
 
     def delete(name) : VHost?
       if vhost = @vhosts.delete name
-        Log.info { "Deleting vhost #{name}" }
+        Log.info { "event=vhost.deleting name=#{name.inspect}" }
         @deleted_stats.add(vhost)
         @users.rm_vhost_permissions_for_all(name)
         vhost.delete
-        Log.info { "Deleted vhost #{name}" }
+        Log.info { "event=vhost.deleted name=#{name.inspect}" }
         save!
         vhost
       end
